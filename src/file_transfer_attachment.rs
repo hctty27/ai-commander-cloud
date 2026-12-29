@@ -176,9 +176,17 @@ fn safe_domain(host: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        && !["localhost", "local", "internal", "invalid", "test", "example", "onion"]
-            .iter()
-            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        && ![
+            "localhost",
+            "local",
+            "internal",
+            "invalid",
+            "test",
+            "example",
+            "onion",
+        ]
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
         && host != "home.arpa"
         && !host.ends_with(".home.arpa")
 }
@@ -186,7 +194,9 @@ pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
     if raw.len() > 8192 || raw.trim() != raw || raw.chars().any(|c| c.is_control()) {
         return None;
     }
-    if !raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    if !raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
         || raw.contains('\\')
         || raw[8..].split(['/', '?', '#']).next()?.contains('@')
     {
@@ -208,7 +218,9 @@ pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
 fn approved_addresses(addresses: &[SocketAddr]) -> bool {
     !addresses.is_empty()
         && addresses.len() <= 32
-        && addresses.iter().all(|a| a.port() == 443 && public_ip(a.ip()))
+        && addresses
+            .iter()
+            .all(|a| a.port() == 443 && public_ip(a.ip()))
 }
 fn redirect_target(base: &url::Url, location: &str) -> Option<url::Url> {
     if location.len() > 8192
@@ -236,9 +248,9 @@ fn redirect_target(base: &url::Url, location: &str) -> Option<url::Url> {
 /// Authenticated caller-facing diagnostic only. Never log or return a raw
 /// reference, path, query, fragment, credentials, file id or IP literal.
 pub(super) fn provider_rejection(raw: Option<&str>) -> String {
-    let Some(raw) = raw.filter(|s| {
-        s.len() <= 8192 && s.trim() == *s && !s.chars().any(|c| c.is_control())
-    }) else {
+    let Some(raw) =
+        raw.filter(|s| s.len() <= 8192 && s.trim() == *s && !s.chars().any(|c| c.is_control()))
+    else {
         return "invalid attachment URL (missing or malformed URL)".into();
     };
     let Ok(u) = url::Url::parse(raw) else {
@@ -311,7 +323,10 @@ async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool>
             .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
             .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
             .collect();
-            ensure!(approved_addresses(&addresses), "attachment resolution refused");
+            ensure!(
+                approved_addresses(&addresses),
+                "attachment resolution refused"
+            );
             ensure!(live(), "transfer authority expired");
             let client = reqwest::Client::builder()
                 .no_proxy()
@@ -433,7 +448,9 @@ mod tests {
     fn redirect_and_every_dns_answer_must_stay_public_https() {
         let base = trusted_url("https://downloads.example.net/a?old=secret").unwrap();
         assert_eq!(
-            redirect_target(&base, "/next?new=capability").unwrap().as_str(),
+            redirect_target(&base, "/next?new=capability")
+                .unwrap()
+                .as_str(),
             "https://downloads.example.net/next?new=capability"
         );
         assert_eq!(
@@ -462,7 +479,10 @@ mod tests {
         assert!(approved_addresses(&[public, public_v6]));
         assert!(!approved_addresses(&[]));
         assert!(!approved_addresses(&[public, private]));
-        assert!(!approved_addresses(&[public, "[::ffff:10.0.0.1]:443".parse().unwrap()]));
+        assert!(!approved_addresses(&[
+            public,
+            "[::ffff:10.0.0.1]:443".parse().unwrap()
+        ]));
         assert!(!approved_addresses(&["8.8.8.8:8443".parse().unwrap()]));
         assert!(!approved_addresses(&vec![public; 33]));
     }
@@ -499,10 +519,7 @@ mod tests {
                 Some("https://files.oaiusercontent.com:444/private?secret=opaque"),
                 "invalid attachment URL (unsupported port; scheme=https; host=files.oaiusercontent.com)",
             ),
-            (
-                None,
-                "invalid attachment URL (missing or malformed URL)",
-            ),
+            (None, "invalid attachment URL (missing or malformed URL)"),
         ];
         for (raw, expected) in cases {
             assert_eq!(provider_rejection(raw), expected);
