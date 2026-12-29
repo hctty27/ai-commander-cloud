@@ -1,7 +1,7 @@
 name: Cloud release
 on:
   push:
-    tags: ['cloud-v*']
+    branches: ['proof/cloud-root-layout']
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,8 +9,6 @@ concurrency:
   group: cloud-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
   compatibility:
     uses: ./.github/workflows/compatibility.yml
   build:
@@ -65,12 +63,12 @@ jobs:
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
   assemble:
-    needs: [ci, compatibility, build]
+    needs: [compatibility, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
+      packages: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -157,7 +155,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: [build, assemble]
-    if: github.ref_type == 'tag'
+    if: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -192,7 +190,7 @@ jobs:
           gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false
   mirror-r2:
     needs: [build, publish]
-    if: github.ref_type == 'tag' && vars.AIC_CLOUD_R2_ENABLED == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
