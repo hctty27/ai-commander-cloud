@@ -120,6 +120,48 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
+                root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
+                assert root.is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
+                original=owner_rows(Aheaders)[a]['update']
+                assert original['version']=='v0.3.11'
+                check('same connected Agent stable repeated offer',owner_rows(Aheaders)[a]['update']==original)
+                old_linux=req('/install/linux-release.json')[:2]
+                old_win=req('/install/windows-release.json')[:2]
+                old_envelope=req('/install/v0.3.11/manifest/linux')[:2]
+                assert old_linux[1]['version']==old_win[1]['version']=='v0.3.11'
+                assert old_envelope[0]==200
+                check('unactivated future manifest unavailable',req('/install/v0.3.12/manifest/linux')[0]==404)
+                def publish(text):
+                    tmp=root/'linux'/'active.tmp'
+                    tmp.write_text(text);tmp.replace(root/'linux'/'active')
+                def wait_update(expected):
+                    deadline=time.monotonic()+15
+                    while time.monotonic()<deadline:
+                        row=owner_rows(Aheaders)[a]
+                        assert row['status']=='online' and ap.poll() is None and bp.poll() is None
+                        offer=row.get('update')
+                        if (offer or {}).get('version')==expected:return offer
+                        time.sleep(.1)
+                    raise AssertionError('hot update transition timeout')
+                publish('invalid\n')
+                wait_update(None)
+                check('invalid pointer suspends new offers but installer retained',req('/install/linux-release.json')[:2]==old_linux)
+                check('old offer cannot be claimed during suspension',req('/device/update',obj={'device_id':a,'offer_id':original['id']},headers=Aheaders)[0]==409)
+                publish('v0.3.11\n')
+                restored=wait_update('v0.3.11')
+                assert restored['id']!=original['id']
+                publish('v0.3.12\n')
+                fresh=wait_update('v0.3.12')
+                check('hot reload changes offer on same online native devices',fresh['id']!=restored['id'] and owner_rows(Bheaders)[b]['update']['version']=='v0.3.12')
+                check('platform metadata changes independently',req('/install/linux-release.json')[1]['version']=='v0.3.12' and req('/install/windows-release.json')[:2]==old_win)
+                check('old exact signed manifest remains available',req('/install/v0.3.11/manifest/linux')[:2]==old_envelope)
+                check('superseded offer rejected',req('/device/update',obj={'device_id':a,'offer_id':restored['id']},headers=Aheaders)[0]==409)
+                publish('v0.3.11\n')
+                wait_update(None)
+                check('signed rollback refused, current verified installer retained',req('/install/linux-release.json')[1]['version']=='v0.3.12')
+                publish('v0.3.12\n')
+                wait_update('v0.3.12')
             if os.environ.get('AIC_TEST_SIGNED_UPDATE')=='1':
                 offer=owner_rows(Aheaders)[a]['update']
                 second=owner_rows(Bheaders)[b]['update']

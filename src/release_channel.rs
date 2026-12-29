@@ -2,12 +2,15 @@
 //! The publisher key authenticates both index and update envelope. Expiry
 //! limits live update offers, not previously approved immutable installers.
 use super::*;
+#[path = "release_hot_reload.rs"]
+mod release_hot_reload;
 use ai_commander_protocol::official_update::{
-    MAX_SIGNED_MANIFEST, ReleasePlatform, StableVersion, verify_release,
+    MAX_SIGNED_MANIFEST, ReleasePlatform, StableVersion, VerifiedRelease, verify_release,
     verify_release_channel_index,
 };
 use axum::{body::Bytes, extract::Path, http::Uri};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use release_hot_reload::ComponentCache;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path as FsPath, sync::OnceLock};
 
@@ -38,10 +41,13 @@ struct Index {
 pub(super) struct Channel {
     version: String,
     files: BTreeMap<String, Bytes>,
+    verified: VerifiedRelease,
+    index_sha256: String,
 }
-static CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
-static LINUX_CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
-static WINDOWS_CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
+static CHANNEL: OnceLock<Result<Option<Arc<Channel>>, ()>> = OnceLock::new();
+static LINUX_CHANNEL: OnceLock<ComponentCache> = OnceLock::new();
+static WINDOWS_CHANNEL: OnceLock<ComponentCache> = OnceLock::new();
+static RELOAD_MONITOR: OnceLock<()> = OnceLock::new();
 
 fn platform_name(platform: ReleasePlatform) -> &'static str {
     match platform {
@@ -74,18 +80,108 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn bounded_read(path: &FsPath, maximum: usize) -> Result<Vec<u8>> {
-    let meta = path.symlink_metadata()?;
+fn bounded_file(file: File, maximum: usize) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= maximum as u64,
         "invalid release file"
     );
     let mut data = Vec::new();
-    File::open(path)?
-        .take(maximum as u64 + 1)
-        .read_to_end(&mut data)?;
+    file.take(maximum as u64 + 1).read_to_end(&mut data)?;
     ensure!(data.len() <= maximum, "oversized release file");
     Ok(data)
+}
+
+fn bounded_read(path: &FsPath, maximum: usize) -> Result<Vec<u8>> {
+    ensure!(path.symlink_metadata()?.is_file(), "invalid release file");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    bounded_file(options.open(path)?, maximum)
+}
+
+// The signed member paths are fixed and relative. On Unix, walk directory
+// descriptors with O_NOFOLLOW instead of checking then following a pathname.
+#[cfg(unix)]
+fn bounded_member(root: &FsPath, name: &str, maximum: usize) -> Result<Vec<u8>> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        },
+        path::Component,
+    };
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let parts = FsPath::new(name).components().collect::<Vec<_>>();
+    ensure!(!parts.is_empty(), "invalid release member");
+    for (index, part) in parts.iter().enumerate() {
+        let Component::Normal(item) = part else {
+            anyhow::bail!("invalid release member")
+        };
+        let item = CString::new(item.as_bytes())?;
+        let last = index + 1 == parts.len();
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if last {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: item and dir are live; on success ownership of fd is
+        // transferred exactly once into File.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), item.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if last {
+            return bounded_file(opened, maximum);
+        }
+        dir = opened;
+    }
+    anyhow::bail!("invalid release member")
+}
+#[cfg(not(unix))]
+fn bounded_member(root: &FsPath, name: &str, maximum: usize) -> Result<Vec<u8>> {
+    use std::path::Component;
+    let mut current = root.to_path_buf();
+    ensure!(
+        current.symlink_metadata()?.is_dir(),
+        "invalid release directory"
+    );
+    for part in FsPath::new(name).components() {
+        let Component::Normal(item) = part else {
+            anyhow::bail!("invalid release member")
+        };
+        current.push(item);
+        ensure!(
+            !current.symlink_metadata()?.file_type().is_symlink(),
+            "invalid release member"
+        );
+    }
+    bounded_read(&current, maximum)
+}
+
+fn component_sequence(version: &str) -> Option<u64> {
+    let mut parts = version.strip_prefix('v')?.split('.').map(str::parse::<u64>);
+    let (a, b, c) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    if parts.next().is_some() || [a, b, c].iter().any(|x| *x >= (1 << 21)) {
+        return None;
+    }
+    Some((a << 42) | (b << 21) | c)
 }
 
 fn archive_name(version: &str, platform: ReleasePlatform) -> String {
@@ -108,8 +204,8 @@ impl Channel {
         expected: &str,
         component: Option<ReleasePlatform>,
     ) -> Result<Self> {
-        let raw = bounded_read(&root.join("index.json"), MAX_INDEX)?;
-        let signature = bounded_read(&root.join("index.sig"), 64)?;
+        let raw = bounded_member(root, "index.json", MAX_INDEX)?;
+        let signature = bounded_member(root, "index.sig", 64)?;
         verify_release_channel_index(&raw, &signature, key).map_err(anyhow::Error::msg)?;
         let index: Index = serde_json::from_slice(&raw)?;
         let version = StableVersion::parse(&index.version).map_err(anyhow::Error::msg)?;
@@ -158,7 +254,7 @@ impl Channel {
                 pin.size > 0 && pin.size <= maximum && total <= MAX_TOTAL,
                 "release size bound exceeded"
             );
-            let bytes = bounded_read(&root.join(name), pin.size)?;
+            let bytes = bounded_member(root, name, pin.size)?;
             ensure!(
                 bytes.len() == pin.size && sha(&bytes) == pin.sha256,
                 "release file identity mismatch"
@@ -187,7 +283,9 @@ impl Channel {
         let release =
             verify_release(envelope, key, signed_at, base, 0).map_err(anyhow::Error::msg)?;
         ensure!(
-            release.version() == version,
+            release.version() == version
+                && component
+                    .is_none_or(|_| component_sequence(expected) == Some(release.sequence())),
             "release channel version mismatch"
         );
         for (platform, name) in [
@@ -220,9 +318,15 @@ impl Channel {
                 "missing release installer"
             );
         }
+        ensure!(
+            component.is_none() || index.files.len() == required.len() + 2,
+            "unexpected component member count"
+        );
         let channel = Self {
             version: index.version,
             files,
+            verified: release,
+            index_sha256: sha(&raw),
         };
         for locale in ["zh", "en"] {
             for name in required.iter().filter(|n| **n != "windows-repair.ps1") {
@@ -232,6 +336,12 @@ impl Channel {
         Ok(channel)
     }
 
+    pub(super) fn verified(&self) -> &VerifiedRelease {
+        &self.verified
+    }
+    fn total_bytes(&self) -> usize {
+        self.files.values().map(Bytes::len).sum()
+    }
     pub(super) fn envelope(&self) -> &[u8] {
         self.files["official-release.json"].as_ref()
     }
@@ -265,7 +375,7 @@ impl Channel {
     }
 }
 
-pub(super) fn active() -> Result<Option<&'static Channel>, ()> {
+pub(super) fn active() -> Result<Option<Arc<Channel>>, ()> {
     match CHANNEL.get_or_init(|| {
         let path = FsPath::new(ROOT);
         match path.symlink_metadata() {
@@ -278,69 +388,86 @@ pub(super) fn active() -> Result<Option<&'static Channel>, ()> {
             .or(option_env!("AIC_RELEASE_VERSION"))
             .ok_or(())?;
         Channel::load(path, &web_update::PUBLISHER_PUBLIC_KEY, now(), expected)
+            .map(Arc::new)
             .map(Some)
             .map_err(|_| ())
     }) {
-        Ok(v) => Ok(v.as_ref()),
+        Ok(v) => Ok(v.clone()),
         Err(()) => Err(()),
     }
 }
 
 /// Optional independently activated, immutable signed component bundles.
-/// An operator atomically changes the current pointer and restarts the Cloud
-/// process to reload its signed channel. No new Cloud binary/tag is required.
 fn component_root() -> std::path::PathBuf {
     std::env::var_os("AIC_COMPONENT_RELEASE_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| COMPONENT_ROOT.into())
 }
-fn load_component(platform: ReleasePlatform) -> Result<Option<Channel>, ()> {
-    let base = component_root().join(platform_name(platform));
-    let path = base.join("active");
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-        Ok(_) => {}
-    }
-    let raw = bounded_read(&path, 40).map_err(|_| ())?;
-    let text = std::str::from_utf8(&raw).map_err(|_| ())?;
-    let version = text.strip_suffix('\n').ok_or(())?;
-    StableVersion::parse(version).map_err(|_| ())?;
-    Channel::load_for(
-        &base.join(version),
-        &web_update::PUBLISHER_PUBLIC_KEY,
-        now(),
-        version,
-        Some(platform),
-    )
-    .map(Some)
-    .map_err(|_| ())
+pub(super) fn component_routes_enabled() -> bool {
+    std::env::var_os("AIC_COMPONENT_RELEASE_ROOT").is_some()
+        || component_root()
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
 }
-
-pub(super) fn component(platform: ReleasePlatform) -> Result<Option<&'static Channel>, ()> {
+fn component_slot(platform: ReleasePlatform) -> &'static ComponentCache {
     let slot = match platform {
         ReleasePlatform::Linux => &LINUX_CHANNEL,
         ReleasePlatform::Windows => &WINDOWS_CHANNEL,
     };
-    match slot.get_or_init(|| load_component(platform)) {
-        Ok(value) => Ok(value.as_ref()),
-        Err(()) => Err(()),
-    }
+    slot.get_or_init(|| {
+        let cache = ComponentCache::new(
+            &component_root(),
+            platform,
+            web_update::PUBLISHER_PUBLIC_KEY,
+        );
+        // Startup retains the existing verified-before-serving semantics.
+        cache.refresh();
+        cache
+    })
 }
-
-fn selected(platform: ReleasePlatform) -> Result<Option<&'static Channel>, ()> {
+pub(super) fn component(platform: ReleasePlatform) -> Result<Option<Arc<Channel>>, ()> {
+    component_slot(platform).current()
+}
+pub(super) fn component_for_offers(platform: ReleasePlatform) -> Result<Option<Arc<Channel>>, ()> {
+    component_slot(platform).for_offers()
+}
+pub(super) fn start_hot_reload() {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    RELOAD_MONITOR.get_or_init(|| {
+        for platform in [ReleasePlatform::Linux, ReleasePlatform::Windows] {
+            let slot = component_slot(platform);
+            runtime.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    // Independent loaders and no snapshot lock during I/O.
+                    if tokio::task::spawn_blocking(move || slot.refresh())
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("Agent channel reload worker failed; retaining verified state");
+                    }
+                }
+            });
+        }
+    });
+}
+fn selected(platform: ReleasePlatform) -> Result<Option<Arc<Channel>>, ()> {
     match component(platform)? {
         Some(channel) => Ok(Some(channel)),
         None => active(),
     }
 }
-
-fn selected_script(name: &str) -> Result<Option<&'static Channel>, ()> {
+fn selected_script(name: &str) -> Result<Option<Arc<Channel>>, ()> {
     selected(script_platform(name).ok_or(())?)
 }
 
-/// Only the signed, currently active component release may supply a newer
-/// component-specific envelope. Legacy unified endpoint stays unchanged.
+/// Exact signed component envelope, including historical versions accepted
+/// by an in-flight updater. Future or never-published versions are refused.
 pub(super) async fn component_envelope(
     Path((version, platform)): Path<(String, String)>,
     uri: Uri,
@@ -353,42 +480,27 @@ pub(super) async fn component_envelope(
         "windows" => ReleasePlatform::Windows,
         _ => return missing(),
     };
-    match component(platform) {
-        Ok(Some(c)) if version == c.version => {
-            web_asset("application/json", c.files["official-release.json"].clone())
+    match versioned_channel(&version, platform).await {
+        Ok(Some(c)) => web_asset("application/json", c.files["official-release.json"].clone()),
+        Ok(None) => missing(),
+        Err(()) => {
+            if component(platform).is_err() {
+                unavailable()
+            } else {
+                missing()
+            }
         }
-        Ok(_) => missing(),
-        Err(()) => unavailable(),
     }
 }
 
-fn versioned_channel(version: &str, platform: ReleasePlatform) -> Result<Option<Channel>, ()> {
-    // Older component versions are immutable and remain available for an
-    // in-flight local installer after activation changes. Never serve a
-    // future or unsigned unpublished bundle.
-    let requested = StableVersion::parse(version).map_err(|_| ())?;
-    let Some(active) = component(platform)? else {
-        return Ok(None);
-    };
-    let latest = StableVersion::parse(&active.version).map_err(|_| ())?;
-    let legacy = StableVersion::parse(LEGACY_UNIFIED).map_err(|_| ())?;
-    if requested >= latest || requested <= legacy {
-        return Ok(None);
-    }
-    let root = component_root().join(platform_name(platform)).join(version);
-    match root.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Ok(meta) if meta.is_dir() => Channel::load_for(
-            &root,
-            &web_update::PUBLISHER_PUBLIC_KEY,
-            now(),
-            version,
-            Some(platform),
-        )
-        .map(Some)
-        .map_err(|_| ()),
-        _ => Err(()),
-    }
+async fn versioned_channel(
+    version: &str,
+    platform: ReleasePlatform,
+) -> Result<Option<Arc<Channel>>, ()> {
+    let version = version.to_owned();
+    tokio::task::spawn_blocking(move || component_slot(platform).versioned(&version))
+        .await
+        .map_err(|_| ())?
 }
 
 fn legacy_version(version: &str) -> bool {
@@ -507,7 +619,7 @@ pub(super) async fn script(Path((version, name)): Path<(String, String)>, uri: U
         Err(()) => return unavailable(),
         _ => {}
     }
-    match versioned_channel(&version, platform) {
+    match versioned_channel(&version, platform).await {
         Ok(Some(c)) => {
             return c
                 .script(&version, &name)
@@ -544,23 +656,23 @@ pub(super) async fn archive(Path((version, name)): Path<(String, String)>, uri: 
     };
     if legacy_version(&version) {
         return match active() {
-            Ok(Some(c)) if c.version == version => serve(c),
+            Ok(Some(c)) if c.version == version => serve(&c),
             Ok(_) => missing(),
             Err(()) => unavailable(),
         };
     }
     match selected(platform) {
-        Ok(Some(c)) if c.version == version => return serve(c),
+        Ok(Some(c)) if c.version == version => return serve(&c),
         Err(()) => return unavailable(),
         _ => {}
     }
-    match versioned_channel(&version, platform) {
+    match versioned_channel(&version, platform).await {
         Ok(Some(c)) => return serve(&c),
         Err(()) => return missing(),
         _ => {}
     }
     match active() {
-        Ok(Some(c)) if version == c.version => serve(c),
+        Ok(Some(c)) if version == c.version => serve(&c),
         Ok(_) => missing(),
         Err(()) => unavailable(),
     }
@@ -746,7 +858,7 @@ mod tests {
         ]);
         let public: [u8; 32] = der[der.len() - 32..].try_into().unwrap();
         let make = |platform: ReleasePlatform, version: &str, sequence: u64| {
-            let base = root.join(platform_name(platform));
+            let base = root.join(platform_name(platform)).join(version);
             fs::create_dir_all(&base).unwrap();
             fs::copy(&key, base.join("key")).unwrap();
             let package = b"component test package";
@@ -841,6 +953,79 @@ mod tests {
             )
             .is_err()
         );
+        // Independently activate real signed synthetic bundles; the same
+        // platform cache serves offers, public history and immutable snapshots.
+        let lc = ComponentCache::new(&root, ReleasePlatform::Linux, public);
+        let wc = ComponentCache::new(&root, ReleasePlatform::Windows, public);
+        let pointer = |platform, version: &str| {
+            let dir = root.join(platform_name(platform));
+            fs::write(dir.join("active.tmp"), format!("{version}\n")).unwrap();
+            fs::rename(dir.join("active.tmp"), dir.join("active")).unwrap();
+        };
+        lc.refresh();
+        assert!(lc.current().unwrap().is_none());
+        pointer(ReleasePlatform::Linux, "v0.3.10");
+        pointer(ReleasePlatform::Windows, "v0.3.11");
+        lc.refresh();
+        wc.refresh();
+        let first = lc.for_offers().unwrap().unwrap();
+        assert_eq!(first.version, "v0.3.10");
+        lc.refresh();
+        assert!(Arc::ptr_eq(&first, &lc.current().unwrap().unwrap()));
+        make(ReleasePlatform::Linux, "v0.3.11", 6291467);
+        assert!(lc.versioned("v0.3.11").unwrap().is_none());
+        pointer(ReleasePlatform::Linux, "v0.3.11");
+        lc.refresh();
+        assert_eq!(lc.for_offers().unwrap().unwrap().version, "v0.3.11");
+        assert_eq!(wc.for_offers().unwrap().unwrap().version, "v0.3.11");
+        assert!(Arc::ptr_eq(
+            &first,
+            &lc.versioned("v0.3.10").unwrap().unwrap()
+        ));
+        // Corruption, missing pointer, downgrade and cross-platform all
+        // suspend new offers but can never replace the signed active bytes.
+        pointer(ReleasePlatform::Linux, "v0.3.10");
+        lc.refresh();
+        assert!(lc.for_offers().is_err());
+        assert_eq!(lc.current().unwrap().unwrap().version, "v0.3.11");
+        fs::remove_file(root.join("linux/active")).unwrap();
+        lc.refresh();
+        assert!(lc.for_offers().is_err());
+        pointer(ReleasePlatform::Linux, "v0.3.11");
+        lc.refresh();
+        assert!(lc.for_offers().is_ok());
+        make(ReleasePlatform::Linux, "v0.3.12", 6291468);
+        fs::write(root.join("linux/v0.3.12/index.sig"), b"bad signature").unwrap();
+        pointer(ReleasePlatform::Linux, "v0.3.12");
+        lc.refresh();
+        assert!(lc.for_offers().is_err());
+        assert_eq!(lc.current().unwrap().unwrap().version, "v0.3.11");
+        assert!(wc.for_offers().is_ok());
+        make(ReleasePlatform::Linux, "v0.3.12", 6291468);
+        pointer(ReleasePlatform::Linux, "v0.3.12");
+        lc.refresh();
+        assert_eq!(lc.for_offers().unwrap().unwrap().version, "v0.3.12");
+        assert_eq!(
+            lc.versioned("v0.3.10").unwrap().unwrap().envelope(),
+            first.envelope()
+        );
+        assert!(lc.versioned("v0.3.13").unwrap().is_none());
+        make(ReleasePlatform::Linux, "v0.3.13", 6291469);
+        make(ReleasePlatform::Linux, "v0.3.14", 6291470);
+        pointer(ReleasePlatform::Linux, "v0.3.13");
+        lc.refresh_with(|| pointer(ReleasePlatform::Linux, "v0.3.14"));
+        assert_eq!(lc.current().unwrap().unwrap().version, "v0.3.12");
+        lc.refresh();
+        assert_eq!(lc.for_offers().unwrap().unwrap().version, "v0.3.14");
+        // A signed Windows directory copied in the Linux channel can never
+        // select the wrong platform's package.
+        let wrong = make(ReleasePlatform::Windows, "v0.3.15", 6291471);
+        fs::rename(wrong, root.join("linux/v0.3.15")).unwrap();
+        pointer(ReleasePlatform::Linux, "v0.3.15");
+        lc.refresh();
+        assert!(lc.for_offers().is_err());
+        assert_eq!(lc.current().unwrap().unwrap().version, "v0.3.14");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

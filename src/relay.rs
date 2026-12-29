@@ -215,7 +215,7 @@ struct Connection {
     runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
     release_version: Option<String>,
-    update: Option<web_update::Offer>,
+    update: Option<web_update::ConnectionUpdates>,
     queue: mpsc::Sender<Dispatch>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -678,6 +678,7 @@ impl Relay {
             .layer(middleware::from_fn_with_state(self.clone(), owner_gate))
     }
     pub fn router(self) -> Router {
+        release_channel::start_hot_reload();
         let origin = match &self.admin_session {
             Some((origin, _)) => Some(origin.as_str()),
             None => None,
@@ -802,12 +803,10 @@ impl Relay {
             .with_state(self);
         // No bundle retains all existing fixture/static route behavior.
         // The exact historic paths take precedence over version parameters.
-        if !matches!(release_channel::active(), Ok(None)) {
+        let legacy = !matches!(release_channel::active(), Ok(None));
+        let components = legacy || release_channel::component_routes_enabled();
+        let router = if components {
             router
-                .route(
-                    "/install/official-release.json",
-                    get(release_channel::envelope).head(reject_install_head),
-                )
                 .route(
                     "/install/{version}/manifest/{platform}",
                     get(release_channel::component_envelope).head(reject_install_head),
@@ -820,6 +819,19 @@ impl Relay {
                     "/install/{version}/{name}",
                     get(release_channel::script).head(reject_install_head),
                 )
+        } else {
+            router
+        };
+        let router = if legacy {
+            router.route(
+                "/install/official-release.json",
+                get(release_channel::envelope).head(reject_install_head),
+            )
+        } else {
+            router
+        };
+        if components || LOCALIZED_INSTALLERS.is_some() {
+            router
                 .route(
                     "/install/zh/linux.sh",
                     release_channel::localized_script("linux.sh", "zh", LINUX_V030_ZH_SCRIPT),
@@ -877,7 +889,7 @@ impl Relay {
         }
     }
     fn list_scoped(&self, scope: Scope) -> Value {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
         // Retained connection audit information, not a heartbeat. Show it only
         // for offline devices; if unavailable the dashboard labels it unknown.
         let mut latest = HashMap::new();
@@ -898,7 +910,7 @@ impl Relay {
         }
         json!(
             i.devices
-                .iter()
+                .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)
                 .map(|(id, d)| {
                     let mut row = json!({
@@ -913,9 +925,9 @@ impl Relay {
                     if d.wire_ready() {
                         if let Some(update) = d
                             .conn
-                            .as_ref()
-                            .and_then(|c| c.update.as_ref())
-                            .and_then(web_update::Offer::summary)
+                            .as_mut()
+                            .and_then(|c| c.update.as_mut())
+                            .and_then(web_update::ConnectionUpdates::summary)
                         {
                             row["update"] = update;
                         } else if let Some(version) = d.conn.as_ref().and_then(|c| {

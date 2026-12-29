@@ -41,26 +41,38 @@ pub(super) struct RequestUpdate {
     done: oneshot::Sender<bool>,
 }
 
-fn release_envelope(
+fn eligible(
+    release: &VerifiedRelease,
+    current: StableVersion,
+    platform: ReleasePlatform,
+) -> Option<VerifiedRelease> {
+    let time = now();
+    (release.version() > current
+        && time < release.expires_at()
+        && release.artifact(platform).is_some())
+    .then(|| release.clone())
+}
+
+fn live_release(
     platform: ReleasePlatform,
     component: bool,
-) -> Option<(&'static [u8; 32], &'static [u8])> {
-    // RELEASE is retained only for the isolated integration fixture's source
-    // substitution. Production uses the same signed image channel as install.
-    let (key, envelope) = match RELEASE {
-        Some(value) => value,
-        None => {
-            let channel = if component {
-                release_channel::component(platform)
-                    .ok()?
-                    .or(release_channel::active().ok()?)
-            } else {
-                release_channel::active().ok()?
-            }?;
-            (&PUBLISHER_PUBLIC_KEY, channel.envelope())
-        }
-    };
-    Some((key, envelope))
+    current: StableVersion,
+) -> Option<VerifiedRelease> {
+    // RELEASE remains the isolated fixture source substitution only. Product
+    // uses the already signature/hash-verified immutable channel snapshot.
+    if let Some((key, envelope)) = RELEASE {
+        let release = verify_release(envelope, key, now(), current, 0).ok()?;
+        release.artifact(platform)?;
+        return Some(release);
+    }
+    let channel = if component {
+        release_channel::component_for_offers(platform)
+            .ok()?
+            .or(release_channel::active().ok()?)
+    } else {
+        release_channel::active().ok()?
+    }?;
+    eligible(channel.verified(), current, platform)
 }
 
 pub(super) fn legacy_windows_manual_version(
@@ -72,24 +84,37 @@ pub(super) fn legacy_windows_manual_version(
         DevicePlatform::Windows => ReleasePlatform::Windows,
     };
     let version = StableVersion::parse(current?).ok()?;
-    // Legacy clients fetch only the fixed unified envelope. An independent
-    // release therefore requires the existing local installer/CLI/tray once.
     if version <= StableVersion::parse(release_channel::LEGACY_UNIFIED).ok()? {
-        if let Some(channel) = release_channel::component(platform).ok()? {
-            let release =
-                verify_release(channel.envelope(), &PUBLISHER_PUBLIC_KEY, now(), version, 0)
-                    .ok()?;
-            release.artifact(platform)?;
-            return Some(release.version().canonical());
+        if let Some(channel) = release_channel::component_for_offers(platform).ok()? {
+            return Some(
+                eligible(channel.verified(), version, platform)?
+                    .version()
+                    .canonical(),
+            );
         }
     }
     if platform != ReleasePlatform::Windows || version >= StableVersion::parse("v0.3.3").ok()? {
         return None;
     }
-    let (key, envelope) = release_envelope(platform, false)?;
-    let release = verify_release(envelope, key, now(), version, 0).ok()?;
-    release.artifact(platform)?;
-    Some(release.version().canonical())
+    Some(
+        live_release(platform, false, version)?
+            .version()
+            .canonical(),
+    )
+}
+
+/// The permanently negotiated capability and update sender belong to the
+/// authenticated connection, not to a particular release offer. Refreshing
+/// the channel does not require a device reconnect. A consumed manifest is
+/// never reoffered to this connection, even if its pointer is republished.
+#[derive(Clone)]
+pub(super) struct ConnectionUpdates {
+    current: StableVersion,
+    platform: ReleasePlatform,
+    tx: mpsc::Sender<RequestUpdate>,
+    last_candidate: Option<String>,
+    consumed: Option<String>,
+    offer: Option<Offer>,
 }
 
 pub(super) fn offer(
@@ -97,7 +122,7 @@ pub(super) fn offer(
     current: Option<&str>,
     platform: Option<DevicePlatform>,
     tx: mpsc::Sender<RequestUpdate>,
-) -> Option<Offer> {
+) -> Option<ConnectionUpdates> {
     if !enabled {
         return None;
     }
@@ -106,38 +131,81 @@ pub(super) fn offer(
         DevicePlatform::Windows => ReleasePlatform::Windows,
     };
     let version = StableVersion::parse(current?).ok()?;
-    // Older Windows helpers did not coordinate tray shutdown and could leave
-    // the existing tray mapped while replacing it. Require the fixed local
-    // installer once before offering future web-triggered upgrades.
+    // Preserve the old Windows one-time local upgrade prerequisite.
     if platform == ReleasePlatform::Windows && version < StableVersion::parse("v0.3.3").ok()? {
         return None;
     }
-    let component = version > StableVersion::parse(release_channel::LEGACY_UNIFIED).ok()?;
-    // If a split platform channel is already active, legacy agents should
-    // update directly via its local installer. Do not advertise a now
-    // unnecessary intermediate unified web update to v0.3.9.
-    if !component && RELEASE.is_none() && release_channel::component(platform).ok()?.is_some() {
-        return None;
-    }
-    let (key, envelope) = release_envelope(platform, component)?;
-    let release = verify_release(envelope, key, now(), version, 0).ok()?;
-    release.artifact(platform)?;
-    Some(Offer {
-        id: Uuid::new_v4(),
-        release,
+    Some(ConnectionUpdates {
+        current: version,
         platform,
         tx,
+        last_candidate: None,
+        consumed: None,
+        offer: None,
     })
 }
 
-impl Offer {
-    pub(super) fn summary(&self) -> Option<Value> {
-        (!self.tx.is_closed() && now() < self.release.expires_at()).then(|| {
-            json!({
-                "id": self.id,
-                "version": self.release.version().canonical()
+impl ConnectionUpdates {
+    fn candidate(&self) -> Option<VerifiedRelease> {
+        if self.tx.is_closed() {
+            return None;
+        }
+        let component =
+            self.current > StableVersion::parse(release_channel::LEGACY_UNIFIED).ok()?;
+        // Legacy clients never receive component URLs through the fixed
+        // unified manifest. An invalid pointer is not fallback authority.
+        if !component
+            && RELEASE.is_none()
+            && release_channel::component_for_offers(self.platform)
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        live_release(self.platform, component, self.current)
+    }
+    fn refresh(&mut self) {
+        let Some(release) = self.candidate() else {
+            self.offer = None;
+            self.last_candidate = None;
+            return;
+        };
+        let identity = release.manifest_sha256();
+        if self.last_candidate.as_deref() == Some(identity) {
+            return;
+        }
+        self.last_candidate = Some(identity.to_owned());
+        self.offer = if self.consumed.as_deref() == Some(identity) {
+            None
+        } else {
+            Some(Offer {
+                id: Uuid::new_v4(),
+                release,
+                platform: self.platform,
+                tx: self.tx.clone(),
             })
-        })
+        };
+    }
+    pub(super) fn summary(&mut self) -> Option<Value> {
+        self.refresh();
+        self.offer.as_ref().and_then(Offer::summary)
+    }
+    fn take_current(&mut self, id: Uuid) -> Option<Offer> {
+        self.refresh();
+        let target = self.offer.as_ref()?;
+        if target.id != id || target.summary().is_none() {
+            return None;
+        }
+        let offer = self.offer.take()?;
+        self.consumed = Some(offer.release.manifest_sha256().to_owned());
+        Some(offer)
+    }
+}
+
+impl Offer {
+    fn summary(&self) -> Option<Value> {
+        (!self.tx.is_closed() && now() < self.release.expires_at())
+            .then(|| json!({"id": self.id, "version": self.release.version().canonical()}))
     }
 }
 
@@ -176,11 +244,10 @@ pub(super) async fn request(
     let result = s.with_current_runtime(&stamp, |i| {
         let id = selection.device_id;
         let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
-        let target = conn.update.as_ref()?;
-        if target.id != selection.offer_id || target.summary().is_none() {
-            return None;
-        }
-        let offer = conn.update.take()?;
+        // Re-evaluate the current signed candidate at the confirmation
+        // boundary. A superseded offer ID cannot authorize a new release.
+        // An already accepted Offer is independent of future pointer changes.
+        let offer = conn.update.as_mut()?.take_current(selection.offer_id)?;
         let version = offer.release.version().canonical();
         let tx = offer.tx.clone();
         audit_for(i, scope, Some(id), "device_update", None, "requested");
