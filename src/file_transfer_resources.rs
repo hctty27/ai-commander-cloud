@@ -6,7 +6,7 @@ use std::{
     mem::MaybeUninit,
     os::fd::AsRawFd,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -26,6 +26,10 @@ pub(super) struct MemoryBudget {
 pub(super) struct MemoryReservation {
     budget: Arc<MemoryBudget>,
     held: u64,
+}
+pub(crate) fn global_memory_budget() -> Arc<MemoryBudget> {
+    static BUDGET: OnceLock<Arc<MemoryBudget>> = OnceLock::new();
+    BUDGET.get_or_init(|| Arc::new(MemoryBudget::default())).clone()
 }
 impl MemoryBudget {
     fn reserve_at(self: &Arc<Self>, available: u64, held: u64) -> Result<MemoryReservation> {

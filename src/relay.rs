@@ -7,7 +7,10 @@ mod release_channel;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
-use crate::calls::{MAX_ACTIVE_CALLS, MAX_ACTIVE_PER_ACCOUNT, RecordedCall};
+use crate::calls::RecordedCall;
+use crate::resources::{global_memory_budget, MemoryReservation, METADATA_BYTES};
+#[path = "call_scheduler.rs"]
+mod call_scheduler;
 use crate::db::{Db, DevicePlatform};
 use crate::support::Support;
 use crate::{
@@ -110,6 +113,7 @@ pub struct Relay {
     oauth: Option<crate::oauth_resource::OAuthResource>,
     pairing_issuer: Option<crate::oauth_issuer::AuthorizationServer>,
     file_transfers: Arc<file_transfer::TransferStore>,
+    call_scheduler: Arc<call_scheduler::FairCalls>,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -119,6 +123,7 @@ struct Inner {
     audit: HashMap<Scope, VecDeque<Audit>>,
     // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
+    call_resources: HashMap<Uuid, Arc<MemoryReservation>>,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
     db: Option<Db>,
@@ -142,17 +147,7 @@ impl Inner {
                 .map(|record| OwnedCall { scope, record })),
         }
     }
-    fn result_summaries(&self, scope: Scope) -> Result<Vec<OwnedCall>> {
-        match scope {
-            Scope::Fixture => Ok(Vec::new()),
-            Scope::Tenant(account) => Ok(self
-                .tenant_db()?
-                .tenant_results(account)?
-                .into_iter()
-                .map(|record| OwnedCall { scope, record })
-                .collect()),
-        }
-    }
+
 }
 struct Review {
     scope: Scope,
@@ -431,12 +426,14 @@ impl Relay {
             oauth: None,
             pairing_issuer: None,
             file_transfers: Arc::new(file_transfer::TransferStore::default()),
+            call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
                 full_handshake_slots: HashMap::new(),
                 audit: HashMap::new(),
                 calls: HashMap::new(),
+                call_resources: HashMap::new(),
                 reviews: HashMap::new(),
                 support: HashMap::new(),
                 db: None,
@@ -528,15 +525,19 @@ impl Relay {
                 }
             }
             if s.tenant {
-                for (account, mut call) in db.tenant_active_calls()? {
-                    ensure!(
-                        i.devices
-                            .get(&call.device)
-                            .is_some_and(|d| d.scope == Scope::Tenant(account)),
-                        "call tenant/device mismatch"
-                    );
-                    call.interrupt();
-                    db.tenant_save_call(account, &call)?;
+                loop {
+                    let batch = db.tenant_active_calls()?;
+                    if batch.is_empty() { break; }
+                    for (account, mut call) in batch {
+                        ensure!(
+                            i.devices
+                                .get(&call.device)
+                                .is_some_and(|d| d.scope == Scope::Tenant(account)),
+                            "call tenant/device mismatch"
+                        );
+                        call.interrupt();
+                        db.tenant_save_call(account, &call)?;
+                    }
                 }
             } else {
                 for mut record in db.calls()? {
@@ -1113,22 +1114,27 @@ impl Relay {
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
         // access, not monthly, all-time, per-user billing or token usage.
-        let history = i.result_summaries(access.scope);
-        let available = i.healthy && history.is_ok();
-        let history = history.unwrap_or_default();
-        for call in i.calls.values().chain(&history).filter(|call| {
+        let mut available = i.healthy;
+        let slot = |status: &str| match status {
+            "pending" => 0, "executing" => 1, "completed" => 2,
+            "failed" => 3, "interrupted" => 4, _ => 5,
+        };
+        for call in i.calls.values().filter(|call| {
             i.devices.get(&call.device).is_some_and(|d| {
                 !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
             })
         }) {
-            counts[match call.status.as_str() {
-                "pending" => 0,
-                "executing" => 1,
-                "completed" => 2,
-                "failed" => 3,
-                "interrupted" => 4,
-                _ => 5,
-            }] += 1;
+            counts[slot(&call.status)] += 1;
+        }
+        if let Scope::Tenant(account) = access.scope {
+            for (id, d) in i.devices.iter().filter(|(_, d)| !d.revoked && d.wire_ready() && d.allows(access)) {
+                match i.tenant_db().and_then(|db| db.tenant_result_counts(account, *id, d.binding_stamp().as_ref())) {
+                    Ok(rows) => for (status, count) in rows {
+                        counts[slot(&status)] = counts[slot(&status)].saturating_add(count);
+                    },
+                    Err(_) => { available = false; break; }
+                }
+            }
         }
         let total: usize = counts.iter().sum();
         let usage = if available {
@@ -1275,6 +1281,7 @@ impl Relay {
         }
         if matches!(c.scope, Scope::Tenant(_)) && c.terminal() {
             i.calls.remove(&c.id);
+            i.call_resources.remove(&c.id);
         } else {
             i.calls.insert(c.id, c);
         }
@@ -1331,27 +1338,42 @@ impl Relay {
         access: &Access,
         bound_authorized: bool,
     ) -> Value {
-        let Ok(history) = i.result_summaries(access.scope) else {
-            return fail("call storage unavailable");
-        };
-        let mut rows = i
-            .calls
-            .values()
-            .chain(&history)
-            .filter(|r| {
-                r.scope == access.scope
-                    && r.deferred
-                    && i.devices.get(&r.device).is_some_and(|d| {
-                        !d.revoked
-                            && (d.binding.is_none() || (bound_authorized && i.healthy))
-                            && d.wire_ready()
-                            && d.allows(access)
-                            && d.call_binding_matches(r)
-                    })
+        let limit = limit.clamp(1, 50);
+        let allowed = |r: &OwnedCall| {
+            r.scope == access.scope && r.deferred && i.devices.get(&r.device).is_some_and(|d| {
+                !d.revoked && (d.binding.is_none() || (bound_authorized && i.healthy))
+                    && d.wire_ready() && d.allows(access) && d.call_binding_matches(r)
             })
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
-        rows.truncate(limit.clamp(1, 50));
+        };
+        // Keep only the requested technical page in memory even during a
+        // large live queue. Historical pages are ordered in the database.
+        let mut rows = Vec::with_capacity(limit + 1);
+        for r in i.calls.values().filter(|r| allowed(r)) {
+            rows.push(r.clone());
+            rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+            rows.truncate(limit);
+        }
+        if let Scope::Tenant(account) = access.scope {
+            let mut before = None;
+            let mut found = 0;
+            while found < limit {
+                let Ok(page) = i.tenant_db().and_then(|db| db.tenant_results_page(account, before, true)) else {
+                    return fail("call storage unavailable");
+                };
+                if page.is_empty() { break; }
+                before = page.last().map(|r| (r.created, r.id));
+                for record in page {
+                    let r = OwnedCall { scope: access.scope, record };
+                    if allowed(&r) {
+                        rows.push(r);
+                        found += 1;
+                        if found == limit { break; }
+                    }
+                }
+            }
+            rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+            rows.truncate(limit);
+        }
         ok(json!(rows.into_iter().map(|r| r.overview()).collect::<Vec<_>>()).to_string())
     }
     #[cfg(test)]
@@ -1449,19 +1471,20 @@ impl Relay {
         id: Uuid,
         access: &Access,
     ) -> bool {
-        self.with_current_runtime(stamp, |i| {
-            if !i
-                .devices
-                .get(&stamp.device_id())
-                .is_some_and(|d| d.allows(access))
+        let mark = |i: &mut Inner| {
+            if !Self::runtime_caller_current(i, stamp, access)
                 || i.calls.get(&id).is_none_or(|c| c.scope != access.scope)
             {
-                return None;
+                return false;
             }
             Self::mark_executing_inner(i, stamp.device_id(), stamp.session_generation(), id)
-                .then_some(())
-        })
-        .is_some()
+        };
+        if self.tenant {
+            self.with_current_access(access, mark).unwrap_or(false)
+        } else {
+            self.with_current_runtime(stamp, |i| Some(mark(i))).unwrap_or(false)
+        }
+
     }
     #[cfg(test)]
     fn mark_executing(&self, device: Uuid, generation: Uuid, id: Uuid) -> bool {
@@ -1649,18 +1672,17 @@ impl Relay {
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
             if let Scope::Tenant(account) = scope {
-                if i.calls.len() >= MAX_ACTIVE_CALLS
-                    || i.calls.values().filter(|r| r.scope == scope).count()
-                        >= MAX_ACTIVE_PER_ACCOUNT
-                {
-                    return Err(fail("remote queue capacity reached"));
-                }
+                let estimated = serde_json::to_vec(&job.args).ok().and_then(|v| (v.len() as u64).checked_mul(2)).and_then(|bytes| bytes.checked_add(METADATA_BYTES));
+                let Some(reservation) = estimated.and_then(|bytes| global_memory_budget().reserve(bytes).ok()) else {
+                    return Err(fail("host memory pressure; call was not dispatched"));
+                };
                 match i
                     .tenant_db()
                     .and_then(|db| db.tenant_insert_call(account, &record))
                 {
                     Ok(true) => {
                         i.calls.insert(id, OwnedCall { scope, record });
+                        i.call_resources.insert(id, Arc::new(reservation));
                     }
                     Ok(false) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {
@@ -1691,7 +1713,16 @@ impl Relay {
             Ok(c)
         };
         let prepared = if let Some(stamp) = snapshot.as_ref() {
-            self.with_current_runtime(stamp, |i| Some(prepare(i)))
+            let checked = |i: &mut Inner| {
+                if !Self::runtime_caller_current(i, stamp, &access) { return None; }
+                Some(prepare(i))
+            };
+            let result = if self.tenant {
+                self.with_current_access(&access, checked).flatten()
+            } else {
+                self.with_current_runtime(stamp, checked)
+            };
+            result
                 .unwrap_or_else(|| Err(fail("device runtime authorization unavailable")))
         } else {
             self.with_current_access(&access, prepare)
@@ -1704,7 +1735,9 @@ impl Relay {
         let relay = self.clone();
         let (final_tx, mut final_rx) = oneshot::channel();
         let actor = access.clone();
+        let resources = self.inner.lock().unwrap().call_resources.get(&id).cloned();
         tokio::spawn(async move {
+            let _resources = resources;
             let result = relay.run_call(device, tool, job, c, actor).await;
             let _ = final_tx.send(result);
         });
@@ -1740,7 +1773,9 @@ impl Relay {
                     result
                 };
                 if let Some(stamp) = snapshot.as_ref() {
-                    self.with_current_runtime(stamp, |i| Some(defer(i))).unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
+                    let checked = |i: &mut Inner| Self::runtime_caller_current(i, stamp, &access).then(|| defer(i));
+                    let done = if self.tenant { self.with_current_access(&access, checked).flatten() } else { self.with_current_runtime(stamp, checked) };
+                    done.unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
                 } else {
                     self.with_current_access(&access, defer).unwrap_or_else(|| {
                         fail(
@@ -1748,6 +1783,53 @@ impl Relay {
                         )
                     })
                 }
+            }
+        }
+    }
+    fn runtime_caller_current(i: &Inner, stamp: &FullRuntimeStamp, access: &Access) -> bool {
+        i.healthy && i.devices.get(&stamp.device_id()).is_some_and(|d| {
+            !d.revoked && d.wire_ready() && d.allows(access)
+                && d.binding.as_ref().and_then(|b| b.access_grant()).as_ref() == Some(stamp.access_grant())
+                && d.conn.as_ref().is_some_and(|c| c.scope == access.scope
+                    && c.generation == stamp.session_generation() && c.runtime.as_ref() == Some(stamp))
+        })
+    }
+    fn queued_call_current(&self, device: Uuid, c: &Connection, access: &Access, owner_shutdown: bool) -> bool {
+        self.with_current_access(access, |i| {
+            if let Some(stamp) = c.runtime.as_ref() {
+                Self::runtime_caller_current(i, stamp, access)
+            } else {
+                i.healthy && i.devices.get(&device).is_some_and(|d| {
+                    !d.revoked && d.wire_ready() && (d.allows(access) || owner_shutdown)
+                        && d.conn.as_ref().is_some_and(|current| current.generation == c.generation
+                            && current.scope == access.scope)
+                })
+            }
+        }) == Some(true)
+    }
+    async fn run_tenant_call(&self, device: Uuid, job: Job, c: &Connection, access: &Access, account: AccountId) -> std::result::Result<Value, ()> {
+        let owner_shutdown = job.tool == "shutdown" && access.client_id().is_none();
+        let current = || self.queued_call_current(device, c, access, owner_shutdown);
+        let mut permit = std::pin::pin!(c.queue.reserve());
+        let permit = loop {
+            if !current() { return Err(()); }
+            tokio::select! {
+                result = &mut permit => break result.map_err(|_| ())?,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
+        };
+        let _working = self.call_scheduler.acquire(account, job.id, current).await.map_err(|_| ())?;
+        if !current() { return Err(()); }
+        let (tx, mut rx) = oneshot::channel();
+        permit.send(Dispatch { access: access.clone(), job, reply: tx });
+        // Native exchange owns its execution/transport timeout. Queue waiting
+        // does not consume it. A revoked/disconnected job is never replayed.
+        loop {
+            tokio::select! {
+                result = &mut rx => return result.map_err(|_| ()),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if !current() { return Err(()); }
+                },
             }
         }
     }
@@ -1760,8 +1842,11 @@ impl Relay {
         access: Access,
     ) -> Value {
         let id = job.id;
+        let result = if let Scope::Tenant(account) = access.scope {
+            self.run_tenant_call(device, job, &c, &access, account).await
+        } else {
         let (tx, rx) = oneshot::channel();
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             if c.runtime
                 .as_ref()
                 .is_some_and(|stamp| self.with_current_runtime(stamp, |_| Some(())).is_none())
@@ -1793,9 +1878,10 @@ impl Relay {
                 .map_err(|_| ())?;
             rx.await.map_err(|_| ())
         })
-        .await;
+        .await.map_err(|_| ()).and_then(|r| r)
+        };
         let result = match result {
-            Ok(Ok(v)) => v,
+            Ok(v) => v,
             _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
         };
         if let Some(stamp) = c.runtime.as_ref() {
@@ -1803,17 +1889,16 @@ impl Relay {
             // authorization/generation changes. The generic uncertain result
             // carries no peer output even when side effects already occurred.
             let mut value = Some(result);
-            if let Some(done) = self.with_current_runtime(stamp, |i| {
-                Some(Self::finish_call(
-                    i,
-                    device,
-                    &tool,
-                    id,
-                    &c,
-                    value.take().unwrap(),
-                    true,
-                ))
-            }) {
+            let finish = |i: &mut Inner| {
+                if !Self::runtime_caller_current(i, stamp, &access) { return None; }
+                Some(Self::finish_call(i, device, &tool, id, &c, value.take().unwrap(), true))
+            };
+            let done = if self.tenant {
+                self.with_current_access(&access, finish).flatten()
+            } else {
+                self.with_current_runtime(stamp, finish)
+            };
+            if let Some(done) = done {
                 return done;
             }
             let mut i = self.inner.lock().unwrap();

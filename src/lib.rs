@@ -12,6 +12,8 @@ pub mod oauth_issuer;
 pub mod oauth_resource;
 mod oidc_login;
 pub mod relay;
+#[path = "file_transfer_resources.rs"]
+mod resources;
 mod storage;
 pub mod support;
 mod tenant_migration;

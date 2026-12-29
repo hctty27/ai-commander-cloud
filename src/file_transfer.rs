@@ -4,8 +4,7 @@ use super::*;
 use anyhow::Context;
 #[path = "file_transfer_attachment.rs"]
 mod attachment;
-#[path = "file_transfer_resources.rs"]
-mod resources;
+use crate::resources;
 use crate::oauth_issuer::TransferGrant;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
@@ -121,7 +120,7 @@ impl Default for TransferStore {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            memory: Arc::new(MemoryBudget::default()),
+            memory: resources::global_memory_budget(),
             transfer_sequence: AtomicU64::new(0),
             request_sequence: Arc::new(AtomicU64::new(0)),
         }
