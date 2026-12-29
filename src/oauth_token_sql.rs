@@ -3,8 +3,12 @@
 //! account/subject as authority; scoped rows are resolved before mutation.
 use super::*;
 use crate::storage::{Row, Transaction, TransactionBehavior};
-use base64::{Engine as _,engine::general_purpose::STANDARD};
-pub(crate) fn sql_family_selector(family:Uuid)->String{STANDARD.encode(crate::wire::digest(&format!("aic-account-family-v1:{family}")))}
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+pub(crate) fn sql_family_selector(family: Uuid) -> String {
+    STANDARD.encode(crate::wire::digest(&format!(
+        "aic-account-family-v1:{family}"
+    )))
+}
 
 const PAGE: usize = 256;
 fn decode(row: &Row<'_>) -> Result<TenantSavedToken> {
@@ -80,28 +84,36 @@ fn delete_live_family(tx: &Transaction<'_>, r: &TenantSavedToken) -> Result<usiz
 impl AuthDb {
     pub(crate) fn initialize_token_sql(&mut self) -> Result<()> {
         self.checked_tenant()?;
-        let columns=self.conn.columns("auth_tokens")?;
+        let columns = self.conn.columns("auth_tokens")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !columns.iter().any(|c|c=="family_selector"){
-            tx.execute_schema("ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT","ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT")?;
+        if !columns.iter().any(|c| c == "family_selector") {
+            tx.execute_schema(
+                "ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT",
+                "ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT",
+            )?;
         }
         // Derived lookup index, not new authority. Rebuild after old server
         // writes or offline migration; never expose a raw family UUID.
-        let mut after:Option<Vec<u8>>=None;
-        loop{
-            let page:Vec<(Vec<u8>,String,Option<String>)>=if let Some(hash)=after.as_ref(){
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page: Vec<(Vec<u8>, String, Option<String>)> = if let Some(hash) = after.as_ref() {
                 tx.prepare("SELECT hash,family,family_selector FROM auth_tokens WHERE kind=1 AND hash>?1 ORDER BY hash LIMIT ?2")?.query_map(params![hash.as_slice(),PAGE],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_>>()?
-            }else{
+            } else {
                 tx.prepare("SELECT hash,family,family_selector FROM auth_tokens WHERE kind=1 ORDER BY hash LIMIT ?1")?.query_map([PAGE],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_>>()?
             };
-            if page.is_empty(){break;}
-            after=page.last().map(|r|r.0.clone());
-            for (hash,family,selector) in page{
-                let expected=sql_family_selector(family.parse()?);
-                if let Some(selector)=selector{ensure!(selector==expected,"invalid stored family selector");}
-                else{ensure!(tx.execute("UPDATE auth_tokens SET family_selector=?2 WHERE hash=?1 AND kind=1 AND family_selector IS NULL",params![hash.as_slice(),expected])?==1,"OAuth family selector changed");}
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|r| r.0.clone());
+            for (hash, family, selector) in page {
+                let expected = sql_family_selector(family.parse()?);
+                if let Some(selector) = selector {
+                    ensure!(selector == expected, "invalid stored family selector");
+                } else {
+                    ensure!(tx.execute("UPDATE auth_tokens SET family_selector=?2 WHERE hash=?1 AND kind=1 AND family_selector IS NULL",params![hash.as_slice(),expected])?==1,"OAuth family selector changed");
+                }
             }
         }
         // Exact historical legacy binding previously normalized by load+save.
@@ -179,11 +191,22 @@ impl AuthDb {
         self.conn.prepare("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.kind=1 AND t.expires>?2 ORDER BY t.expires,t.family")?
             .query_map(params![account.db(),now],decode)?.collect()
     }
-    pub(crate) fn tenant_client_redirects(&self,account:AccountId,client:&str,now:i64)->Result<Vec<String>>{
+    pub(crate) fn tenant_client_redirects(
+        &self,
+        account: AccountId,
+        client: &str,
+        now: i64,
+    ) -> Result<Vec<String>> {
         self.checked_tenant()?;
         self.conn.prepare("SELECT DISTINCT redirect_uri FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind IN(0,1) AND expires>?3 ORDER BY redirect_uri")?.query_map(params![account.db(),client,now],|r|r.get(0))?.collect()
     }
-    pub(crate) fn tenant_client_page(&self,account:AccountId,now:i64,after:Option<&str>,before:Option<&str>)->Result<(Vec<String>,Option<String>,Option<String>)>{
+    pub(crate) fn tenant_client_page(
+        &self,
+        account: AccountId,
+        now: i64,
+        after: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>, Option<String>)> {
         self.checked_tenant()?;
         let mut rows:Vec<String>=match (after,before){
             (Some(v),None)=>self.conn.prepare("SELECT DISTINCT client_id FROM auth_tokens WHERE account_id=?1 AND kind IN(0,1) AND expires>?2 AND client_id>?3 ORDER BY client_id LIMIT 20")?.query_map(params![account.db(),now,v],|r|r.get(0))?.collect::<Result<_>>()?,
@@ -191,38 +214,87 @@ impl AuthDb {
             (None,None)=>self.conn.prepare("SELECT DISTINCT client_id FROM auth_tokens WHERE account_id=?1 AND kind IN(0,1) AND expires>?2 ORDER BY client_id LIMIT 20")?.query_map(params![account.db(),now],|r|r.get(0))?.collect::<Result<_>>()?,
             _=>anyhow::bail!("invalid client page")
         };
-        if before.is_some(){rows.reverse();}
-        let previous=if let Some(first)=rows.first(){
+        if before.is_some() {
+            rows.reverse();
+        }
+        let previous = if let Some(first) = rows.first() {
             self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND kind IN(0,1) AND expires>?2 AND client_id<?3)",params![account.db(),now,first],|r|r.get::<_,bool>(0))?.then(||first.clone())
-        }else{after.map(str::to_owned)};
-        let next=if let Some(last)=rows.last(){
-            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND kind IN(0,1) AND expires>?2 AND client_id>?3)",params![account.db(),now,last],|r|r.get::<_,bool>(0))?.then(||last.clone())
-        }else{before.map(str::to_owned)};
-        Ok((rows,previous,next))
-    }
-    pub(crate) fn tenant_family_page(&self,account:AccountId,client:&str,now:i64,after:Option<&str>,before:Option<&str>)->Result<(Vec<TenantSavedToken>,usize,Option<i64>,Option<String>,Option<String>)>{
-        self.checked_tenant()?;
-        let base="SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.kind=1 AND t.expires>?3";
-        let mut rows:Vec<TenantSavedToken>=match(after,before){
-            (Some(v),None)=>self.conn.prepare(&format!("{base} AND t.family_selector>?4 ORDER BY t.family_selector LIMIT 32"))?.query_map(params![account.db(),client,now,v],decode)?.collect::<Result<_>>()?,
-            (None,Some(v))=>self.conn.prepare(&format!("{base} AND t.family_selector<?4 ORDER BY t.family_selector DESC LIMIT 32"))?.query_map(params![account.db(),client,now,v],decode)?.collect::<Result<_>>()?,
-            (None,None)=>self.conn.prepare(&format!("{base} ORDER BY t.family_selector LIMIT 32"))?.query_map(params![account.db(),client,now],decode)?.collect::<Result<_>>()?,
-            _=>anyhow::bail!("invalid family page")
+        } else {
+            after.map(str::to_owned)
         };
-        if before.is_some(){rows.reverse();}
-        let (count,expiry)=self.conn.query_row("SELECT count(*),max(expires) FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3",params![account.db(),client,now],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let previous=if let Some(first)=rows.first(){
-            let selector=sql_family_selector(first.token.family);
-            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3 AND family_selector<?4)",params![account.db(),client,now,selector],|r|r.get::<_,bool>(0))?.then_some(selector)
-        }else{after.map(str::to_owned)};
-        let next=if let Some(last)=rows.last(){
-            let selector=sql_family_selector(last.token.family);
-            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3 AND family_selector>?4)",params![account.db(),client,now,selector],|r|r.get::<_,bool>(0))?.then_some(selector)
-        }else{before.map(str::to_owned)};
-        if count==0{return Ok((rows,count,expiry,None,None));}
-        Ok((rows,count,expiry,previous,next))
+        let next = if let Some(last) = rows.last() {
+            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND kind IN(0,1) AND expires>?2 AND client_id>?3)",params![account.db(),now,last],|r|r.get::<_,bool>(0))?.then(||last.clone())
+        } else {
+            before.map(str::to_owned)
+        };
+        Ok((rows, previous, next))
     }
-    pub(crate) fn tenant_refresh_by_selector(&self,account:AccountId,client:&str,selector:&str,now:i64)->Result<Option<TenantSavedToken>>{
+    pub(crate) fn tenant_family_page(
+        &self,
+        account: AccountId,
+        client: &str,
+        now: i64,
+        after: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<(
+        Vec<TenantSavedToken>,
+        usize,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    )> {
+        self.checked_tenant()?;
+        let base = "SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.kind=1 AND t.expires>?3";
+        let mut rows: Vec<TenantSavedToken> = match (after, before) {
+            (Some(v), None) => self
+                .conn
+                .prepare(&format!(
+                    "{base} AND t.family_selector>?4 ORDER BY t.family_selector LIMIT 32"
+                ))?
+                .query_map(params![account.db(), client, now, v], decode)?
+                .collect::<Result<_>>()?,
+            (None, Some(v)) => self
+                .conn
+                .prepare(&format!(
+                    "{base} AND t.family_selector<?4 ORDER BY t.family_selector DESC LIMIT 32"
+                ))?
+                .query_map(params![account.db(), client, now, v], decode)?
+                .collect::<Result<_>>()?,
+            (None, None) => self
+                .conn
+                .prepare(&format!("{base} ORDER BY t.family_selector LIMIT 32"))?
+                .query_map(params![account.db(), client, now], decode)?
+                .collect::<Result<_>>()?,
+            _ => anyhow::bail!("invalid family page"),
+        };
+        if before.is_some() {
+            rows.reverse();
+        }
+        let (count,expiry)=self.conn.query_row("SELECT count(*),max(expires) FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3",params![account.db(),client,now],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let previous = if let Some(first) = rows.first() {
+            let selector = sql_family_selector(first.token.family);
+            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3 AND family_selector<?4)",params![account.db(),client,now,selector],|r|r.get::<_,bool>(0))?.then_some(selector)
+        } else {
+            after.map(str::to_owned)
+        };
+        let next = if let Some(last) = rows.last() {
+            let selector = sql_family_selector(last.token.family);
+            self.conn.query_row("SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind=1 AND expires>?3 AND family_selector>?4)",params![account.db(),client,now,selector],|r|r.get::<_,bool>(0))?.then_some(selector)
+        } else {
+            before.map(str::to_owned)
+        };
+        if count == 0 {
+            return Ok((rows, count, expiry, None, None));
+        }
+        Ok((rows, count, expiry, previous, next))
+    }
+    pub(crate) fn tenant_refresh_by_selector(
+        &self,
+        account: AccountId,
+        client: &str,
+        selector: &str,
+        now: i64,
+    ) -> Result<Option<TenantSavedToken>> {
         self.checked_tenant()?;
         self.conn.query_row("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.kind=1 AND t.family_selector=?3 AND t.expires>?4",params![account.db(),client,selector,now],decode).optional()
     }
@@ -235,14 +307,25 @@ impl AuthDb {
     ) -> Result<bool> {
         self.checked_tenant()?;
         validate_pair(access, refresh, now)?;
-        let _disk = self._lock.as_ref().map(|file|crate::resources::reserve_disk(file,64*1024)).transpose()?;
+        let _disk = self
+            ._lock
+            .as_ref()
+            .map(|file| crate::resources::reserve_disk(file, 64 * 1024))
+            .transpose()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         prune(&tx, now)?;
-        if let Some(max)=test_max {
-            let count:usize=tx.query_row("SELECT count(*) FROM auth_tokens WHERE expires>?1",[now],|r|r.get(0))?;
-            if count.saturating_add(2)>max{tx.commit()?;return Ok(false);}
+        if let Some(max) = test_max {
+            let count: usize = tx.query_row(
+                "SELECT count(*) FROM auth_tokens WHERE expires>?1",
+                [now],
+                |r| r.get(0),
+            )?;
+            if count.saturating_add(2) > max {
+                tx.commit()?;
+                return Ok(false);
+            }
         }
         ensure!(
             !tx.query_row(
@@ -267,7 +350,11 @@ impl AuthDb {
     ) -> Result<bool> {
         self.checked_tenant()?;
         validate_pair(access, refresh, now)?;
-        let _disk = self._lock.as_ref().map(|file|crate::resources::reserve_disk(file,64*1024)).transpose()?;
+        let _disk = self
+            ._lock
+            .as_ref()
+            .map(|file| crate::resources::reserve_disk(file, 64 * 1024))
+            .transpose()?;
         ensure!(
             same_family(old, refresh)
                 && old.token.kind == 1
@@ -289,9 +376,15 @@ impl AuthDb {
         delete_live_family(&tx, old)?;
         // Actual storage is the production admission boundary. The injected
         // test bound exercises transaction rollback without exhausting disk.
-        if let Some(max)=test_max {
-            let count:usize=tx.query_row("SELECT count(*) FROM auth_tokens WHERE expires>?1",[now],|r|r.get(0))?;
-            if count.saturating_add(3)>max{return Ok(false);}
+        if let Some(max) = test_max {
+            let count: usize = tx.query_row(
+                "SELECT count(*) FROM auth_tokens WHERE expires>?1",
+                [now],
+                |r| r.get(0),
+            )?;
+            if count.saturating_add(3) > max {
+                return Ok(false);
+            }
         }
         let spent = TenantSavedToken {
             token: SavedToken {
@@ -504,55 +597,118 @@ pub(crate) fn exercise_sql_tokens(
     assert!(db.tenant_token(&refresh.token.hash, extended)?.is_none());
     // No production token count ceiling: over the former 2048 rows,
     // scoped list stays bounded by the actual page and exact selector.
-    let mut ids=std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
     for _ in 0..1030 {
-        let f=Uuid::new_v4();ids.insert(sql_family_selector(f));
-        let a=mk(0,f,"fixture-client",now+300);let b=mk(1,f,"fixture-client",now+2000);
-        assert!(db.issue_pair_sql(&a,&b,now,None)?);
+        let f = Uuid::new_v4();
+        ids.insert(sql_family_selector(f));
+        let a = mk(0, f, "fixture-client", now + 300);
+        let b = mk(1, f, "fixture-client", now + 2000);
+        assert!(db.issue_pair_sql(&a, &b, now, None)?);
     }
-    let mut after=None;
-    let mut seen=std::collections::HashSet::new();
+    let mut after = None;
+    let mut seen = std::collections::HashSet::new();
     loop {
-        let (rows,count,expiry,_,next)=db.tenant_family_page(account,"fixture-client",now,after.as_deref(),None)?;
-        assert_eq!(count,1030);assert_eq!(expiry,Some(now+2000));assert!(rows.len()<=32);
-        for row in rows{assert!(seen.insert(sql_family_selector(row.token.family)));}
-        if next.is_none(){break;}after=next;
+        let (rows, count, expiry, _, next) =
+            db.tenant_family_page(account, "fixture-client", now, after.as_deref(), None)?;
+        assert_eq!(count, 1030);
+        assert_eq!(expiry, Some(now + 2000));
+        assert!(rows.len() <= 32);
+        for row in rows {
+            assert!(seen.insert(sql_family_selector(row.token.family)));
+        }
+        if next.is_none() {
+            break;
+        }
+        after = next;
     }
-    assert_eq!(seen,ids);
-    let selected=ids.iter().next().unwrap();
-    assert!(db.tenant_refresh_by_selector(account,"fixture-client",selected,now)?.is_some());
-    assert!(db.tenant_refresh_by_selector(AccountId::new(),"fixture-client",selected,now)?.is_none());
-    assert_eq!(db.revoke_account_client_sql(account,"fixture-client")?,2060);
-    for n in 0..25{
-        let client=format!("paged-client-{n:02}");let family=Uuid::new_v4();
-        assert!(db.issue_pair_sql(&mk(0,family,&client,now+300),&mk(1,family,&client,now+2000),now,None)?);
+    assert_eq!(seen, ids);
+    let selected = ids.iter().next().unwrap();
+    assert!(
+        db.tenant_refresh_by_selector(account, "fixture-client", selected, now)?
+            .is_some()
+    );
+    assert!(
+        db.tenant_refresh_by_selector(AccountId::new(), "fixture-client", selected, now)?
+            .is_none()
+    );
+    assert_eq!(
+        db.revoke_account_client_sql(account, "fixture-client")?,
+        2060
+    );
+    for n in 0..25 {
+        let client = format!("paged-client-{n:02}");
+        let family = Uuid::new_v4();
+        assert!(db.issue_pair_sql(
+            &mk(0, family, &client, now + 300),
+            &mk(1, family, &client, now + 2000),
+            now,
+            None
+        )?);
     }
-    let (first,previous,next)=db.tenant_client_page(account,now,None,None)?;
-    assert_eq!(first.len(),20);assert!(previous.is_none());
-    let (last,previous,next)=db.tenant_client_page(account,now,next.as_deref(),None)?;
-    assert_eq!(last.len(),5);assert!(next.is_none());
-    assert_eq!(db.tenant_client_page(account,now,None,previous.as_deref())?.0,first);
-    assert!(db.tenant_client_page(AccountId::new(),now,None,None)?.0.is_empty());
-    for client in first.into_iter().chain(last){assert_eq!(db.revoke_account_client_sql(account,&client)?,2);}
+    let (first, previous, next) = db.tenant_client_page(account, now, None, None)?;
+    assert_eq!(first.len(), 20);
+    assert!(previous.is_none());
+    let (last, previous, next) = db.tenant_client_page(account, now, next.as_deref(), None)?;
+    assert_eq!(last.len(), 5);
+    assert!(next.is_none());
+    assert_eq!(
+        db.tenant_client_page(account, now, None, previous.as_deref())?
+            .0,
+        first
+    );
+    assert!(
+        db.tenant_client_page(AccountId::new(), now, None, None)?
+            .0
+            .is_empty()
+    );
+    for client in first.into_iter().chain(last) {
+        assert_eq!(db.revoke_account_client_sql(account, &client)?, 2);
+    }
     // Persistent public registration is not a lifetime client-count cap;
     // the short-window abuse guard and retry boundary are independent.
-    let budget=i64::try_from(std::thread::available_parallelism()?.get().saturating_mul(64))?;
-    let mut registered=Vec::new();
-    for n in 0..70{
-        let id=format!("synthetic-client-{n:03}");
-        let c=RegisteredClient{id:id.clone(),name:"Synthetic".into(),redirects:vec!["http://127.0.0.1:7777/callback".into()],application_type:"native".into(),issued:now+n};
-        assert!(db.save_tenant_client_limited(&c,now+n*60)?);
+    let budget = i64::try_from(
+        std::thread::available_parallelism()?
+            .get()
+            .saturating_mul(64),
+    )?;
+    let mut registered = Vec::new();
+    for n in 0..70 {
+        let id = format!("synthetic-client-{n:03}");
+        let c = RegisteredClient {
+            id: id.clone(),
+            name: "Synthetic".into(),
+            redirects: vec!["http://127.0.0.1:7777/callback".into()],
+            application_type: "native".into(),
+            issued: now + n,
+        };
+        assert!(db.save_tenant_client_limited(&c, now + n * 60)?);
         registered.push(id);
     }
-    assert!(db.tenant_client_records_page(None)?.len()>=70);
+    assert!(db.tenant_client_records_page(None)?.len() >= 70);
     assert!(db.registered_client(&registered[69])?.is_some());
-    let throttle_now=now+100*60;let slot=throttle_now/60;
-    let key=crate::wire::digest("aic-public-client-registration-rate-v1");
-    db.conn.execute("INSERT INTO local_account_limits(bucket,subject,window,n,expires) VALUES(?1,?2,?3,?4,?5)",params!["oauth-dcr-global",key.as_slice(),slot,budget,(slot+1)*60])?;
-    let c=RegisteredClient{id:"synthetic-throttled".into(),name:"Synthetic".into(),redirects:vec!["http://127.0.0.1:7777/callback".into()],application_type:"native".into(),issued:throttle_now};
-    assert!(!db.save_tenant_client_limited(&c,throttle_now)?);
+    let throttle_now = now + 100 * 60;
+    let slot = throttle_now / 60;
+    let key = crate::wire::digest("aic-public-client-registration-rate-v1");
+    db.conn.execute(
+        "INSERT INTO local_account_limits(bucket,subject,window,n,expires) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            "oauth-dcr-global",
+            key.as_slice(),
+            slot,
+            budget,
+            (slot + 1) * 60
+        ],
+    )?;
+    let c = RegisteredClient {
+        id: "synthetic-throttled".into(),
+        name: "Synthetic".into(),
+        redirects: vec!["http://127.0.0.1:7777/callback".into()],
+        application_type: "native".into(),
+        issued: throttle_now,
+    };
+    assert!(!db.save_tenant_client_limited(&c, throttle_now)?);
     assert!(db.registered_client(&c.id)?.is_none());
-    assert!(db.save_tenant_client_limited(&c,throttle_now+60)?);
+    assert!(db.save_tenant_client_limited(&c, throttle_now + 60)?);
     Ok(())
 }
 #[cfg(test)]

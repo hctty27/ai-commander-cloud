@@ -12,9 +12,9 @@ use crate::{
     tenant_scope::{BrowserPrincipal, McpPrincipal, google_browser, local_browser, verified_mcp},
 };
 use anyhow::{Context, Result, ensure};
-pub(crate) use oauth_token_sql::sql_family_selector;
 #[cfg(test)]
 pub(crate) use oauth_token_sql::exercise_sql_tokens;
+pub(crate) use oauth_token_sql::sql_family_selector;
 use std::{
     fs::{self, File, OpenOptions},
     os::{
@@ -591,48 +591,92 @@ impl AuthDb {
         tx.commit()?;
         Ok(())
     }
-    pub(crate) fn registered_client(&self,id:&str)->Result<Option<RegisteredClient>>{
+    pub(crate) fn registered_client(&self, id: &str) -> Result<Option<RegisteredClient>> {
         self.checked_tenant()?;
-        let value:Option<String>=self.conn.query_row("SELECT record_json FROM auth_clients WHERE id=?1",[id],|r|r.get(0)).optional()?;
-        value.map(|value|{
-            ensure!(value.len()<=16384,"invalid OAuth client metadata size");
-            let client:RegisteredClient=serde_json::from_str(&value)?;
-            ensure!(client.id==id,"OAuth registered client ID mismatch");
-            Ok(client)
-        }).transpose()
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT record_json FROM auth_clients WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        value
+            .map(|value| {
+                ensure!(value.len() <= 16384, "invalid OAuth client metadata size");
+                let client: RegisteredClient = serde_json::from_str(&value)?;
+                ensure!(client.id == id, "OAuth registered client ID mismatch");
+                Ok(client)
+            })
+            .transpose()
     }
-    pub(crate) fn tenant_client_records_page(&self,after:Option<&str>)->Result<Vec<RegisteredClient>>{
+    pub(crate) fn tenant_client_records_page(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Vec<RegisteredClient>> {
         self.checked_tenant()?;
-        let rows:Vec<(String,String)>=if let Some(after)=after{
-            self.conn.prepare("SELECT id,record_json FROM auth_clients WHERE id>?1 ORDER BY id LIMIT 256")?.query_map([after],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_>>()?
-        }else{
-            self.conn.prepare("SELECT id,record_json FROM auth_clients ORDER BY id LIMIT 256")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_>>()?
+        let rows: Vec<(String, String)> = if let Some(after) = after {
+            self.conn
+                .prepare(
+                    "SELECT id,record_json FROM auth_clients WHERE id>?1 ORDER BY id LIMIT 256",
+                )?
+                .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_>>()?
+        } else {
+            self.conn
+                .prepare("SELECT id,record_json FROM auth_clients ORDER BY id LIMIT 256")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_>>()?
         };
-        rows.into_iter().map(|(id,text)|{
-            ensure!(text.len()<=16384,"invalid OAuth client metadata size");
-            let client:RegisteredClient=serde_json::from_str(&text)?;
-            ensure!(client.id==id,"OAuth client identity mismatch");Ok(client)
-        }).collect()
+        rows.into_iter()
+            .map(|(id, text)| {
+                ensure!(text.len() <= 16384, "invalid OAuth client metadata size");
+                let client: RegisteredClient = serde_json::from_str(&text)?;
+                ensure!(client.id == id, "OAuth client identity mismatch");
+                Ok(client)
+            })
+            .collect()
     }
     // Public registration has no lifetime/client-count quota. One durable
     // global short window protects the unauthenticated endpoint from storage
     // flooding without trusting forwarded IP headers or affecting token renewal.
-    pub(crate) fn save_tenant_client_limited(&self,client:&RegisteredClient,now:i64)->Result<bool>{
+    pub(crate) fn save_tenant_client_limited(
+        &self,
+        client: &RegisteredClient,
+        now: i64,
+    ) -> Result<bool> {
         self.checked_tenant()?;
-        let value=serde_json::to_string(client)?;
-        ensure!(value.len()<=16384,"OAuth client metadata too large");
-        let _disk=self._lock.as_ref().map(|file|crate::resources::reserve_disk(file,64*1024)).transpose()?;
-        let _memory=crate::resources::global_memory_budget().reserve(crate::resources::METADATA_BYTES)?;
-        let cpus=std::thread::available_parallelism()?.get();
-        let budget=i64::try_from(cpus.saturating_mul(64))?;
-        let key=crate::wire::digest("aic-public-client-registration-rate-v1");
-        ensure!(now>=0&&now<i64::MAX-60,"invalid registration clock");
-        let slot=now/60;
-        let tx=self.conn.unchecked_immediate_transaction()?;
-        tx.execute("DELETE FROM local_account_limits WHERE expires<=?1",[now])?;
+        let value = serde_json::to_string(client)?;
+        ensure!(value.len() <= 16384, "OAuth client metadata too large");
+        let _disk = self
+            ._lock
+            .as_ref()
+            .map(|file| crate::resources::reserve_disk(file, 64 * 1024))
+            .transpose()?;
+        let _memory =
+            crate::resources::global_memory_budget().reserve(crate::resources::METADATA_BYTES)?;
+        let cpus = std::thread::available_parallelism()?.get();
+        let budget = i64::try_from(cpus.saturating_mul(64))?;
+        let key = crate::wire::digest("aic-public-client-registration-rate-v1");
+        ensure!(
+            now >= 0 && now < i64::MAX - 60,
+            "invalid registration clock"
+        );
+        let slot = now / 60;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        tx.execute("DELETE FROM local_account_limits WHERE expires<=?1", [now])?;
         let allowed=tx.execute("INSERT INTO local_account_limits(bucket,subject,window,n,expires) VALUES(?1,?2,?3,1,?4) ON CONFLICT(bucket,subject,window) DO UPDATE SET n=n+1 WHERE n<?5",params!["oauth-dcr-global",key.as_slice(),slot,(slot+1)*60,budget])?==1;
-        if !allowed{tx.commit()?;return Ok(false);}
-        ensure!(tx.execute("INSERT INTO auth_clients(id,record_json) VALUES(?1,?2)",params![client.id,value])?==1,"OAuth client registration changed");
+        if !allowed {
+            tx.commit()?;
+            return Ok(false);
+        }
+        ensure!(
+            tx.execute(
+                "INSERT INTO auth_clients(id,record_json) VALUES(?1,?2)",
+                params![client.id, value]
+            )? == 1,
+            "OAuth client registration changed"
+        );
         tx.commit()?;
         Ok(true)
     }

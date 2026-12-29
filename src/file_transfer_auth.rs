@@ -8,8 +8,12 @@ pub(crate) struct TransferGrant {
     pub family: Uuid,
 }
 impl AuthorizationServer {
-    fn transfer_row_valid(&self,db:&AuthDb,i:&Inner,row:&Stored)->Result<bool>{
-        Ok(row.grant.until>Utc::now()&&row.grant.scope.to_string()==SCOPE&&self.client_with_db(db,i,&row.grant.client_id)?.is_some_and(|c|c.redirects.contains(&row.grant.redirect_uri.to_string())))
+    fn transfer_row_valid(&self, db: &AuthDb, i: &Inner, row: &Stored) -> Result<bool> {
+        Ok(row.grant.until > Utc::now()
+            && row.grant.scope.to_string() == SCOPE
+            && self
+                .client_with_db(db, i, &row.grant.client_id)?
+                .is_some_and(|c| c.redirects.contains(&row.grant.redirect_uri.to_string())))
     }
     pub(crate) fn capture_transfer_grant(
         &self,
@@ -43,7 +47,7 @@ impl AuthorizationServer {
             return Ok(None);
         };
         let stored = i.tokens.stored_sql(&row)?;
-        if !self.transfer_row_valid(&db,&i,&stored)? {
+        if !self.transfer_row_valid(&db, &i, &stored)? {
             return Ok(None);
         }
         Ok(Some(TransferGrant {
@@ -81,7 +85,7 @@ impl AuthorizationServer {
         let mut authorized = false;
         for row in &rows {
             let stored = i.tokens.stored_sql(row)?;
-            if self.transfer_row_valid(&db,&i,&stored)? {
+            if self.transfer_row_valid(&db, &i, &stored)? {
                 authorized = true;
                 break;
             }

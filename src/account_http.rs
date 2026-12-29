@@ -462,31 +462,58 @@ async fn link_google(
         Err(_) => problem(StatusCode::FORBIDDEN, "identity_link_unavailable"),
     }
 }
-#[derive(Default,Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClientPageQuery {
-    pub(crate) after_client:Option<String>,
-    pub(crate) before_client:Option<String>,
-    pub(crate) client:Option<String>,
-    pub(crate) after_family:Option<String>,
-    pub(crate) before_family:Option<String>,
+    pub(crate) after_client: Option<String>,
+    pub(crate) before_client: Option<String>,
+    pub(crate) client: Option<String>,
+    pub(crate) after_family: Option<String>,
+    pub(crate) before_family: Option<String>,
 }
 impl ClientPageQuery {
-    fn valid(&self)->bool{
-        use base64::{Engine as _,engine::general_purpose::STANDARD};
-        let client_ok=[&self.after_client,&self.before_client,&self.client].iter().all(|v|v.as_deref().is_none_or(crate::device_binding::valid_client_id));
-        let family_ok=[&self.after_family,&self.before_family].iter().all(|v|v.as_deref().is_none_or(|s|s.len()==44&&STANDARD.decode(s).is_ok_and(|raw|raw.len()==32&&STANDARD.encode(raw)==s)));
-        client_ok&&family_ok&&!(self.after_client.is_some()&&self.before_client.is_some())&&!(self.after_family.is_some()&&self.before_family.is_some())
-            && if self.client.is_some(){self.after_client.is_none()&&self.before_client.is_none()}else{self.after_family.is_none()&&self.before_family.is_none()}
+    fn valid(&self) -> bool {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let client_ok = [&self.after_client, &self.before_client, &self.client]
+            .iter()
+            .all(|v| {
+                v.as_deref()
+                    .is_none_or(crate::device_binding::valid_client_id)
+            });
+        let family_ok = [&self.after_family, &self.before_family].iter().all(|v| {
+            v.as_deref().is_none_or(|s| {
+                s.len() == 44
+                    && STANDARD
+                        .decode(s)
+                        .is_ok_and(|raw| raw.len() == 32 && STANDARD.encode(raw) == s)
+            })
+        });
+        client_ok
+            && family_ok
+            && !(self.after_client.is_some() && self.before_client.is_some())
+            && !(self.after_family.is_some() && self.before_family.is_some())
+            && if self.client.is_some() {
+                self.after_client.is_none() && self.before_client.is_none()
+            } else {
+                self.after_family.is_none() && self.before_family.is_none()
+            }
     }
 }
-async fn authorized_clients(State(issuer):State<AuthorizationServer>,h:HeaderMap,axum::extract::Query(query):axum::extract::Query<ClientPageQuery>)->Response{
-    if !issuer.account_auth_ready(){return unavailable();}
-    if !query.valid(){return problem(StatusCode::BAD_REQUEST,"invalid_request");}
-    match issuer.account_authorized_client_page(&h,&query){
-        Ok(Some(value))=>response(StatusCode::OK,value),
-        Ok(None)=>problem(StatusCode::UNAUTHORIZED,"browser_session_required"),
-        Err(_)=>unavailable(),
+async fn authorized_clients(
+    State(issuer): State<AuthorizationServer>,
+    h: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ClientPageQuery>,
+) -> Response {
+    if !issuer.account_auth_ready() {
+        return unavailable();
+    }
+    if !query.valid() {
+        return problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    match issuer.account_authorized_client_page(&h, &query) {
+        Ok(Some(value)) => response(StatusCode::OK, value),
+        Ok(None) => problem(StatusCode::UNAUTHORIZED, "browser_session_required"),
+        Err(_) => unavailable(),
     }
 }
 #[derive(Deserialize)]
