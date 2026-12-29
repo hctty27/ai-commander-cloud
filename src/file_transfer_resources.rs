@@ -5,7 +5,10 @@ use std::{
     io::Write,
     mem::MaybeUninit,
     os::fd::AsRawFd,
-    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,10 +29,15 @@ pub(super) struct MemoryReservation {
 }
 impl MemoryBudget {
     fn reserve_at(self: &Arc<Self>, available: u64, held: u64) -> Result<MemoryReservation> {
-        self.reserved.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-            old.checked_add(held).filter(|next| *next <= available / 2)
-        }).map_err(|_| anyhow::anyhow!("host memory is unavailable for another transfer"))?;
-        Ok(MemoryReservation { budget: self.clone(), held })
+        self.reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(held).filter(|next| *next <= available / 2)
+            })
+            .map_err(|_| anyhow::anyhow!("host memory is unavailable for another transfer"))?;
+        Ok(MemoryReservation {
+            budget: self.clone(),
+            held,
+        })
     }
     pub fn reserve(self: &Arc<Self>, held: u64) -> Result<MemoryReservation> {
         self.reserve_at(memory_available()?, held)
@@ -45,18 +53,30 @@ fn read_u64(path: &str) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 fn memory_available() -> Result<u64> {
-    let raw = std::fs::read_to_string("/proc/meminfo").context("host memory availability unknown")?;
-    let mut available = raw.lines().find_map(|line| {
-        let n = line.strip_prefix("MemAvailable:")?.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
-        n.checked_mul(1024)
-    }).context("host memory availability unknown")?;
+    let raw =
+        std::fs::read_to_string("/proc/meminfo").context("host memory availability unknown")?;
+    let mut available = raw
+        .lines()
+        .find_map(|line| {
+            let n = line
+                .strip_prefix("MemAvailable:")?
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?;
+            n.checked_mul(1024)
+        })
+        .context("host memory availability unknown")?;
     // Container memory can be much smaller than the physical host. The
     // service's standard Linux cgroup namespace exposes the current scope.
     // Treat "max" as unbounded; a finite quota without a current value is
     // not a safe basis for admission.
     for (limit, current) in [
         ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
     ] {
         if let Some(n) = read_u64(limit) {
             let used = read_u64(current).context("container memory availability unknown")?;
@@ -76,20 +96,35 @@ fn free_after_reserve(free: u64, total: u64, block: u64, additional: u64) -> boo
     // Keep five percent for filesystem/OS work; no file or aggregate product
     // quota. Anonymous files held by stalled responses already consume the
     // filesystem's actual free blocks until their last handle closes.
-    free.checked_sub(round_up).is_some_and(|n| n >= total.div_ceil(20))
+    free.checked_sub(round_up)
+        .is_some_and(|n| n >= total.div_ceil(20))
 }
 pub(super) fn write_scratch(file: &mut File, bytes: &[u8]) -> Result<()> {
-    if bytes.is_empty() { return Ok(()); }
-    let _guard = DISK_WRITE.lock().map_err(|_| anyhow::anyhow!("scratch resource check unavailable"))?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let _guard = DISK_WRITE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("scratch resource check unavailable"))?;
     let mut raw = MaybeUninit::<libc::statvfs>::uninit();
     // The descriptor is the owned, open, anonymous scratch file; no user
     // path or symlink can alter the filesystem being measured.
-    ensure!(unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } == 0, "scratch capacity unavailable");
+    ensure!(
+        unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } == 0,
+        "scratch capacity unavailable"
+    );
     let stat = unsafe { raw.assume_init() };
     let block = stat.f_frsize as u64;
-    let total = (stat.f_blocks as u64).checked_mul(block).context("scratch capacity unavailable")?;
-    let free = (stat.f_bavail as u64).checked_mul(block).context("scratch capacity unavailable")?;
-    ensure!(free_after_reserve(free, total, block, bytes.len() as u64), "insufficient free scratch space");
+    let total = (stat.f_blocks as u64)
+        .checked_mul(block)
+        .context("scratch capacity unavailable")?;
+    let free = (stat.f_bavail as u64)
+        .checked_mul(block)
+        .context("scratch capacity unavailable")?;
+    ensure!(
+        free_after_reserve(free, total, block, bytes.len() as u64),
+        "insufficient free scratch space"
+    );
     // No network await while holding the resource lock; the write itself
     // may still fail due to other processes, quotas or filesystem limits.
     file.write_all(bytes)?;
@@ -103,10 +138,14 @@ pub(super) struct Lease {
 }
 impl Lease {
     pub fn new(now: Instant) -> Self {
-        Self { deadline: now + IDLE_LEASE, native_deadline: None }
+        Self {
+            deadline: now + IDLE_LEASE,
+            native_deadline: None,
+        }
     }
     pub fn deadline(&self) -> Instant {
-        self.native_deadline.map_or(self.deadline, |hard| hard.min(self.deadline))
+        self.native_deadline
+            .map_or(self.deadline, |hard| hard.min(self.deadline))
     }
     pub fn live(&self, now: Instant) -> bool {
         self.deadline() > now
@@ -114,19 +153,25 @@ impl Lease {
     // Reset only for actual advancing data/progress or an explicit
     // authenticated owner reauthorization, never a heartbeat or raw GET.
     pub fn advance(&mut self, now: Instant) -> bool {
-        if !self.live(now) { return false; }
+        if !self.live(now) {
+            return false;
+        }
         self.deadline = now + IDLE_LEASE;
         true
     }
     pub fn start_native(&mut self, now: Instant, legacy_limit: bool) -> bool {
-        if !self.advance(now) { return false; }
+        if !self.advance(now) {
+            return false;
+        }
         if legacy_limit && self.native_deadline.is_none() {
             self.native_deadline = Some(now + IDLE_LEASE);
         }
         true
     }
     pub fn finish_native(&mut self, now: Instant) -> bool {
-        if !self.live(now) { return false; }
+        if !self.live(now) {
+            return false;
+        }
         self.native_deadline = None;
         self.deadline = now + IDLE_LEASE;
         true

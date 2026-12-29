@@ -15,11 +15,13 @@ use crate::wire::{
     FileTransferResult as Res, FileTransferRole, FileTransferState,
 };
 use attachment::Spool;
-use resources::{IDLE_LEASE, METADATA_BYTES, MemoryBudget, MemoryReservation, WORKING_BYTES, Lease};
 use axum::{
     body::Body,
     extract::Path,
     http::{HeaderValue, header},
+};
+use resources::{
+    IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, WORKING_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,7 +59,10 @@ struct Capability {
 }
 impl Capability {
     fn new(key: &str) -> Self {
-        Self { hash: digest(key), expires: Instant::now() + IDLE_LEASE }
+        Self {
+            hash: digest(key),
+            expires: Instant::now() + IDLE_LEASE,
+        }
     }
     fn matches(&self, key: &str, now: Instant) -> bool {
         self.expires > now && bool::from(digest(key).ct_eq(&self.hash))
@@ -235,7 +240,8 @@ fn scoped_endpoint(
         Endpoint {
             stamp,
             direct: c.transfer_direct,
-            lock: c.transfer_lock.clone(),        },
+            lock: c.transfer_lock.clone(),
+        },
         c.transfer_queue.as_ref()?.clone(),
     ))
 }
@@ -260,7 +266,10 @@ impl Entry {
         if self.native_started.swap(true, Ordering::AcqRel) {
             return self.deadline() > Instant::now();
         }
-        self.lease.lock().unwrap().start_native(Instant::now(), true)
+        self.lease
+            .lock()
+            .unwrap()
+            .start_native(Instant::now(), true)
     }
     fn finish_native(&self) -> bool {
         self.lease.lock().unwrap().finish_native(Instant::now())
@@ -1078,7 +1087,10 @@ async fn install_spool(
 async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Result<()> {
     let ep = &e.endpoints[0];
     let (size, sha) = open_source(relay, e, ep, source).await?;
-    ensure!(size <= e.max_bytes(), "file exceeds peer or OS offset limit");
+    ensure!(
+        size <= e.max_bytes(),
+        "file exceeds peer or OS offset limit"
+    );
     let mut spool = Spool::create(e.max_bytes())?;
     e.phase("transferring");
     while spool.size < size {
@@ -1088,7 +1100,10 @@ async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Resul
     }
     ensure!(spool.sha256() == sha, "source digest mismatch");
     finish(relay, e, ep, size, &sha, false).await?;
-    ensure!(e.finish_native() && e.live(relay), "transfer authority changed");
+    ensure!(
+        e.finish_native() && e.live(relay),
+        "transfer authority changed"
+    );
     let mut s = e.state.lock().unwrap();
     s.spool = Some(Arc::new(Mutex::new(Some(spool))));
     s.phase = "ready";
@@ -1375,7 +1390,13 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
-                    let spool = attachment::fetch(&url, entry.max_bytes(), || entry.live(&r), |n| entry.progress(n)).await?;
+                    let spool = attachment::fetch(
+                        &url,
+                        entry.max_bytes(),
+                        || entry.live(&r),
+                        |n| entry.progress(n),
+                    )
+                    .await?;
                     install_spool(&r, &entry, spool, path, overwrite).await
                 })
                 .await
@@ -1815,7 +1836,9 @@ mod tests {
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&secret())),
             native_started: AtomicBool::new(false),
-            _metadata: Arc::new(MemoryBudget::default()).reserve(METADATA_BYTES).unwrap(),
+            _metadata: Arc::new(MemoryBudget::default())
+                .reserve(METADATA_BYTES)
+                .unwrap(),
             cancelled: AtomicBool::new(false),
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(TransferState {

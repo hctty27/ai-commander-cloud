@@ -17,7 +17,10 @@ pub(super) struct Spool {
 }
 impl Spool {
     pub fn create(max_bytes: u64) -> Result<Self> {
-        ensure!(max_bytes > 0 && max_bytes <= i64::MAX as u64, "invalid scratch size bound");
+        ensure!(
+            max_bytes > 0 && max_bytes <= i64::MAX as u64,
+            "invalid scratch size bound"
+        );
         let path = std::env::temp_dir().join(format!("aic-transfer-{}", uuid::Uuid::new_v4()));
         let file = OpenOptions::new()
             .create_new(true)
@@ -40,7 +43,10 @@ impl Spool {
             .size
             .checked_add(bytes.len() as u64)
             .context("file too large")?;
-        ensure!(next <= self.max_bytes, "file exceeds peer or OS offset limit");
+        ensure!(
+            next <= self.max_bytes,
+            "file exceeds peer or OS offset limit"
+        );
         // Actual block availability includes all anonymous files until their
         // last descriptor closes. On partial write error, caller rolls back
         // or drops the file; no logical quota can be released prematurely.
