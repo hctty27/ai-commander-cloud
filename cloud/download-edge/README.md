@@ -1,13 +1,34 @@
 # AI Commander immutable release CDN
 
-Create a private Standard APAC R2 bucket named `ai-commander`. Do not enable r2.dev or a public custom domain. Bind it to the Worker as `RELEASES`. Configure exactly the route `ai-commander.hcsi.cc/install/v*` (script internally accepts only exact stable-version paths, GET, no query). Do not alter the DNS/Tunnel record. Current aliases and signed metadata stay on Cloud. Versioned files miss/future/rollback/error fall back to Cloud; for a current Agent package the bundled bytes are always available from Cloud. Disable/remove the route to roll back.
+Use the existing private Standard APAC R2 bucket named `ai-commander` (or a dedicated private bucket for an independent deployment). Do not enable r2.dev or a public custom domain. Bind it to the Worker as `RELEASES`. The route remains `ai-commander.hcsi.cc/install/v*` (only exact stable-version paths, GET, no query). No DNS/Tunnel change is needed. Current aliases and signed metadata stay on Cloud.
 
-Enable GitHub repository variable `AIC_R2_ENABLED=true` and `AIC_R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`; use R2 Object Read & Write API credentials scoped *only* to this bucket, as GitHub Actions secrets `AIC_R2_ACCESS_KEY_ID` and `AIC_R2_SECRET_ACCESS_KEY`. Never commit credentials. The formal tag release publishes canonical GitHub assets before mirror. A failed copy does not modify those assets, and can be retried independently. Dry-runs do not publish to R2. Objects are written with atomic create-only conditions and downloaded again to compare exact bytes. A mismatched existing object cannot be replaced by the workflow.
+## Component directories (new releases only)
 
-Objects are `<version>/linux.sh`, `windows.ps1`, `windows-repair.ps1`, `packages/<exact GitHub package name>`, `official-release.json`, `release-manifest.json`, `SHA256SUMS`. The last three are private archival records and do not replace live Cloud metadata. Agent packages and scripts are verified against the publisher's signed manifests and channel index; historical scripts are copied unchanged.
+Future independent release publishers write:
 
-Installation stays `curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh` / `irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex`. The generated v0.3.3+ scripts fetch versioned same-origin packages rather than GitHub directly. Older signed scripts retain their original bytes and URLs.
+```text
+ai-commander/
+  agent/
+    linux/
+      vX.Y.Z/
+        linux.sh
+        packages/ai-commander-vX.Y.Z-linux-x86_64-agent.tar.gz
+        ... signed private archival metadata
+    windows/
+      vX.Y.Z/
+        windows.ps1
+        windows-repair.ps1
+        packages/ai-commander-vX.Y.Z-windows-x64-agent.zip
+        ... signed private archival metadata
+  cloud/
+    vX.Y.Z/
+      packages/ai-commander-vX.Y.Z-linux-x86_64-server.tar.gz
+```
 
-### Self-hosted release identity
+Existing historical keys of the form `vX.Y.Z/linux.sh`, `vX.Y.Z/windows.ps1`, `vX.Y.Z/packages/...` and private archival metadata are unchanged. Do not copy, migrate, delete or overwrite existing objects. The Worker maps each immutable public URL to exactly one layout: Linux through v0.3.10, Windows through v0.3.11 and Cloud through v0.3.10 always use the flat historical keys. Later versions use only their new component key. There is no cross-layout fallback, so a conflicting key cannot shadow previously published bytes. An invalid object, R2 error or absent canonical key falls back to Cloud. The live release gate remains component-specific, applies on every request and cache hit, and refuses future/rolled-back versions. Signed metadata and installer/Agent verification are unchanged. The public download paths stay `/install/vX.Y.Z/linux.sh`, `/install/vX.Y.Z/windows.ps1`, `/install/vX.Y.Z/packages/<archive>`; the prefixes are private storage layout only.
 
-For a custom distribution, set GitHub repository variables `AIC_RELEASE_ORIGIN` (canonical HTTPS URL), `AIC_RELEASE_PUBLIC_KEY_HEX` (32-byte Ed25519 public key, lowercase hex), and optionally `AIC_R2_BUCKET`. Keep the matching private signing key in `RELEASE_SIGNING_KEY_PEM`, never in source. Build all artifacts from the same settings; a different origin or publisher requires a separately installed build. The Cloud dashboard uses the pinned build origin, and `AIC_RELEASE_REPOSITORY` may configure its help/release links (defaults to the build repository). Configure Worker variable `RELEASE_HOST` to match the origin hostname and bind `RELEASES` to that deployment's private R2 bucket. Historical signed installers remain byte-for-byte unchanged.
+The Agent repository owns Linux and Windows release packages/installer mirror workflows. In this Cloud repository, optional `AIC_CLOUD_R2_ENABLED=true`, `AIC_CLOUD_R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com` and `AIC_CLOUD_R2_BUCKET` (default `ai-commander`) are repository variables. Create dedicated bucket-scoped Object Read & Write credentials in Actions secrets `AIC_CLOUD_R2_ACCESS_KEY_ID` and `AIC_CLOUD_R2_SECRET_ACCESS_KEY`; never commit them. Cloud publish stays disabled for CI rehearsals. The canonical signed GitHub release is verified before a mirror, the only write is conditional create-only, and readback must match exact bytes and SHA metadata. Never replace a mismatched object. Cloud release verification uses the separate trusted Cloud public key; Agent release verification continues using the original Agent publisher key.
+
+Deployment order: review and release the compatible Worker before enabling future prefix writes, then activate verified release channels normally. Disable/remove the Worker route to roll back to origin. Installation stays `curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh` / `irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex`. Older signed scripts retain exact original bytes and URLs.
+
+For independent self-hosting, configure the Agent release origin/public key during the Agent build and matching Cloud trusted protocol configuration, `AIC_RELEASE_REPOSITORY` for Agent release links and `AIC_CLOUD_REPOSITORY` for Cloud documentation. Use `RELEASE_HOST` only for the matching hostname and the private bucket binding.

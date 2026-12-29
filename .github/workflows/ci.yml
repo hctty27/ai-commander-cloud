@@ -85,6 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 ../.github/scripts/test_cloud_release.py
+          python3 ../.github/scripts/test_cloud_r2_layout.py
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           curl -fsSL --retry 3 --max-time 180 https://github.com/hctty27/ai-commander/releases/download/linux-agent-v0.3.10/component-channel.tar.gz -o "$d/channel.tar.gz"

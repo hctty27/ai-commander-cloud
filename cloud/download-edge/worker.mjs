@@ -4,6 +4,9 @@ const HOST = "ai-commander.hcsi.cc";
 const versionPattern = /^v(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/;
 const scripts = new Set(["linux.sh", "windows.ps1", "windows-repair.ps1"]);
 const suffixes = ["linux-x86_64-agent.tar.gz", "windows-x64-agent.zip", "linux-x86_64-server.tar.gz"];
+// Last versions published under flat storage. Each public immutable URL
+// resolves to exactly one layout for its component, never both.
+const legacyThrough = Object.freeze({linux:"v0.3.10",windows:"v0.3.11",cloud:"v0.3.10"});
 export function versionParts(v) {
   if (!versionPattern.test(v)) return undefined;
   const n = v.slice(1).split(".").map(Number);
@@ -22,9 +25,20 @@ export function match(request, host=HOST) {
       request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")) return;
   const [, install, version, name, filename, extra] = u.pathname.split("/");
   if (install !== "install" || !versionParts(version) || extra !== undefined) return;
-  if (filename === undefined && scripts.has(name)) return {version, component: name === "linux.sh" ? "linux" : "windows", key: version + "/" + name, mime:"text/plain; charset=utf-8"};
-  if (name === "packages" && suffixes.some(s => filename === "ai-commander-" + version + "-" + s))
-    return {version, component: filename.endsWith("-server.tar.gz") ? "cloud" : filename.endsWith(".zip") ? "windows" : "linux", key: version + "/packages/" + filename, mime:"application/octet-stream"};
+  let component, leaf, mime;
+  if (filename === undefined && scripts.has(name)) {
+    component = name === "linux.sh" ? "linux" : "windows";
+    leaf = name;
+    mime = "text/plain; charset=utf-8";
+  } else if (name === "packages" && suffixes.some(s => filename === "ai-commander-" + version + "-" + s)) {
+    component = filename.endsWith("-server.tar.gz") ? "cloud" : filename.endsWith(".zip") ? "windows" : "linux";
+    leaf = "packages/" + filename;
+    mime = "application/octet-stream";
+  } else return;
+  const legacyKey = version + "/" + leaf;
+  const prefix = component === "cloud" ? "cloud" : "agent/" + component;
+  const key = isActivated(version, legacyThrough[component]) ? legacyKey : prefix + "/" + legacyKey;
+  return {version, component, key, mime};
 }
 function noStore(response) {
   const headers = new Headers(response.headers);
@@ -51,6 +65,9 @@ export async function serve(request, env, ctx, origin=fetch, edgeCache=caches.de
     const cacheKey = new Request(request.url, {method:"GET"});
     const cached = await edgeCache.match(cacheKey);
     if (cached) return noStore(cached);
+    // A public versioned URL is permanently mapped to the layout that its
+    // component used when released. Never allow unexpected bytes at another
+    // prefix to shadow an old package or fill a missing future object.
     const object = await env.RELEASES.get(item.key);
     if (!object) return origin(request);
     const sha = object.customMetadata?.sha256;
