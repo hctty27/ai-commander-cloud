@@ -205,7 +205,12 @@ impl PasswordEngine {
     pub(crate) fn new() -> Result<Self> {
         let dummy = new_secret();
         Ok(Self {
-            permits: Arc::new(Semaphore::new(std::thread::available_parallelism()?.get().saturating_sub(1).max(1))),
+            permits: Arc::new(Semaphore::new(
+                std::thread::available_parallelism()?
+                    .get()
+                    .saturating_sub(1)
+                    .max(1),
+            )),
             dummy: Arc::new(hash_sync(dummy.as_str())?.0),
         })
     }
@@ -220,7 +225,9 @@ impl PasswordEngine {
             .clone()
             .try_acquire_owned()
             .context("authentication temporarily busy")?;
-        let memory = crate::resources::global_memory_budget().reserve(KDF_WORK_BYTES).context("authentication temporarily busy")?;
+        let memory = crate::resources::global_memory_budget()
+            .reserve(KDF_WORK_BYTES)
+            .context("authentication temporarily busy")?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _memory = memory;
@@ -244,7 +251,9 @@ impl PasswordEngine {
             .clone()
             .try_acquire_owned()
             .context("authentication temporarily busy")?;
-        let memory = crate::resources::global_memory_budget().reserve(KDF_WORK_BYTES).context("authentication temporarily busy")?;
+        let memory = crate::resources::global_memory_budget()
+            .reserve(KDF_WORK_BYTES)
+            .context("authentication temporarily busy")?;
         let dummy = self.dummy.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

@@ -1754,7 +1754,13 @@ impl Relay {
                 {
                     Ok(true) => {
                         i.calls.insert(id, OwnedCall { scope, record });
-                        i.call_resources.insert(id, Arc::new(CallResources { _memory: reservation, _disk: disk }));
+                        i.call_resources.insert(
+                            id,
+                            Arc::new(CallResources {
+                                _memory: reservation,
+                                _disk: disk,
+                            }),
+                        );
                     }
                     Ok(false) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {

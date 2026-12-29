@@ -452,7 +452,10 @@ impl Db {
         // worst-case retained frame plus journal headroom across live work.
         // Remote PostgreSQL disk capacity is enforced by its actual server;
         // do not estimate it from this client's local filesystem.
-        self._lock.as_ref().map(|file| crate::resources::reserve_disk(file, 4 * 1024 * 1024)).transpose()
+        self._lock
+            .as_ref()
+            .map(|file| crate::resources::reserve_disk(file, 4 * 1024 * 1024))
+            .transpose()
     }
     pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
         self.checked_tenant()?;

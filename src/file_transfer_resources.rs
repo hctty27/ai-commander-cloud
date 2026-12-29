@@ -1,12 +1,12 @@
 //! Transfer admission and scratch-space safety tied to actual host resources.
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::HashMap,
     fs::File,
     io::Write,
     mem::MaybeUninit,
     os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
-    collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -150,38 +150,56 @@ impl std::fmt::Display for ScratchSpaceUnavailable {
 }
 impl std::error::Error for ScratchSpaceUnavailable {}
 static DISK_WRITE: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
-fn disk_reservations() -> &'static Mutex<HashMap<u64,u64>> {
+fn disk_reservations() -> &'static Mutex<HashMap<u64, u64>> {
     DISK_WRITE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-pub(crate) struct DiskReservation { device: u64, bytes: u64 }
+pub(crate) struct DiskReservation {
+    device: u64,
+    bytes: u64,
+}
 impl Drop for DiskReservation {
     fn drop(&mut self) {
         if let Ok(mut rows) = disk_reservations().lock() {
             if let Some(held) = rows.get_mut(&self.device) {
                 *held = held.saturating_sub(self.bytes);
-                if *held == 0 { rows.remove(&self.device); }
+                if *held == 0 {
+                    rows.remove(&self.device);
+                }
             }
         }
     }
 }
-fn current_disk(file: &File) -> Result<(u64,u64,u64,u64)> {
+fn current_disk(file: &File) -> Result<(u64, u64, u64, u64)> {
     let device = file.metadata()?.dev();
     let mut raw = MaybeUninit::<libc::statvfs>::uninit();
-    ensure!(unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } == 0, "disk capacity unavailable");
+    ensure!(
+        unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } == 0,
+        "disk capacity unavailable"
+    );
     let stat = unsafe { raw.assume_init() };
     let block = stat.f_frsize as u64;
-    let total = (stat.f_blocks as u64).checked_mul(block).context("disk capacity unavailable")?;
-    let free = (stat.f_bavail as u64).checked_mul(block).context("disk capacity unavailable")?;
-    Ok((device,free,total,block))
+    let total = (stat.f_blocks as u64)
+        .checked_mul(block)
+        .context("disk capacity unavailable")?;
+    let free = (stat.f_bavail as u64)
+        .checked_mul(block)
+        .context("disk capacity unavailable")?;
+    Ok((device, free, total, block))
 }
 pub(crate) fn reserve_disk(file: &File, bytes: u64) -> Result<DiskReservation> {
-    let mut rows = disk_reservations().lock().map_err(|_| anyhow::anyhow!("disk reservation unavailable"))?;
-    let (device,free,total,block) = current_disk(file)?;
+    let mut rows = disk_reservations()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("disk reservation unavailable"))?;
+    let (device, free, total, block) = current_disk(file)?;
     let held = rows.get(&device).copied().unwrap_or(0);
-    let needed = held.checked_add(bytes).context("disk capacity unavailable")?;
-    if !free_after_reserve(free,total,block,needed) { return Err(ScratchSpaceUnavailable.into()); }
-    rows.insert(device,needed);
-    Ok(DiskReservation { device,bytes })
+    let needed = held
+        .checked_add(bytes)
+        .context("disk capacity unavailable")?;
+    if !free_after_reserve(free, total, block, needed) {
+        return Err(ScratchSpaceUnavailable.into());
+    }
+    rows.insert(device, needed);
+    Ok(DiskReservation { device, bytes })
 }
 fn free_after_reserve(free: u64, total: u64, block: u64, additional: u64) -> bool {
     if block == 0 || total == 0 || free > total {
@@ -200,10 +218,18 @@ pub(super) fn write_scratch(file: &mut File, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
-    let guard = disk_reservations().lock().map_err(|_| anyhow::anyhow!("scratch resource check unavailable"))?;
-    let (device,free,total,block) = current_disk(file)?;
+    let guard = disk_reservations()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("scratch resource check unavailable"))?;
+    let (device, free, total, block) = current_disk(file)?;
     let held = guard.get(&device).copied().unwrap_or(0);
-    if !free_after_reserve(free,total,block,held.checked_add(bytes.len() as u64).context("scratch capacity unavailable")?) {
+    if !free_after_reserve(
+        free,
+        total,
+        block,
+        held.checked_add(bytes.len() as u64)
+            .context("scratch capacity unavailable")?,
+    ) {
         return Err(ScratchSpaceUnavailable.into());
     }
     // No network await while holding the resource lock; the write itself
@@ -325,19 +351,25 @@ mod tests {
         let id = u64::MAX;
         {
             let mut rows = disk_reservations().lock().unwrap();
-            assert!(rows.insert(id,4096).is_none());
+            assert!(rows.insert(id, 4096).is_none());
         }
-        let reservation = Arc::new(DiskReservation {device:id,bytes:4096});
+        let reservation = Arc::new(DiskReservation {
+            device: id,
+            bytes: 4096,
+        });
         let active = reservation.clone();
         drop(reservation);
-        assert_eq!(disk_reservations().lock().unwrap().get(&id),Some(&4096));
+        assert_eq!(disk_reservations().lock().unwrap().get(&id), Some(&4096));
         drop(active);
         assert!(!disk_reservations().lock().unwrap().contains_key(&id));
-        let p = std::env::temp_dir().join(format!("aic-db-capacity-{}",uuid::Uuid::new_v4()));
-        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p)?;
+        let p = std::env::temp_dir().join(format!("aic-db-capacity-{}", uuid::Uuid::new_v4()));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)?;
         std::fs::remove_file(&p)?;
-        assert!(reserve_disk(&f,u64::MAX).is_err());
-        drop(reserve_disk(&f,4096)?);
+        assert!(reserve_disk(&f, u64::MAX).is_err());
+        drop(reserve_disk(&f, 4096)?);
         Ok(())
     }
     #[test]
