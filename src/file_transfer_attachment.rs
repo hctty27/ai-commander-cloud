@@ -211,8 +211,7 @@ pub(super) fn provider_rejection(raw: Option<&str>) -> String {
                 && domain.split('.').all(|label| {
                     !label.is_empty()
                         && label.len() <= 32
-                        && !(label.len() >= 16
-                            && label.bytes().all(|b| b.is_ascii_hexdigit()))
+                        && !(label.len() >= 16 && label.bytes().all(|b| b.is_ascii_hexdigit()))
                         && label
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -347,7 +346,9 @@ mod tests {
     fn provider_diagnostic_does_not_expose_reference_secrets() {
         let cases = [
             (
-                Some("https://different.example.invalid/private-file-id?secret=opaque#private-fragment"),
+                Some(
+                    "https://different.example.invalid/private-file-id?secret=opaque#private-fragment",
+                ),
                 "unsupported attachment provider (fragment not permitted; scheme=https; host=different.example.invalid)",
             ),
             (
@@ -374,7 +375,10 @@ mod tests {
                 Some("https://files.oaiusercontent.com:444/private?secret=opaque"),
                 "unsupported attachment provider (unsupported port; scheme=https; host=files.oaiusercontent.com)",
             ),
-            (None, "unsupported attachment provider (missing or malformed URL)"),
+            (
+                None,
+                "unsupported attachment provider (missing or malformed URL)",
+            ),
         ];
         for (raw, expected) in cases {
             assert_eq!(provider_rejection(raw), expected);
