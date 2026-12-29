@@ -141,6 +141,7 @@ const zh={
   "Update": "更新",
   "Update {name} to {version}? Remote access will pause while the device restarts.": "将 {name} 更新至 {version}？设备端程序重启时，远程连接会短暂中断。",
   "Update requested. Check the version after reconnection.": "已请求更新，设备重新连接后请核对版本。",
+  "Device has active tasks. Wait and manually retry the update.": "设备有任务正在执行，请等待任务结束后手动更新。",
   "Update unavailable. Refresh the device list.": "更新已不可用，请刷新设备列表。",
   "Update status unknown. Check the device before retrying.": "更新结果未确认，请先核对设备状态。",
   "Rename device": "重命名设备",
@@ -270,7 +271,9 @@ async function request(path,method='GET',body,signal,epoch=sessionEpoch){
    try{data=await res.json()}catch{ensureSession(epoch);throw new UiError('Unexpected response')}
    ensureSession(epoch);
  }catch(error){ensureSession(epoch);throw error}finally{linked.cleanup()}
- if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();throw new UiError('Request failed: {status}',{status:res.status})}
+ if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();
+  if(path==='/device/update'&&res.status===409&&data?.error==='update_busy')throw new UiError('Device has active tasks. Wait and manually retry the update.',{status:409});
+  throw new UiError('Request failed: {status}',{status:res.status})}
  return data
 }
 // Checked against the published GitHub release; updated only after a new
@@ -340,7 +343,8 @@ async function deviceAction(kind,d){
     message('Update requested. Check the version after reconnection.');
    }catch(error){
     ensureSession(epoch);
-    message(error instanceof UiError && [404,409].includes(error.values?.status)?
+    message(error instanceof UiError && error.key==='Device has active tasks. Wait and manually retry the update.'?
+     error.key:error instanceof UiError && [404,409].includes(error.values?.status)?
      'Update unavailable. Refresh the device list.':'Update status unknown. Check the device before retrying.',true);
    }
    await refresh(undefined,epoch);

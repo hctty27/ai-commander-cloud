@@ -139,6 +139,22 @@ pub(super) struct TransferStore {
     transfer_sequence: AtomicU64,
     request_sequence: Arc<AtomicU64>,
 }
+impl TransferStore {
+    // Admission and owner update share the existing registry -> issuer ->
+    // relay lock order. Never hold this guard during a network await.
+    pub(super) fn with_device_activity<R>(
+        &self,
+        device: Uuid,
+        f: impl FnOnce(bool) -> R,
+    ) -> Option<R> {
+        let entries = self.entries.lock().ok()?;
+        let active = entries.values().any(|e| {
+            e.endpoints.iter().any(|ep| ep.stamp.device_id() == device)
+                && e.state.lock().map_or(true, |state| state.active())
+        });
+        Some(f(active))
+    }
+}
 impl Default for TransferStore {
     fn default() -> Self {
         Self {
@@ -498,16 +514,31 @@ impl Entry {
         }
     }
     fn live(&self, relay: &Relay) -> bool {
+        self.current(relay, false)
+    }
+    fn admissible(&self, relay: &Relay) -> bool {
+        self.current(relay, true)
+    }
+    fn current(&self, relay: &Relay, new: bool) -> bool {
         !self.cancelled.load(Ordering::Acquire)
             && self.deadline() > Instant::now()
             && relay.pairing_issuer.as_ref().and_then(|issuer| {
                 issuer
                     .with_transfer_grant(&self.grant, || {
-                        relay
-                            .inner
-                            .lock()
-                            .ok()
-                            .is_some_and(|i| all_current(&i, self))
+                        relay.inner.lock().ok().is_some_and(|i| {
+                            all_current(&i, self)
+                                && (!new
+                                    || self.endpoints.iter().all(|ep| {
+                                        i.devices
+                                            .get(&ep.stamp.device_id())
+                                            .and_then(|d| d.conn.as_ref())
+                                            .is_some_and(|c| {
+                                                !c.update.as_ref().is_some_and(
+                                                    web_update::ConnectionUpdates::in_flight,
+                                                )
+                                            })
+                                    }))
+                        })
                     })
                     .ok()
                     .flatten()
@@ -633,7 +664,10 @@ impl Relay {
                 upload_total: None,
             }),
         });
-        ensure!(entry.live(self), "device transfer authority unavailable");
+        ensure!(
+            entry.admissible(self),
+            "device transfer authority unavailable or update pending"
+        );
         entries.insert(entry.id, entry.clone());
         drop(entries);
         let store = self.file_transfers.clone();

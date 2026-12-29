@@ -126,6 +126,79 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
+                from pathlib import Path
+                stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()
+                assert stage.is_relative_to(Path(os.environ['RUNNER_TEMP']).resolve()) and not (stage/'.git').exists()
+                marker=td/'handoff';package_started=stage/'download-started';package_resume=stage/'download-resume'
+                def do_update(device,offer,headers):
+                    return req('/device/update',obj={'device_id':device,'offer_id':offer['id']},headers=headers)[:2]
+                def unpack(result):
+                    result=complete(A2,result)
+                    inner=result.get('structuredContent') or {}
+                    return inner['result'] if inner.get('status') in ('completed','failed') else result
+                a_offer=owner_rows(Aheaders)[a]['update'];b_offer=owner_rows(Bheaders)[b]['update']
+                check('current signed Busy devices have independent exact offers',a_offer['version']==b_offer['version']=='v0.3.11')
+                delayed=tool(A2,'start_process',{'deviceId':a,'command':'sleep 3','timeout_ms':4000})
+                assert (delayed.get('structuredContent') or {}).get('call_id')
+                check('actual pending Cloud call blocks signed update before native preparation',
+                      do_update(a,a_offer,Aheaders)==(409,{'error':'update_busy'}) and not package_started.exists() and not marker.exists())
+                refreshed=owner_rows(Aheaders)[a]['update']
+                assert refreshed['id']!=a_offer['id'] and refreshed['version']==a_offer['version']
+                assert owner_rows(Bheaders)[b]['update']==b_offer
+                assert not unpack(delayed).get('isError',False)
+                owned=unpack(tool(A2,'start_process',{'deviceId':a,'command':'sleep 120','timeout_ms':1000}))
+                pid=owned['structuredContent']['pid']
+                check('native Busy refuses signed Prepare, retains actual owned process and avoids download',
+                      do_update(a,refreshed,Aheaders)==(409,{'error':'update_busy'})
+                      and any(row['pid']==pid for row in unpack(tool(A2,'list_sessions',{'deviceId':a}))['structuredContent']['sessions'])
+                      and not package_started.exists() and not marker.exists())
+                fresh=owner_rows(Aheaders)[a]['update']
+                check('verified Busy invalidates old offer and provides fresh manual choice without replay',
+                      fresh['id']!=refreshed['id'] and fresh['version']==refreshed['version']
+                      and do_update(a,refreshed,Aheaders)[0]==409 and not package_started.exists()
+                      and owner_rows(Bheaders)[b]['update']==b_offer)
+                # Pending Cloud transfer belongs to B independently; no
+                # native open or bytes are needed for this busy barrier.
+                transfer=tool(Btoken,'prepare_file_upload',{'deviceId':b,'path':str(br/'pending-upload.bin')})
+                transfer_id=json.loads(transfer['content'][0]['text'])['transfer_id']
+                check('pending transfer also blocks its own signed update and never starts download',
+                      do_update(b,b_offer,Bheaders)==(409,{'error':'update_busy'}) and not package_started.exists())
+                tool(Btoken,'cancel_file_transfer',{'transferId':transfer_id})
+                assert not unpack(tool(A2,'force_terminate',{'deviceId':a,'pid':pid})).get('isError',False)
+                deadline=time.monotonic()+10
+                while unpack(tool(A2,'list_sessions',{'deviceId':a}))['structuredContent']['sessions']:
+                    assert time.monotonic()<deadline;time.sleep(.05)
+                assert fresh==owner_rows(Aheaders)[a]['update'] and not marker.exists()
+                before_agent=(ar/'installed'/'agent').read_bytes()
+                before_pair=(ar/'installed'/'os-user-pair.json').read_bytes()
+                results=[]
+                thread=threading.Thread(target=lambda:results.append(do_update(a,fresh,Aheaders)))
+                thread.start()
+                try:
+                    deadline=time.monotonic()+12
+                    while not package_started.exists():
+                        assert time.monotonic()<deadline;time.sleep(.03)
+                    check('accepted signed update blocks new exact device calls and transfers rather than queueing them',
+                          tool(A2,'ping',{'deviceId':a}).get('isError',False)
+                          and tool(A2,'prepare_file_upload',{'deviceId':a,'path':str(ar/'refused-upload.bin')}).get('isError',False)
+                          and not (ar/'refused-upload.bin').exists())
+                    assert not marker.exists()
+                finally:
+                    package_resume.touch()
+                    thread.join(timeout=25)
+                assert not thread.is_alive()
+                check('fresh explicit signed handoff request confirmed only as requested, not installed',
+                      results==[(200,{'status':'requested','version':'v0.3.11'})])
+                ap.wait(timeout=15)
+                check('exact inert signed handoff marker closes the generation without replacing installed agent or pairing',
+                      ap.returncode==0 and marker.read_text()==fresh['id']
+                      and (ar/'installed'/'agent').read_bytes()==before_agent
+                      and (ar/'installed'/'os-user-pair.json').read_bytes()==before_pair)
+                check('sibling verified account unaffected and old consumed intent cannot replay',
+                      bp.poll() is None and not tool(Btoken,'ping',{'deviceId':b}).get('isError',False)
+                      and do_update(a,fresh,Aheaders)[0] in (404,409))
+                return
             if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
                 root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
                 assert root.is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
