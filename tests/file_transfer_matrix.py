@@ -209,8 +209,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 assert s['sha256']==file_hash(src)==file_hash(dst)
             copy(source,copied,d,dp,'direct',10)
             check('actual two DEBUG native agents negotiate direct TLS, exact digest, separate personal connections',ap.poll() is None and dp.poll() is None and file_hash(source)==expected)
-            f,fp=make(root/'f','direct-fail',ah,bh,direct_fail=True)
-            copy(source,root/'f'/'fallback.bin',f,fp,'relay_fallback',10)
+            fallback_id,fp=make(root/'f','direct-fail',ah,bh,direct_fail=True)
+            copy(source,root/'f'/'fallback.bin',fallback_id,fp,'relay_fallback',10)
             check('actual direct setup fails closed, both peers abort and exact relay fallback completes',ap.poll() is None and fp.poll() is None)
             # Optional additional direct/relay measurements; no production device.
             if label=='SQLite' and os.environ.get('AIC_FILE_TRANSFER_PERF')=='1':
@@ -220,14 +220,14 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                     if mb==1024 and os.environ.get('AIC_FILE_TRANSFER_1G')!='1':continue
                     p=root/'a'/f'source-{mb}.bin'
                     unit=secrets.token_bytes(1024*1024)
-                    with p.open('wb') as f:
-                        for _ in range(mb):f.write(unit)
+                    with p.open('wb') as output_file:
+                        for _ in range(mb):output_file.write(unit)
                     copy(p,root/'d'/f'direct-{mb}.bin',d,dp,'direct',mb)
                     copy(p,root/'r'/f'relay-{mb}.bin',r,rp,'relay',mb)
             # Revoking the real destination invalidates a pending HTTP
             # grant irrespective of the still-live originating OAuth family.
-            revoked_target=tool(A2,'prepare_file_upload',{'deviceId':f,'path':str(root/'f'/'revoked.bin')})
-            assert req('/device/revoke',obj={'device_id':f},headers=ah)[0]==200
+            revoked_target=tool(A2,'prepare_file_upload',{'deviceId':fallback_id,'path':str(root/'f'/'revoked.bin')})
+            assert req('/device/revoke',obj={'device_id':fallback_id},headers=ah)[0]==200
             check('destination revoke kills exact outstanding grant without changing personal source',http(revoked_target['upload_url'],{'Authorization':revoked_target['authorization_header'],'Content-Type':'application/octet-stream'},b'blocked')[0]==404 and status(A2,revoked_target['transfer_id'])['phase']=='authorization_lost' and not (root/'f'/'revoked.bin').exists() and ap.poll() is None)
             check('file transfer operations never disclose foreign paired device data',bp.poll() is None)
         finally:
