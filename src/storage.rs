@@ -321,6 +321,15 @@ mod postgres_tests {
         );
         assert_eq!(relay.tenant_device_revoked(other, device, &token)?, None);
         assert!(!relay.tenant_revoke_owner(other, device, "{}")?);
+        let group = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        assert!(relay.create_device_group(owner, group, "Work", "work")?);
+        assert!(!relay.create_device_group(owner, Uuid::new_v4(), "WORK", "work")?);
+        assert!(relay.create_device_group(other, foreign, "Work", "work")?);
+        assert!(!relay.assign_device_group(owner, device, Some(foreign))?);
+        assert!(!relay.assign_device_group(other, device, Some(foreign))?);
+        assert!(relay.assign_device_group(owner, device, Some(group))?);
+        assert_eq!(relay.device_groups(owner)?.memberships[0].group_id, group);
         // A second runtime cannot claim the same persistent store.
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
         let saved = relay.tenant_devices()?;
@@ -340,6 +349,9 @@ mod postgres_tests {
             relay.tenant_devices()?[0].1.alias.as_deref(),
             Some("研发中台_测试")
         );
+        assert_eq!(relay.device_groups(owner)?.memberships[0].group_id, group);
+        assert!(relay.delete_device_group(owner, group)?);
+        assert!(relay.device_groups(owner)?.memberships.is_empty());
         assert!(relay.tenant_revoke_owner(owner, device, "{}")?);
         assert_eq!(
             relay.tenant_device_revoked(owner, device, &token)?,
@@ -409,6 +421,9 @@ mod postgres_tests {
         relay.tenant_activate_full_runtime(owner, id, &hash, &binding, "{}")?;
         relay.tenant_save_device_platform(owner, id, &hash, DevicePlatform::Windows)?;
         relay.save_device_alias(Some(owner), id, Some("工作电脑"))?;
+        let group = Uuid::new_v4();
+        assert!(relay.create_device_group(owner, group, "工作电脑", "工作电脑")?);
+        assert!(relay.assign_device_group(owner, id, Some(group))?);
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"
@@ -438,6 +453,10 @@ mod postgres_tests {
         assert_eq!(saved.id, id);
         assert_eq!(saved.hash, hash);
         assert_eq!(saved.alias.as_deref(), Some("工作电脑"));
+        let grouped = relay.device_groups(owner)?;
+        assert_eq!(grouped.groups[0].id, group);
+        assert_eq!(grouped.memberships[0].device_id, id);
+        assert_eq!(grouped.memberships[0].group_id, group);
         assert_eq!(saved.platform, Some(DevicePlatform::Windows));
         let binding = saved.binding.as_ref().context("binding lost")?;
         assert_eq!(binding.grant_id(), grant);

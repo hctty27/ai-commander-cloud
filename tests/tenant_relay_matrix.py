@@ -248,6 +248,39 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             check('rename never modifies local agent launch or paired credential',launch_before==(ar/'installed'/'launch.json').read_bytes() and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes() and ap.poll() is None)
             check('restore default name and retain id',req('/device/rename',obj={'device_id':a,'alias':None},headers=Aheaders)[0]==200 and listing(A2)[a]['device_name']=='tenant-A' and 'device_alias' not in listing(A2)[a])
             check('restore B original name',req('/device/rename',obj={'device_id':b,'alias':None},headers=Bheaders)[0]==200 and listing(Btoken)[b]['device_name']=='tenant-B')
+            # Group metadata must not change the actual native identity or MCP scope.
+            def gp(action,payload,headers=Aheaders):return req('/device-groups/'+action,obj=payload,headers=headers)[:2]
+            def gs(headers=Aheaders):
+                st,data,_=req('/device-groups',headers=headers);assert st==200;return data
+            assert gs()=={'groups':[],'memberships':[]} and gs(Bheaders)==gs()
+            assert req('/device-groups',headers={'Authorization':'Bearer '+A2})[0]==401
+            assert gp('create',{'name':'Office'},headers={'Cookie':A,'Origin':issuer})[0] in (401,403)
+            assert gp('create',{'name':'  '})[0]==400
+            st,g=gp('create',{'name':'  研发 HOME  '});assert st==200 and g['name']=='研发 HOME'
+            gid=g['id']
+            assert gp('create',{'name':'研发 home'})[0]==409
+            st,bg=gp('create',{'name':'研发 home'},Bheaders);assert st==200 and bg['id']!=gid
+            bid=bg['id']
+            check('group names scoped to verified account and CSRF',gs()['groups']==[g] and gs(Bheaders)['groups']==[bg])
+            assert gp('rename',{'group_id':gid,'name':'foreign'},Bheaders)==gp('rename',{'group_id':str(uuid.uuid4()),'name':'foreign'},Bheaders)
+            assert gp('delete',{'group_id':gid},Bheaders)[0]==404
+            assert gp('assign',{'device_id':a,'group_id':bid})[0]==404
+            assert gp('assign',{'device_id':b,'group_id':gid})[0]==404
+            assert gp('assign',{'device_id':a,'group_id':None},Bheaders)[0]==404
+            check('cross-account group and device assignment rejected',gs()['memberships']==[] and gs(Bheaders)['memberships']==[])
+            assert gp('assign',{'device_id':a,'group_id':gid})==(200,{'assigned':True})
+            assert gs()['memberships']==[{'device_id':a,'group_id':gid}]
+            assert gp('rename',{'group_id':gid,'name':'工作设备'})==(200,{'id':gid,'name':'工作设备'})
+            st,g2=gp('create',{'name':'Home'});assert st==200
+            assert gp('rename',{'group_id':gid,'name':'home'})[0]==409
+            assert gp('assign',{'device_id':a,'group_id':g2['id']})[0]==200
+            assert gs()['memberships']==[{'device_id':a,'group_id':g2['id']}]
+            assert gp('assign',{'device_id':a,'group_id':None})[0]==200 and gs()['memberships']==[]
+            assert gp('assign',{'device_id':a,'group_id':gid})[0]==200
+            assert gp('delete',{'group_id':gid})==(200,{'deleted':True})
+            check('delete group ungroups without changing actual pairing or rights',gs()['memberships']==[] and a in listing(A2) and sa in message(complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))) and launch_before==(ar/'installed'/'launch.json').read_bytes() and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes() and ap.poll() is None)
+            assert gp('delete',{'group_id':g2['id']})[0]==200
+            assert gp('assign',{'device_id':b,'group_id':bid},Bheaders)[0]==200
             # Actual owned one-second process crosses the fixed 500ms relay
             # boundary; result id is real, not fabricated or guessed.
             late=tool(A2,'start_process',{'deviceId':a,'command':'sleep 1','timeout_ms':2000})
@@ -279,6 +312,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             assert req('/device/revoke',obj={'device_id':b},headers=Bheaders)[0]==200
             bp.wait(timeout=15)
             check('both actual revoked runtimes stop',not listing(A2) and not listing(Btoken))
+            check('revoked device excluded from grouping',gs(Bheaders)['memberships']==[] and gp('assign',{'device_id':b,'group_id':bid},Bheaders)[0]==404)
+            assert gp('delete',{'group_id':bid},Bheaders)[0]==200
         finally:
             for owner,id in devices:
                 req('/device/revoke',obj={'device_id':id},headers=owner)

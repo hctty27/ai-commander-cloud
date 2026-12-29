@@ -121,6 +121,11 @@ const RELAY: &[(&str, &[&str])] = &[
     ),
     ("device_platforms", &["device_id", "platform"]),
     ("device_aliases", &["device_id", "alias"]),
+    ("device_groups", &["id", "account_id", "name", "name_key"]),
+    (
+        "device_group_members",
+        &["device_id", "account_id", "group_id"],
+    ),
     (
         "remote_calls",
         &[
@@ -194,6 +199,13 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     actual.sort();
     let mut expected: Vec<_> = tables.iter().map(|t| t.0.to_owned()).collect();
     expected.sort();
+    if relay
+        && !actual
+            .iter()
+            .any(|v| v == "device_groups" || v == "device_group_members")
+    {
+        expected.retain(|v| v != "device_groups" && v != "device_group_members");
+    }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
     if relay {
         let invalid:i64=c.query_row("SELECT count(*) FROM sqlite_sequence WHERE name NOT IN ('audit','tenant_system_audit')",[],|r|r.get(0))?;
@@ -333,6 +345,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/device_platforms.sql"),
                 include_str!("sql/device_aliases.sql"),
                 include_str!("sql/tenant_relay_tables.sql"),
+                include_str!("sql/device_groups.sql"),
             ],
             include_str!("sql/tenant_relay_constraints.sql"),
         ),
@@ -341,6 +354,13 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
         tx.batch_execute(sql)?;
     }
     for (table, cols) in tables {
+        if matches!(*table, "device_groups" | "device_group_members")
+            && !source
+                .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
+                .exists([*table])?
+        {
+            continue;
+        }
         let n = transfer(tx, source, table, cols)?;
         println!("Verified {}.{}: {} rows", s.name(), table, n);
     }
@@ -391,6 +411,27 @@ fn run_inner(relay_path: &Path, auth_path: &Path) -> Result<()> {
     owned_rows(&relay, false)?;
     table_set(&auth, AUTH, false)?;
     table_set(&relay, RELAY, true)?;
+    if relay
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_groups'")?
+        .exists([])?
+    {
+        let mut statement = relay.prepare("SELECT id,name,name_key FROM device_groups")?;
+        for row in statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, name, key) = row?;
+            ensure!(
+                uuid::Uuid::parse_str(&id).is_ok()
+                    && crate::device_groups::checked_name(&name) == Some((name.clone(), key)),
+                "invalid device group row"
+            );
+        }
+        ensure!(relay.query_row("SELECT count(*) FROM device_group_members m LEFT JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0 LEFT JOIN device_groups g ON g.id=m.group_id AND g.account_id=m.account_id WHERE d.id IS NULL OR g.id IS NULL",[],|r|r.get::<_,i64>(0))?==0,"invalid device group membership");
+    }
     let mut pg = config.connect()?;
     for s in [Schema::Auth, Schema::Relay] {
         ensure!(

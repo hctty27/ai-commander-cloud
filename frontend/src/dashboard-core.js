@@ -1,6 +1,7 @@
 import { mountLanguage } from './language.ts';
 import { mountTheme, readTheme, applyTheme } from './theme.ts';
 import { mountDevices } from './devices.ts';
+import { emptyGroups, readDeviceGroups, validGroupReceipt } from './device-groups.ts';
 import { mountPairPanel } from './pairing.ts';
 import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
@@ -10,6 +11,26 @@ import { readAuthorizedClients } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
 import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle } from './account-http';
 const zh={
+  "Groups":"分组",
+  "New group":"新建分组",
+  "Ungrouped":"未分组",
+  "Group name":"分组名称",
+  "Rename group":"重命名分组",
+  "Delete group":"删除分组",
+  "Move to group":"移动到分组",
+  "No group":"不分组",
+  "This only removes the group. Its devices stay paired.":"仅删除分组，设备配对保持不变。",
+  "No devices in this group":"此分组暂无设备",
+  "Group name already in use":"分组名称已存在",
+  "Invalid group name":"分组名称无效",
+  "Group or device no longer exists":"分组或设备已不存在",
+  "Group updated":"分组已更新",
+  "Group actions for {name}":"{name} 的分组操作",
+  "Choose a group for {name}.":"选择 {name} 所属分组。",
+  "Group refresh unavailable":"分组加载失败",
+  "Group names are only visible in this dashboard.":"分组仅用于网页管理。",
+  "Delete":"删除",
+
   "Language": "语言",
   "Sign out": "退出登录",
   "Checking sign-in status…": "正在检查登录状态…",
@@ -174,6 +195,7 @@ function initialLocale(){
  return /^zh(?:-|$)/i.test(preferred)?'zh-CN':'en';
 }
 let locale=initialLocale(),devices=[],lastMessage=null;
+let groupingEnabled=false,groupsAvailable=false,groupRows=emptyGroups(),groupRevision=0;
 function t(key,values={}){const phrase=locale==='zh-CN'?(zh[key]||emailAuthText(locale,key)):key;return phrase.replace(/\{(\w+)\}/g,(_,name)=>String(values[name]??''))}
 function applyLocale(){
  document.documentElement.lang=locale;
@@ -326,9 +348,35 @@ async function renameDevice(device,alias){
   return 'Request failed. Please try again.';
  }
 }
-const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice);
-function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
-async function refresh(signal,epoch=sessionEpoch){ensureSession(epoch);if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;devices=d;renderDevices()}
+async function groupAction(kind,payload){
+ const epoch=sessionEpoch;
+ if(!loggedIn()||!groupingEnabled||!groupsAvailable)return 'Group refresh unavailable';
+ try{
+   const result=await request('/device-groups/'+kind,'POST',payload,undefined,epoch);
+   if(!validGroupReceipt(kind,payload,result))throw new UiError('Unexpected response');
+   await refresh(undefined,epoch);ensureSession(epoch);
+   message('Group updated');return null;
+ }catch(error){
+   if(error instanceof StaleSession)return 'Sign in first';
+   if(error instanceof UiError&&error.values?.status===409)return 'Group name already in use';
+   if(error instanceof UiError&&error.values?.status===400)return 'Invalid group name';
+   if(error instanceof UiError&&error.values?.status===404)return 'Group or device no longer exists';
+   return 'Request failed. Please try again.';
+ }
+}
+const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice,groupAction);
+function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale,groupRows,groupingEnabled&&groupsAvailable,sessionEpoch)}
+async function refresh(signal,epoch=sessionEpoch){
+ ensureSession(epoch);if(!loggedIn())return;const revision=++groupRevision;
+ const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;
+ if(groupingEnabled){
+   let next=emptyGroups(),available=false;
+   try{next=readDeviceGroups(await request('/device-groups','GET',undefined,signal,epoch));available=true}catch(error){ensureSession(epoch)}
+   if(revision!==groupRevision)return;
+   groupRows=next;groupsAvailable=available;
+ }
+ if(revision!==groupRevision)return;devices=d;renderDevices()
+}
 async function refreshAuthorizedClients(epoch=sessionEpoch){
  ensureSession(epoch);
  if(!loggedIn()||!accountCapabilities.authorizedClients)return;
@@ -374,11 +422,11 @@ async function extendAuthorizedClient(client,family,days){
 }
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;
- owner='';csrf='';devices=[];accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
+ owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
  authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
- accountViews.setIdentity(null);deviceView.update([],locale);pairView.setLocalizedInstallers(false);pairView.reset();
+ accountViews.setIdentity(null);deviceView.update([],locale,emptyGroups(),false,sessionEpoch);pairView.setLocalizedInstallers(false);pairView.reset();
  $('reload').disabled=false;$('reload').setAttribute('aria-busy','false');
 }
 function syncSignIn(view=accountFlow.entry){
@@ -471,6 +519,7 @@ async function initAuth(){
    if(mode==='oidc'){
      if(typeof session.authenticated!=='boolean')throw new UiError('Unexpected response');
      accountCapabilities=readAccountCapabilities(session);
+     groupingEnabled=session.authenticated===true&&session.device_groups===true;
      pairView.setLocalizedInstallers(session.authenticated===true&&session.localized_installers===true);
      const notice=$('oidc-auth').querySelector('.notice');
      notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';

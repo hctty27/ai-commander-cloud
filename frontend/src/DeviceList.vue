@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
+import type {Group,Groups,GroupAction} from './device-groups'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
 type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
@@ -12,6 +13,10 @@ const props = defineProps<{
   version: (device: Device) => VersionInfo
   perform: (kind: 'disconnect' | 'revoke' | 'update', device: Device) => Promise<void>
   rename: (device: Device, alias: string | null) => Promise<string | null>
+  groups: Groups
+  grouping: boolean
+  groupSession: number
+  groupAction: (kind:GroupAction,payload:Record<string,unknown>)=>Promise<string|null>
 }>()
 const pending = reactive(new Set<string>())
 const key = (kind: string, id: string) => JSON.stringify([kind, id])
@@ -114,9 +119,52 @@ watch(()=>props.devices,()=>{
   const item=selection.value
   if(item&&!busy.value&&!current(item))closeSelection()
 })
+
+const collapsed=reactive(new Set<string>())
+const memberships=computed(()=>new Map(props.groups.memberships.map(m=>[m.device_id,m.group_id])))
+const sections=computed(()=>{
+ const groups=props.grouping?props.groups.groups:[]
+ const known=new Set(groups.map(g=>g.id))
+ return [...groups.map(g=>({id:g.id,group:g,devices:props.devices.filter(d=>memberships.value.get(d.id)===g.id)})),
+ {id:'ungrouped',group:null,devices:props.devices.filter(d=>!known.has(memberships.value.get(d.id)||''))}]
+})
+const groupSelection=shallowRef<{kind:GroupAction;group?:Group;device?:Device;session:number}|null>(null)
+const groupInput=ref(''), groupTarget=ref(''),groupError=ref(''),groupBusy=ref(false)
+let groupTrigger:HTMLElement|null=null
+const groupNameValid=()=>!!groupInput.value.trim()&&[...groupInput.value.trim()].length<=64
+function askGroup(kind:GroupAction,event:MouseEvent,group?:Group,device?:Device){
+ if(!props.grouping||selection.value||groupSelection.value||groupBusy.value)return
+ groupTrigger=event.currentTarget as HTMLElement;groupInput.value=group?.name||'';groupTarget.value=device?memberships.value.get(device.id)||'':'';
+ groupError.value='';groupSelection.value={kind,group,device,session:props.groupSession}
+}
+function closeGroup(){
+ const trigger=groupTrigger;groupTrigger=null;groupSelection.value=null
+ void nextTick(()=>setTimeout(()=>{if(groupSelection.value)return; if(trigger?.isConnected&&trigger.getClientRects().length)trigger.focus();else document.getElementById('group-create')?.focus()},0))
+}
+watch(()=>props.groupSession,()=>{groupSelection.value=null;groupTrigger=null;groupBusy.value=false;collapsed.clear()})
+watch(()=>props.grouping,enabled=>{if(!enabled&&!groupBusy.value)closeGroup()})
+function groupFocus(event:Event){if(groupSelection.value?.kind!=='delete'){event.preventDefault();void nextTick(()=>document.getElementById(groupSelection.value?.kind==='assign'?'device-group-select':'group-name-input')?.focus())}}
+async function saveGroup(){
+ const item=groupSelection.value;if(!item||groupBusy.value||item.session!==props.groupSession||!props.grouping)return
+ if((item.kind==='create'||item.kind==='rename')&&!groupNameValid())return
+ if(item.group&&!props.groups.groups.some(g=>g.id===item.group?.id)||item.device&&!props.devices.some(d=>d.id===item.device?.id))return closeGroup()
+ const body:Record<string,unknown>={}
+ if(item.kind==='create'||item.kind==='rename')body.name=groupInput.value.trim()
+ if(item.group)body.group_id=item.group.id
+ if(item.kind==='assign'){body.device_id=item.device?.id;body.group_id=groupTarget.value||null;if(groupTarget.value&&!props.groups.groups.some(g=>g.id===groupTarget.value))return}
+ groupBusy.value=true;try{
+   const error=await props.groupAction(item.kind,body)
+   if(groupSelection.value!==item||item.session!==props.groupSession)return
+   if(error===null){if(item.kind==='assign')collapsed.delete(groupTarget.value||'ungrouped');closeGroup()}else groupError.value=error
+ }finally{if(item.session===props.groupSession)groupBusy.value=false}
+}
 </script>
 <template>
-  <div v-if="!devices.length" class="empty">
+  <div v-if="grouping" class="group-toolbar">
+    <h2>{{ label('Groups') }}</h2>
+    <button id="group-create" type="button" class="ghost" @click="askGroup('create',$event)"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{ label('New group') }}</button>
+  </div>
+  <div v-if="!devices.length && !groups.groups.length" class="empty">
     <svg aria-hidden="true" viewBox="0 0 88 68" fill="none">
       <circle fill="var(--tint)" cx="44" cy="34" r="33"/>
       <g stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round">
@@ -127,8 +175,23 @@ watch(()=>props.devices,()=>{
     </svg>
     <p>{{ label('No devices yet. Pair a device to get started.') }}</p>
   </div>
-  <template v-else>
-    <div v-for="device in devices" :key="device.id" class="row device-card">
+  <template v-for="section in sections" :key="section.id">
+    <div v-if="grouping && groups.groups.length && (section.group || section.devices.length)" class="group-header">
+      <button type="button" class="group-toggle" :aria-expanded="!collapsed.has(section.id)" @click="collapsed.has(section.id)?collapsed.delete(section.id):collapsed.add(section.id)">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="collapsed.has(section.id)?'m9 6 6 6-6 6':'m6 9 6 6 6-6'"/></svg>
+        <span>{{ section.group?.name || label('Ungrouped') }}</span><span class="group-number">{{ section.devices.length }}</span>
+      </button>
+      <details v-if="section.group" class="compact-menu group-menu">
+        <summary :aria-label="label('Group actions for {name}',{name:section.group.name})">⋯</summary>
+        <div class="compact-menu-content device-menu-actions">
+          <button type="button" class="quiet" @click="askGroup('rename',$event,section.group)">{{ label('Rename group') }}</button>
+          <button type="button" class="quiet danger" @click="askGroup('delete',$event,section.group)">{{ label('Delete group') }}</button>
+        </div>
+      </details>
+    </div>
+    <template v-if="!grouping || !groups.groups.length || !collapsed.has(section.id)">
+    <p v-if="section.group && !section.devices.length" class="group-empty">{{ label('No devices in this group') }}</p>
+    <div v-for="device in section.devices" :key="device.id" class="row device-card">
       <div class="row-info">
         <PlatformIcon :platform="device.platform" class="computer"/>
         <div>
@@ -148,6 +211,7 @@ watch(()=>props.devices,()=>{
           <a v-if="release(device).href" class="version-update" :href="release(device).href" target="_blank" rel="noreferrer">{{ release(device).link }}</a>
           <div class="device-menu-actions">
             <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}',{name:device.device_name})" :disabled="pending.has(key('rename',device.id))" @click="ask('rename',device,$event)">{{ label('Rename device') }}</button>
+            <button v-if="grouping && groups.groups.length" type="button" class="quiet" @click="askGroup('assign',$event,undefined,device)">{{ label('Move to group') }}</button>
             <button v-if="offer(device)" type="button" class="quiet device-update" :disabled="pending.has(key('update',device.id))" @click="ask('update',device,$event)">{{ label('Update to {version}',{version:device.update?.version}) }}</button>
             <button v-if="device.status === 'online'" type="button" class="quiet" :disabled="pending.has(key('disconnect',device.id))" @click="ask('disconnect',device,$event)">{{ label('Disconnect') }}</button>
             <button type="button" class="quiet danger" :disabled="pending.has(key('revoke',device.id))" @click="ask('revoke',device,$event)">{{ label('Revoke') }}</button>
@@ -155,6 +219,7 @@ watch(()=>props.devices,()=>{
         </div>
       </details>
     </div>
+    </template>
   </template>
   <AlertDialogRoot :open="selection!==null" @update:open="dialogOpen">
     <AlertDialogPortal>
@@ -185,6 +250,32 @@ watch(()=>props.devices,()=>{
           <button id="device-action-confirm" type="button" :class="selection.kind==='revoke'?'destructive-action':'primary'" :disabled="busy || (selection.kind==='rename' && !aliasValid())" @click="execute">
             {{ label(selection.kind==='rename'?'Save':selection.kind==='update'?'Update':selection.kind==='revoke'?'Revoke':'Disconnect') }}
           </button>
+        </div>
+      </AlertDialogContent>
+    </AlertDialogPortal>
+  </AlertDialogRoot>
+
+  <AlertDialogRoot :open="groupSelection!==null" @update:open="open=>{if(!open&&!groupBusy)closeGroup()}">
+    <AlertDialogPortal>
+      <AlertDialogOverlay class="device-dialog-overlay"/>
+      <AlertDialogContent v-if="groupSelection" class="device-dialog" @open-auto-focus="groupFocus" @close-auto-focus="$event.preventDefault()" @escape-key-down="groupBusy && $event.preventDefault()">
+        <AlertDialogTitle>{{ label(groupSelection.kind==='create'?'New group':groupSelection.kind==='rename'?'Rename group':groupSelection.kind==='delete'?'Delete group':'Move to group') }}</AlertDialogTitle>
+        <AlertDialogDescription>{{ label(groupSelection.kind==='delete'?'This only removes the group. Its devices stay paired.':groupSelection.kind==='assign'?'Choose a group for {name}.':'Group names are only visible in this dashboard.',{name:groupSelection.device?.device_name}) }}</AlertDialogDescription>
+        <div v-if="groupSelection.kind==='create'||groupSelection.kind==='rename'" class="device-alias-field">
+          <label for="group-name-input">{{ label('Group name') }}</label>
+          <input id="group-name-input" v-model="groupInput" autocomplete="off" :disabled="groupBusy" @input="groupError=''" @keydown.enter.prevent="saveGroup"/>
+        </div>
+        <div v-if="groupSelection.kind==='assign'" class="device-alias-field">
+          <label for="device-group-select">{{ label('Group name') }}</label>
+          <select id="device-group-select" v-model="groupTarget" :disabled="groupBusy" @change="groupError=''">
+            <option value="">{{ label('No group') }}</option>
+            <option v-for="g in groups.groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+          </select>
+        </div>
+        <p v-if="groupError" role="alert" class="device-alias-error">{{ label(groupError) }}</p>
+        <div class="device-dialog-actions">
+          <AlertDialogCancel type="button" class="ghost" :disabled="groupBusy">{{ label('Cancel') }}</AlertDialogCancel>
+          <button type="button" id="group-action-confirm" :class="groupSelection.kind==='delete'?'destructive-action':'primary'" :disabled="groupBusy||((groupSelection.kind==='create'||groupSelection.kind==='rename')&&!groupNameValid())" @click="saveGroup">{{ label(groupSelection.kind==='delete'?'Delete':'Save') }}</button>
         </div>
       </AlertDialogContent>
     </AlertDialogPortal>

@@ -174,3 +174,17 @@ label.client-select, summary { cursor: pointer; }
 .pair-dialog .field-error,.pair-dialog .pair-local-error { position:static;width:auto;height:auto;clip-path:none;overflow:visible;white-space:normal;margin:8px 0 0;color:var(--danger); }
 .pair-dialog .pair-local-status { margin-top:8px; }
 .pair-dialog #pair-confirm { padding:12px; }
+/* Account-specific presentation groups, visually subordinate to device rows. */
+.group-toolbar {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px var(--pad);border-bottom:1px solid var(--line)}
+.group-toolbar h2 {font-size:15px;margin:0}
+.group-toolbar button {min-height:44px;display:flex;align-items:center;gap:6px}
+.group-header {display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:6px;align-items:center;background:var(--tint);padding:2px var(--pad)}
+.group-toggle {display:flex;gap:8px;align-items:center;min-height:44px;text-align:left;background:transparent;color:inherit;border:0;font-weight:600;padding:0;min-width:0}
+.group-toggle span {overflow-wrap:anywhere;min-width:0}
+.group-toggle svg {flex:none}
+.group-number {font-weight:400;color:var(--muted)}
+.group-menu[open] {display:contents}
+.group-menu[open] > summary {grid-column:2;grid-row:1}
+.group-menu .compact-menu-content {grid-column:1/-1;margin:0 0 8px;justify-content:flex-end}
+.group-empty {margin:0;padding:14px var(--pad);color:var(--muted);font-size:13px}
+#device-group-select {width:100%;min-height:44px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:inherit;font:inherit}
