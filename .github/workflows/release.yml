@@ -43,6 +43,8 @@ jobs:
       - name: Build static server and independently verify package
         env:
           AIC_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          # Cloud and Agent release versions are intentionally independent.
+          AIC_LEGACY_RELEASE_VERSION: v0.3.9
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
