@@ -1,5 +1,7 @@
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
+#[path = "device_group_http.rs"]
+mod device_group_http;
 #[path = "release_channel.rs"]
 mod release_channel;
 #[path = "web_update.rs"]
@@ -788,6 +790,7 @@ impl Relay {
             .route("/device/verify", post(verify_pair))
             .route("/device/disconnect", post(disconnect_device))
             .route("/device/rename", post(rename_device))
+            .merge(device_group_http::routes())
             .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))
@@ -2334,7 +2337,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
             Some(p) => {
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
-                "authorized_clients":true,
+                "authorized_clients":true,"device_groups":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
             None => {

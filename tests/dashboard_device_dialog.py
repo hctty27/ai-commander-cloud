@@ -197,6 +197,79 @@ def check_rename(browser,engine,w,locale,scheme):
     context.close()
     print("PASS alias dialog, exact UUID request, duplicate refusal, save/reset and retained original name",engine,w,locale,scheme,flush=True)
 
+class GroupFixture(Fixture):
+    def __init__(self,page):
+        super().__init__(page)
+        self.devices=[{"device_name":"Fixture workstation","id":"00000000-0000-4000-8000-000000000001","status":"online"},{"device_name":"Fixture offline","id":"00000000-0000-4000-8000-000000000002","status":"offline"}]
+        self.groups=[];self.members={};self.group_id="00000000-0000-4000-8000-000000000003"
+    def route(self,r):
+        q=r.request;path=q.url[len(ORIGIN):]
+        if path=="/admin/session":
+            r.fulfill(content_type="application/json",body=json.dumps({"mode":"oidc","authenticated":True,"csrf":"fixture-csrf","mock":False,"device_groups":True}))
+        elif path=="/device-groups":
+            r.fulfill(content_type="application/json",body=json.dumps({"groups":self.groups,"memberships":[{"device_id":d,"group_id":g} for d,g in self.members.items()]}))
+        elif path.startswith("/device-groups/"):
+            assert q.method=="POST" and q.headers.get("x-aic-csrf")=="fixture-csrf" and "authorization" not in q.headers
+            data=q.post_data_json;self.calls.append((path,data))
+            if path.endswith("/create"):
+                result={"id":self.group_id,"name":data["name"]};self.groups.append(result)
+            elif path.endswith("/assign"):
+                assert data["device_id"]==self.devices[0]["id"]
+                if data["group_id"] is None:self.members.pop(data["device_id"],None)
+                else:self.members[data["device_id"]]=data["group_id"]
+                result={"assigned":True}
+            elif path.endswith("/rename"):
+                assert data["group_id"]==self.group_id;self.groups[0]["name"]=data["name"];result=self.groups[0]
+            elif path.endswith("/delete"):
+                assert data["group_id"]==self.group_id;self.groups=[];self.members={};result={"deleted":True}
+            else:raise AssertionError(path)
+            r.fulfill(content_type="application/json",body=json.dumps(result))
+        else:super().route(r)
+
+def check_grouping(browser,engine,w,locale,scheme):
+    touch=w<400;zh=locale=="zh-CN"
+    ctx=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
+    page=ctx.new_page();f=GroupFixture(page);page.goto(ORIGIN+"/")
+    expect(page.locator("#group-create")).to_be_visible()
+    expect(page.get_by_role("heading",name="分组" if zh else "Groups",exact=True)).to_be_visible()
+    act(page.locator("#group-create"),touch)
+    dialog=page.get_by_role("alertdialog",name="新建分组" if zh else "New group")
+    expect(dialog).to_be_visible();field=dialog.locator("#group-name-input");expect(field).to_be_focused()
+    expect(dialog.locator("#group-action-confirm")).to_be_disabled()
+    field.fill("研发设备");act(dialog.locator("#group-action-confirm"),touch)
+    expect(dialog).to_be_hidden();expect(page.locator(".group-toggle").filter(has_text="研发设备")).to_be_visible()
+    row=page.locator(".device-card").filter(has_text="Fixture workstation")
+    act(row.locator(".device-menu summary"),touch);act(row.get_by_role("button",name="移动到分组" if zh else "Move to group"),touch)
+    dialog=page.get_by_role("alertdialog",name="移动到分组" if zh else "Move to group")
+    expect(dialog).to_be_visible();dialog.locator("#device-group-select").select_option(f.group_id)
+    act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
+    expect(page.locator(".device-card").first).to_contain_text("Fixture workstation")
+    assert f.members=={f.devices[0]["id"]:f.group_id}
+    toggle=page.locator(".group-toggle").filter(has_text="研发设备")
+    act(toggle,touch);expect(row).to_be_hidden();act(toggle,touch);expect(row).to_be_visible()
+    menu=page.locator(".group-menu summary");act(menu,touch)
+    act(page.get_by_role("button",name="重命名分组" if zh else "Rename group"),touch)
+    dialog=page.get_by_role("alertdialog",name="重命名分组" if zh else "Rename group")
+    expect(dialog).to_be_visible();dialog.locator("#group-name-input").fill("Home");act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
+    expect(page.locator(".group-toggle").filter(has_text="Home")).to_be_visible()
+    menu=page.locator(".group-menu summary")
+    if not menu.locator("..").evaluate("e=>e.open"):act(menu,touch)
+    act(page.get_by_role("button",name="删除分组" if zh else "Delete group"),touch)
+    dialog=page.get_by_role("alertdialog",name="删除分组" if zh else "Delete group")
+    expect(dialog).to_be_visible()
+    bounds=dialog.bounding_box();assert bounds["x"]>=0 and bounds["x"]+bounds["width"]<=w+1
+    act(dialog.get_by_role("button",name="取消" if zh else "Cancel",exact=True),touch);expect(dialog).to_be_hidden()
+    assert f.groups and f.members
+    if not menu.locator("..").evaluate("e=>e.open"):act(menu,touch)
+    act(page.get_by_role("button",name="删除分组" if zh else "Delete group"),touch);expect(dialog).to_be_visible()
+    act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
+    expect(page.locator(".device-card")).to_have_count(2)
+    assert not f.groups and not f.members and not f.native and not f.errors
+    assert page.evaluate("document.documentElement.scrollWidth")<=w+1
+    page.screenshot(path=OUT/f"{engine}-{w}-{locale}-{scheme}-groups.png")
+    ctx.close()
+    print("PASS personal device groups create/assign/collapse/rename/delete, no pairing mutation",engine,w,locale,scheme,flush=True)
+
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
@@ -204,4 +277,5 @@ with sync_playwright() as p:
     for w,locale,scheme in [(320,"en","light"),(320,"zh-CN","dark"),(390,"en","dark"),(390,"zh-CN","light"),(1440,"en","light"),(1440,"zh-CN","dark")]:
         check(browser,engine,w,locale,scheme)
         check_rename(browser,engine,w,locale,scheme)
+        check_grouping(browser,engine,w,locale,scheme)
     browser.close()

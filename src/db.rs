@@ -179,6 +179,8 @@ impl Db {
     ) -> Result<(Self, RelayMarker)> {
         let mut db = Self::open_inner(path, Some(cfg.relay_identity), true, postgres)?;
         let marker = migrate_relay(&mut db.conn, prepared, cfg)?;
+        db.conn
+            .execute_batch(include_str!("storage/sql/device_groups.sql"))?;
         Ok((db, marker))
     }
     pub(crate) fn finish_tenant_auth(
@@ -362,6 +364,10 @@ impl Db {
         ensure!(changed <= 1, "unexpected self-revocation count");
         if changed == 1 {
             tx.execute(
+                "DELETE FROM device_group_members WHERE device_id=?1 AND account_id=?2",
+                params![id.to_string(), account.db()],
+            )?;
+            tx.execute(
                 "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
                 params![event, account.db()],
             )?;
@@ -392,6 +398,10 @@ impl Db {
             return Ok(false);
         }
         ensure!(changed == 1, "unexpected owner revoke count");
+        tx.execute(
+            "DELETE FROM device_group_members WHERE device_id=?1 AND account_id=?2",
+            params![id.to_string(), account.db()],
+        )?;
         tx.execute(
             "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
             params![event, account.db()],
@@ -576,6 +586,115 @@ impl Db {
         }
         Ok(out)
     }
+
+    pub(crate) fn device_groups(&self, account: AccountId) -> Result<crate::device_groups::Groups> {
+        use crate::device_groups::{Group, Groups, Membership};
+        self.checked_tenant()?;
+        let mut groups = Vec::new();
+        for row in self
+            .conn
+            .prepare("SELECT id,name FROM device_groups WHERE account_id=?1 ORDER BY name_key,id")?
+            .query_map([account.db()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+        {
+            let (id, name) = row?;
+            groups.push(Group {
+                id: Uuid::parse_str(&id)?,
+                name,
+            });
+        }
+        let mut memberships = Vec::new();
+        for row in self.conn.prepare("SELECT m.device_id,m.group_id FROM device_group_members m JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0 WHERE m.account_id=?1 ORDER BY m.device_id")?
+            .query_map([account.db()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
+            let (device,group)=row?;
+            memberships.push(Membership{device_id:Uuid::parse_str(&device)?,group_id:Uuid::parse_str(&group)?});
+        }
+        Ok(Groups {
+            groups,
+            memberships,
+        })
+    }
+    pub(crate) fn create_device_group(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        name: &str,
+        key: &str,
+    ) -> Result<bool> {
+        self.ensure_tenant_account(account)?;
+        Ok(self.conn.execute("INSERT INTO device_groups(id,account_id,name,name_key) VALUES(?1,?2,?3,?4) ON CONFLICT(account_id,name_key) DO NOTHING",params![id.to_string(),account.db(),name,key])?==1)
+    }
+    pub(crate) fn rename_device_group(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        name: &str,
+        key: &str,
+    ) -> Result<crate::device_groups::Change> {
+        use crate::device_groups::Change;
+        self.checked_tenant()?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=?1 AND account_id=?2)",
+            params![id.to_string(), account.db()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Change::Missing);
+        }
+        let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device_groups WHERE id<>?1 AND account_id=?2 AND name_key=?3)",params![id.to_string(),account.db(),key],|r|r.get(0))?;
+        if duplicate {
+            return Ok(Change::Duplicate);
+        }
+        ensure!(
+            tx.execute(
+                "UPDATE device_groups SET name=?3,name_key=?4 WHERE id=?1 AND account_id=?2",
+                params![id.to_string(), account.db(), name, key]
+            )? == 1,
+            "device group vanished"
+        );
+        tx.commit()?;
+        Ok(Change::Updated)
+    }
+    pub(crate) fn delete_device_group(&self, account: AccountId, id: Uuid) -> Result<bool> {
+        self.checked_tenant()?;
+        Ok(self.conn.execute(
+            "DELETE FROM device_groups WHERE id=?1 AND account_id=?2",
+            params![id.to_string(), account.db()],
+        )? == 1)
+    }
+    pub(crate) fn assign_device_group(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        group: Option<Uuid>,
+    ) -> Result<bool> {
+        self.checked_tenant()?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND account_id=?2 AND revoked=0)",
+            params![device.to_string(), account.db()],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Ok(false);
+        }
+        if let Some(group) = group {
+            let changed=tx.execute("INSERT INTO device_group_members(device_id,account_id,group_id) SELECT d.id,d.account_id,g.id FROM devices d JOIN device_groups g ON g.account_id=d.account_id WHERE d.id=?1 AND d.account_id=?2 AND d.revoked=0 AND g.id=?3 ON CONFLICT(device_id) DO UPDATE SET group_id=excluded.group_id WHERE device_group_members.account_id=excluded.account_id",params![device.to_string(),account.db(),group.to_string()])?;
+            if changed != 1 {
+                return Ok(false);
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM device_group_members WHERE device_id=?1 AND account_id=?2",
+                params![device.to_string(), account.db()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn save_device_alias(
         &self,
         account: Option<AccountId>,

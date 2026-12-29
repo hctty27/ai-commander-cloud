@@ -1,0 +1,146 @@
+//! Browser-only grouping. Device selection and MCP authorization never use group IDs.
+use super::*;
+use crate::device_groups::{Change, checked_name};
+pub(super) fn routes() -> Router<Relay> {
+    Router::new()
+        .route("/device-groups", get(list))
+        .route("/device-groups/create", post(create))
+        .route("/device-groups/rename", post(rename))
+        .route("/device-groups/delete", post(delete))
+        .route("/device-groups/assign", post(assign))
+}
+fn unauthorized() -> Response {
+    status(StatusCode::UNAUTHORIZED, "owner authentication required")
+}
+fn unavailable() -> Response {
+    status(StatusCode::SERVICE_UNAVAILABLE, "device groups unavailable")
+}
+fn unknown() -> Response {
+    status(StatusCode::NOT_FOUND, "unknown device or group")
+}
+fn duplicate() -> Response {
+    status(StatusCode::CONFLICT, "group name already in use")
+}
+async fn list(State(s): State<Relay>, h: HeaderMap) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_get(&h) else {
+        return unauthorized();
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    match i.db.as_ref().map(|db| db.device_groups(account)) {
+        Some(Ok(groups)) => private_json(json!(groups)),
+        _ => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    name: String,
+}
+async fn create(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Create>) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
+        return unauthorized();
+    };
+    let Some((name, key)) = checked_name(&p.name) else {
+        return status(StatusCode::BAD_REQUEST, "invalid group name");
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    let id = Uuid::new_v4();
+    match i
+        .db
+        .as_ref()
+        .map(|db| db.create_device_group(account, id, &name, &key))
+    {
+        Some(Ok(true)) => private_json(json!({"id":id,"name":name})),
+        Some(Ok(false)) => duplicate(),
+        _ => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    group_id: Uuid,
+    name: String,
+}
+async fn rename(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Rename>) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
+        return unauthorized();
+    };
+    let Some((name, key)) = checked_name(&p.name) else {
+        return status(StatusCode::BAD_REQUEST, "invalid group name");
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    match i
+        .db
+        .as_ref()
+        .map(|db| db.rename_device_group(account, p.group_id, &name, &key))
+    {
+        Some(Ok(Change::Updated)) => private_json(json!({"id":p.group_id,"name":name})),
+        Some(Ok(Change::Duplicate)) => duplicate(),
+        Some(Ok(Change::Missing)) => unknown(),
+        _ => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delete {
+    group_id: Uuid,
+}
+async fn delete(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Delete>) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
+        return unauthorized();
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    match i
+        .db
+        .as_ref()
+        .map(|db| db.delete_device_group(account, p.group_id))
+    {
+        Some(Ok(true)) => private_json(json!({"deleted":true})),
+        Some(Ok(false)) => unknown(),
+        _ => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assign {
+    device_id: Uuid,
+    group_id: Value,
+}
+async fn assign(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Assign>) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
+        return unauthorized();
+    };
+    let group = match p.group_id {
+        Value::Null => None,
+        Value::String(raw) => match Uuid::parse_str(&raw) {
+            Ok(id) => Some(id),
+            Err(_) => return status(StatusCode::BAD_REQUEST, "invalid group"),
+        },
+        _ => return status(StatusCode::BAD_REQUEST, "invalid group"),
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    match i
+        .db
+        .as_ref()
+        .map(|db| db.assign_device_group(account, p.device_id, group))
+    {
+        Some(Ok(true)) => private_json(json!({"assigned":true})),
+        Some(Ok(false)) => unknown(),
+        _ => unavailable(),
+    }
+}
