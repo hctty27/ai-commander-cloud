@@ -1,0 +1,244 @@
+//! Trusted provider attachment intake and anonymous bounded scratch storage.
+//! No user-provided host, path, name or URL is ever used as a local filename.
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::unix::fs::OpenOptionsExt,
+    time::Duration,
+};
+pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) struct Spool {
+    pub file: File,
+    pub size: u64,
+    hash: Sha256,
+}
+impl Spool {
+    pub fn create() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("aic-transfer-{}", uuid::Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        // Unix unlink-on-open: crash, cancellation and last descriptor close
+        // remove all temporary data; there is no persistent downloadable path.
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            file,
+            size: 0,
+            hash: Sha256::new(),
+        })
+    }
+    pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        let next = self
+            .size
+            .checked_add(bytes.len() as u64)
+            .context("file too large")?;
+        ensure!(next <= MAX_BYTES, "file too large");
+        self.file.write_all(bytes)?;
+        self.hash.update(bytes);
+        self.size = next;
+        Ok(())
+    }
+    pub fn checkpoint(&self) -> (u64, Sha256) {
+        (self.size, self.hash.clone())
+    }
+    pub fn rollback(&mut self, checkpoint: (u64, Sha256)) -> Result<()> {
+        self.file.set_len(checkpoint.0)?;
+        self.file.seek(SeekFrom::Start(checkpoint.0))?;
+        self.size = checkpoint.0;
+        self.hash = checkpoint.1;
+        Ok(())
+    }
+    pub fn sha256(&self) -> String {
+        format!("{:x}", self.hash.clone().finalize())
+    }
+    pub fn rewind(&mut self) -> Result<()> {
+        self.file.seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
+    pub fn chunk(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut b = vec![0; limit];
+        let n = self.file.read(&mut b)?;
+        b.truncate(n);
+        Ok(b)
+    }
+}
+fn ipv4_global(v: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v.octets();
+    // Reject special-use, limited broadcast, documentation, benchmarking,
+    // carrier-grade NAT, link-local, multicast and all private address space.
+    a != 0
+        && a != 10
+        && a != 127
+        && a < 224
+        && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 169 && b == 254)
+        && !(a == 172 && (16..=31).contains(&b))
+        && !(a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)))
+        && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+        && !(a == 203 && b == 0 && c == 113)
+}
+fn ipv6_global(v: Ipv6Addr) -> bool {
+    let s = v.segments();
+    // Restrict to native globally allocated unicast 2000::/3, reject
+    // transition/special/documentation ranges rather than unwrap mapped IPs.
+    (s[0] & 0xe000) == 0x2000
+        && s[0] != 0x2002
+        && !(s[0] == 0x2001 && s[1] < 0x0200)
+        && !(s[0] == 0x2001 && s[1] == 0x0db8)
+        && !(s[0] == 0x3fff)
+}
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => ipv4_global(v),
+        IpAddr::V6(v) => ipv6_global(v),
+    }
+}
+pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let u = url::Url::parse(raw).ok()?;
+    let host = u.domain()?;
+    if u.scheme() != "https"
+        || u.port_or_known_default() != Some(443)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+        || !host.ends_with(".oaiusercontent.com")
+        || host.ends_with('.')
+        || host.split('.').any(|label| label.is_empty())
+    {
+        return None;
+    }
+    Some(u)
+}
+/// Fetch only documented provider-owned content domains. DNS is resolved once
+/// and every answer must be globally routed; the exact approved socket set is
+/// pinned while TLS still verifies the provider hostname. No redirect, proxy,
+/// cookies, ambient auth or request headers copied from the caller.
+pub(super) async fn fetch(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool> {
+    let u = trusted_url(raw).context("unsupported attachment provider")?;
+    let host = u
+        .domain()
+        .context("unsupported attachment provider")?
+        .to_owned();
+    let addresses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), 443)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
+    .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
+    .collect();
+    ensure!(
+        !addresses.is_empty()
+            && addresses.len() <= 32
+            && addresses.iter().all(|a| public_ip(a.ip())),
+        "attachment resolution refused"
+    );
+    ensure!(live(), "transfer authority expired");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(120))
+        .resolve_to_addrs(&host, &addresses)
+        .build()
+        .map_err(|_| anyhow::anyhow!("attachment transport unavailable"))?;
+    let mut response = client
+        .get(u)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("attachment download failed"))?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "attachment download refused"
+    );
+    ensure!(
+        response.content_length().is_none_or(|n| n <= MAX_BYTES),
+        "file too large"
+    );
+    ensure!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_none_or(|h| h.as_bytes() == b"identity"),
+        "encoded attachment refused"
+    );
+    let mut out = Spool::create()?;
+    while live() {
+        let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("attachment download interrupted"))?
+        else {
+            return Ok(out);
+        };
+        ensure!(live(), "transfer authority expired");
+        out.append(&chunk)?;
+    }
+    anyhow::bail!("transfer authority expired")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_origin_and_ip_policy_fail_closed() {
+        for bad in [
+            "http://files.oaiusercontent.com/x",
+            "https://files.oaiusercontent.com.evil.invalid/x",
+            "https://evil-oaiusercontent.com/x",
+            "https://x@files.oaiusercontent.com/x",
+            "https://files.oaiusercontent.com:444/x",
+            "https://files.oaiusercontent.com./x",
+            "https://127.0.0.1/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://files.oaiusercontent.com/x#y",
+        ] {
+            assert!(trusted_url(bad).is_none());
+        }
+        assert!(trusted_url("https://files.oaiusercontent.com/path?secret=opaque").is_some());
+        for bad in [
+            "127.0.0.1",
+            "10.2.3.4",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.168.1.2",
+            "198.18.0.1",
+            "203.0.113.1",
+            "::1",
+            "::ffff:8.8.8.8",
+            "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2002:c0a8:1::1",
+        ] {
+            assert!(!public_ip(bad.parse().unwrap()));
+        }
+        assert!(public_ip("1.1.1.1".parse().unwrap()));
+        assert!(public_ip("2606:4700::1111".parse().unwrap()));
+    }
+    #[test]
+    fn anonymous_spool_hash_and_read() {
+        let mut p = Spool::create().unwrap();
+        p.append(b"hello").unwrap();
+        assert_eq!(p.size, 5);
+        assert_eq!(
+            p.sha256(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        let checkpoint=p.checkpoint();
+        p.append(b"discard").unwrap();
+        p.rollback(checkpoint).unwrap();
+        assert_eq!(p.size,5);
+        p.rewind().unwrap();
+        assert_eq!(p.chunk(64).unwrap(), b"hello");
+    }
+}

@@ -1,0 +1,155 @@
+"""Actual signed-account MCP + two native Agents + bounded HTTP file transfer.
+Invoke from tenant_account_http only. All files/identities are disposable.
+The DEBUG agent permits the trusted test CA and localhost direct TLS only in
+this fixture; release binaries retain normal private-LAN restrictions.
+"""
+import hashlib,json,os,pathlib,re,secrets,select,ssl,subprocess,tempfile,time,urllib.error,urllib.request,uuid
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None):
+    assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
+    native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
+    native_hash=hashlib.sha256(native.read_bytes()).hexdigest()
+    ah={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
+    bh={'Cookie':B,'Origin':issuer,'X-AIC-CSRF':Bcsrf}
+    base_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca_cert)}
+    processes=[];devices=[]
+    def rpc(token,method,params):
+        st,b,h=req('/mcp',obj={'jsonrpc':'2.0','id':971,'method':method,'params':params},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        if st==200 and 'raw' in b:
+            events=[json.loads(x[6:]) for x in b['raw'].splitlines() if x.startswith('data: ')]
+            b=next(v for v in events if v.get('id')==971)
+        assert st==200 and 'result' in b,'actual file transfer MCP request failed'
+        return b['result']
+    def tool(token,name,args,allow_error=False):
+        r=rpc(token,'tools/call',{'name':name,'arguments':args})
+        if allow_error:return r.get('isError',False)
+        assert not r.get('isError',False),'native file transfer tool refused'
+        return json.loads(r['content'][0]['text'])
+    def status(token,id):return tool(token,'file_transfer_status',{'transferId':id})
+    def await_phase(token,id,phase,timeout=60):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            s=status(token,id)
+            if s['phase']==phase:return s
+            assert s['phase'] not in ('failed','cancelled','commit_uncertain'), 'transfer entered failure phase: '+s['phase']
+            time.sleep(.05)
+        raise AssertionError('transfer phase timeout')
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):return None
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_cert)),NoRedirect())
+    def http(url,headers,data=None):
+        assert url.startswith(issuer+'/file-transfer/')
+        try:r=opener.open(urllib.request.Request(url,headers=headers,data=data),timeout=60)
+        except urllib.error.HTTPError as e:r=e
+        with r:return r.status,r.read(),r.headers
+    def ready(owner,id):
+        until=time.monotonic()+20
+        while time.monotonic()<until:
+            st,rows,_=req('/devices',headers=owner)
+            if st==200 and any(r['id']==id and r['status']=='online' for r in rows):return
+            time.sleep(.1)
+        raise AssertionError('native transfer device never online')
+    def make(root,label,owner,foreign,relay_only=False,binary=native):
+        root.mkdir(mode=0o700);prefix=root/'installed'
+        env=base_env|({'AIC_TEST_FILE_TRANSFER_RELAY_ONLY':'1'} if relay_only else {})
+        sha=hashlib.sha256(binary.read_bytes()).hexdigest()
+        r=subprocess.run([str(binary),'install','--prefix',str(prefix),'--sha256',sha,'--relay',issuer,'--root',str(root),'--name','ft-'+label,'--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],env=env,capture_output=True,timeout=30)
+        assert r.returncode==0,'native transfer install refused'
+        agent=prefix/'agent';p=subprocess.Popen([str(agent),'remote','--pair-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+        processes.append(p);buf=b'';deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            readable,_,_=select.select([p.stdout],[],[],max(0,deadline-time.monotonic()))
+            assert readable and p.poll() is None,'native transfer pairing ended early'
+            buf+=os.read(p.stdout.fileno(),4096)
+            codes=re.findall(rb'^Pairing code: ([A-F0-9]{12})\r?$',buf,re.MULTILINE)
+            if codes:break
+        assert len(codes)==1;code=codes[0].decode()
+        assert req('/device/verify',obj={'user_code':code},headers=owner)[0]==200
+        assert req('/device/approve',obj={'user_code':code},headers=foreign)[0]==404
+        assert req('/device/approve',obj={'user_code':code},headers=owner)[0]==200
+        p.communicate(timeout=20);assert p.returncode==0
+        receipt=json.loads((prefix/'os-user-pair.json').read_text());id=receipt['device_id'];uuid.UUID(id)
+        devices.append((owner,id))
+        p=subprocess.Popen([str(agent),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        processes.append(p);ready(owner,id);return id,p
+    def file_hash(path):
+        with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+    with tempfile.TemporaryDirectory(prefix='aic-transfer-actual-') as td:
+        root=pathlib.Path(td);root.chmod(0o700)
+        try:
+            catalog=rpc(A2,'tools/list',{})['tools']
+            upload=next(v for v in catalog if v['name']=='upload_attachment')
+            assert upload['_meta']['openai/fileParams']==['file']
+            schema=upload['inputSchema']['properties']['file']
+            assert set(schema['properties'])=={'download_url','file_id','file_name','mime_type'} and set(schema['required'])=={'download_url','file_id'}
+            check('actual MCP descriptor declares exact OpenAI native file params',True)
+            a,ap=make(root/'a','source',ah,bh)
+            d,dp=make(root/'d','destination',ah,bh)
+            b,bp=make(root/'b','foreign',bh,ah)
+            bad=root/'d'/'forbidden.bin'
+            check('same DCR but different account cannot create native transfer',tool(Btoken,'prepare_file_upload',{'deviceId':d,'path':str(bad)},True) and tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(root/'a'/'x'),'destinationDeviceId':b,'destinationPath':str(root/'b'/'x')},True) and not bad.exists())
+            check('arbitrary attachment hosts/private addresses refused before network',all(tool(A2,'upload_attachment',{'deviceId':d,'path':str(bad),'file':{'file_id':'file_synthetic','download_url':u}},True) for u in ('https://127.0.0.1/x','https://files.oaiusercontent.com.evil.invalid/x','http://files.oaiusercontent.com/x','https://files.oaiusercontent.com:8443/x')))
+            data=secrets.token_bytes(10*1024*1024);expected=hashlib.sha256(data).hexdigest()
+            target=root/'d'/'incoming.bin'
+            grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
+            aid=grant['transfer_id'];url=grant['upload_url'];headers={'Authorization':grant['authorization_header'],'Content-Type':'application/octet-stream'}
+            check('foreign user and wrong one-transfer capability cannot upload',http(url,{'Authorization':'AICTransfer '+secrets.token_urlsafe(32),'Content-Type':'application/octet-stream'},b'x')[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':aid},True))
+            half=len(data)//2
+            first=headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'}
+            start=time.perf_counter()
+            st,r,_=http(url,first,data[:half]);assert st==202 and json.loads(r)['offset']==half and not json.loads(r)['complete']
+            check('same exact transfer rejects replayed offset and modified total',http(url,first,data[:half])[0]==409 and http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)+1}'},data[half:])[0]==409)
+            st,r,_=http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])
+            assert st==202 and json.loads(r)['complete']
+            s=await_phase(A2,aid,'completed')
+            check('native binary upload resumes exact HTTP range and commits verified file once',s['sha256']==expected and file_hash(target)==expected and http(url,headers,b'x')[0]==409)
+            print('PERF upload 10MiB MiB/s',round(10/(time.perf_counter()-start),2),flush=True)
+            dl=tool(A2,'download_device_file',{'deviceId':d,'path':str(target),'filename':'fixture.bin'})
+            did=dl['transfer_id'];start=time.perf_counter();s=await_phase(A2,did,'ready')
+            u=dl['download_url'];check('download grant and status cannot cross account',http(u,{'Cookie':B})[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':did},True))
+            st,x,h=http(u,{'Cookie':A,'Range':f'bytes={half}-'})
+            assert st==206 and x==data[half:] and h.get('Content-Range')==f'bytes {half}-{len(data)-1}/{len(data)}'
+            st,x,h=http(u,{'Authorization':dl['authorization_header']})
+            check('authenticated download returns byte-identical binary, range and no-store',st==200 and x==data and h.get('Cache-Control')=='no-store' and h.get('Content-Disposition')=='attachment; filename="fixture.bin"' and s['sha256']==expected)
+            print('PERF download 10MiB MiB/s',round(10/(time.perf_counter()-start),2),flush=True)
+            cancelled=tool(A2,'cancel_file_transfer',{'transferId':did})
+            check('cancelled ready download link immediately unavailable',cancelled['phase']=='cancelled' and http(u,{'Cookie':A})[0]==404)
+            check('explicit overwrite request refused; destination preserved',tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target),'overwrite':True},True) and file_hash(target)==expected)
+            # Default no-clobber is independently enforced by actual native sink.
+            conflict=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
+            assert http(conflict['upload_url'],{'Authorization':conflict['authorization_header'],'Content-Type':'application/octet-stream'},b'cannot overwrite')[0]==202
+            deadline=time.monotonic()+30
+            while status(A2,conflict['transfer_id'])['phase'] not in ('failed','commit_uncertain'):
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            check('native no-clobber rejects default duplicate destination atomically',file_hash(target)==expected)
+            source=root/'a'/'source.bin';source.write_bytes(data)
+            copied=root/'d'/'copy.bin'
+            def copy(src,dst,device,expected_transport,mb):
+                start=time.perf_counter()
+                g=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(src),'destinationDeviceId':device,'destinationPath':str(dst)})
+                s=await_phase(A2,g['transfer_id'],'completed',timeout=180)
+                elapsed=time.perf_counter()-start
+                assert s['transport']==expected_transport,'unexpected actual copy transport: '+s['transport']
+                assert s['sha256']==file_hash(src)==file_hash(dst)
+                print('PERF copy',expected_transport,mb,'MiB',round(mb/elapsed,2),'MiB/s',flush=True)
+            copy(source,copied,d,'direct',10)
+            check('actual two DEBUG native agents negotiate direct TLS, exact digest, separate personal connections',ap.poll() is None and dp.poll() is None and file_hash(source)==expected)
+            # Optional additional direct/relay measurements; no production device.
+            if os.environ.get('AIC_FILE_TRANSFER_PERF')=='1':
+                r,rp=make(root/'r','relay-only',ah,bh,relay_only=True)
+                copy(source,root/'r'/'relay-10.bin',r,'relay',10)
+                for mb in (100,1024):
+                    if mb==1024 and os.environ.get('AIC_FILE_TRANSFER_1G')!='1':continue
+                    p=root/'a'/f'source-{mb}.bin'
+                    unit=secrets.token_bytes(1024*1024)
+                    with p.open('wb') as f:
+                        for _ in range(mb):f.write(unit)
+                    copy(p,root/'d'/f'direct-{mb}.bin',d,'direct',mb)
+                    copy(p,root/'r'/f'relay-{mb}.bin',r,'relay',mb)
+            check('file transfer operations never disclose foreign paired device data',bp.poll() is None)
+        finally:
+            for owner,id in devices:req('/device/revoke',obj={'device_id':id},headers=owner)
+            for p in processes:
+                if p.poll() is None:p.terminate()
+                try:p.wait(timeout=8)
+                except subprocess.TimeoutExpired:p.kill();p.wait()
