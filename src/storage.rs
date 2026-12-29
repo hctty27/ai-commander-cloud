@@ -336,6 +336,38 @@ mod postgres_tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].1.alias.as_deref(), Some("研发中台_测试"));
         assert_eq!(saved[0].0, owner);
+        let mut call = crate::calls::RecordedCall::new(Uuid::new_v4(), device, "ping".into());
+        assert!(relay.tenant_insert_call(owner, &call)?);
+        call.deferred = true;
+        call.status = "completed".into();
+        call.result = Some(serde_json::json!("private"));
+        relay.tenant_save_call(owner, &call)?;
+        assert!(relay.tenant_active_calls()?.is_empty());
+        assert!(relay.tenant_call(other, call.id)?.is_none());
+        assert!(relay.tenant_results(other)?.is_empty());
+        // Exercise the real PostgreSQL JSON ordering, terminal prune transaction
+        // and account predicate at the production retention limit.
+        let mut oldest = None;
+        let mut newest = None;
+        for n in 1..=crate::calls::MAX_RESULTS_PER_ACCOUNT {
+            let mut row = crate::calls::RecordedCall::new(Uuid::new_v4(), device, "ping".into());
+            row.created = n as u64;
+            assert!(relay.tenant_insert_call(owner, &row)?);
+            row.status = "completed".into();
+            row.result = Some(serde_json::json!(n));
+            relay.tenant_save_call(owner, &row)?;
+            oldest.get_or_insert(row.id);
+            newest = Some(row.id);
+        }
+        assert!(relay.tenant_call(owner, oldest.unwrap())?.is_none());
+        assert!(relay.tenant_call(owner, newest.unwrap())?.is_some());
+        assert!(relay.tenant_call(other, newest.unwrap())?.is_none());
+        assert!(relay.tenant_call(owner, call.id)?.is_some());
+        assert_eq!(
+            relay.tenant_results(owner)?.len(),
+            crate::calls::MAX_RESULTS_PER_ACCOUNT
+        );
+        assert!(relay.tenant_active_calls()?.is_empty());
         drop(relay);
         drop(auth);
         let (mut auth, prepared) =
@@ -345,6 +377,18 @@ mod postgres_tests {
         let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
         assert_eq!(ready.legacy_account(), owner);
+        let summaries = relay.tenant_results(owner)?;
+        assert_eq!(summaries.len(), crate::calls::MAX_RESULTS_PER_ACCOUNT);
+        assert!(summaries.iter().all(|row| row.result.is_none()));
+        assert!(
+            summaries
+                .iter()
+                .any(|row| row.id == call.id && row.deferred)
+        );
+        assert_eq!(
+            relay.tenant_call(owner, call.id)?.unwrap().result,
+            call.result
+        );
         assert_eq!(
             relay.tenant_devices()?[0].1.alias.as_deref(),
             Some("研发中台_测试")

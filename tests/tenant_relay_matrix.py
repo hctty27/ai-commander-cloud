@@ -320,6 +320,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             assert req('/device/revoke',obj={'device_id':a},headers=Aheaders)[0]==200
             ap.wait(timeout=15)
             check('exact revoked A runtime stops and disappears; B unaffected',a not in listing(A2) and b in listing(Btoken) and bp.poll() is None and sb in message(complete(Btoken,tool(Btoken,'read_file',{'path':str(br/'proof.txt')}))))
+            check('revoked device cannot expose retained deferred result',tool(A2,'get_tool_result',{'call_id':cid}).get('isError') is True and cid not in message(tool(A2,'list_remote_tool_calls')))
             assert req('/device/revoke',obj={'device_id':b},headers=Bheaders)[0]==200
             bp.wait(timeout=15)
             check('both actual revoked runtimes stop',not listing(A2) and not listing(Btoken))

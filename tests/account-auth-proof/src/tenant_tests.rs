@@ -846,16 +846,10 @@ async fn actual_locked_tenant_stores_scope_every_mutation_and_reset() {
         Some(false)
     );
     let b_call = RecordedCall::new(Uuid::new_v4(), bd, "read_file".into());
-    relay.tenant_save_call(bid, &b_call).unwrap();
+    assert!(relay.tenant_insert_call(bid, &b_call).unwrap());
     assert!(relay.tenant_save_call(aid, &b_call).is_err());
-    relay.tenant_delete_call(aid, b_call.id).unwrap();
-    assert!(
-        relay
-            .tenant_calls()
-            .unwrap()
-            .iter()
-            .any(|(owner, c)| *owner == bid && c.id == b_call.id)
-    );
+    assert!(relay.tenant_call(aid, b_call.id).unwrap().is_none());
+    assert!(relay.tenant_call(bid, b_call.id).unwrap().is_some());
     let b_case = Case {
         id: Uuid::new_v4(),
         kind: "question".into(),
