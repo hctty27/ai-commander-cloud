@@ -1696,7 +1696,11 @@ mod tests {
             }),
         });
         let store = TransferStore::default();
-        store.entries.lock().unwrap().insert(entry.id, entry.clone());
+        store
+            .entries
+            .lock()
+            .unwrap()
+            .insert(entry.id, entry.clone());
         store.entries.lock().unwrap().remove(&entry.id);
         expire_entry(&store, &entry);
         assert!(entry.cancelled.load(Ordering::Acquire));
