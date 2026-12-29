@@ -49,8 +49,35 @@ impl Drop for MemoryReservation {
         debug_assert!(old >= self.held);
     }
 }
-fn read_u64(path: &str) -> Option<u64> {
+fn read_u64(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+fn constrain_cgroup(
+    mut available: u64,
+    root: &std::path::Path,
+    scope: &std::path::Path,
+    limit: &str,
+    current: &str,
+) -> Result<u64> {
+    // A cgroup namespace may expose the process at /, whereas a systemd
+    // service uses a nested scope. All its finite ancestor limits apply.
+    let mut path = root.join(scope.strip_prefix("/").unwrap_or(scope));
+    ensure!(path.starts_with(root), "container memory path unavailable");
+    if scope.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        anyhow::bail!("container memory path unavailable");
+    }
+    loop {
+        let limit_path = path.join(limit);
+        if let Some(n) = read_u64(&limit_path) {
+            let used = read_u64(&path.join(current))
+                .context("container memory availability unknown")?;
+            available = available.min(n.saturating_sub(used));
+        }
+        if path == root || !path.pop() {
+            break;
+        }
+    }
+    Ok(available)
 }
 fn memory_available() -> Result<u64> {
     let raw =
@@ -67,24 +94,42 @@ fn memory_available() -> Result<u64> {
             n.checked_mul(1024)
         })
         .context("host memory availability unknown")?;
-    // Container memory can be much smaller than the physical host. The
-    // service's standard Linux cgroup namespace exposes the current scope.
-    // Treat "max" as unbounded; a finite quota without a current value is
-    // not a safe basis for admission.
-    for (limit, current) in [
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-        (
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-        ),
+    let scopes = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    for (root, limit, current, version2) in [
+        ("/sys/fs/cgroup", "memory.max", "memory.current", true),
+        ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", false),
     ] {
-        if let Some(n) = read_u64(limit) {
-            let used = read_u64(current).context("container memory availability unknown")?;
-            available = available.min(n.saturating_sub(used));
-        }
+        let scope = scopes.lines().find_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            let hierarchy = fields.next()?;
+            let controllers = fields.next()?;
+            let path = fields.next()?;
+            if (version2 && hierarchy == "0" && controllers.is_empty())
+                || (!version2 && controllers.split(',').any(|c| c == "memory"))
+            {
+                Some(path)
+            } else {
+                None
+            }
+        }).unwrap_or("/");
+        available = constrain_cgroup(
+            available,
+            std::path::Path::new(root),
+            std::path::Path::new(scope),
+            limit,
+            current,
+        )?;
     }
     Ok(available)
 }
+#[derive(Debug)]
+pub(super) struct ScratchSpaceUnavailable;
+impl std::fmt::Display for ScratchSpaceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("insufficient free scratch space")
+    }
+}
+impl std::error::Error for ScratchSpaceUnavailable {}
 static DISK_WRITE: Mutex<()> = Mutex::new(());
 fn free_after_reserve(free: u64, total: u64, block: u64, additional: u64) -> bool {
     if block == 0 || total == 0 || free > total {
@@ -121,13 +166,17 @@ pub(super) fn write_scratch(file: &mut File, bytes: &[u8]) -> Result<()> {
     let free = (stat.f_bavail as u64)
         .checked_mul(block)
         .context("scratch capacity unavailable")?;
-    ensure!(
-        free_after_reserve(free, total, block, bytes.len() as u64),
-        "insufficient free scratch space"
-    );
+    if !free_after_reserve(free, total, block, bytes.len() as u64) {
+        return Err(ScratchSpaceUnavailable.into());
+    }
     // No network await while holding the resource lock; the write itself
     // may still fail due to other processes, quotas or filesystem limits.
-    file.write_all(bytes)?;
+    if let Err(err) = file.write_all(bytes) {
+        if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            return Err(ScratchSpaceUnavailable.into());
+        }
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -194,6 +243,26 @@ mod tests {
         drop(b);
         assert_eq!(budget.reserved.load(Ordering::Acquire), 0);
         assert!(budget.reserve_at(WORKING_BYTES, WORKING_BYTES).is_err());
+    }
+    #[test]
+    fn nested_container_memory_limit_uses_tightest_ancestor() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("aic-resource-test-{}", uuid::Uuid::new_v4()));
+        let leaf = root.join("parent/child");
+        std::fs::create_dir_all(&leaf)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::fs::write(root.join("memory.max"), "max")?;
+        std::fs::write(root.join("parent/memory.max"), "1000")?;
+        std::fs::write(root.join("parent/memory.current"), "900")?;
+        std::fs::write(leaf.join("memory.max"), "400")?;
+        std::fs::write(leaf.join("memory.current"), "200")?;
+        assert_eq!(constrain_cgroup(10000, &root, std::path::Path::new("/parent/child"), "memory.max", "memory.current")?, 100);
+        Ok(())
     }
     #[test]
     fn disk_reserve_uses_real_space_and_allocation_rounding() {

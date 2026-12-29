@@ -10,8 +10,9 @@ use crate::oauth_issuer::TransferGrant;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
     FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_HEADER,
-    FILE_TRANSFER_VERSION, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
-    FileTransferOperation as Op, FileTransferRequest, FileTransferResponse,
+    FILE_TRANSFER_VERSION, FILE_TRANSFER_CAPACITY_HEADER, FILE_TRANSFER_CAPACITY_VERSION,
+    FILE_TRANSFER_MAX_NATIVE_BYTES, FileTransferProgress, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
+    FileTransferOperation as Op, FileTransferRequest, FileTransferResponse, FileTransferErrorCode,
     FileTransferResult as Res, FileTransferRole, FileTransferState,
 };
 use attachment::Spool;
@@ -21,12 +22,12 @@ use axum::{
     http::{HeaderValue, header},
 };
 use resources::{
-    IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, WORKING_BYTES,
+    IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, ScratchSpaceUnavailable, WORKING_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::FileExt,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 const CHUNK: usize = 1024 * 1024;
 const STREAM_MAX: u64 = 1024 * 1024 * 1024;
@@ -39,6 +40,7 @@ pub(super) struct TransferCaller(pub TransferGrant);
 struct Endpoint {
     stamp: FullRuntimeStamp,
     direct: bool,
+    extended: bool,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
 struct Entry {
@@ -48,6 +50,8 @@ struct Entry {
     lease: Mutex<Lease>,
     capability: Mutex<Capability>,
     native_started: AtomicBool,
+    native_id: OnceLock<Uuid>,
+    request_sequence: Arc<AtomicU64>,
     _metadata: MemoryReservation,
     cancelled: AtomicBool,
     cancel_notify: tokio::sync::Notify,
@@ -70,6 +74,7 @@ impl Capability {
 }
 struct TransferState {
     phase: &'static str,
+    failure: Option<&'static str>,
     offset: u64,
     size: Option<u64>,
     sha: Option<String>,
@@ -99,18 +104,22 @@ impl TransferState {
         )
     }
     fn status(&self, id: Uuid) -> Value {
-        json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport})
+        json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport,"failure":self.failure})
     }
 }
 pub(super) struct TransferStore {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
     memory: Arc<MemoryBudget>,
+    transfer_sequence: AtomicU64,
+    request_sequence: Arc<AtomicU64>,
 }
 impl Default for TransferStore {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
             memory: Arc::new(MemoryBudget::default()),
+            transfer_sequence: AtomicU64::new(0),
+            request_sequence: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -163,6 +172,14 @@ impl TransferCommand {
         matches!(self,Self::Control(r) if matches!(r.operation,Op::Cancel))
     }
 }
+#[derive(Debug)]
+struct PeerFileLimit;
+impl std::fmt::Display for PeerFileLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file exceeds the current peer or native offset capacity")
+    }
+}
+impl std::error::Error for PeerFileLimit {}
 enum TransferReply {
     Control(FileTransferResponse),
     Chunk { offset: u64, data: Vec<u8> },
@@ -185,7 +202,12 @@ pub(super) fn direct_negotiated(h: &HeaderMap) -> bool {
         .is_some_and(|v| v.to_str().ok() == Some(DIRECT_FILE_TRANSFER_VERSION))
         && values.next().is_none()
 }
-pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool) {
+pub(super) fn capacity_negotiated(h: &HeaderMap) -> bool {
+    let mut values = h.get_all(FILE_TRANSFER_CAPACITY_HEADER).iter();
+    values.next().is_some_and(|v| v.to_str().ok() == Some(FILE_TRANSFER_CAPACITY_VERSION))
+        && values.next().is_none()
+}
+pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, extended: bool) {
     if enabled {
         response.headers_mut().insert(
             FILE_TRANSFER_HEADER,
@@ -195,6 +217,12 @@ pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool) {
             FILE_TRANSFER_BINARY_HEADER,
             HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION),
         );
+        if extended {
+            response.headers_mut().insert(
+                FILE_TRANSFER_CAPACITY_HEADER,
+                HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION),
+            );
+        }
         if direct {
             response.headers_mut().insert(
                 DIRECT_FILE_TRANSFER_HEADER,
@@ -203,14 +231,26 @@ pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool) {
         }
     }
 }
-fn context(e: &Entry, ep: &Endpoint) -> FileTransferContext {
-    FileTransferContext {
+fn next_native_uuid(counter: &AtomicU64) -> Result<Uuid> {
+    let prior = counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .map_err(|_| anyhow::anyhow!("native transfer sequence exhausted"))?;
+    Ok(Uuid::from_u128((prior + 1) as u128))
+}
+fn context(e: &Entry, ep: &Endpoint) -> Result<FileTransferContext> {
+    let transfer_id = *e.native_id.get().context("native transfer not scheduled")?;
+    let request_id = if ep.extended {
+        next_native_uuid(&e.request_sequence)?
+    } else {
+        Uuid::new_v4()
+    };
+    Ok(FileTransferContext {
         device_id: ep.stamp.device_id(),
         access_grant: ep.stamp.access_grant().clone(),
         session_generation: ep.stamp.session_generation(),
-        transfer_id: e.id,
-        request_id: Uuid::new_v4(),
-    }
+        transfer_id,
+        request_id,
+    })
 }
 fn scoped_endpoint(
     i: &Inner,
@@ -240,6 +280,7 @@ fn scoped_endpoint(
         Endpoint {
             stamp,
             direct: c.transfer_direct,
+            extended: c.transfer_extended,
             lock: c.transfer_lock.clone(),
         },
         c.transfer_queue.as_ref()?.clone(),
@@ -262,14 +303,22 @@ impl Entry {
     fn advance(&self) -> bool {
         self.lease.lock().unwrap().advance(Instant::now())
     }
+    fn assign_native_id(&self, store: &TransferStore) -> Result<()> {
+        let id = if self.endpoints.iter().any(|e| e.extended) {
+            next_native_uuid(&store.transfer_sequence)?
+        } else {
+            self.id
+        };
+        self.native_id.set(id).map_err(|_| anyhow::anyhow!("native transfer already scheduled"))
+    }
     fn start_native(&self) -> bool {
         if self.native_started.swap(true, Ordering::AcqRel) {
             return self.deadline() > Instant::now();
         }
-        self.lease
-            .lock()
-            .unwrap()
-            .start_native(Instant::now(), true)
+        self.lease.lock().unwrap().start_native(
+            Instant::now(),
+            self.endpoints.iter().any(|e| !e.extended),
+        )
     }
     fn finish_native(&self) -> bool {
         self.lease.lock().unwrap().finish_native(Instant::now())
@@ -296,7 +345,11 @@ impl Entry {
         Some(key)
     }
     fn max_bytes(&self) -> u64 {
-        STREAM_MAX
+        if self.endpoints.iter().all(|e| e.extended) {
+            FILE_TRANSFER_MAX_NATIVE_BYTES
+        } else {
+            STREAM_MAX
+        }
     }
     fn live(&self, relay: &Relay) -> bool {
         !self.cancelled.load(Ordering::Acquire)
@@ -315,7 +368,10 @@ impl Entry {
             }) == Some(true)
     }
     fn status(&self) -> Value {
-        self.state.lock().unwrap().status(self.id)
+        let mut value = self.state.lock().unwrap().status(self.id);
+        value["max_bytes"] = json!(self.max_bytes());
+        value["capacity"] = json!(if self.endpoints.iter().all(|e| e.extended) { "native_v2" } else { "legacy_v1" });
+        value
     }
     fn phase(&self, v: &'static str) {
         self.state.lock().unwrap().phase = v;
@@ -408,11 +464,14 @@ impl Relay {
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&key)),
             native_started: AtomicBool::new(false),
+            native_id: OnceLock::new(),
+            request_sequence: self.file_transfers.request_sequence.clone(),
             _metadata: metadata,
             cancelled: AtomicBool::new(false),
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(TransferState {
                 phase,
+                failure: None,
                 offset: 0,
                 size: None,
                 sha: None,
@@ -458,6 +517,7 @@ async fn exchange_step(
 ) -> Result<TransferReply> {
     let cleanup = command.cleanup();
     let timeout = command.timeout() + Duration::from_secs(2);
+    let extended_hash = ep.extended && matches!(&command, TransferCommand::Control(r) if matches!(r.operation, Op::OpenRead { .. } | Op::Finish));
     let q = e
         .lookup_queue(relay, ep, cleanup)
         .context("transfer authority unavailable")?;
@@ -468,12 +528,27 @@ async fn exchange_step(
         reply: tx,
     })
     .map_err(|_| anyhow::anyhow!("transfer channel unavailable"))?;
-    let reply = tokio::time::timeout(timeout, rx)
-        .await
-        .map_err(|_| anyhow::anyhow!("transfer interrupted"))?
-        .ok()
-        .flatten()
-        .context("transfer interrupted")?;
+    let reply = if extended_hash {
+        // The authenticated socket has its own progress-idle deadline.
+        // Permit real ongoing hash progress, but an expired/revoked entry
+        // cannot hold scheduler resources indefinitely while still queued.
+        let mut rx = rx;
+        loop {
+            tokio::select! {
+                value = &mut rx => break value.ok().flatten(),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if !e.live(relay) { break None; }
+                }
+            }
+        }
+    } else {
+        tokio::time::timeout(timeout, rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+    }
+    .context("transfer interrupted")?;
     if !cleanup {
         ensure!(e.live(relay), "transfer authority changed")
     }
@@ -484,16 +559,32 @@ async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Re
         relay,
         e,
         ep,
-        TransferCommand::Control(FileTransferRequest::new(context(e, ep), op)),
+        TransferCommand::Control(FileTransferRequest::new(context(e, ep)?, op)),
     )
     .await?
     else {
         anyhow::bail!("unexpected binary response")
     };
     match reply.result {
+        Res::Error { code: FileTransferErrorCode::LimitExceeded } => Err(PeerFileLimit.into()),
         Res::Error { .. } => anyhow::bail!("native transfer refused"),
         result => Ok(result),
     }
+}
+fn advancing_hash_progress(
+    frame: &FileTransferProgress,
+    request: &FileTransferRequest,
+    prior: Option<(u64, u64)>,
+    max_bytes: u64,
+    expected_finish_size: Option<u64>,
+) -> bool {
+    frame.matches(request)
+        && frame.total_bytes <= max_bytes
+        && prior.is_none_or(|(processed, total)| {
+            frame.processed_bytes > processed && frame.total_bytes == total
+        })
+        && (!matches!(request.operation, Op::Finish)
+            || expected_finish_size == Some(frame.total_bytes))
 }
 pub(super) async fn execute_step(
     relay: &Relay,
@@ -505,21 +596,27 @@ pub(super) async fn execute_step(
     let cleanup = d.command.cleanup();
     let timeout = d.command.timeout();
     let ctx = d.command.context();
+    let endpoint = d.entry.endpoints.iter().find(|ep| ep.stamp == *stamp);
+    let Some(endpoint) = endpoint else {
+        let _ = d.reply.send(None);
+        return Some(false);
+    };
+    let extended = endpoint.extended;
     if !ctx.matches_stamp(stamp)
-        || ctx.transfer_id != d.entry.id
-        || !d.entry.endpoints.iter().any(|ep| ep.stamp == *stamp)
+        || Some(&ctx.transfer_id) != d.entry.native_id.get()
         || (!cleanup && !d.entry.live(relay))
     {
         let _ = d.reply.send(None);
         return Some(false);
     }
     let exchange = async {
+        let mut deadline = tokio::time::Instant::now() + timeout;
         let expected_read = match &d.command {
             TransferCommand::Control(request) => {
-                ensure!(request.valid_for(stamp), "invalid transfer request");
+                ensure!(request.valid_for_with_capacity(stamp, extended), "invalid transfer request");
                 let raw = serde_json::to_string(request)?;
                 ensure!(raw.len() <= 256 * 1024, "transfer control frame bound");
-                socket.send(Message::Text(raw.into())).await?;
+                tokio::time::timeout_at(deadline, socket.send(Message::Text(raw.into()))).await??;
                 if let Op::Read { offset, limit } = &request.operation {
                     Some((*offset, *limit))
                 } else {
@@ -531,25 +628,29 @@ pub(super) async fn execute_step(
                 offset,
                 data,
             } => {
-                let frame = FileTransferBinaryChunk::encode(
+                let frame = FileTransferBinaryChunk::encode_with_capacity(
                     FileTransferBinaryKind::WriteChunk,
                     context,
                     *offset,
                     data,
+                    extended,
                 )
                 .map_err(|_| anyhow::anyhow!("invalid binary request"))?;
-                socket.send(Message::Binary(frame.into())).await?;
+                tokio::time::timeout_at(deadline, socket.send(Message::Binary(frame.into()))).await??;
                 None
             }
         };
+        let mut progress = None::<(u64, u64)>;
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(5),
             Duration::from_secs(5),
         );
         loop {
             let frame = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => anyhow::bail!("native transfer progress timed out"),
                 _ = heartbeat.tick() => {
-                    socket.send(Message::Ping(vec![1].into())).await?;
+                    ensure!(cleanup || d.entry.live(relay), "transfer authority changed");
+                    tokio::time::timeout_at(deadline, socket.send(Message::Ping(vec![1].into()))).await??;
                     continue;
                 }
                 frame = socket.next() => frame,
@@ -562,7 +663,7 @@ pub(super) async fn execute_step(
                     let Some((offset, limit)) = expected_read else {
                         anyhow::bail!("unexpected binary response")
                     };
-                    let chunk = FileTransferBinaryChunk::decode(&bytes)
+                    let chunk = FileTransferBinaryChunk::decode_with_capacity(&bytes, extended)
                         .map_err(|_| anyhow::anyhow!("invalid binary response"))?;
                     ensure!(
                         chunk.context == *ctx
@@ -578,24 +679,52 @@ pub(super) async fn execute_step(
                 }
                 Message::Text(text) => {
                     ensure!(text.len() <= 256 * 1024, "transfer response bound");
+                    if let Ok(frame) = serde_json::from_str::<FileTransferProgress>(&text) {
+                        let TransferCommand::Control(request) = &d.command else {
+                            anyhow::bail!("unexpected transfer progress")
+                        };
+                        ensure!(
+                            extended && advancing_hash_progress(
+                                &frame,
+                                request,
+                                progress,
+                                if extended { FILE_TRANSFER_MAX_NATIVE_BYTES } else { STREAM_MAX },
+                                d.entry.state.lock().unwrap().size,
+                            ),
+                            "transfer progress mismatch"
+                        );
+                        ensure!(d.entry.live(relay) && d.entry.advance(), "transfer authority expired");
+                        progress = Some((frame.processed_bytes, frame.total_bytes));
+                        // Heartbeats and duplicate/non-advancing progress
+                        // cannot extend this operation's deadline.
+                        deadline = tokio::time::Instant::now() + HASH_OPERATION_TIMEOUT;
+                        continue;
+                    }
                     let reply: FileTransferResponse = serde_json::from_str(&text)?;
                     ensure!(
                         reply.context == *ctx
-                            && reply.result.valid()
+                            && reply.result.valid_with_capacity(extended)
                             && expected_read
                                 .is_none_or(|_| matches!(&reply.result, Res::Error { .. })),
                         "transfer response context mismatch"
                     );
+                    if let Some((_, total)) = progress {
+                        ensure!(match &reply.result {
+                            Res::Opened { size, .. } | Res::Finished { size, .. } => *size == total,
+                            Res::Error { .. } => true,
+                            _ => false,
+                        }, "transfer progress total mismatch");
+                    }
                     return Ok(TransferReply::Control(reply));
                 }
-                Message::Ping(p) => socket.send(Message::Pong(p)).await?,
+                Message::Ping(p) => tokio::time::timeout_at(deadline, socket.send(Message::Pong(p))).await??,
                 Message::Pong(_) => {}
                 _ => anyhow::bail!("transfer connection terminated"),
             }
         }
         anyhow::bail!("transfer connection terminated")
     };
-    let r = tokio::select! {biased;_=stop.changed()=>None,v=tokio::time::timeout(timeout,exchange)=>v.ok().and_then(Result::ok)};
+    let r = tokio::select! {biased;_=stop.changed()=>None,v=exchange=>v.ok()};
     let alive = r.is_some();
     let r = r.filter(|_| cleanup || d.entry.live(relay));
     let _ = d.reply.send(r);
@@ -605,6 +734,7 @@ fn opened(
     result: Res,
     role: FileTransferRole,
     expected: Option<(u64, &str)>,
+    max_bytes: u64,
 ) -> Result<(u64, String)> {
     let Res::Opened {
         role: got,
@@ -615,10 +745,12 @@ fn opened(
     else {
         anyhow::bail!("unexpected open response")
     };
+    if size > max_bytes {
+        return Err(PeerFileLimit.into());
+    }
     ensure!(
         got == role
             && offset == 0
-            && size <= STREAM_MAX
             && sha256.len() == 64
             && sha256
                 .bytes()
@@ -642,6 +774,7 @@ async fn open_source(
         step(relay, e, ep, Op::OpenRead { path }).await?,
         FileTransferRole::Source,
         None,
+        e.max_bytes(),
     )?;
     e.size(v.0, &v.1);
     Ok(v)
@@ -671,6 +804,7 @@ async fn open_sink(
         .await?,
         FileTransferRole::Destination,
         Some((size, sha)),
+        e.max_bytes(),
     )?;
     Ok(())
 }
@@ -683,7 +817,7 @@ async fn read_data(
 ) -> Result<Vec<u8>> {
     let limit = (total - offset).min(CHUNK as u64) as u32;
     let cmd = TransferCommand::Control(FileTransferRequest::new(
-        context(e, ep),
+        context(e, ep)?,
         Op::Read { offset, limit },
     ));
     let TransferReply::Chunk {
@@ -708,7 +842,7 @@ async fn write_data(
 ) -> Result<()> {
     let len = b.len() as u64;
     let cmd = TransferCommand::Write {
-        context: context(e, ep),
+        context: context(e, ep)?,
         offset,
         data: b,
     };
@@ -824,13 +958,18 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
     } else {
         None
     };
-    let result = if working.is_some() && e.live(&relay) {
+    let result = if working.is_some() && e.live(&relay) && e.assign_native_id(&relay.file_transfers).is_ok() {
         e.phase(prior);
         work.await
     } else {
         Err(anyhow::anyhow!("queued transfer unavailable"))
     };
-    if result.is_err() {
+    if let Err(error) = result {
+        if error.is::<ScratchSpaceUnavailable>() {
+            e.state.lock().unwrap().failure = Some("insufficient_free_scratch_space");
+        } else if error.is::<PeerFileLimit>() {
+            e.state.lock().unwrap().failure = Some("peer_capacity_limit");
+        }
         let prior = e.state.lock().unwrap().phase;
         let terminal = if prior == "finishing" {
             "commit_uncertain"
@@ -1439,7 +1578,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 run(r.clone(), entry.clone(), download_worker(&r, &entry, path)).await
             });
             result(
-                json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"note":"Wait for ready, then use authenticated browser or exact HTTP authorization header."}),
+                json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"note":"Wait for ready, then use authenticated browser or exact HTTP authorization header."}),
             )
         }
         _ => fail("file transfer operation unavailable"),
@@ -1597,15 +1736,13 @@ async fn http_upload(
             ensure!(spool.size.checked_add(chunk.len() as u64).is_some_and(|n| n <= limit), "upload exceeds declared range");
             spool.append(&chunk)?;
             e.progress(spool.size);
-            if !chunk.is_empty() {
-                e.touch_upload();
-            }
         }
         ensure!(range.is_none() && length.is_none() || spool.size == limit, "truncated upload");
         ensure!(e.live(&relay), "transfer authority changed");
         Ok::<(), anyhow::Error>(())
     }.await;
-    if receive.is_err() {
+    if let Err(error) = receive {
+        let no_space = error.is::<ScratchSpaceUnavailable>();
         let resumable = spool.rollback(checkpoint).is_ok() && e.live(&relay);
         let mut state = e.state.lock().unwrap();
         if resumable && !e.cancelled.load(Ordering::Acquire) {
@@ -1619,9 +1756,12 @@ async fn http_upload(
                 "failed"
             };
         }
-        return http_error(StatusCode::BAD_REQUEST);
+        return http_error(if no_space { StatusCode::INSUFFICIENT_STORAGE } else { StatusCode::BAD_REQUEST });
     }
     let received = spool.size;
+    if received > start {
+        e.touch_upload();
+    }
     let complete = total.is_none_or(|n| n == received);
     let target = {
         let mut state = e.state.lock().unwrap();
@@ -1806,6 +1946,7 @@ mod tests {
         let stalled = shared.clone();
         let mut state = TransferState {
             phase: "ready",
+            failure: None,
             offset: 9,
             size: Some(9),
             sha: None,
@@ -1836,6 +1977,8 @@ mod tests {
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&secret())),
             native_started: AtomicBool::new(false),
+            native_id: OnceLock::new(),
+            request_sequence: Arc::new(AtomicU64::new(0)),
             _metadata: Arc::new(MemoryBudget::default())
                 .reserve(METADATA_BYTES)
                 .unwrap(),
@@ -1843,6 +1986,7 @@ mod tests {
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(TransferState {
                 phase: "ready",
+                failure: None,
                 offset: 9,
                 size: Some(9),
                 sha: None,
@@ -1865,6 +2009,62 @@ mod tests {
         assert!(entry.cancelled.load(Ordering::Acquire));
         assert!(entry.state.lock().unwrap().spool.is_none());
         assert!(stalled.lock().unwrap().is_none());
+    }
+    #[test]
+    fn v2_sequences_and_hash_progress_are_exact_and_monotonic() {
+        let counter = AtomicU64::new(0);
+        assert_eq!(next_native_uuid(&counter).unwrap(), Uuid::from_u128(1));
+        assert_eq!(next_native_uuid(&counter).unwrap(), Uuid::from_u128(2));
+        counter.store(u64::MAX, Ordering::Release);
+        assert!(next_native_uuid(&counter).is_err());
+        let ctx = FileTransferContext {
+            device_id: Uuid::new_v4(),
+            session_generation: Uuid::new_v4(),
+            transfer_id: Uuid::from_u128(1),
+            request_id: Uuid::from_u128(2),
+            access_grant: AccessGrant::new(
+                crate::wire::AccessMode::FullLinuxRootV1,
+                Uuid::new_v4(),
+                1,
+                "a".repeat(64),
+            ).unwrap(),
+        };
+        let request = FileTransferRequest::new(ctx.clone(), Op::OpenRead { path: "/synthetic".into() });
+        let first = FileTransferProgress::new(ctx.clone(), 20, STREAM_MAX + 1);
+        let second = FileTransferProgress::new(ctx.clone(), 30, STREAM_MAX + 1);
+        assert!(!advancing_hash_progress(&first, &request, None, STREAM_MAX, None));
+        assert!(advancing_hash_progress(&first, &request, None, FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        assert!(advancing_hash_progress(&second, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        assert!(!advancing_hash_progress(&first, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        let wrong_total = FileTransferProgress::new(ctx.clone(), 30, STREAM_MAX + 2);
+        assert!(!advancing_hash_progress(&wrong_total, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        let mut foreign = ctx.clone();
+        foreign.request_id = Uuid::from_u128(3);
+        assert!(!advancing_hash_progress(&FileTransferProgress::new(foreign, 20, STREAM_MAX + 1), &request, None, FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        let finish = FileTransferRequest::new(ctx, Op::Finish);
+        assert!(!advancing_hash_progress(&second, &finish, None, FILE_TRANSFER_MAX_NATIVE_BYTES, Some(50)));
+        assert!(advancing_hash_progress(&second, &finish, None, FILE_TRANSFER_MAX_NATIVE_BYTES, Some(STREAM_MAX + 1)));
+    }
+    #[test]
+    fn exact_capacity_capability_and_short_lived_download_key() {
+        let mut h = HeaderMap::new();
+        h.insert(FILE_TRANSFER_CAPACITY_HEADER, HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION));
+        assert!(capacity_negotiated(&h));
+        h.append(FILE_TRANSFER_CAPACITY_HEADER, HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION));
+        assert!(!capacity_negotiated(&h));
+        let now = Instant::now();
+        let key = secret();
+        let mut cap = Capability::new(&key);
+        assert!(cap.matches(&key, now));
+        cap.expires = now;
+        assert!(!cap.matches(&key, now));
+        let new_key = secret();
+        cap = Capability::new(&new_key);
+        assert!(!cap.matches(&key, now) && cap.matches(&new_key, now));
+        h.clear();
+        h.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 1073741824-1073741824/1073741825"));
+        assert_eq!(upload_range(&h, STREAM_MAX), None);
+        assert_eq!(upload_range(&h, FILE_TRANSFER_MAX_NATIVE_BYTES), Some(Some((1073741824, 1073741825, 1073741825))));
     }
     #[test]
     fn exact_ranges_reject_gaps_duplicates_overflows_and_bad_filename() {

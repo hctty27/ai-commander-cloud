@@ -89,6 +89,7 @@ fn connect(relay: &Relay, device: Uuid) -> (Uuid, mpsc::Receiver<Dispatch>) {
         queue,
         transfer_queue: None,
         transfer_direct: false,
+        transfer_extended: false,
         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
         stop: watch::channel(ConnectionStop::Running).0,
     });

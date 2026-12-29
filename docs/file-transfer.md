@@ -45,12 +45,20 @@ silently restart.
 Transfers are limited by the current peer's native capability, OS file offset
 and available resources, not fixed per-account/global file counts. The existing
 v1 native transfer protocol accepts at most 1 GiB and expires native work after
-ten minutes. Cloud queues same-device native operations in order and reserves
+ten minutes. A matching v2-capable Agent uses the actual OS file-offset and
+filesystem/resource limits instead (portable signed 64-bit file offset, not a
+product quota). A mixed transfer respects the older peer. Authenticated v2
+hashing emits advancing bytes and uses an idle deadline instead of an absolute
+operation duration. Cloud queues same-device native operations in order and reserves
 bounded memory against actual host/container availability. Anonymous private
 scratch uses actual filesystem free space with a five-percent reserve for the
 OS, rather than a fixed aggregate scratch quota. Idle transfer entries and
 unused authenticated links expire; genuine transfer progress renews the idle
-lease. Exact same-family status can renew a ready link before idle expiry.
+lease. Exact same-family status can renew a ready link before idle expiry and return
+a fresh one-transfer authorization header if the previous key is near expiry;
+raw link use alone cannot extend its capability indefinitely. Active HTTP
+response bytes can keep the scratch alive while the original authorization
+remains current.
 Cancellation and expiry close the shared download file, not just its registry
 entry. Scratch is not persisted across restart. Agent checks exact
 source identity and SHA256, stages writes privately and commits atomically.

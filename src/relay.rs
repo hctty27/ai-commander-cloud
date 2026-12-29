@@ -255,6 +255,7 @@ struct Connection {
     queue: mpsc::Sender<Dispatch>,
     transfer_queue: Option<mpsc::Sender<file_transfer::TransferDispatch>>,
     transfer_direct: bool,
+    transfer_extended: bool,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -3603,6 +3604,7 @@ async fn full_runtime_handshake(
     updates: bool,
     transfers: bool,
     direct: bool,
+    extended: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -3819,6 +3821,7 @@ async fn full_runtime_handshake(
             queue: tx,
             transfer_queue: transfers.then_some(transfer_tx),
             transfer_direct: direct,
+            transfer_extended: extended,
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -3929,6 +3932,7 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         }
         let transfers = s.tenant && file_transfer::negotiated(&h);
         let direct = transfers && file_transfer::direct_negotiated(&h);
+        let extended = transfers && file_transfer::capacity_negotiated(&h);
         let updates = web_update::negotiated(&h);
         let mut response = ws
             // Application handshake frames still have their strict 8KiB
@@ -3945,10 +3949,11 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                     updates,
                     transfers,
                     direct,
+                    extended,
                     socket,
                 )
             });
-        file_transfer::advertise(&mut response, transfers, direct);
+        file_transfer::advertise(&mut response, transfers, direct, extended);
         return response;
     }
     if wire == AgentWire::Verify {
@@ -4061,6 +4066,7 @@ async fn agent_conn(
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_extended: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -6491,6 +6497,7 @@ mod dormant_client_binding_tests {
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_extended: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
@@ -6696,6 +6703,7 @@ mod stale_wire_pending_tests {
                             queue,
                             transfer_queue: None,
                             transfer_direct: false,
+                            transfer_extended: false,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),
