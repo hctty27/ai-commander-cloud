@@ -1812,6 +1812,12 @@ impl Relay {
             if c.runtime != snapshot {
                 return Err(fail("device connection changed; nothing ran"));
             }
+            if c.update
+                .as_ref()
+                .is_some_and(web_update::ConnectionUpdates::in_flight)
+            {
+                return Err(fail("device update pending; call was not dispatched"));
+            }
             // Legacy persistent tool history has no grant epoch yet. Full-runtime
             // OS-user devices keep strictly per-connection in-memory history scoped
             // to the active grant, so they never leak pre-binding history.
@@ -4011,6 +4017,7 @@ async fn full_runtime_handshake(
     release_version: Option<String>,
     platform: Option<DevicePlatform>,
     updates: bool,
+    update_busy: bool,
     transfers: bool,
     direct: bool,
     public_ip: Option<IpAddr>,
@@ -4209,7 +4216,13 @@ async fn full_runtime_handshake(
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
     let (transfer_tx, transfer_rx) = mpsc::channel(2);
-    let update = web_update::offer(updates, release_version.as_deref(), platform, update_tx);
+    let update = web_update::offer(
+        updates,
+        update_busy,
+        release_version.as_deref(),
+        platform,
+        update_tx,
+    );
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
@@ -4358,6 +4371,7 @@ async fn agent(
             .flatten();
         let extended = transfers && file_transfer::capacity_negotiated(&h);
         let updates = web_update::negotiated(&h);
+        let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let mut response = ws
             // Application handshake frames still have their strict 8KiB
@@ -4372,6 +4386,7 @@ async fn agent(
                     release_version,
                     platform,
                     updates,
+                    update_busy,
                     transfers,
                     direct,
                     public_ip,
@@ -4387,6 +4402,14 @@ async fn agent(
             extended,
             public_ip.is_some(),
         );
+        if update_busy {
+            response.headers_mut().insert(
+                ai_commander_protocol::official_update::UPDATE_BUSY_HEADER,
+                axum::http::HeaderValue::from_static(
+                    ai_commander_protocol::official_update::UPDATE_BUSY_VERSION,
+                ),
+            );
+        }
         if resource_streaming {
             response.headers_mut().insert(
                 crate::local_tool_catalog::RESOURCE_STREAMING_HEADER,

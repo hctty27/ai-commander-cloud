@@ -131,3 +131,11 @@ raw=one(raw,'local.relay_origin() != OFFICIAL_ORIGIN','!local.relay_origin().sta
 raw=one(raw,'{OFFICIAL_ORIGIN}{path}','https://localhost:18443{path}')
 raw=one(raw,'.https_only(true)','.https_only(true).no_proxy().add_root_certificate(reqwest::Certificate::from_pem(include_bytes!("../../tls-cert.pem"))?)')
 agent.write_text(raw)
+if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
+    # Only the untracked isolated synthetic fixture may model native exit
+    # after the inert exact handoff marker. No real update journal or
+    # install mutation is created; old signed fixtures remain unchanged.
+    assert component and not hot
+    runtime=base/'agent/src/full_runtime_client.rs'
+    marker='.is_some_and(|prefix| crate::auto_update::has_pending_update(prefix))'
+    runtime.write_text(one(runtime.read_text(),marker,marker+' || local.cwd().parent().is_some_and(|parent| std::fs::read_to_string(parent.join("handoff")).is_ok_and(|value| value == intent.request_id.to_string()))'))

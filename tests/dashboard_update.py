@@ -30,6 +30,9 @@ def scenario(browser, language, width):
             body = [device, other, legacy]
         elif path == '/device/update':
             posts.append((req.method, req.headers.get('x-aic-csrf'), req.post_data_json))
+            if len(posts)==1:
+                offer['id']='99999999-9999-4999-8999-999999999999'
+                return handler.fulfill(status=409,content_type='application/json',body=json.dumps({'error':'update_busy'}))
             body = {'status': 'requested', 'version': offer['version']}
             del device['update']
         else:
@@ -58,9 +61,21 @@ def scenario(browser, language, width):
     expect(confirm).to_have_count(0, timeout=9000)
     assert not posts
     button.click()
+    retired=offer['id']
+    confirm.evaluate('(b)=>{b.click(); b.click()}')
+    expect(page.locator('#message')).to_have_text('设备有任务正在执行，请等待任务结束后手动更新。' if language=='zh-CN' else 'Device has active tasks. Wait and manually retry the update.')
+    expect(button).to_have_count(1)
+    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired})]
+    # Busy never automatically retries. Reopen the current fresh offer and
+    # explicitly confirm only after the simulated active task has ended.
+    page.wait_for_timeout(300)
+    assert len(posts)==1 and offer['id']!=retired
+    if not button.is_visible():page.locator('.row').filter(has_text='Demo').locator('.device-menu summary').click()
+    button.click()
+    expect(confirm).to_be_visible()
     confirm.evaluate('(b)=>{b.click(); b.click()}')
     expect(button).to_have_count(0)
-    assert posts == [('POST', 'synthetic', {'device_id': device['id'], 'offer_id': offer['id']})]
+    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id']})]
     assert not errors, errors
     context.close()
     print('PASS update UI', browser.browser_type.name, language, width, flush=True)
