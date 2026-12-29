@@ -288,10 +288,7 @@ impl OidcLogin {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?;
             if db.tenant_ready().is_some() {
-                db.prune_tenant_browser_sessions(
-                    &session_binding,
-                    chrono::Utc::now().timestamp(),
-                )?;
+                db.prune_tenant_browser_sessions(&session_binding, chrono::Utc::now().timestamp())?;
             } else {
                 db.prune_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
             }

@@ -447,6 +447,13 @@ impl Db {
         rows.reverse();
         Ok(rows)
     }
+    pub(crate) fn reserve_call_storage(&self) -> Result<Option<crate::resources::DiskReservation>> {
+        // SQLite owns an already validated database file descriptor. Reserve
+        // worst-case retained frame plus journal headroom across live work.
+        // Remote PostgreSQL disk capacity is enforced by its actual server;
+        // do not estimate it from this client's local filesystem.
+        self._lock.as_ref().map(|file| crate::resources::reserve_disk(file, 4 * 1024 * 1024)).transpose()
+    }
     pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
         self.checked_tenant()?;
         ensure!(c.status == "pending", "expected new call");

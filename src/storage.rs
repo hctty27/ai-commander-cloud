@@ -312,12 +312,20 @@ mod postgres_tests {
         let csrf = crate::wire::secret();
         let binding = legacy.session_binding;
         let hash = crate::wire::digest(&raw);
-        assert!(auth.insert_tenant_browser_session(owner,&hash,binding,&csrf,None,1000,1600)?);
-        let principal = auth.browser_principal(&raw,1500)?.unwrap();
-        assert_eq!(auth.renew_browser_session(&raw,&principal,1500)?,Some((1500+604800,true)));
-        assert_eq!(auth.renew_browser_session(&raw,&principal,1500)?,Some((1500+604800,false)));
-        assert!(auth.revoke_tenant_browser_session(owner,&hash,binding,&csrf,1501)?);
-        assert_eq!(auth.renew_browser_session(&raw,&principal,1501)?,None);
+        assert!(
+            auth.insert_tenant_browser_session(owner, &hash, binding, &csrf, None, 1000, 1600)?
+        );
+        let principal = auth.browser_principal(&raw, 1500)?.unwrap();
+        assert_eq!(
+            auth.renew_browser_session(&raw, &principal, 1500)?,
+            Some((1500 + 604800, true))
+        );
+        assert_eq!(
+            auth.renew_browser_session(&raw, &principal, 1500)?,
+            Some((1500 + 604800, false))
+        );
+        assert!(auth.revoke_tenant_browser_session(owner, &hash, binding, &csrf, 1501)?);
+        assert_eq!(auth.renew_browser_session(&raw, &principal, 1501)?, None);
         let other = AccountId::new();
         let device = Uuid::new_v4();
         let token = [9; 32];

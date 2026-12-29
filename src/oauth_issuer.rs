@@ -872,19 +872,35 @@ impl AuthorizationServer {
     // Explicit same-origin browser action only. Keep the original credential
     // and CSRF/OAuth consent binding, and never resurrect expired/reset rows.
     pub(crate) fn renew_browser_session(&self, h: &HeaderMap) -> Option<(i64, Option<String>)> {
-        if !same_origin(self, h) { return None; }
+        if !same_origin(self, h) {
+            return None;
+        }
         let mut values = h.get_all("x-aic-csrf").iter();
         let csrf = values.next()?.to_str().ok()?;
-        if values.next().is_some() { return None; }
+        if values.next().is_some() {
+            return None;
+        }
         let i = self.inner.lock().ok()?;
-        let auth = self.browser_auth_locked(&i,h)?;
-        if !bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf()))) { return None; }
+        let auth = self.browser_auth_locked(&i, h)?;
+        if !bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf()))) {
+            return None;
+        }
         let now = Utc::now().timestamp();
         let db = i.tokens.db.as_ref()?;
-        let (expires, changed) = db.lock().ok()?.renew_browser_session(&auth.raw, &auth.principal, now).ok()??;
-        let renew_after = (expires-now-86400).max(0);
-        let cookie = changed.then(|| crate::account_http::renew_browser_cookie(auth.principal.is_local(), &auth.raw, (expires-now) as u32));
-        Some((renew_after,cookie))
+        let (expires, changed) = db
+            .lock()
+            .ok()?
+            .renew_browser_session(&auth.raw, &auth.principal, now)
+            .ok()??;
+        let renew_after = (expires - now - 86400).max(0);
+        let cookie = changed.then(|| {
+            crate::account_http::renew_browser_cookie(
+                auth.principal.is_local(),
+                &auth.raw,
+                (expires - now) as u32,
+            )
+        });
+        Some((renew_after, cookie))
     }
     fn browser_auth(&self, h: &HeaderMap) -> Option<BrowserAuth> {
         let i = self.inner.lock().ok()?;

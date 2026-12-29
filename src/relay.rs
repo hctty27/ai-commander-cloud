@@ -117,6 +117,10 @@ pub struct Relay {
     file_transfers: Arc<file_transfer::TransferStore>,
     call_scheduler: Arc<call_scheduler::FairCalls>,
 }
+struct CallResources {
+    _memory: MemoryReservation,
+    _disk: Option<crate::resources::DiskReservation>,
+}
 struct Inner {
     pairs: HashMap<String, Pending>,
     devices: HashMap<Uuid, Device>,
@@ -125,7 +129,7 @@ struct Inner {
     audit: HashMap<Scope, VecDeque<Audit>>,
     // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
-    call_resources: HashMap<Uuid, Arc<MemoryReservation>>,
+    call_resources: HashMap<Uuid, Arc<CallResources>>,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
     db: Option<Db>,
@@ -1026,7 +1030,13 @@ impl Relay {
                     if let Some(platform) = d.platform {
                         row["platform"] = json!(platform.as_str());
                     }
-                    if d.wire_ready() && d.conn.as_ref().is_some_and(|c|c.runtime.is_some() && c.resource_streaming) { row["resource_streaming"] = json!(true); }
+                    if d.wire_ready()
+                        && d.conn
+                            .as_ref()
+                            .is_some_and(|c| c.runtime.is_some() && c.resource_streaming)
+                    {
+                        row["resource_streaming"] = json!(true);
+                    }
                     row
                 })
                 .collect::<Vec<_>>()
@@ -1481,8 +1491,16 @@ impl Relay {
             Scope::Fixture if !self.tenant => Some(f(&mut self.inner.lock().unwrap())),
             Scope::Tenant(_) if self.tenant => {
                 if let Some(grant) = access.grant.as_ref() {
-                    if access.scope != Scope::Tenant(grant.account) || access.client_id() != Some(grant.client_id.as_str()) { return None; }
-                    self.pairing_issuer.as_ref()?.with_transfer_grant(grant, || f(&mut self.inner.lock().unwrap())).ok().flatten()
+                    if access.scope != Scope::Tenant(grant.account)
+                        || access.client_id() != Some(grant.client_id.as_str())
+                    {
+                        return None;
+                    }
+                    self.pairing_issuer
+                        .as_ref()?
+                        .with_transfer_grant(grant, || f(&mut self.inner.lock().unwrap()))
+                        .ok()
+                        .flatten()
                 } else if let Some(client) = access.client_id() {
                     self.with_pairing_client_scoped(access.scope, client, |_| {
                         f(&mut self.inner.lock().unwrap())
@@ -1674,8 +1692,12 @@ impl Relay {
                 );
                 return Err(fail("device not paired, revoked or offline"));
             };
-            if crate::local_tool_catalog::requires_resource_streaming(&tool, &job.args) && (c.runtime.is_none() || !c.resource_streaming) {
-                return Err(fail("selected device does not support resource streaming; update the Agent"));
+            if crate::local_tool_catalog::requires_resource_streaming(&tool, &job.args)
+                && (c.runtime.is_none() || !c.resource_streaming)
+            {
+                return Err(fail(
+                    "selected device does not support resource streaming; update the Agent",
+                ));
             }
             // Runtime transport has its own fixed capability set and no
             // legacy review authority or owner-shutdown Job.
@@ -1723,13 +1745,16 @@ impl Relay {
                 else {
                     return Err(fail("host memory pressure; call was not dispatched"));
                 };
+                let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
+                    return Err(fail("database disk pressure; call was not dispatched"));
+                };
                 match i
                     .tenant_db()
                     .and_then(|db| db.tenant_insert_call(account, &record))
                 {
                     Ok(true) => {
                         i.calls.insert(id, OwnedCall { scope, record });
-                        i.call_resources.insert(id, Arc::new(reservation));
+                        i.call_resources.insert(id, Arc::new(CallResources { _memory: reservation, _disk: disk }));
                     }
                     Ok(false) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {
@@ -1934,10 +1959,12 @@ impl Relay {
         let id = job.id;
         let mut retained_memory = None;
         let result = if let Scope::Tenant(account) = access.scope {
-            self.run_tenant_call(device, job, &c, &access, account).await.map(|(value, memory)| {
-                retained_memory = Some(memory);
-                value
-            })
+            self.run_tenant_call(device, job, &c, &access, account)
+                .await
+                .map(|(value, memory)| {
+                    retained_memory = Some(memory);
+                    value
+                })
         } else {
             let (tx, rx) = oneshot::channel();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -2587,13 +2614,29 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
         .into_response()
 }
 async fn admin_session_renew(State(s): State<Relay>, h: HeaderMap) -> Response {
-    let Some((renew_after,cookie)) = s.pairing_issuer.as_ref().filter(|_|s.tenant)
-        .and_then(|issuer|issuer.renew_browser_session(&h)) else {
-        return (StatusCode::FORBIDDEN, [(axum::http::header::CACHE_CONTROL,"no-store")], Json(json!({"error":"invalid_session"}))).into_response();
+    let Some((renew_after, cookie)) = s
+        .pairing_issuer
+        .as_ref()
+        .filter(|_| s.tenant)
+        .and_then(|issuer| issuer.renew_browser_session(&h))
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error":"invalid_session"})),
+        )
+            .into_response();
     };
-    let mut response = ([(axum::http::header::CACHE_CONTROL,"no-store")],Json(json!({"session_renew_after":renew_after}))).into_response();
+    let mut response = (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"session_renew_after":renew_after})),
+    )
+        .into_response();
     if let Some(cookie) = cookie {
-        response.headers_mut().append(axum::http::header::SET_COOKIE, axum::http::HeaderValue::from_str(&cookie).expect("validated session cookie"));
+        response.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            axum::http::HeaderValue::from_str(&cookie).expect("validated session cookie"),
+        );
     }
     response
 }
@@ -2861,9 +2904,12 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                     .ok()
                     .flatten()
             });
-            let Some(grant) = caller else { return oauth.invalid(); };
+            let Some(grant) = caller else {
+                return oauth.invalid();
+            };
             access.grant = Some(grant.clone());
-            req.extensions_mut().insert(file_transfer::TransferCaller(grant));
+            req.extensions_mut()
+                .insert(file_transfer::TransferCaller(grant));
         }
         req.extensions_mut().insert(AuthenticatedClient(access));
         return next.run(req).await;
@@ -4166,7 +4212,14 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                 )
             });
         file_transfer::advertise(&mut response, transfers, direct, extended);
-        if resource_streaming { response.headers_mut().insert(crate::local_tool_catalog::RESOURCE_STREAMING_HEADER, axum::http::HeaderValue::from_static(crate::local_tool_catalog::RESOURCE_STREAMING_VERSION)); }
+        if resource_streaming {
+            response.headers_mut().insert(
+                crate::local_tool_catalog::RESOURCE_STREAMING_HEADER,
+                axum::http::HeaderValue::from_static(
+                    crate::local_tool_catalog::RESOURCE_STREAMING_VERSION,
+                ),
+            );
+        }
         return response;
     }
     if wire == AgentWire::Verify {
@@ -4189,8 +4242,11 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         .on_upgrade(move |socket| agent_conn(s, id, scope, sha, socket, release_version, platform))
 }
 fn exact_resource_streaming(h: &HeaderMap) -> bool {
-    let mut values = h.get_all(crate::local_tool_catalog::RESOURCE_STREAMING_HEADER).iter();
-    values.next().and_then(|v| v.to_str().ok()) == Some(crate::local_tool_catalog::RESOURCE_STREAMING_VERSION)
+    let mut values = h
+        .get_all(crate::local_tool_catalog::RESOURCE_STREAMING_HEADER)
+        .iter();
+    values.next().and_then(|v| v.to_str().ok())
+        == Some(crate::local_tool_catalog::RESOURCE_STREAMING_VERSION)
         && values.next().is_none()
 }
 fn authenticated_platform_claim(h: &HeaderMap) -> Option<DevicePlatform> {
@@ -4285,7 +4341,7 @@ async fn agent_conn(
                         transfer_queue: None,
                         transfer_direct: false,
                         transfer_extended: false,
-                            resource_streaming: false,
+                        resource_streaming: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -4634,11 +4690,16 @@ fn list_tools() -> Vec<Tool> {
             .iter()
             .find(|spec| spec.name == name)
             .expect("verified shared tool catalog");
-        let mut schema = json!({"type":"object","properties":spec.remote_properties(),"required":spec.required});
+        let mut schema =
+            json!({"type":"object","properties":spec.remote_properties(),"required":spec.required});
         if name == "read_multiple_files" {
             schema["allOf"] = json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}]);
         }
-        Tool::new(spec.name.to_owned(), spec.remote_description.to_owned(), schema.as_object().unwrap().clone())
+        Tool::new(
+            spec.name.to_owned(),
+            spec.remote_description.to_owned(),
+            schema.as_object().unwrap().clone(),
+        )
         .with_annotations(rmcp::model::ToolAnnotations::from_raw(
             None,
             Some(spec.read_only),
@@ -5112,8 +5173,13 @@ fn read_argument_advisory(tool: &str, args: &Value) -> Option<Value> {
     ];
     let mut ignored = Vec::new();
     for key in args.as_object()?.keys() {
-        if key == "deviceId" || supported.contains(&key.as_str())
-            || crate::local_tool_catalog::requires_resource_streaming(tool, &json!({(key):Value::Null})) {
+        if key == "deviceId"
+            || supported.contains(&key.as_str())
+            || crate::local_tool_catalog::requires_resource_streaming(
+                tool,
+                &json!({(key):Value::Null}),
+            )
+        {
             continue;
         }
         if ignored.len() >= 8
@@ -6715,7 +6781,7 @@ mod dormant_client_binding_tests {
                         transfer_queue: None,
                         transfer_direct: false,
                         transfer_extended: false,
-                            resource_streaming: false,
+                        resource_streaming: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),

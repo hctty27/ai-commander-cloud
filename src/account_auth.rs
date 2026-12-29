@@ -23,7 +23,8 @@ const SESSION_SECONDS: i64 = 7 * 24 * 60 * 60;
 const PASSWORD_MEMORY_KIB: u32 = 64 * 1024;
 const PASSWORD_ITERATIONS: u32 = 3;
 const PASSWORD_LANES: u32 = 1;
-const MAX_KDF_IN_FLIGHT: usize = 2;
+// Argon2 cost is fixed for cryptographic safety; parallel admission uses actual CPU and memory resources.
+const KDF_WORK_BYTES: u64 = PASSWORD_MEMORY_KIB as u64 * 1024 + 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct AccountId(Uuid);
@@ -204,7 +205,7 @@ impl PasswordEngine {
     pub(crate) fn new() -> Result<Self> {
         let dummy = new_secret();
         Ok(Self {
-            permits: Arc::new(Semaphore::new(MAX_KDF_IN_FLIGHT)),
+            permits: Arc::new(Semaphore::new(std::thread::available_parallelism()?.get().saturating_sub(1).max(1))),
             dummy: Arc::new(hash_sync(dummy.as_str())?.0),
         })
     }
@@ -219,8 +220,10 @@ impl PasswordEngine {
             .clone()
             .try_acquire_owned()
             .context("authentication temporarily busy")?;
+        let memory = crate::resources::global_memory_budget().reserve(KDF_WORK_BYTES).context("authentication temporarily busy")?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _memory = memory;
             hash_sync(password.as_str())
         })
         .await?
@@ -241,9 +244,11 @@ impl PasswordEngine {
             .clone()
             .try_acquire_owned()
             .context("authentication temporarily busy")?;
+        let memory = crate::resources::global_memory_budget().reserve(KDF_WORK_BYTES).context("authentication temporarily busy")?;
         let dummy = self.dummy.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _memory = memory;
             let known = attempt
                 .credential
                 .as_ref()
@@ -740,21 +745,48 @@ impl<'a> AccountStore<'a> {
         })
         .transpose()
     }
-    pub(crate) fn renew_session(&mut self, raw: &str, account: AccountId, csrf: &str, now: i64) -> Result<Option<(i64, bool)>> {
-        let Some(session) = self.session(raw, now)? else { return Ok(None); };
-        if session.account != account || !session.valid_csrf(csrf) { return Ok(None); }
-        if session.expires > now + 86400 { return Ok(Some((session.expires, false))); }
-        let expires = now.checked_add(SESSION_SECONDS).context("session time overflow")?;
+    pub(crate) fn renew_session(
+        &mut self,
+        raw: &str,
+        account: AccountId,
+        csrf: &str,
+        now: i64,
+    ) -> Result<Option<(i64, bool)>> {
+        let Some(session) = self.session(raw, now)? else {
+            return Ok(None);
+        };
+        if session.account != account || !session.valid_csrf(csrf) {
+            return Ok(None);
+        }
+        if session.expires > now + 86400 {
+            return Ok(Some((session.expires, false)));
+        }
+        let expires = now
+            .checked_add(SESSION_SECONDS)
+            .context("session time overflow")?;
         let changed = self.conn.execute(
             "UPDATE local_account_sessions SET expires=?6
              WHERE token_hash=?1 AND account_id=?2 AND auth_version=?3 AND csrf=?4 AND expires>?5
                AND created<=?5 AND expires<=?7
                AND EXISTS(SELECT 1 FROM local_accounts WHERE id=?2 AND auth_version=?3)",
-            params![digest("session",raw).as_slice(), account.db(),session.version,session.csrf,now,expires,now+86400],
+            params![
+                digest("session", raw).as_slice(),
+                account.db(),
+                session.version,
+                session.csrf,
+                now,
+                expires,
+                now + 86400
+            ],
         )?;
-        if changed == 1 { return Ok(Some((expires, true))); }
+        if changed == 1 {
+            return Ok(Some((expires, true)));
+        }
         // An independently renewed or revoked session may have won the race.
-        Ok(self.session(raw, now)?.filter(|s| s.account == account && s.valid_csrf(csrf)).map(|s| (s.expires,false)))
+        Ok(self
+            .session(raw, now)?
+            .filter(|s| s.account == account && s.valid_csrf(csrf))
+            .map(|s| (s.expires, false)))
     }
     pub(crate) fn logout(&mut self, raw: &str, csrf: &str, now: i64) -> Result<bool> {
         let Some(session) = self.session(raw, now)? else {
@@ -979,14 +1011,56 @@ mod tests {
         );
         for _ in 0..20 {
             // Synthetic prior-verified credential proof, no repeated KDF.
-            assert!(store.create_session(LoginProof {account:a_id,version:current.version},None,NOW+5).unwrap().is_some());
+            assert!(
+                store
+                    .create_session(
+                        LoginProof {
+                            account: a_id,
+                            version: current.version
+                        },
+                        None,
+                        NOW + 5
+                    )
+                    .unwrap()
+                    .is_some()
+            );
         }
-        let near = a_session.expires()-1;
-        assert_eq!(store.renew_session(a_session.token(),b_id,a_session.csrf(),near).unwrap(),None);
-        assert_eq!(store.renew_session(a_session.token(),a_id,b_session.csrf(),near).unwrap(),None);
-        assert_eq!(store.renew_session(a_session.token(),a_id,a_session.csrf(),near).unwrap(),Some((near+SESSION_SECONDS,true)));
-        assert_eq!(store.renew_session(a_session.token(),a_id,a_session.csrf(),near).unwrap(),Some((near+SESSION_SECONDS,false)));
-        assert_eq!(store.renew_session(a_session.token(),a_id,a_session.csrf(),near+SESSION_SECONDS).unwrap(),None);
+        let near = a_session.expires() - 1;
+        assert_eq!(
+            store
+                .renew_session(a_session.token(), b_id, a_session.csrf(), near)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .renew_session(a_session.token(), a_id, b_session.csrf(), near)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .renew_session(a_session.token(), a_id, a_session.csrf(), near)
+                .unwrap(),
+            Some((near + SESSION_SECONDS, true))
+        );
+        assert_eq!(
+            store
+                .renew_session(a_session.token(), a_id, a_session.csrf(), near)
+                .unwrap(),
+            Some((near + SESSION_SECONDS, false))
+        );
+        assert_eq!(
+            store
+                .renew_session(
+                    a_session.token(),
+                    a_id,
+                    a_session.csrf(),
+                    near + SESSION_SECONDS
+                )
+                .unwrap(),
+            None
+        );
         let rotate = correct_login(&mut store, &kdf, &a, A_PASS, NOW + 5).await;
         let new_a = store
             .create_session(rotate, Some(a_session.token()), NOW + 5)

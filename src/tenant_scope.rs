@@ -27,7 +27,9 @@ impl BrowserPrincipal {
     pub(crate) fn csrf(&self) -> &str {
         &self.csrf
     }
-    pub(crate) fn expires(&self) -> i64 { self.expires }
+    pub(crate) fn expires(&self) -> i64 {
+        self.expires
+    }
     pub(crate) fn is_local(&self) -> bool {
         self.local
     }

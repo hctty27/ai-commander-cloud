@@ -204,6 +204,47 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
 }
 
 #[test]
+fn same_database_history_projection_cost_and_older_rows() -> Result<()> {
+    let store=Store::new()?;
+    let db=store.open()?;
+    let (a,device,first)=seed(&db,&store,512)?;
+    let Scope::Tenant(account)=a.scope else { unreachable!() };
+    let sql=store.sql()?;
+    let mut old=Vec::new();
+    let mut new=Vec::new();
+    let mut previous_bytes=0;
+    let mut current_bytes=0;
+    for _ in 0..25 {
+        // Reference SQL from v0.4.2: materialize and deserialize every
+        // retained summary (the old 512-row count cap), then count.
+        let started=Instant::now();
+        let legacy:Vec<RecordedCall>=sql.prepare("SELECT json_remove(c.record_json,'$.result'),c.id,c.device_id,c.created,c.status
+            FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+            WHERE c.account_id=?1 AND c.status IN ('completed','failed','interrupted')
+            ORDER BY c.created DESC,c.id DESC LIMIT ?2")?.query_map(params![account.db(),512usize],|r|Ok(serde_json::from_str(&r.get::<_,String>(0)?)?))?.collect::<Result<_>>()?;
+        assert_eq!(legacy.iter().filter(|c|c.status=="completed").count(),512);
+        old.push(started.elapsed().as_micros());
+        previous_bytes=serde_json::to_vec(&legacy)?.len();
+        let started=Instant::now();
+        let counts=db.tenant_result_counts(account,device,None)?;
+        assert_eq!(counts,vec![("completed".into(),512)]);
+        new.push(started.elapsed().as_micros());
+        current_bytes=serde_json::to_vec(&counts)?.len();
+    }
+    old.sort();new.sort();
+    eprintln!("PERF same SQLite 512 summaries vs aggregate: p50_us={}=>{} p95_us={}=>{} result_metadata_bytes={}=>{} (not RSS)",old[12],new[12],old[23],new[23],previous_bytes,current_bytes);
+    assert!(current_bytes<previous_bytes);
+    // Exact original ID survives additional history; no count deletion.
+    for n in 0..256 {
+        let mut c=RecordedCall::new(Uuid::new_v4(),device,"ping".into());c.created=2000+n;
+        assert!(db.tenant_insert_call(account,&c)?);
+        c.status="completed".into();c.result=Some(ok("new"));db.tenant_save_call(account,&c)?;
+    }
+    assert_eq!(db.tenant_result_counts(account,device,None)?,vec![("completed".into(),768)]);
+    assert_eq!(db.tenant_call(account,first)?.unwrap().result,Some(ok("retained")));
+    Ok(())
+}
+#[test]
 fn stale_or_inconsistent_result_is_not_exposed() -> Result<()> {
     let store = Store::new()?;
     let db = store.open()?;
