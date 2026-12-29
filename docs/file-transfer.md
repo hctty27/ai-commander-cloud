@@ -31,7 +31,18 @@ grant additional OS permissions and do not serve a public file repository.
   and no retry after an unknown commit outcome.
 
 `file_transfer_status` reports phase, staged bytes, size, digest and transport
-without file contents. `cancel_file_transfer` invalidates the transfer and
+without file contents. A failed transfer reports a safe, operation-specific
+`failure` code and, where appropriate, a recovery hint rather than native
+paths, raw errors, or credentials. `destination_path_not_found` means a
+required path or directory was not found when preparing the destination.
+Use normal authorized `get_file_info` to check the requested parent; if
+confirmed absent, explain it and ask the user before calling `create_directory`.
+Only after permission and successful creation should the caller retry the
+original transfer. Expired attachment references need a fresh user attachment.
+Older Agents may only report `destination_unavailable` instead of a precise
+cause. `commit_uncertain` never guarantees whether publication happened:
+inspect the destination before doing anything else; do not blindly retry.
+`cancel_file_transfer` invalidates the transfer and
 uncommitted data. Each HTTP request is capped at 32 MiB (below Cloudflare Free/Pro's
 published 100 MB maximum for proxied requests; a zone may configure less).
 For larger files or resume, send successive contiguous HTTP

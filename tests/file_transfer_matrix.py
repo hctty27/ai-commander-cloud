@@ -33,6 +33,26 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             assert s['phase'] not in ('failed','cancelled','commit_uncertain'), 'transfer entered failure phase: '+s['phase']
             time.sleep(.05)
         raise AssertionError('transfer phase timeout')
+    def await_failure(token,id,expected,timeout=60):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            state=status(token,id)
+            if state['phase'] in ('failed','commit_uncertain'):
+                assert state['failure'] in expected,(state['phase'],state['failure'],expected)
+                assert state['phase']!='commit_uncertain' or state['failure']=='commit_uncertain'
+                return state
+            assert state['phase'] not in ('cancelled','ready','completed')
+            time.sleep(.05)
+        raise AssertionError('expected native transfer failure timeout')
+    def rejected_path(device,path,missing_code,download=False):
+        if download:
+            transfer=tool(A2,'download_device_file',{'deviceId':device,'path':str(path)})
+        else:
+            transfer=tool(A2,'prepare_file_upload',{'deviceId':device,'path':str(path)})
+            assert http(transfer['upload_url'],{'Authorization':transfer['authorization_header'],'Content-Type':'application/octet-stream'},b'test')[0]==202
+        state=await_failure(A2,transfer['transfer_id'],missing_code)
+        assert state['phase']=='failed' and str(path) not in json.dumps(state)
+        return state
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs):return None
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_cert)),NoRedirect())
@@ -214,14 +234,38 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             st,zipped_back,_=http(zip_dl['download_url'],{'Cookie':A})
             check('tiny ZIP generic MCP bridge byte-identical SHA and authenticated resource link',st==200 and zipped_back==zipped and file_hash(zip_path)==zip_sha)
             tool(A2,'cancel_file_transfer',{'transferId':zip_dl['transfer_id']})
+            # Real native path failures, with no raw local path in status.
+            missing_dest=root/'d'/'missing-parent'/'not-created.bin'
+            missing_source=root/'d'/'missing-source.bin'
+            recovery=rejected_path(d,missing_dest,{'destination_path_not_found'})
+            assert 'get_file_info' in recovery['failure_recovery'] and 'create_directory only after explicit approval' in recovery['failure_recovery']
+            rejected_path(d,missing_source,{'source_path_not_found'},download=True)
+            assert not missing_dest.parent.exists() and not missing_source.exists()
+            private=root/'d'/'private-denied';private.mkdir(mode=0o700)
+            hidden_source=private/'secret.bin';hidden_source.write_bytes(b'secret synthetic')
+            private.chmod(0)
+            try:
+                rejected_path(d,private/'blocked.bin',{'destination_permission_denied'})
+                rejected_path(d,hidden_source,{'source_permission_denied'},download=True)
+            finally:private.chmod(0o700)
+            check('actual new native missing parent/source and OS denied permission give safe useful failure codes',
+                  not (private/'blocked.bin').exists() and hidden_source.read_bytes()==b'secret synthetic')
+            # The separate normal user-approved MCP path check/create is not
+            # an automatic write performed by the failed transfer.
+            missing_info=complete_native(A2,'get_file_info',{'deviceId':d,'path':str(missing_dest.parent)})
+            assert missing_info.get('isError',False) and not missing_dest.parent.exists()
+            created=complete_native(A2,'create_directory',{'deviceId':d,'path':str(missing_dest.parent)})
+            assert not created.get('isError',False) and missing_dest.parent.is_dir()
+            retry=tool(A2,'upload_attachment',{'deviceId':d,'path':str(missing_dest),'file':{'file_id':'file_public_synthetic_retry','download_url':fixture_url}})
+            retried=await_phase(A2,retry['transfer_id'],'completed')
+            check('no auto mkdir; authorized native create_directory then attachment retry commits exact bytes',
+                  missing_dest.read_bytes()==b'v0.4.1\n' and retried['sha256']==hashlib.sha256(b'v0.4.1\n').hexdigest())
             # Default no-clobber is independently enforced by actual native sink.
             conflict=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
             assert http(conflict['upload_url'],{'Authorization':conflict['authorization_header'],'Content-Type':'application/octet-stream'},b'cannot overwrite')[0]==202
-            deadline=time.monotonic()+30
-            while status(A2,conflict['transfer_id'])['phase'] not in ('failed','commit_uncertain'):
-                assert time.monotonic()<deadline
-                time.sleep(.05)
-            check('native no-clobber rejects default duplicate destination atomically',file_hash(target)==expected)
+            rejected=await_failure(A2,conflict['transfer_id'],{'destination_conflict_or_exists'})
+            check('native no-clobber rejects default duplicate destination with truthful safe diagnostic and atomic preservation',
+                  file_hash(target)==expected and str(target) not in json.dumps(rejected))
             source=root/'a'/'source.bin';source.write_bytes(data)
             copied=root/'d'/'copy.bin'
             def ping_sample():
@@ -301,6 +345,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 mixed=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':legacy,'destinationPath':str(mixed_target)})
                 done=await_phase(A2,mixed['transfer_id'],'completed')
                 check('actual mixed v2 and v1 transfer preserves legacy 1GiB wire capability',done['capacity']=='legacy_v1' and done['max_bytes']==1024**3 and done['sha256']==expected==file_hash(mixed_target))
+                old_destination=root/'v1'/'missing-parent'/'not-created.bin'
+                old_source=root/'v1'/'missing-source.bin'
+                rejected_path(legacy,old_destination,{'destination_unavailable'})
+                rejected_path(legacy,old_source,{'source_unavailable'},download=True)
+                check('actual immutable old peer reports useful generic unavailable instead of guessing missing path',
+                      not old_destination.parent.exists() and not old_source.exists())
                 cap=tool(A2,'prepare_file_upload',{'deviceId':legacy,'path':str(root/'v1'/'too-large.bin')})
                 check('legacy peer above 1GiB refused before upload',cap['max_bytes']==1024**3 and http(cap['upload_url'],{'Authorization':cap['authorization_header'],'Content-Type':'application/octet-stream','Content-Range':f'bytes 0-0/{1024**3+1}'},b'x')[0]==400)
                 tool(A2,'cancel_file_transfer',{'transferId':cap['transfer_id']})
