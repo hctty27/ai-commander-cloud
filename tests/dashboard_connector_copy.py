@@ -38,6 +38,7 @@ def check(browser,engine,origin,local,width,locale):
         else:raise AssertionError(("unexpected",path))
     page.route("**/*",route)
     page.goto(origin+"/");expect(page.locator("#app")).to_be_visible()
+    expect(page.locator("#project-help")).to_have_attribute("href","https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/pair-device.md")
     endpoint=page.locator("#endpoint")
     expect(endpoint).to_have_value(origin+"/mcp")
     assert endpoint.evaluate("e=>e.readOnly")

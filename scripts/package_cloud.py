@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and independently verify the immutable Cloud server release artifact.
 
-The caller supplies the exact exported cloud/ tree, built static musl server
+The caller supplies the exact exported repository root tree, built static musl server
 binary, and source provenance from the release workflow.
 """
 import argparse, gzip, hashlib, io, json, os, pathlib, re, struct, tarfile, tomllib

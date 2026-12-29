@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as td:
     pub=public_key(openssl("pkey","-in",key,"-pubout","-outform","DER")[-32:].hex())
     data=b"synthetic proof bytes only"
     (root/name).write_bytes(data)
-    record={"version":v,"name":name,"platform":"linux-x86_64-musl","source_commit":git("rev-parse","HEAD"),"source_tree":git("rev-parse","HEAD:cloud"),"validated_ci_run":1,"sha256":digest(data),"size":len(data),"members":{"server":digest(data)},"member_sizes":{"server":len(data)}}
+    record={"version":v,"name":name,"platform":"linux-x86_64-musl","source_commit":git("rev-parse","HEAD"),"source_tree":git("rev-parse","HEAD^{tree}"),"validated_ci_run":1,"sha256":digest(data),"size":len(data),"members":{"server":digest(data)},"member_sizes":{"server":len(data)}}
     (root/"linux-server.record.json").write_text(json.dumps(record))
     assemble(root,key,pub,False,None,"1")
     assert verify(root,pub,False)["published"] is False

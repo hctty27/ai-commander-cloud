@@ -1,0 +1,57 @@
+{
+  "files": {
+    "scripts/install-remote-linux-v0.1.0.sh": {
+      "sha256": "d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8",
+      "size": 39956
+    },
+    "scripts/install-remote-linux-v0.2.0.sh": {
+      "sha256": "936ef1244132b1870204790262e34d9da7111d4811902afb6823cefd44cbe0c3",
+      "size": 24212
+    },
+    "scripts/install-remote-linux-v0.2.2.sh": {
+      "sha256": "d29a024622760cf5f1c62b4898a271154ca7bf2197dfd2078a6641778bb81fc9",
+      "size": 26869
+    },
+    "scripts/install-remote-linux-v0.2.3.sh": {
+      "sha256": "f74a2fa925fdea02b182f6fc8b0c0a92bb1ccb221181765f463c31eca33ea617",
+      "size": 37607
+    },
+    "scripts/install-remote-linux-v0.3.0.sh": {
+      "sha256": "deb7e6c3323b1a985189e981b85629004849a350c63e618629c0911d8e698f0b",
+      "size": 46810
+    },
+    "scripts/install-remote-linux.sh": {
+      "sha256": "cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360",
+      "size": 6126
+    },
+    "scripts/install-remote-windows-v0.1.0.ps1": {
+      "sha256": "b98d9d5d4f6756d36ee38d1041c9b791b79a8ea304a5b1d82256237e644c18cd",
+      "size": 42059
+    },
+    "scripts/install-remote-windows-v0.2.0.ps1": {
+      "sha256": "c83bcb58c2649bd2377ec4de4068b9e69789bcb01f64878805cd8f6d13a9bab9",
+      "size": 27499
+    },
+    "scripts/install-remote-windows-v0.2.1.ps1": {
+      "sha256": "5ae5fb7cfdf22170c320ecfa5b4e3eb97613b0e89ee846e69d30020dec4922ea",
+      "size": 46735
+    },
+    "scripts/install-remote-windows-v0.2.2.ps1": {
+      "sha256": "34cb377bb6b9f6e3198dfafaebf64be0e83d2bcd9a9d53df3b6f27585c0c244d",
+      "size": 55097
+    },
+    "scripts/install-remote-windows-v0.2.3.ps1": {
+      "sha256": "aac04ef10ca79d0726bb4fb77d5dde6ee129e54cb80783791cb1212eeba3a446",
+      "size": 58495
+    },
+    "scripts/install-remote-windows-v0.3.0.ps1": {
+      "sha256": "7e5f4dd7f2b270e008586b3649c6a2fca2f7e0e72a42e00a15dcf7aa5210da9c",
+      "size": 69022
+    },
+    "scripts/install-remote-windows.ps1": {
+      "sha256": "dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367",
+      "size": 8213
+    }
+  },
+  "source_commit": "663a6109efe305e3d1292b8da4b12c70255f7ef0"
+}

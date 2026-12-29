@@ -161,7 +161,7 @@ const releaseRepository=typeof configuredRepository==='string' && /^[A-Za-z0-9_.
 const configuredCloudRepository=document.documentElement.dataset.cloudRepository;
 const cloudRepository=typeof configuredCloudRepository==='string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredCloudRepository)?configuredCloudRepository:'hctty27/ai-commander-cloud';
 const helpLink=document.getElementById('project-help');
-if(helpLink)helpLink.href='https://github.com/'+cloudRepository+'/blob/main/cloud/docs/help/pair-device.md';
+if(helpLink)helpLink.href='https://github.com/'+cloudRepository+'/blob/main/docs/help/pair-device.md';
 // Official defaults remain exact for existing installers and local previews.
 const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
 const configuredInstallCommands=releaseOrigin==='https://ai-commander.hcsi.cc'?installCommands:Object.freeze({linux:"curl -fsSL "+releaseOrigin+"/install/linux.sh | sh",windows:"irm "+releaseOrigin+"/install/windows.ps1 | iex"});

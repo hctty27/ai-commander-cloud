@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix="aic-identity-help-") as td:
     (files/"proof.txt").write_text("synthetic identity proof")
     try:
         _, out = launch(BIN/"server", ["127.0.0.1:0",lab/"relay.db"], "isolated preview",
-                        {"AIC_TEST_OWNER_TOKEN":owner})
+                        {"AIC_TEST_OWNER_TOKEN":owner,"AIC_CLOUD_REPOSITORY":"hctty27/ai-commander-cloud"})
         base = "http://" + re.search(r"127\.0\.0\.1:\d+",out).group(0)
         rpc("initialize", {"protocolVersion":protocol,"capabilities":{},
                            "clientInfo":{"name":"identity-fixture","version":"1"}})
@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory(prefix="aic-identity-help-") as td:
             title,text,*_=article.read_text().split("\n\n")
             answers[article_id]=r["content"][0]["text"]
             check("help article matches linked updated local documentation: "+article_id,
-                  r["structuredContent"]["title"]==title.removeprefix("# ") and answers[article_id]==text and r["structuredContent"]["url"].endswith("/docs/help/"+article_id+".md"))
+                  r["structuredContent"]["title"]==title.removeprefix("# ") and answers[article_id]==text and r["structuredContent"]["url"]=="https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/"+article_id+".md")
         check("pair help describes named HTTPS and distinct test fixture",all(s in answers["pair-device"] for s in ["named HTTPS","--allow-remote-https","Google OIDC","five minutes","separate isolated fixture"]))
         check("permission help correctly describes exact command and one-use review",all(s in answers["permission-review"] for s in ["--allow-write","--allow-command","--review-command","review_id","never bypasses"]))
         check("legacy help reflects real old kernel and no unsupported platform claims",all(s in answers["legacy-linux"] for s in ["actual signed CentOS 7 Linux 3.10 guest kernel","SHA256SUMS","Windows/macOS device support is not established"]))

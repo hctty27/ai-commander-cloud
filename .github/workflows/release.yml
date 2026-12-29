@@ -28,7 +28,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cloud
+          workspaces: .
           key: release-cloud
       - id: version
         run: |
@@ -49,16 +49,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD^{tree})"
           mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/dist"
-          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/source"
-          cargo build --manifest-path cloud/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server
-          b=cloud/target/x86_64-unknown-linux-musl/release/server
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+          cargo build --manifest-path Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server
+          b=target/x86_64-unknown-linux-musl/release/server
           ! readelf -l "$b" | grep -q INTERP
           "$b" version | grep -Fx "AI Commander Cloud $AIC_RELEASE_VERSION"
           args=(--component-release --version "$AIC_RELEASE_VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
-          python3 cloud/scripts/package_cloud.py pack "${args[@]}" --bin-dir "$(dirname "$b")"
-          python3 cloud/scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/dist/linux-server.record.json"
+          python3 scripts/package_cloud.py pack "${args[@]}" --bin-dir "$(dirname "$b")"
+          python3 scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/dist/linux-server.record.json"
       - uses: actions/upload-artifact@v4
         with:
           name: cloud-package
@@ -87,10 +87,10 @@ jobs:
       - name: Verify archive, build image with frozen Agent channel and prove HTTP routes
         run: |
           set -euo pipefail
-          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD^{tree})"
           mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/image" "$RUNNER_TEMP/image/release-channel" "$RUNNER_TEMP/legacy"
-          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/source"
-          python3 cloud/scripts/package_cloud.py verify --component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist" --record "$RUNNER_TEMP/linux-server.record.json"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+          python3 scripts/package_cloud.py verify --component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist" --record "$RUNNER_TEMP/linux-server.record.json"
           cmp "$RUNNER_TEMP/linux-server.record.json" "$RUNNER_TEMP/dist/linux-server.record.json"
           gh release download v0.3.9 -R hctty27/ai-commander -D "$RUNNER_TEMP/legacy" -p release-channel.tar.gz
           echo "f3a88a59f271ec6f97848a91c9d581a6a218a5d7febbf30f0201cbbae3de1dea  $RUNNER_TEMP/legacy/release-channel.tar.gz" | sha256sum -c -
@@ -103,7 +103,7 @@ jobs:
           record=json.loads((root/"dist/linux-server.record.json").read_text())
           assert hashlib.sha256((root/"image/server").read_bytes()).hexdigest()==record["members"]["server"]
           PY
-          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$SOURCE" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:cloud-$VERSION" -f cloud/Dockerfile.release "$RUNNER_TEMP/image"
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$SOURCE" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:cloud-$VERSION" -f Dockerfile.release "$RUNNER_TEMP/image"
           test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:cloud-$VERSION")" = '65532:65532'
           cid="$(docker run -d --network host --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:cloud-$VERSION" 127.0.0.1:18765)"
           trap 'docker rm -f "$cid" >/dev/null' EXIT
