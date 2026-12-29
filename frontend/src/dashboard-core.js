@@ -1,6 +1,7 @@
 import { mountLanguage } from './language.ts';
 import { mountTheme, readTheme, applyTheme } from './theme.ts';
 import { mountDevices } from './devices.ts';
+import { emptyGroups, readGroups } from './device-groups';
 import { mountPairPanel } from './pairing.ts';
 import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
@@ -128,6 +129,36 @@ const zh={
   "Restore original name": "恢复原始名称",
   "Use at most 64 characters.": "名称最多 64 个字符。",
   "Device name updated": "设备名称已更新",
+  "Device groups": "设备分组",
+  "New group": "新建分组",
+  "Ungrouped": "未分组",
+  "Group name": "分组名称",
+  "Rename group": "重命名分组",
+  "Delete group": "删除分组",
+  "Move to group": "移动到分组",
+  "Group details": "分组详情",
+  "Expand {name}": "展开 {name}",
+  "Collapse {name}": "折叠 {name}",
+  "{count} devices in group": "{count} 台设备",
+  "No devices in this group": "此分组暂无设备",
+  "Create a group to organize your devices.": "新建分组，整理你的设备。",
+  "Choose a name for this group.": "为分组设置名称。",
+  "Rename this group without changing its devices.": "仅修改分组名称，不改变设备。",
+  "Delete {name}? Devices return to Ungrouped. Access and pairing stay unchanged.": "删除 {name}？设备将回到未分组，配对及授权保持不变。",
+  "Choose a group for {name}.": "选择 {name} 所属的分组。",
+  "Group created": "分组已创建",
+  "Group renamed": "分组已重命名",
+  "Group deleted": "分组已删除",
+  "Device group updated": "设备分组已更新",
+  "This group name is already in use": "此分组名称已被使用",
+  "Invalid group name": "分组名称无效",
+  "Device or group no longer available": "设备或分组已不存在",
+  "Device groups unavailable": "暂时无法加载设备分组",
+  "Loading device groups": "正在加载设备分组",
+  "Use 1–64 characters.": "请输入 1–64 个字符。",
+  "Create": "创建",
+  "Move": "移动",
+  "Delete": "删除",
   "This name is already used by another device": "此名称已被其他设备使用",
   "Invalid device name": "设备名称无效",
   "Save": "保存",
@@ -191,7 +222,8 @@ function showError(error){if(error instanceof StaleSession)return;message(error 
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
 let sessionEpoch=0, sessionController=new AbortController(),authInitController=null,signoutPending=false;
-let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
+let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false,deviceGroups:false};
+let groupRows=emptyGroups(),groupStatus='disabled',groupRevision=0;
 let authorizedClientRows=[],authorizedClientRevision=0;
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
 function ensureSession(epoch){if(epoch!==sessionEpoch)throw new StaleSession()}
@@ -326,9 +358,52 @@ async function renameDevice(device,alias){
   return 'Request failed. Please try again.';
  }
 }
-const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice);
-function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
-async function refresh(signal,epoch=sessionEpoch){ensureSession(epoch);if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;devices=d;renderDevices()}
+async function refreshGroups(epoch=sessionEpoch){
+ ensureSession(epoch);
+ if(!loggedIn()||!accountCapabilities.deviceGroups)return;
+ const revision=++groupRevision,controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),8000);
+ if(groupStatus!=='ready'){groupStatus='loading';renderDevices()}
+ try {
+  const rows=readGroups(await request('/device-groups','GET',undefined,controller.signal,epoch));
+  ensureSession(epoch);
+  if(revision!==groupRevision)return;
+  groupRows=rows;groupStatus='ready';renderDevices();
+ }catch(e){
+  if(epoch!==sessionEpoch||revision!==groupRevision)return;
+  groupRows=emptyGroups();groupStatus='error';renderDevices();
+ }finally{clearTimeout(deadline)}
+}
+async function changeGroup(action){
+ const epoch=sessionEpoch;
+ if(!loggedIn()||!accountCapabilities.deviceGroups||groupStatus!=='ready')return 'Device groups unavailable';
+ let path,body;
+ if(action.kind==='create'){path='/device-groups/create';body={name:action.name}}
+ else if(action.kind==='rename'){path='/device-groups/rename';body={group_id:action.group_id,name:action.name}}
+ else if(action.kind==='delete'){path='/device-groups/delete';body={group_id:action.group_id}}
+ else {path='/device/group';body={device_id:action.device_id,group_id:action.group_id}}
+ const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),15000);
+ try{
+  const result=await request(path,'POST',body,controller.signal,epoch);
+  ensureSession(epoch);
+  const valid=action.kind==='create'?typeof result?.id==='string'&&result.name===action.name:
+   action.kind==='rename'?result?.id===action.group_id&&result.name===action.name:
+   action.kind==='delete'?result?.deleted===true&&result.id===action.group_id:
+   result?.moved===true&&result.device_id===action.device_id&&result.group_id===action.group_id;
+  if(!valid)throw new UiError('Unexpected response');
+  await refreshGroups(epoch);ensureSession(epoch);
+  message(action.kind==='create'?'Group created':action.kind==='rename'?'Group renamed':action.kind==='delete'?'Group deleted':'Device group updated');
+  return null;
+ }catch(error){
+  if(error instanceof UiError&&error.values?.status===409)return 'This group name is already in use';
+  if(error instanceof UiError&&error.values?.status===400)return 'Invalid group name';
+  if(error instanceof UiError&&error.values?.status===404){void refreshGroups(epoch);return 'Device or group no longer available'}
+  if(error instanceof StaleSession)return 'Sign in first';
+  return 'Request failed. Please try again.';
+ }finally{clearTimeout(deadline)}
+}
+const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice,changeGroup);
+function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale,groupRows,accountCapabilities.deviceGroups?groupStatus:'disabled')}
+async function refresh(signal,epoch=sessionEpoch){ensureSession(epoch);if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;devices=d;renderDevices();if(accountCapabilities.deviceGroups)void refreshGroups(epoch)}
 async function refreshAuthorizedClients(epoch=sessionEpoch){
  ensureSession(epoch);
  if(!loggedIn()||!accountCapabilities.authorizedClients)return;
@@ -374,7 +449,7 @@ async function extendAuthorizedClient(client,family,days){
 }
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;
- owner='';csrf='';devices=[];accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
+ owner='';csrf='';devices=[];accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;accountCapabilities.deviceGroups=false;groupRows=emptyGroups();groupStatus='disabled';++groupRevision;clearInterval(refreshTimer);clearMessage();
  authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;

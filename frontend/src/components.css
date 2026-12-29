@@ -174,3 +174,26 @@ label.client-select, summary { cursor: pointer; }
 .pair-dialog .field-error,.pair-dialog .pair-local-error { position:static;width:auto;height:auto;clip-path:none;overflow:visible;white-space:normal;margin:8px 0 0;color:var(--danger); }
 .pair-dialog .pair-local-status { margin-top:8px; }
 .pair-dialog #pair-confirm { padding:12px; }
+
+.device-groups-toolbar {
+  display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px var(--pad);
+  color:var(--muted);font-size:13px;font-weight:600;
+}
+.device-groups-toolbar button { min-height:44px;white-space:nowrap; }
+.device-groups-note,.device-group-empty { padding:8px var(--pad);margin:0;color:var(--muted);font-size:13px; }
+.device-group-header { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:3px var(--pad);border-top:1px solid var(--line);background:var(--paper); }
+.device-group-toggle { min-width:0;min-height:44px;display:flex;gap:8px;align-items:center;justify-content:flex-start;border:0;background:transparent;color:var(--ink);padding:3px 0;text-align:left; }
+.device-group-arrow { flex:none;color:var(--muted);font-size:16px;transition:transform .15s; }
+.device-group-arrow.collapsed { transform:rotate(-90deg); }
+.device-group-title { overflow-wrap:anywhere;min-width:0;font-size:14px;font-weight:600; }
+.device-group-count { flex:none;color:var(--muted);font-size:12px;padding:2px 7px;border-radius:9px;background:var(--tint); }
+.device-group-menu[open] { display:contents; }
+.device-group-menu[open] > summary { grid-column:2;grid-row:1; }
+.device-group-menu .compact-menu-content { grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end; }
+.device-group-menu button { min-height:44px; }
+.device-group-options { margin-top:14px;max-height:225px;overflow:auto;border:1px solid var(--line);border-radius:12px; }
+.device-group-option { display:flex;align-items:center;gap:9px;min-height:44px;padding:8px 12px;cursor:pointer;overflow-wrap:anywhere; }
+.device-group-option + .device-group-option { border-top:1px solid var(--line); }
+.device-group-option input { flex:none;width:18px;height:18px;min-height:0;padding:0;accent-color:var(--accent); }
+.device-group-dialog .device-alias-error { margin-top:8px;color:var(--danger); }
+@media(prefers-reduced-motion:reduce){.device-group-arrow{transition:none}}
