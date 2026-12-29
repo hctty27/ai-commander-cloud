@@ -105,12 +105,12 @@ jobs:
 
 
   signed-web-update:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.head_ref == 'feat/signed-update-busy'
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.head_ref == 'feat/signed-update-busy' || github.head_ref == 'feat/runtime-family-lease'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.head_ref == 'feat/signed-update-busy' && '{"include":[{"component":"busy","source":"v0.3.10","target":"v0.3.11","agent_ref":"8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b"}]}' || '{"include":[{"component":"0","source":"v0.3.0","target":"v0.3.1","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"1","source":"v0.3.10","target":"v0.3.11","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"hot","source":"v0.3.10","target":"v0.3.12","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"busy","source":"v0.3.10","target":"v0.3.11","agent_ref":"8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b"}]}') }}
+      matrix: ${{ fromJSON(github.head_ref == 'feat/runtime-family-lease' && '{"include":[{"component":"busy-family","source":"v0.3.10","target":"v0.3.11","agent_ref":"45df93ac91bff21f0c008ff0a320345f75b15abd"}]}' || github.head_ref == 'feat/signed-update-busy' && '{"include":[{"component":"busy","source":"v0.3.10","target":"v0.3.11","agent_ref":"8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b"}]}' || '{"include":[{"component":"0","source":"v0.3.0","target":"v0.3.1","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"1","source":"v0.3.10","target":"v0.3.11","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"hot","source":"v0.3.10","target":"v0.3.12","agent_ref":"779a588b2c04f54b735b7648496e496e3f3c6d6a"},{"component":"busy","source":"v0.3.10","target":"v0.3.11","agent_ref":"8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b"},{"component":"busy-family","source":"v0.3.10","target":"v0.3.11","agent_ref":"45df93ac91bff21f0c008ff0a320345f75b15abd"}]}') }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -138,7 +138,7 @@ jobs:
           # (agent/ and cloud/) only; neither product repository is nested.
           mkdir -p "$work/cloud"
           git archive HEAD | tar -xf - -C "$work/cloud"
-          if [ "$COMPONENT" = busy ]; then
+          if [ "$COMPONENT" = busy ] || [ "$COMPONENT" = busy-family ]; then
             mkdir "$work/agent"
             git -C fixture-agent archive HEAD | tar -xf - -C "$work/agent"
             export AIC_TEST_SIGNED_BUSY=1
@@ -146,7 +146,7 @@ jobs:
             git -C fixture-agent archive HEAD agent | tar -xf - -C "$work"
           fi
           cd "$work"
-          if [ "$COMPONENT" = busy ]; then
+          if [ "$COMPONENT" = busy ] || [ "$COMPONENT" = busy-family ]; then
             AIC_COMPONENT_RELEASE_FIXTURE=1 python3 cloud/tests/stage_web_update_fixture.py
           else
             AIC_COMPONENT_RELEASE_FIXTURE="$COMPONENT" python3 cloud/tests/stage_web_update_fixture.py
@@ -167,7 +167,7 @@ jobs:
           gate=pathlib.Path.cwd()/"download-resume"
           class Handler(http.server.SimpleHTTPRequestHandler):
               def do_GET(self):
-                  if ((os.environ.get("COMPONENT")=="hot" and self.path.endswith("v0.3.12-linux-x86_64-agent.tar.gz")) or (os.environ.get("COMPONENT")=="busy" and self.path.endswith("v0.3.11-linux-x86_64-agent.tar.gz"))):
+                  if ((os.environ.get("COMPONENT")=="hot" and self.path.endswith("v0.3.12-linux-x86_64-agent.tar.gz")) or (os.environ.get("COMPONENT") in ("busy","busy-family") and self.path.endswith("v0.3.11-linux-x86_64-agent.tar.gz"))):
                       marker.touch()
                       deadline=time.monotonic()+20
                       while not gate.exists() and time.monotonic()<deadline:time.sleep(.05)
@@ -184,5 +184,5 @@ jobs:
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           if [ "$COMPONENT" = 0 ]; then AIC_TEST_SIGNED_UPDATE=1 python3 -u cloud/tests/oidc_login.py; fi
           if [ "$COMPONENT" = hot ]; then export AIC_TEST_HOT_RELOAD=1 AIC_TEST_COMPONENT_ROOT="$PWD/components"; fi
-          if [ "$COMPONENT" = busy ]; then export AIC_TEST_SIGNED_BUSY=1 AIC_TEST_BUSY_STAGE_ROOT="$PWD"; fi
+          if [ "$COMPONENT" = busy ] || [ "$COMPONENT" = busy-family ]; then export AIC_TEST_SIGNED_BUSY=1 AIC_TEST_BUSY_STAGE_ROOT="$PWD"; fi
           AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION="$TARGET" AIC_TENANT_RELAY_MATRIX=1 python3 -u cloud/tests/tenant_account_http.py

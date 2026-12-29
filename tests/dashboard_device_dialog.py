@@ -98,7 +98,7 @@ def check(browser,engine,w,locale,scheme):
     act(row.locator(".device-menu summary"),touch)
     disconnect=row.get_by_role("button",name="断开连接" if zh else "Disconnect",exact=True)
     act(disconnect,touch)
-    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？") if zh else ("Stop remote access to "+NAME+"?"),scheme,w)
+    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？正在运行的任务将被中断。") if zh else ("Stop remote access to "+NAME+"? Running tasks will be interrupted."),scheme,w)
     assert not f.calls
     if not touch:
         page.keyboard.press("Tab")
@@ -111,7 +111,7 @@ def check(browser,engine,w,locale,scheme):
     expect(disconnect).to_be_focused(timeout=3000)
     assert not f.calls,"cancel sent an action"
     act(disconnect,touch)
-    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？") if zh else ("Stop remote access to "+NAME+"?"),scheme,w)
+    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？正在运行的任务将被中断。") if zh else ("Stop remote access to "+NAME+"? Running tasks will be interrupted."),scheme,w)
     confirm=page.locator("#device-action-confirm")
     with page.expect_request(ORIGIN+"/device/disconnect"):
         act(confirm,touch)

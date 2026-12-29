@@ -4,6 +4,8 @@ mod dashboard_assets;
 mod device_group_http;
 #[path = "release_channel.rs"]
 mod release_channel;
+#[path = "runtime_family.rs"]
+mod runtime_family;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
@@ -119,6 +121,7 @@ pub struct Relay {
     file_transfers: Arc<file_transfer::TransferStore>,
     call_scheduler: Arc<call_scheduler::FairCalls>,
     result_cache: Arc<ResultCache>,
+    runtime_families: Arc<runtime_family::Registry>,
 }
 struct CallResources {
     _memory: MemoryReservation,
@@ -263,6 +266,7 @@ struct Connection {
     transfer_public_ip: Option<IpAddr>,
     transfer_extended: bool,
     resource_streaming: bool,
+    family_runtime: bool,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -272,10 +276,20 @@ enum ConnectionStop {
     Revoked,
     Shutdown,
 }
+#[derive(Debug)]
+enum DispatchReply {
+    Result(Value),
+    Interrupted,
+}
+impl From<Value> for DispatchReply {
+    fn from(value: Value) -> Self {
+        Self::Result(value)
+    }
+}
 struct Dispatch {
     access: Access,
     job: Job,
-    reply: oneshot::Sender<Value>,
+    reply: oneshot::Sender<DispatchReply>,
 }
 // Only the independently tested native file, owned terminal and guarded
 // search kernel contract is routable. URL/document worker/config/history/system process
@@ -440,6 +454,7 @@ impl Relay {
             file_transfers: Arc::new(file_transfer::TransferStore::default()),
             call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
             result_cache: Arc::new(ResultCache::default()),
+            runtime_families: Arc::new(runtime_family::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -959,7 +974,7 @@ impl Relay {
                 }
             }
         }
-        json!(
+        let mut result = json!(
             i.devices
                 .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)
@@ -1000,7 +1015,11 @@ impl Relay {
                     row
                 })
                 .collect::<Vec<_>>()
-        )
+        );
+        drop(i);
+        self.runtime_families
+            .annotate(self, &mut result, scope, None);
+        result
     }
     fn list_mcp_scoped(&self, access: &Access) -> Value {
         let i = self.inner.lock().unwrap();
@@ -1019,7 +1038,7 @@ impl Relay {
                 latest.entry(id).or_insert(entry);
             }
         }
-        json!(
+        let mut result = json!(
             i.devices
                 .iter()
                 .filter(|(_, d)| !d.revoked && d.allows(access))
@@ -1047,7 +1066,11 @@ impl Relay {
                     row
                 })
                 .collect::<Vec<_>>()
-        )
+        );
+        drop(i);
+        self.runtime_families
+            .annotate(self, &mut result, access.scope, Some(access));
+        result
     }
     #[cfg(test)]
     fn list(&self) -> Value {
@@ -2025,7 +2048,7 @@ impl Relay {
         c: &Connection,
         access: &Access,
         account: AccountId,
-    ) -> std::result::Result<(Value, MemoryReservation), ()> {
+    ) -> std::result::Result<(DispatchReply, MemoryReservation), ()> {
         let owner_shutdown = job.tool == "shutdown" && access.client_id().is_none();
         let current = || self.queued_call_current(device, c, access, owner_shutdown);
         let mut permit = std::pin::pin!(c.queue.reserve());
@@ -2119,8 +2142,9 @@ impl Relay {
             .and_then(|r| r)
         };
         let _retained_memory = retained_memory;
+        let interrupted = c.family_runtime && !matches!(&result, Ok(DispatchReply::Result(_)));
         let mut result = match result {
-            Ok(v) => v,
+            Ok(DispatchReply::Result(v)) => v,
             _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
         };
         let mut encoded = serde_json::to_vec(&result).ok();
@@ -2157,6 +2181,7 @@ impl Relay {
                     &c,
                     value.take().unwrap(),
                     true,
+                    interrupted,
                     prepared.take(),
                     &self.result_cache,
                 ))
@@ -2178,6 +2203,7 @@ impl Relay {
                 &c,
                 fail("runtime authorization changed"),
                 false,
+                interrupted,
                 None,
                 &self.result_cache,
             );
@@ -2192,6 +2218,7 @@ impl Relay {
                 &c,
                 value.take().unwrap(),
                 true,
+                interrupted,
                 prepared.take(),
                 &self.result_cache,
             )
@@ -2206,6 +2233,7 @@ impl Relay {
             &c,
             fail("device authorization changed"),
             false,
+            interrupted,
             None,
             &self.result_cache,
         )
@@ -2218,6 +2246,7 @@ impl Relay {
         c: &Connection,
         result: Value,
         authorization_current: bool,
+        interrupted: bool,
         prepared: Option<PreparedResult>,
         result_cache: &Arc<ResultCache>,
     ) -> Value {
@@ -2243,11 +2272,17 @@ impl Relay {
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
-        record.status = if result["isError"] == true {
+        let interrupted = c.family_runtime && (interrupted || !still || !authorization_current);
+        let outcome_unknown = interrupted && record.status == "executing";
+        record.status = if interrupted {
+            "interrupted".into()
+        } else if result["isError"] == true {
             "failed".into()
         } else {
             "completed".into()
         };
+        record.outcome_uncertain = outcome_unknown;
+
         let cache_authority = if record.ephemeral_result && still && authorization_current {
             Self::result_authority(&record)
         } else {
@@ -2274,7 +2309,9 @@ impl Relay {
             Some(device),
             "tool_call",
             Some(tool),
-            if saved && result["isError"] != true {
+            if saved && interrupted {
+                "interrupted"
+            } else if saved && result["isError"] != true {
                 "completed"
             } else {
                 "failed"
@@ -4023,6 +4060,7 @@ async fn full_runtime_handshake(
     public_ip: Option<IpAddr>,
     extended: bool,
     resource_streaming: bool,
+    family_runtime: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -4212,6 +4250,20 @@ async fn full_runtime_handshake(
     if !runtime_frame_send(&mut socket, deadline, &ready_ack).await {
         return;
     }
+    // Resume only after the actual ReadyAck and before publishing a new
+    // routable generation. No token, job arguments or output are retained.
+    let families = if family_runtime {
+        match runtime_family::resume(&s, &mut socket, &stamp, &token_hash).await {
+            Ok(session) => Some(session),
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+                return;
+            }
+        }
+    } else {
+        s.runtime_families.forget(id);
+        None
+    };
     let (tx, rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
@@ -4248,6 +4300,7 @@ async fn full_runtime_handshake(
             transfer_public_ip: public_ip,
             transfer_extended: extended,
             resource_streaming,
+            family_runtime,
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -4275,6 +4328,7 @@ async fn full_runtime_handshake(
         stop_rx,
         update_rx,
         transfer_rx,
+        families,
     )
     .await;
 }
@@ -4373,11 +4427,17 @@ async fn agent(
         let updates = web_update::negotiated(&h);
         let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
+        let family_runtime = s.tenant && runtime_family::negotiated(&h);
+        let frame_max = if family_runtime {
+            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
+        } else {
+            FULL_RUNTIME_MAX_FRAME
+        };
         let mut response = ws
             // Application handshake frames still have their strict 8KiB
             // cap. The negotiated runtime result transport is bounded at 2MiB.
-            .max_message_size(FULL_RUNTIME_MAX_FRAME)
-            .max_frame_size(FULL_RUNTIME_MAX_FRAME)
+            .max_message_size(frame_max)
+            .max_frame_size(frame_max)
             .on_upgrade(move |socket| {
                 full_runtime_handshake(
                     s,
@@ -4392,6 +4452,7 @@ async fn agent(
                     public_ip,
                     extended,
                     resource_streaming,
+                    family_runtime,
                     socket,
                 )
             });
@@ -4402,6 +4463,9 @@ async fn agent(
             extended,
             public_ip.is_some(),
         );
+        if family_runtime {
+            runtime_family::advertise(&mut response);
+        }
         if update_busy {
             response.headers_mut().insert(
                 ai_commander_protocol::official_update::UPDATE_BUSY_HEADER,
@@ -4541,6 +4605,7 @@ async fn agent_conn(
                         transfer_public_ip: None,
                         transfer_extended: false,
                         resource_streaming: false,
+                        family_runtime: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -4590,7 +4655,7 @@ async fn agent_conn(
                 if dispatch.reply.is_closed(){continue;}
                 let expected=dispatch.job.id;
                 let shutdown=dispatch.job.tool=="shutdown";
-                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(fail("call no longer authorized"));continue;}
+                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(fail("call no longer authorized").into());continue;}
                 let result=tokio::select! {
                     biased;
                     _=stop_rx.changed()=>None,
@@ -4600,7 +4665,7 @@ async fn agent_conn(
                     Some(r) if r.id==expected=>{
                         last_heard=Instant::now();
                         let stopping=shutdown && r.result["isError"]!=true;
-                        let _=dispatch.reply.send(r.result);
+                        let _=dispatch.reply.send(r.result.into());
                         if stopping {
                             // Wait for run_call to persist the result and set
                             // Shutdown (or for concurrent revocation). Never
@@ -4609,7 +4674,7 @@ async fn agent_conn(
                             break;
                         }
                     }
-                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}
+                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked").into());break;}
                 }
             }
         }
@@ -4639,6 +4704,7 @@ async fn full_runtime_conn(
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
+    mut families: Option<runtime_family::Session>,
 ) {
     let id = stamp.device_id();
     let generation = stamp.session_generation();
@@ -4646,6 +4712,7 @@ async fn full_runtime_conn(
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
+    let mut recoverable = false;
     loop {
         tokio::select! {
             biased;
@@ -4654,8 +4721,11 @@ async fn full_runtime_conn(
                 Some(Ok(Message::Pong(_))) => last_heard = Instant::now(),
                 Some(Ok(Message::Ping(p))) => {
                     last_heard = Instant::now();
-                    if socket.send(Message::Pong(p)).await.is_err() { break; }
+                    if socket.send(Message::Pong(p)).await.is_err() { recoverable=true; break; }
                 }
+                Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
+                None | Some(Err(_)) => { recoverable=true; break; }
+                Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
                 _ => break,
             },
             _ = heartbeat.tick() => {
@@ -4663,16 +4733,20 @@ async fn full_runtime_conn(
                     authorization_lost = true;
                     break;
                 }
-                if last_heard.elapsed() > Duration::from_secs(20)
-                    || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
+                if last_heard.elapsed() > Duration::from_secs(20) { recoverable=true; break; }
+                if let Some(session)=families.as_mut() {
+                    if let Err(error)=session.maintain(&s,&mut socket,&stamp).await { recoverable=runtime_family::transport_lost(&error); break; }
+                }
+                if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
                 prefer_transfer=false;
-                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx).await{
+                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(), &mut recoverable).await{
                     Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
                 }
             },
             Some(update) = update_rx.recv() => {
+                if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => None,
@@ -4690,11 +4764,18 @@ async fn full_runtime_conn(
                 // A runtime job is freshly constructed from the authenticated
                 // connection stamp, never parsed from caller authority fields.
                 if dispatch.access.scope!=scope || dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
-                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime"));
+                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime").into());
                     continue;
                 }
+                let family_lease = if let Some(session)=families.as_mut() {
+                    match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
+                        Ok(Some(lease))=>Some(lease),
+                        Ok(None)=>{ let _=dispatch.reply.send(fail("runtime family unavailable or capacity exhausted; nothing ran").into()); continue; }
+                        Err(error)=>{ recoverable=runtime_family::transport_lost(&error); let _=dispatch.reply.send(fail("runtime family handshake interrupted; nothing ran").into()); break; }
+                    }
+                } else { None };
                 if !s.mark_runtime_executing_scoped(&stamp, expected, &dispatch.access) {
-                    let _ = dispatch.reply.send(fail("call no longer authorized"));
+                    let _ = dispatch.reply.send(fail("call no longer authorized").into());
                     if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                         authorization_lost = true;
                         break;
@@ -4710,13 +4791,28 @@ async fn full_runtime_conn(
                     args: dispatch.job.args,
                 };
                 if transcript.check_job(&job).is_err() {
-                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran"));
+                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran").into());
                     break;
                 }
-                let reply = tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => None,
-                    r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
+                let reply = if let (Some(session),Some(lease))=(families.as_mut(),family_lease) {
+                    let outcome=tokio::select! {
+                        biased;
+                        _=stop_rx.changed()=>None,
+                        r=tokio::time::timeout(Duration::from_secs(8),session.job(&s,&stamp,&mut socket,lease,job))=>Some(r),
+                    };
+                    match outcome {
+                        Some(Ok(Ok(runtime_family::JobResponse::Reply(reply))))=>Some(reply),
+                        Some(Ok(Ok(runtime_family::JobResponse::Unavailable)))=>{let _=dispatch.reply.send(DispatchReply::Interrupted);continue;}
+                        Some(Ok(Err(ref error)))=>{recoverable=runtime_family::transport_lost(error);None}
+                        Some(Err(_))=>{recoverable=true;None}
+                        None=>None,
+                    }
+                }else{
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => None,
+                        r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
+                    }
                 };
                 match reply {
                     Some(r) if stamp.matches_reply(expected, &r) => {
@@ -4726,13 +4822,14 @@ async fn full_runtime_conn(
                         // worker separately checks again while persisting.
                         if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                             authorization_lost = true;
-                            let _ = dispatch.reply.send(fail("device runtime authorization changed; execution outcome uncertain; not retried"));
+                            let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("device runtime authorization changed; execution outcome uncertain; not retried").into()});
                             break;
                         }
-                        let _ = dispatch.reply.send(r.result);
+                        let _ = dispatch.reply.send(r.result.into());
                     }
                     _ => {
-                        let _ = dispatch.reply.send(fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried"));
+                        if recoverable && let (Some(session),Some(lease))=(families.as_mut(),family_lease) { session.discard_uncertain(lease); }
+                        let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried").into()});
                         break;
                     }
                 }
@@ -4741,6 +4838,12 @@ async fn full_runtime_conn(
     }
     transcript.abort();
     let terminal = *stop_rx.borrow();
+    recoverable &= families.is_some();
+    if recoverable && terminal == ConnectionStop::Running && !authorization_lost {
+        if let Some(session) = families.take() {
+            s.runtime_families.retain(&s, &stamp, session);
+        }
+    }
     match terminal {
         ConnectionStop::Revoked => {
             send_agent_close(&mut socket, CLOSE_REVOKED, "device revoked").await
@@ -4750,6 +4853,8 @@ async fn full_runtime_conn(
         }
         ConnectionStop::Running if authorization_lost => {
             send_agent_close(&mut socket, CLOSE_REVOKED, "runtime authorization changed").await
+        }
+        ConnectionStop::Running if recoverable => { /* Drop failed transport, do not send intentional close. */
         }
         ConnectionStop::Running => {
             let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
@@ -7037,6 +7142,7 @@ mod dormant_client_binding_tests {
                         transfer_public_ip: None,
                         transfer_extended: false,
                         resource_streaming: false,
+                        family_runtime: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
@@ -7245,6 +7351,7 @@ mod stale_wire_pending_tests {
                             transfer_public_ip: None,
                             transfer_extended: false,
                             resource_streaming: false,
+                            family_runtime: false,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),

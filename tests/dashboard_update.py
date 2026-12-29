@@ -12,7 +12,7 @@ def scenario(browser, language, width):
     offer = {'id': 'abcdabcd-1234-4123-8123-123456789abc', 'version': 'v0.3.1'}
     device = {'device_name': 'Demo', 'id': 'abcdef01-2345-4678-9012-345678901234',
               'platform': 'linux', 'status': 'online', 'release_version': 'v0.3.0', 'update': offer}
-    other = {**device, 'device_name': 'Other', 'id': 'other', 'status': 'offline'}
+    other = {**device, 'device_name': 'Other', 'id': 'other', 'status': 'offline', 'reconnecting': True}
     legacy = {**device, 'device_name': 'Legacy', 'id': 'legacy', 'platform': 'windows', 'manual_update_version': 'v0.3.3'}
     del legacy['update']
 
@@ -45,6 +45,9 @@ def scenario(browser, language, width):
     button = page.locator('.device-update')
     confirm = page.locator('#device-action-confirm')
     expect(button).to_have_count(1)
+    reconnect_badge=page.locator('.row').filter(has_text='Other').locator('.badge')
+    expect(reconnect_badge).to_have_text('离线 · 重连中' if language=='zh-CN' else 'Offline · Reconnecting')
+    assert not reconnect_badge.evaluate("el=>el.classList.contains('online')")
     expect(page.locator('.row').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
     expect(button).to_have_text('更新至 v0.3.1' if language == 'zh-CN' else 'Update to v0.3.1')
     assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
@@ -58,7 +61,9 @@ def scenario(browser, language, width):
     # A new authenticated generation invalidates the pending dialog, even
     # if the target version and device ID have not changed.
     offer['id'] = '11111111-1222-4333-8444-555555555555'
+    del other['reconnecting']
     expect(confirm).to_have_count(0, timeout=9000)
+    expect(reconnect_badge).to_have_text('离线' if language=='zh-CN' else 'Offline')
     assert not posts
     button.click()
     retired=offer['id']
@@ -86,7 +91,9 @@ if __name__ == '__main__':
         for engine in (pw.chromium, pw.webkit):
             browser = engine.launch()
             try:
+                scenario(browser, 'zh-CN', 320)
                 scenario(browser, 'zh-CN', 390)
+                scenario(browser, 'en-US', 320)
                 scenario(browser, 'en-US', 1280)
             finally:
                 browser.close()

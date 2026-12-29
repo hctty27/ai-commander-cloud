@@ -59,12 +59,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b
+          ref: 45df93ac91bff21f0c008ff0a320345f75b15abd
           path: fixture-file-transfer-agent
           persist-credentials: false
       - name: Build exact native transfer fixture once for both database tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 8e3733a62c34d7a73eff22b94a5cd4ffa7b4861b
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 45df93ac91bff21f0c008ff0a320345f75b15abd
+          # Preserve cached third-party dependencies, but never reuse a
+          # previous checked-out native/protocol package fingerprint.
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-file-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-agent
           sha256sum target/debug/file-transfer-agent
@@ -77,9 +80,11 @@ jobs:
       - name: Build immutable legacy capacity fixture for mixed wire compatibility
         run: |
           test "$(git -C fixture-v1-transfer-agent rev-parse HEAD)" = 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-v1-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-v1-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-v1-agent
           sha256sum target/debug/file-transfer-v1-agent
+          test "$(sha256sum target/debug/file-transfer-v1-agent | cut -d' ' -f1)" != "$(sha256sum target/debug/file-transfer-agent | cut -d' ' -f1)"
       - name: Test fresh PostgreSQL and offline SQLite migration
         env:
           AIC_POSTGRES_TLS: disable
@@ -93,7 +98,7 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
-          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP
