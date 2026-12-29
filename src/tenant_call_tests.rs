@@ -128,6 +128,19 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         }
     })
     .await?;
+    // The caller timeout can win just after the finish transaction has
+    // removed the live slot. Persisting the deferred marker must not
+    // resurrect work, lose its terminal result, or trigger another dispatch.
+    {
+        let mut i = relay.inner.lock().unwrap();
+        let mut completed = i.call(a.scope, id)?.unwrap();
+        assert_eq!(completed.status, "completed");
+        let result = completed.result.clone();
+        completed.deferred = true;
+        assert!(Relay::remember(&mut i, completed));
+        assert!(i.calls.is_empty());
+        assert_eq!(i.call(a.scope, id)?.unwrap().result, result);
+    }
     let duplicate = ReviewAuthorization { id, generation };
     let denied = relay
         .dispatch_inner_scoped(
