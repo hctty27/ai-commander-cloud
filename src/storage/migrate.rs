@@ -361,7 +361,37 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
         {
             continue;
         }
-        let n = transfer(tx, source, table, cols)?;
+        let mut cols = cols.to_vec();
+        if *table == "auth_tokens"
+            && source
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('auth_tokens') WHERE name='family_selector'",
+                )?
+                .exists([])?
+        {
+            let mut stmt = source.prepare(
+                "SELECT kind,family,family_selector FROM auth_tokens WHERE family_selector IS NOT NULL",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let kind: i64 = row.get(0)?;
+                let family: String = row.get(1)?;
+                let selector: String = row.get(2)?;
+                ensure!(
+                    kind == 1
+                        && family
+                            .parse::<uuid::Uuid>()
+                            .ok()
+                            .map(crate::oauth_db::sql_family_selector)
+                            .as_ref()
+                            == Some(&selector),
+                    "invalid derived OAuth family selector"
+                );
+            }
+            tx.batch_execute("ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT")?;
+            cols.push("family_selector");
+        }
+        let n = transfer(tx, source, table, &cols)?;
         println!("Verified {}.{}: {} rows", s.name(), table, n);
     }
     if matches!(s, Schema::Relay) {

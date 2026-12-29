@@ -4,7 +4,7 @@ import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogCont
 import type { AuthorizedClient, GrantFamily } from './authorized-clients-contract'
 import './authorized-clients.css'
 type Translate=(key:string,values?:Record<string,unknown>)=>string
-const props=defineProps<{rows:AuthorizedClient[];locale:string;status:'loading'|'ready'|'error';epoch:number;translate:Translate;refresh:()=>void;revoke:(client:AuthorizedClient)=>Promise<void>;extend:(client:AuthorizedClient,family:GrantFamily,days:number)=>Promise<boolean>}>()
+const props=defineProps<{rows:AuthorizedClient[];locale:string;status:'loading'|'ready'|'error';epoch:number;translate:Translate;refresh:()=>void;revoke:(client:AuthorizedClient)=>Promise<void>;extend:(client:AuthorizedClient,family:GrantFamily,days:number)=>Promise<boolean>;pageClients:(direction:'previous'|'next',cursor:string)=>Promise<void>;pageFamilies:(client:AuthorizedClient,direction:'previous'|'next',cursor:string)=>Promise<void>;navigation:{previous:string|null;next:string|null}}>()
 const selection=shallowRef<AuthorizedClient|null>(null),busy=ref(false),paging=ref(false)
 async function changePage(direction:'previous'|'next',cursor:string,row?:AuthorizedClient){if(paging.value||busy.value)return;paging.value=true;try{if(row)await props.pageFamilies(row,direction,cursor);else await props.pageClients(direction,cursor)}finally{paging.value=false}}
 const family=shallowRef<GrantFamily|null>(null),days=ref(7),extendError=ref(false)
