@@ -22,9 +22,19 @@ export function match(request, host=HOST) {
       request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")) return;
   const [, install, version, name, filename, extra] = u.pathname.split("/");
   if (install !== "install" || !versionParts(version) || extra !== undefined) return;
-  if (filename === undefined && scripts.has(name)) return {version, component: name === "linux.sh" ? "linux" : "windows", key: version + "/" + name, mime:"text/plain; charset=utf-8"};
-  if (name === "packages" && suffixes.some(s => filename === "ai-commander-" + version + "-" + s))
-    return {version, component: filename.endsWith("-server.tar.gz") ? "cloud" : filename.endsWith(".zip") ? "windows" : "linux", key: version + "/packages/" + filename, mime:"application/octet-stream"};
+  let component, leaf, mime;
+  if (filename === undefined && scripts.has(name)) {
+    component = name === "linux.sh" ? "linux" : "windows";
+    leaf = name;
+    mime = "text/plain; charset=utf-8";
+  } else if (name === "packages" && suffixes.some(s => filename === "ai-commander-" + version + "-" + s)) {
+    component = filename.endsWith("-server.tar.gz") ? "cloud" : filename.endsWith(".zip") ? "windows" : "linux";
+    leaf = "packages/" + filename;
+    mime = "application/octet-stream";
+  } else return;
+  const legacyKey = version + "/" + leaf;
+  const prefix = component === "cloud" ? "cloud" : "agent/" + component;
+  return {version, component, key: prefix + "/" + legacyKey, legacyKey, mime};
 }
 function noStore(response) {
   const headers = new Headers(response.headers);
@@ -51,7 +61,12 @@ export async function serve(request, env, ctx, origin=fetch, edgeCache=caches.de
     const cacheKey = new Request(request.url, {method:"GET"});
     const cached = await edgeCache.match(cacheKey);
     if (cached) return noStore(cached);
-    const object = await env.RELEASES.get(item.key);
+    // New independent publishers write disjoint component prefixes. A missing
+    // object (R2 returns null) may be an immutable historical release: read the
+    // original flat key without copying or deleting anything. An ambiguous,
+    // malformed or failed new lookup falls through to Cloud, not another key.
+    let object = await env.RELEASES.get(item.key);
+    if (object === null) object = await env.RELEASES.get(item.legacyKey);
     if (!object) return origin(request);
     const sha = object.customMetadata?.sha256;
     if (!sha || !/^[a-f0-9]{64}$/.test(sha) || object.size <= 0 || object.size > 67108864) return origin(request);
