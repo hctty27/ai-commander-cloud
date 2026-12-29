@@ -92,7 +92,7 @@ pub(crate) fn cloud_repository() -> String {
 }
 fn doc_url(id: &str) -> String {
     format!(
-        "https://github.com/{}/blob/main/cloud/docs/help/{id}.md",
+        "https://github.com/{}/blob/main/docs/help/{id}.md",
         cloud_repository()
     )
 }

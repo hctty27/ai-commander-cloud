@@ -10,7 +10,7 @@ IMAGE_RE=r"ghcr\.io/[a-z0-9_.-]+/ai-commander-cloud@sha256:[a-f0-9]{64}"
 def git(*args):
     return subprocess.check_output(["git","-C",str(ROOT),*args],text=True).strip()
 def version():
-    p=ROOT/"cloud"
+    p=ROOT
     raw=(p/"release.version").read_text()
     v=raw.strip()
     require(raw==v+"\n" and numbers(v)>=numbers(MIN_VERSION),"invalid Cloud version")
@@ -46,7 +46,7 @@ def verify(dist,public,published,image=None):
     verify_signature(raw,(dist/"cloud-release.sig").read_bytes(),public,DOMAIN)
     m=json.loads(raw)
     require(m["tag"]=="cloud-"+v and m["component"]=="cloud" and m["version"]==v and m["published"] is published and m["sequence"]==sequence(v) and m["publisher_public_key_id"]==digest(public),"manifest identity mismatch")
-    require(m["source_commit"]==git("rev-parse","HEAD") and m["source_tree"]==git("rev-parse","HEAD:cloud") and m["protocol_revision"]==rev,"manifest provenance mismatch")
+    require(m["source_commit"]==git("rev-parse","HEAD") and m["source_tree"]==git("rev-parse","HEAD^{tree}") and m["protocol_revision"]==rev,"manifest provenance mismatch")
     require(len(m["packages"])==1 and m["packages"][0]["name"]==package and pin((dist/package).read_bytes())=={k:m["packages"][0][k] for k in ("size","sha256")},"package pin mismatch")
     if published:
         require(re.fullmatch(IMAGE_RE,m.get("cloud_image","")) and m["cloud_image"]==image,"immutable Cloud digest mismatch")
@@ -55,7 +55,7 @@ def assemble(dist,key,public,published,image,run):
     v,rev=version()
     record=json.loads((dist/"linux-server.record.json").read_text())
     name=f"ai-commander-{v}-linux-x86_64-server.tar.gz"
-    require(record["version"]==v and record["name"]==name and record["platform"]=="linux-x86_64-musl" and record["source_commit"]==git("rev-parse","HEAD") and record["source_tree"]==git("rev-parse","HEAD:cloud") and record["validated_ci_run"]==int(run),"verified archive provenance mismatch")
+    require(record["version"]==v and record["name"]==name and record["platform"]=="linux-x86_64-musl" and record["source_commit"]==git("rev-parse","HEAD") and record["source_tree"]==git("rev-parse","HEAD^{tree}") and record["validated_ci_run"]==int(run),"verified archive provenance mismatch")
     require(pin((dist/name).read_bytes())=={k:record[k] for k in ("size","sha256")},"verified archive integrity mismatch")
     require(openssl("pkey","-in",key,"-pubout","-outform","DER")[-32:]==public,"Cloud signing key mismatch")
     body={"component":"cloud","version":v,"tag":"cloud-"+v,"source_commit":record["source_commit"],"source_tree":record["source_tree"],"protocol_repository":PROTOCOL_REPO,"protocol_revision":rev,"build_ci_run":int(run),"integration_ci_run":int(run),"sequence":sequence(v),"published":published,"publisher_public_key_id":digest(public),"installer_channel_activated":False,"packages":[{k:record[k] for k in ("name","size","sha256","members","member_sizes")}]}

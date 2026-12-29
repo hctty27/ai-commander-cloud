@@ -23,10 +23,10 @@ jobs:
         with:
           node-version: '24.24.0'
           cache: npm
-          cache-dependency-path: cloud/frontend/package-lock.json
-      - working-directory: cloud/frontend
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
         run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+      - run: git diff --exit-code -- web/dashboard.js web/dashboard.css web/dashboard.js.gz web/dashboard.js.br web/dashboard.css.gz web/dashboard.css.br web/dashboard_etags.rs
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -34,13 +34,10 @@ jobs:
         run: |
           python -m pip install playwright==1.62.0
           python -m playwright install --with-deps chromium webkit
-          python cloud/tests/dashboard_update.py
-          python cloud/tests/dashboard_installer_locale.py
+          python tests/dashboard_update.py
+          python tests/dashboard_installer_locale.py
 
   dashboard-browser:
-    defaults:
-      run:
-        working-directory: cloud
     strategy:
       fail-fast: false
       matrix:
@@ -74,19 +71,19 @@ jobs:
         if: always()
         with:
           name: apple-dashboard-${{ matrix.engine }}-simulated-preview
-          path: cloud/apple-dashboard-preview/*.png
+          path: apple-dashboard-preview/*.png
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always() && matrix.engine == 'chromium'
         with:
           name: apple-dashboard-review-simulated
           path: |
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
+            apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
+            apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
+            apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
+            apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
+            apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
+            apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
           if-no-files-found: warn
       - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
         run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
@@ -101,9 +98,9 @@ jobs:
         with:
           name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
           path: |
-            cloud/device-dialog-preview/*.png
-            cloud/dashboard-mobile-screenshots/*.png
-            cloud/aic-dashboard-*.png
+            device-dialog-preview/*.png
+            dashboard-mobile-screenshots/*.png
+            aic-dashboard-*.png
           if-no-files-found: warn
 
 
@@ -143,8 +140,10 @@ jobs:
           set -euo pipefail
           test "$(git -C fixture-agent rev-parse HEAD)" = 779a588b2c04f54b735b7648496e496e3f3c6d6a
           work="$RUNNER_TEMP/signed-fixture"
-          mkdir "$work"
-          git archive HEAD cloud | tar -xf - -C "$work"
+          # The historical fixture patcher uses a synthetic staging layout
+          # (agent/ and cloud/) only; neither product repository is nested.
+          mkdir -p "$work/cloud"
+          git archive HEAD | tar -xf - -C "$work/cloud"
           git -C fixture-agent archive HEAD agent | tar -xf - -C "$work"
           cd "$work"
           AIC_COMPONENT_RELEASE_FIXTURE="$COMPONENT" python3 cloud/tests/stage_web_update_fixture.py

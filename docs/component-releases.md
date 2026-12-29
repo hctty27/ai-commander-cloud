@@ -4,7 +4,7 @@ AI Commander uses two public repositories and three separately versioned stable 
 
 | Component | Version source | Tag | Published output |
 | --- | --- | --- | --- |
-| Cloud | `cloud/release.version` | `cloud-vX.Y.Z` | Server tarball, signed Cloud manifest, GHCR image `cloud-vX.Y.Z` |
+| Cloud | `release.version` | `cloud-vX.Y.Z` | Server tarball, signed Cloud manifest, GHCR image `cloud-vX.Y.Z` |
 | Linux Agent | `agent/releases/linux.version` | `linux-agent-vX.Y.Z` | Linux Agent tarball, signed single-platform manifest, installer channel |
 | Windows Agent | `agent/releases/windows.version` | `windows-agent-vX.Y.Z` | Windows Agent zip, signed single-platform manifest, installer channel |
 
@@ -85,7 +85,7 @@ activating an Agent package does not replace the Cloud binary/image.
 
 ## Publishing this repository
 
-The imported v0.3.10 release is not re-issued. Advance only `cloud/release.version`
+The imported v0.3.10 release is not re-issued. Advance only `release.version`
 and open a PR. The normal Cloud CI builds only Cloud and downloads pinned public
 Agent binaries for SQLite/PostgreSQL, OAuth and real WSS/MCP integration.
 The browser workflow checks Chromium and WebKit. The manually dispatched

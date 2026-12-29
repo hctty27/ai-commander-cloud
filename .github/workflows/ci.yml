@@ -28,9 +28,6 @@ jobs:
           --health-interval 2s
           --health-timeout 3s
           --health-retries 20
-    defaults:
-      run:
-        working-directory: cloud
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -43,7 +40,7 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cloud
+          workspaces: .
       - name: Check formatting and run Cloud tests
         run: |
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/cloud-metadata.json"
@@ -71,11 +68,11 @@ jobs:
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
-          python3 ../.github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
+          python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
           AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Published current Agent with actual SQLite, WSS and MCP
         run: |
-          python3 ../.github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
+          python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
           AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
           AIC_TEST_AGENT_VERSION=v0.3.10 python3 tests/device_release_notice.py
           python3 tests/oidc_login.py
@@ -84,16 +81,17 @@ jobs:
       - name: Actual public signed Agent activation and isolated Cloud manifest proof
         run: |
           set -euo pipefail
-          python3 ../.github/scripts/test_cloud_release.py
-          python3 ../.github/scripts/test_cloud_r2_layout.py
+          python3 tests/historical_installer_pins.py
+          python3 .github/scripts/test_cloud_release.py
+          python3 .github/scripts/test_cloud_r2_layout.py
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           curl -fsSL --retry 3 --max-time 180 https://github.com/hctty27/ai-commander/releases/download/linux-agent-v0.3.10/component-channel.tar.gz -o "$d/channel.tar.gz"
           echo "e840a5e7411d88493b986a44887b45ca0be5467f5012bee44d61660ac5eed548  $d/channel.tar.gz" | sha256sum -c -
           mkdir "$d/releases"
-          python3 ../.github/scripts/activate_agent.py activate --platform linux --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
+          python3 .github/scripts/activate_agent.py activate --platform linux --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test "$(cat "$d/releases/linux/active")" = v0.3.10
-          ! python3 ../.github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
+          ! python3 .github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test ! -e "$d/releases/windows"
 
 
@@ -108,7 +106,7 @@ jobs:
         with:
           node-version: '24.24.0'
           cache: npm
-          cache-dependency-path: cloud/frontend/package-lock.json
-      - working-directory: cloud/frontend
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
         run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+      - run: git diff --exit-code -- web/dashboard.js web/dashboard.css web/dashboard.js.gz web/dashboard.js.br web/dashboard.css.gz web/dashboard.css.br web/dashboard_etags.rs
