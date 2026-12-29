@@ -315,6 +315,70 @@ fn transfer(
     );
     Ok(hashes.len())
 }
+fn validate_family_selectors(source: &Connection) -> Result<()> {
+    let mut stmt = source.prepare(
+        "SELECT kind,family,family_selector FROM auth_tokens WHERE family_selector IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: i64 = row.get(0)?;
+        let family: String = row.get(1)?;
+        let selector: String = row.get(2)?;
+        ensure!(
+            kind == 1
+                && family
+                    .parse::<uuid::Uuid>()
+                    .ok()
+                    .map(crate::oauth_db::sql_family_selector)
+                    .as_ref()
+                    == Some(&selector),
+            "invalid derived OAuth family selector"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod selector_migration_tests {
+    use super::*;
+
+    #[test]
+    fn derived_selector_nullable_only_refresh_and_exact() -> Result<()> {
+        let source = Connection::open_in_memory()?;
+        source.execute_batch(
+            "CREATE TABLE auth_tokens(kind INTEGER,family TEXT,family_selector TEXT)",
+        )?;
+        let family = uuid::Uuid::new_v4();
+        let selector = crate::oauth_db::sql_family_selector(family);
+        let family = family.to_string();
+        for kind in 0..=2i64 {
+            source.execute(
+                "INSERT INTO auth_tokens VALUES(?1,?2,NULL)",
+                rusqlite::params![kind, family],
+            )?;
+        }
+        source.execute(
+            "INSERT INTO auth_tokens VALUES(1,?1,?2)",
+            rusqlite::params![family, selector],
+        )?;
+        validate_family_selectors(&source)?;
+        for kind in [0i64, 2] {
+            source.execute(
+                "INSERT INTO auth_tokens VALUES(?1,?2,?3)",
+                rusqlite::params![kind, family, selector],
+            )?;
+            assert!(validate_family_selectors(&source).is_err());
+            source.execute(
+                "DELETE FROM auth_tokens WHERE kind=?1 AND family_selector IS NOT NULL",
+                [kind],
+            )?;
+        }
+        source.execute("INSERT INTO auth_tokens VALUES(1,?1,'wrong')", [&family])?;
+        assert!(validate_family_selectors(&source).is_err());
+        Ok(())
+    }
+}
+
 fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()> {
     tx.batch_execute(&format!(
         "CREATE SCHEMA {}; SET LOCAL search_path TO {}, pg_catalog;",
@@ -369,25 +433,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 )?
                 .exists([])?
         {
-            let mut stmt = source.prepare(
-                "SELECT kind,family,family_selector FROM auth_tokens WHERE family_selector IS NOT NULL",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let kind: i64 = row.get(0)?;
-                let family: String = row.get(1)?;
-                let selector: String = row.get(2)?;
-                ensure!(
-                    kind == 1
-                        && family
-                            .parse::<uuid::Uuid>()
-                            .ok()
-                            .map(crate::oauth_db::sql_family_selector)
-                            .as_ref()
-                            == Some(&selector),
-                    "invalid derived OAuth family selector"
-                );
-            }
+            validate_family_selectors(source)?;
             tx.batch_execute("ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT")?;
             cols.push("family_selector");
         }
