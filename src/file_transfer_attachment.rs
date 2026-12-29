@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -164,8 +164,32 @@ fn public_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v) => ipv6_global(v),
     }
 }
+fn safe_domain(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !["localhost", "local", "internal", "invalid", "test", "example", "onion"]
+            .iter()
+            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        && host != "home.arpa"
+        && !host.ends_with(".home.arpa")
+}
 pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
-    if raw.len() > 8192 || raw.chars().any(|c| c.is_control()) {
+    if raw.len() > 8192 || raw.trim() != raw || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if !raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || raw.contains('\\')
+        || raw[8..].split(['/', '?', '#']).next()?.contains('@')
+    {
         return None;
     }
     let u = url::Url::parse(raw).ok()?;
@@ -175,22 +199,50 @@ pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
         || !u.username().is_empty()
         || u.password().is_some()
         || u.fragment().is_some()
-        || !host.ends_with(".oaiusercontent.com")
-        || host.ends_with('.')
-        || host.split('.').any(|label| label.is_empty())
+        || !safe_domain(host)
     {
         return None;
     }
     Some(u)
 }
+fn approved_addresses(addresses: &[SocketAddr]) -> bool {
+    !addresses.is_empty()
+        && addresses.len() <= 32
+        && addresses.iter().all(|a| a.port() == 443 && public_ip(a.ip()))
+}
+fn redirect_target(base: &url::Url, location: &str) -> Option<url::Url> {
+    if location.len() > 8192
+        || location.trim() != location
+        || location.contains('\\')
+        || location.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let authority = location.strip_prefix("//").or_else(|| {
+        location
+            .get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("https://"))
+            .map(|_| &location[8..])
+    });
+    if authority.is_some_and(|a| {
+        a.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|h| h.contains('@'))
+    }) {
+        return None;
+    }
+    trusted_url(base.join(location).ok()?.as_str())
+}
 /// Authenticated caller-facing diagnostic only. Never log or return a raw
 /// reference, path, query, fragment, credentials, file id or IP literal.
 pub(super) fn provider_rejection(raw: Option<&str>) -> String {
-    let Some(raw) = raw.filter(|s| s.len() <= 8192 && !s.chars().any(|c| c.is_control())) else {
-        return "unsupported attachment provider (missing or malformed URL)".into();
+    let Some(raw) = raw.filter(|s| {
+        s.len() <= 8192 && s.trim() == *s && !s.chars().any(|c| c.is_control())
+    }) else {
+        return "invalid attachment URL (missing or malformed URL)".into();
     };
     let Ok(u) = url::Url::parse(raw) else {
-        return "unsupported attachment provider (malformed URL)".into();
+        return "invalid attachment URL (malformed URL)".into();
     };
     // Fixed scheme names only; a caller-controlled custom scheme can contain
     // sensitive data. For non-network references, never report any host.
@@ -203,7 +255,7 @@ pub(super) fn provider_rejection(raw: Option<&str>) -> String {
         _ => "other",
     };
     if !matches!(scheme, "https" | "http") {
-        return format!("unsupported attachment provider (non-HTTPS scheme: {scheme})");
+        return format!("invalid attachment URL (non-HTTPS scheme: {scheme})");
     }
     let host = match u.domain() {
         Some(domain)
@@ -231,53 +283,72 @@ pub(super) fn provider_rejection(raw: Option<&str>) -> String {
     } else if u.fragment().is_some() {
         "fragment not permitted"
     } else {
-        "unsupported host"
+        "unsupported or invalid host"
     };
-    format!("unsupported attachment provider ({reason}; scheme={scheme}; host={host})")
+    format!("invalid attachment URL ({reason}; scheme={scheme}; host={host})")
 }
-/// Fetch only documented provider-owned content domains. DNS is resolved once
-/// and every answer must be globally routed; the exact approved socket set is
-/// pinned while TLS still verifies the provider hostname. No redirect, proxy,
-/// cookies, ambient auth or request headers copied from the caller.
-pub(super) async fn fetch(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool> {
-    let u = trusted_url(raw).context("unsupported attachment provider")?;
-    let host = u
-        .domain()
-        .context("unsupported attachment provider")?
-        .to_owned();
-    let addresses: Vec<_> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), 443)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
-    .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
-    .collect();
-    ensure!(
-        !addresses.is_empty()
-            && addresses.len() <= 32
-            && addresses.iter().all(|a| public_ip(a.ip())),
-        "attachment resolution refused"
-    );
-    ensure!(live(), "transfer authority expired");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(120))
-        .resolve_to_addrs(&host, &addresses)
-        .build()
-        .map_err(|_| anyhow::anyhow!("attachment transport unavailable"))?;
-    let mut response = client
-        .get(u)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
+/// Fetch an explicitly supplied attachment reference from public HTTPS.
+/// Every hop is independently resolved once; every address must be public
+/// and the exact approved sockets are pinned while TLS verifies the hostname.
+/// No cookies, Referer, proxies, ambient authentication or caller headers.
+pub(super) async fn fetch(raw: &str, live: impl FnMut() -> bool) -> Result<Spool> {
+    tokio::time::timeout(Duration::from_secs(120), fetch_inner(raw, live))
         .await
-        .map_err(|_| anyhow::anyhow!("attachment download failed"))?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "attachment download refused"
-    );
+        .map_err(|_| anyhow::anyhow!("attachment download timed out"))?
+}
+async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool> {
+    let mut u = trusted_url(raw).context("invalid attachment URL")?;
+    let mut response = {
+        let mut redirects = 0;
+        loop {
+            ensure!(live(), "transfer authority expired");
+            let host = u.domain().context("invalid attachment URL")?.to_owned();
+            let addresses: Vec<_> = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 443)),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
+            .map_err(|_| anyhow::anyhow!("attachment resolution failed"))?
+            .collect();
+            ensure!(approved_addresses(&addresses), "attachment resolution refused");
+            ensure!(live(), "transfer authority expired");
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(120))
+                .resolve_to_addrs(&host, &addresses)
+                .build()
+                .map_err(|_| anyhow::anyhow!("attachment transport unavailable"))?;
+            let response = client
+                .get(u.clone())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("attachment download failed"))?;
+            ensure!(live(), "transfer authority expired");
+            if response.status() == reqwest::StatusCode::OK {
+                break response;
+            }
+            ensure!(
+                matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308),
+                "attachment download refused"
+            );
+            ensure!(redirects < 3, "attachment redirect limit reached");
+            let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+            let location = locations
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .context("attachment redirect refused")?;
+            ensure!(locations.next().is_none(), "attachment redirect refused");
+            u = redirect_target(&u, location).context("attachment redirect refused")?;
+            redirects += 1;
+            // The next GET uses a new client and fresh validated DNS pin.
+            // Never forward the previous URL as a Referer or carry headers.
+        }
+    };
     ensure!(
         response.content_length().is_none_or(|n| n <= MAX_BYTES),
         "file too large"
@@ -311,17 +382,33 @@ mod tests {
         for bad in [
             "http://files.oaiusercontent.com/x",
             "https://files.oaiusercontent.com.evil.invalid/x",
-            "https://evil-oaiusercontent.com/x",
             "https://x@files.oaiusercontent.com/x",
+            "https://@files.oaiusercontent.com/x",
+            "https:files.oaiusercontent.com/x",
             "https://files.oaiusercontent.com:444/x",
             "https://files.oaiusercontent.com./x",
             "https://127.0.0.1/x",
             "https://[::ffff:127.0.0.1]/x",
             "https://files.oaiusercontent.com/x#y",
+            "https://localhost/x",
+            "https://foo.local/x",
+            "https://foo.internal/x",
+            "https://example.invalid/x",
+            "https://foo.home.arpa/x",
+            "https://bad_label.example.net/x",
+            "https://files.oaiusercontent.com/x\n",
         ] {
             assert!(trusted_url(bad).is_none());
         }
-        assert!(trusted_url("https://files.oaiusercontent.com/path?secret=opaque").is_some());
+        for valid in [
+            "https://files.oaiusercontent.com/path?secret=opaque",
+            "https://storage.googleapis.com/synthetic/path",
+            "https://example.blob.core.windows.net/synthetic/path",
+            "https://raw.githubusercontent.com/owner/repo/commit/path",
+            "https://downloads.example.net/synthetic/path",
+        ] {
+            assert!(trusted_url(valid).is_some());
+        }
         for bad in [
             "127.0.0.1",
             "10.2.3.4",
@@ -343,41 +430,78 @@ mod tests {
         assert!(public_ip("2606:4700::1111".parse().unwrap()));
     }
     #[test]
+    fn redirect_and_every_dns_answer_must_stay_public_https() {
+        let base = trusted_url("https://downloads.example.net/a?old=secret").unwrap();
+        assert_eq!(
+            redirect_target(&base, "/next?new=capability").unwrap().as_str(),
+            "https://downloads.example.net/next?new=capability"
+        );
+        assert_eq!(
+            redirect_target(&base, "https://storage.googleapis.com/next")
+                .unwrap()
+                .as_str(),
+            "https://storage.googleapis.com/next"
+        );
+        for bad in [
+            "http://downloads.example.net/next",
+            "//127.0.0.1/next",
+            "https://[::1]/next",
+            "https://169.254.169.254/next",
+            "https://user:secret@downloads.example.net/next",
+            "//@downloads.example.net/next",
+            "https://downloads.example.net:8443/next",
+            "https://downloads.example.net/next#fragment",
+            "https://internal.home.arpa/next",
+            "/next\n",
+        ] {
+            assert!(redirect_target(&base, bad).is_none());
+        }
+        let public = "8.8.8.8:443".parse().unwrap();
+        let public_v6 = "[2606:4700::1111]:443".parse().unwrap();
+        let private = "127.0.0.1:443".parse().unwrap();
+        assert!(approved_addresses(&[public, public_v6]));
+        assert!(!approved_addresses(&[]));
+        assert!(!approved_addresses(&[public, private]));
+        assert!(!approved_addresses(&[public, "[::ffff:10.0.0.1]:443".parse().unwrap()]));
+        assert!(!approved_addresses(&["8.8.8.8:8443".parse().unwrap()]));
+        assert!(!approved_addresses(&vec![public; 33]));
+    }
+    #[test]
     fn provider_diagnostic_does_not_expose_reference_secrets() {
         let cases = [
             (
                 Some(
                     "https://different.example.invalid/private-file-id?secret=opaque#private-fragment",
                 ),
-                "unsupported attachment provider (fragment not permitted; scheme=https; host=different.example.invalid)",
+                "invalid attachment URL (fragment not permitted; scheme=https; host=different.example.invalid)",
             ),
             (
                 Some("https://secret-user:secret-password@files.oaiusercontent.com/private-path"),
-                "unsupported attachment provider (userinfo not permitted; scheme=https; host=files.oaiusercontent.com)",
+                "invalid attachment URL (userinfo not permitted; scheme=https; host=files.oaiusercontent.com)",
             ),
             (
                 Some("https://127.0.0.1/private-path?secret=opaque"),
-                "unsupported attachment provider (unsupported host; scheme=https; host=host-unavailable-or-ip-literal)",
+                "invalid attachment URL (unsupported or invalid host; scheme=https; host=host-unavailable-or-ip-literal)",
             ),
             (
                 Some("sandbox:/mnt/data/private-file"),
-                "unsupported attachment provider (non-HTTPS scheme: sandbox)",
+                "invalid attachment URL (non-HTTPS scheme: sandbox)",
             ),
             (
                 Some("https://abcdefghijklmnopqrstuvwxyz0123456789.example.invalid/private"),
-                "unsupported attachment provider (unsupported host; scheme=https; host=domain-withheld)",
+                "invalid attachment URL (unsupported or invalid host; scheme=https; host=domain-withheld)",
             ),
             (
                 Some("https://0123456789abcdef.example.invalid/private"),
-                "unsupported attachment provider (unsupported host; scheme=https; host=domain-withheld)",
+                "invalid attachment URL (unsupported or invalid host; scheme=https; host=domain-withheld)",
             ),
             (
                 Some("https://files.oaiusercontent.com:444/private?secret=opaque"),
-                "unsupported attachment provider (unsupported port; scheme=https; host=files.oaiusercontent.com)",
+                "invalid attachment URL (unsupported port; scheme=https; host=files.oaiusercontent.com)",
             ),
             (
                 None,
-                "unsupported attachment provider (missing or malformed URL)",
+                "invalid attachment URL (missing or malformed URL)",
             ),
         ];
         for (raw, expected) in cases {

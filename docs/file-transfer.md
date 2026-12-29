@@ -7,10 +7,12 @@ grant additional OS permissions and do not serve a public file repository.
 
 - **ChatGPT input**: `upload_attachment` accepts the documented native
   `openai/fileParams` file reference (download_url and file_id, optional mime_type
-  and file_name). The signed URL is accepted only on HTTPS provider-owned
-  *.oaiusercontent.com DNS names, with globally routable pinned DNS, verified
-  TLS, no redirects or proxy, and no ambient credentials. Other origins are
-  refused; file_id by itself does not authenticate an arbitrary URL.
+  and file_name). A user-authorized reference can use a public HTTPS origin
+  with a valid domain name and port 443. Each of up to three redirects is
+  independently validated, resolved and pinned to globally routable addresses
+  with verified TLS; private/special networks, IP literals, userinfo, fragments,
+  proxies, and ambient credentials are refused. No Referer or raw URL is logged.
+  A file_id alone is not a reusable transfer grant.
 - **Other MCP clients**: `prepare_file_upload` returns an exact one-file
   HTTPS endpoint and a short-lived authorization header. Send the local file
   with `curl --data-binary @local-file -H 'Content-Type: application/octet-stream' -H 'Authorization: AICTransfer <returned-key>' <returned-url>`.
