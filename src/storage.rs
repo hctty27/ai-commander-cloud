@@ -307,6 +307,11 @@ mod postgres_tests {
             Db::open_tenant_prepare_backend(no_sqlite, &prepared, &legacy, Some(&cfg))?;
         let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
+        crate::oauth_db::exercise_sql_tokens(
+            &mut auth,
+            ready.legacy_account(),
+            legacy.oauth_subject,
+        )?;
         let owner = ready.legacy_account();
         let raw = crate::wire::secret();
         let csrf = crate::wire::secret();

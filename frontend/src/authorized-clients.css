@@ -37,3 +37,7 @@
  .client-row .compact-menu,.client-row .compact-menu[open] > summary { grid-column:3;grid-row:1; }
  .client-row .compact-menu-content { grid-row:3; }
 }
+
+.client-page-nav { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; padding:10px var(--pad); }
+.client-page-nav button { min-height:44px; }
+.compact-menu-content .client-page-nav { padding-inline:0; }
