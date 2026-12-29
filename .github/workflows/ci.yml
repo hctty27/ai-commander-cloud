@@ -81,6 +81,20 @@ jobs:
           python3 tests/oidc_login.py
           python3 tests/identity_help.py
           node --test download-edge/worker.test.mjs
+      - name: Actual public signed Agent activation and isolated Cloud manifest proof
+        run: |
+          set -euo pipefail
+          python3 ../.github/scripts/test_cloud_release.py
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          curl -fsSL --retry 3 --max-time 180 https://github.com/hctty27/ai-commander/releases/download/linux-agent-v0.3.10/component-channel.tar.gz -o "$d/channel.tar.gz"
+          echo "e840a5e7411d88493b986a44887b45ca0be5467f5012bee44d61660ac5eed548  $d/channel.tar.gz" | sha256sum -c -
+          mkdir "$d/releases"
+          python3 ../.github/scripts/activate_agent.py activate --platform linux --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
+          test "$(cat "$d/releases/linux/active")" = v0.3.10
+          ! python3 ../.github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
+          test ! -e "$d/releases/windows"
+
 
   frontend:
     runs-on: ubuntu-24.04

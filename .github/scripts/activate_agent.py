@@ -8,8 +8,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
-import tomllib
+import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PUBLIC_KEY_HEX = "0a1c5a79a734eb7561e4a7a33bea45919e2aa92dcd82f1eb2d381712f3dc3ea1"
