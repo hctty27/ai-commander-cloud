@@ -2,7 +2,7 @@
 Uses two independently authorized accounts on the same actual DCR client,
 real installed ordinary-UID native runtime, and synthetic private files.
 No production endpoints or credentials."""
-import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
+import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,threading,ssl,urllib.request
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
@@ -181,8 +181,33 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                       req('/device/update',obj=payload,headers=Aheaders)[0]==409 and
                       not (td/'handoff').exists() and owner_rows(Aheaders)[a]['status']=='online')
                 payload={'device_id':b,'offer_id':second['id']}
-                check('current tenant can claim own offer once',
-                      req('/device/update',obj=payload,headers=Bheaders)[:2]==(200,{'status':'requested','version':os.environ.get('AIC_TEST_SIGNED_UPDATE_VERSION','v0.3.1')}))
+                expected=(200,{'status':'requested','version':os.environ.get('AIC_TEST_SIGNED_UPDATE_VERSION','v0.3.1')})
+                if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
+                    # B's real Agent has received the v0.3.12 offer and TLS
+                    # package download is paused. Move the pointer to a newer
+                    # signed version while the original exchange is accepted.
+                    results=[]
+                    thread=threading.Thread(target=lambda:results.append(req('/device/update',obj=payload,headers=Bheaders)[:2]))
+                    thread.start()
+                    try:
+                        deadline=time.monotonic()+15
+                        while not (root.parent/'download-started').exists() and time.monotonic()<deadline:time.sleep(.05)
+                        assert (root.parent/'download-started').exists()
+                        old_manifest=req('/install/v0.3.12/manifest/linux')[:2]
+                        assert old_manifest[0]==200
+                        publish('v0.3.13\n')
+                        assert wait_update('v0.3.13')
+                        check('old manifest preserved during accepted in-flight update',req('/install/v0.3.12/manifest/linux')[:2]==old_manifest)
+                        name='ai-commander-v0.3.12-linux-x86_64-agent.tar.gz'
+                        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_cert))))
+                        with opener.open(issuer+'/install/v0.3.12/packages/'+name,timeout=5) as stream:
+                            check('old exact signed package preserved while current advanced',stream.read()==(root/'linux/v0.3.12/packages'/name).read_bytes())
+                    finally:
+                        (root.parent/'download-resume').touch()
+                        thread.join(timeout=20)
+                    check('accepted old offer completes under newer activation',results==[expected])
+                else:
+                    check('current tenant can claim own offer once',req('/device/update',obj=payload,headers=Bheaders)[:2]==expected)
                 deadline=time.monotonic()+5
                 while not (td/'handoff').exists() and time.monotonic()<deadline:time.sleep(.05)
                 check('local verification is bound to exact tenant offer',

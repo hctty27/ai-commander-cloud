@@ -98,6 +98,7 @@ with tempfile.TemporaryDirectory() as tmp:
             for v in ('v0.3.11','v0.3.12'):
                 bundle(platform,v)
             (base/'components'/platform/'active').write_text('v0.3.11\n')
+        bundle('linux','v0.3.13')
 openssl('req','-newkey','rsa:2048','-nodes','-x509','-days','1','-subj','/CN=localhost',
         '-addext','subjectAltName=DNS:localhost','-addext','basicConstraints=critical,CA:FALSE',
         '-keyout','tls-key.pem','-out','tls-cert.pem')

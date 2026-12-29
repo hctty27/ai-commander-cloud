@@ -161,11 +161,21 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/signed-fixture"
           python3 -u - <<'PYWEB' &
-          import ssl,http.server,os
+          import ssl,http.server,os,time,pathlib
+          marker=pathlib.Path.cwd()/"download-started"
+          gate=pathlib.Path.cwd()/"download-resume"
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def do_GET(self):
+                  if os.environ.get("COMPONENT")=="hot" and self.path.endswith("v0.3.12-linux-x86_64-agent.tar.gz"):
+                      marker.touch()
+                      deadline=time.monotonic()+20
+                      while not gate.exists() and time.monotonic()<deadline:time.sleep(.05)
+                      if not gate.exists():return self.send_error(503)
+                  return super().do_GET()
           ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
           os.chdir('public')
-          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),Handler)
           server.socket=ctx.wrap_socket(server.socket,server_side=True)
           server.serve_forever()
           PYWEB
