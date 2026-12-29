@@ -348,6 +348,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         A2,A2refresh=exchange(A,shared,pendingA)
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)
+        old_ai=introspect(oldA)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
         def inspect_privacy_result(cid,marker,backend):
             import uuid,sqlite3
@@ -435,12 +436,31 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert st==200 and set(b)=={'clients'}
             assert all(set(c)=={'client_id','client_name_unverified','active_redirect_uris','authorized_at','expires_at','grant_families'} and c['authorized_at'] is None for c in b['clients'])
             return {c['client_id']:c for c in b['clients']}
+        def renew_fixture_access(token,refresh_token,client,owner,expected,minimum_seconds):
+            # Real short access-token TTL remains unchanged. The additional
+            # two native lifecycle proofs can cross 300 seconds; refresh
+            # the same disposable durable family through the normal public
+            # OAuth flow rather than changing its grant or clock.
+            current=introspect(token)
+            keys=('account_id','client_id','sub','aud')
+            if current.get('active') and current['exp']>int(time.time())+minimum_seconds:
+                assert all(current.get(key)==expected.get(key) for key in keys)
+                return token,refresh_token
+            before=clients(owner)[client]['grant_families']
+            st,body,_=refresh(refresh_token,client);assert st==200
+            next_access,next_refresh=body['access_token'],body['refresh_token']
+            after=introspect(next_access)
+            check('long-running fixture rotates short access token, preserves exact durable family and account',
+                  after['active'] and all(after.get(key)==expected.get(key) for key in keys)
+                  and clients(owner)[client]['grant_families']==before and next_refresh!=refresh_token)
+            return next_access,next_refresh
         def revoke_client(cs,csrf,client,origin=issuer):
             return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
         st,b,_=req('/register',obj={'client_name':'B-only synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
         assert st==201
         onlyB=b['client_id']
         onlyToken,onlyRefresh=exchange(B,onlyB)
+        only_identity=introspect(onlyToken)
         ac,bc=clients(A),clients(B)
         check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
         a_grant=ac[shared]['grant_families'][0]
@@ -509,12 +529,23 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
+        if pg_url and os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
+            A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,240)
+            oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
+            onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,240)
+
         if pg_url and os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
             migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA,privacy_inspect=inspect_privacy_result)
             assert prior_transfer_audit['A'].isdisjoint(migrated_transfer_audit['B']) and prior_transfer_audit['B'].isdisjoint(migrated_transfer_audit['A'])
             for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
             prior_transfer_audit['A'].update(run_runtime_family('PostgreSQL'))
+            if os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
+                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,120)
+                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,120)
+                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,120)
+                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,120)
+
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
             execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit)
