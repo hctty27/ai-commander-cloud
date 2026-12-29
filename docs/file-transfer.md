@@ -43,7 +43,7 @@ silently restart.
 Limits: 1 GiB device-to-device streamed file; 128 MiB attachment/download
 scratch file; at most eight active/ready files globally and two per account;
 ten-minute TTL. Cloud scratch is anonymous, private, bounded, and removed
-when the last handle closes; not persisted across restart. Agent checks exact
+when the last file handle closes; aggregate scratch quota is 1 GiB even if a cancelled HTTP response remains stalled. Cancellation and TTL close the shared download file, not just its registry entry. Not persisted across restart. Agent checks exact
 source identity and SHA256, stages writes privately and commits atomically.
 Existing destination files are never overwritten. Explicit overwrite is
 currently unsupported rather than silently weakening no-clobber behavior.

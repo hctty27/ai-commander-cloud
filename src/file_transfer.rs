@@ -54,13 +54,18 @@ struct TransferState {
     size: Option<u64>,
     sha: Option<String>,
     transport: &'static str,
-    spool: Option<Arc<Spool>>,
+    spool: Option<Arc<Mutex<Option<Spool>>>>,
     filename: String,
     upload_target: Option<(String, bool)>,
     upload_spool: Option<Spool>,
     upload_total: Option<u64>,
 }
 impl TransferState {
+    fn clear_download(&mut self) {
+        if let Some(shared) = self.spool.take() {
+            drop(shared.lock().unwrap_or_else(|p| p.into_inner()).take());
+        }
+    }
     fn active(&self) -> bool {
         matches!(
             self.phase,
@@ -363,7 +368,7 @@ impl Relay {
                 if let Some(e) = rows.remove(&id) {
                     e.cancel();
                     let mut state = e.state.lock().unwrap();
-                    state.spool = None;
+                    state.clear_download();
                     state.upload_spool = None;
                 }
             }
@@ -964,7 +969,7 @@ async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Resul
     finish(relay, e, ep, size, &sha, false).await?;
     ensure!(e.live(relay), "transfer authority changed");
     let mut s = e.state.lock().unwrap();
-    s.spool = Some(Arc::new(spool));
+    s.spool = Some(Arc::new(Mutex::new(Some(spool))));
     s.phase = "ready";
     Ok(())
 }
@@ -1099,7 +1104,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 e.cancel();
                 state.upload_target = None;
                 state.upload_spool = None;
-                state.spool = None;
+                state.clear_download();
                 state.phase = "authorization_lost";
             }
         }
@@ -1107,7 +1112,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             let mut state = e.state.lock().unwrap();
             if state.phase == "ready" {
                 e.cancel();
-                state.spool = None;
+                state.clear_download();
                 state.phase = "cancelled";
             } else if state.active() {
                 e.cancel();
@@ -1511,7 +1516,13 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
         };
         (p, s.filename.clone())
     };
-    let size = spool.size;
+    let size = {
+        let guard = spool.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(p) = guard.as_ref() else {
+            return http_error(StatusCode::NOT_FOUND);
+        };
+        p.size
+    };
     let Some((start, end, partial)) = download_range(&h, size) else {
         let mut r = http_error(StatusCode::RANGE_NOT_SATISFIABLE);
         r.headers_mut().insert(
@@ -1536,7 +1547,13 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
             let file = p.clone();
             let read = tokio::task::spawn_blocking(move || {
                 let mut bytes = vec![0; count];
-                file.file.read_exact_at(&mut bytes, offset)?;
+                let guard = file
+                    .lock()
+                    .map_err(|_| std::io::Error::other("download unavailable"))?;
+                let spool = guard
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("download unavailable"))?;
+                spool.file.read_exact_at(&mut bytes, offset)?;
                 Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
             })
             .await;
@@ -1616,6 +1633,28 @@ mod tests {
         let props = &upload["inputSchema"]["properties"]["file"];
         assert_eq!(props["required"], json!(["download_url", "file_id"]));
         assert_eq!(props["properties"].as_object().unwrap().len(), 4);
+    }
+    #[test]
+    fn cancel_closes_download_even_with_stalled_http_handle() {
+        let mut spool = Spool::create().unwrap();
+        spool.append(b"synthetic").unwrap();
+        let shared = Arc::new(Mutex::new(Some(spool)));
+        let stalled = shared.clone();
+        let mut state = TransferState {
+            phase: "ready",
+            offset: 9,
+            size: Some(9),
+            sha: None,
+            transport: "relay",
+            spool: Some(shared),
+            filename: "fixture.bin".into(),
+            upload_target: None,
+            upload_spool: None,
+            upload_total: None,
+        };
+        state.clear_download();
+        assert!(state.spool.is_none());
+        assert!(stalled.lock().unwrap().is_none());
     }
     #[test]
     fn exact_ranges_reject_gaps_duplicates_overflows_and_bad_filename() {

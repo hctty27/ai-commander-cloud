@@ -7,13 +7,69 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::unix::fs::OpenOptionsExt,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+// Lifetime accounting is independent of the HTTP request/transfer registry.
+// A stalled response cannot evade the aggregate quota by cancelling its ID.
+struct SpoolQuota {
+    used: AtomicU64,
+    limit: u64,
+}
+impl SpoolQuota {
+    const fn new(limit: u64) -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            limit,
+        }
+    }
+    fn reservation(&self) -> SpoolReservation<'_> {
+        SpoolReservation {
+            quota: self,
+            held: 0,
+        }
+    }
+}
+static SPOOL_QUOTA: SpoolQuota = SpoolQuota::new(MAX_TOTAL_BYTES);
+struct SpoolReservation<'a> {
+    quota: &'a SpoolQuota,
+    held: u64,
+}
+impl SpoolReservation<'_> {
+    fn reserve(&mut self, amount: u64) -> Result<()> {
+        let next = self.held.checked_add(amount).context("file too large")?;
+        self.quota
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(amount).filter(|n| *n <= self.quota.limit)
+            })
+            .map_err(|_| anyhow::anyhow!("temporary transfer storage capacity reached"))?;
+        self.held = next;
+        Ok(())
+    }
+    fn release_to(&mut self, remaining: u64) {
+        assert!(remaining <= self.held);
+        let amount = self.held - remaining;
+        let old = self.quota.used.fetch_sub(amount, Ordering::AcqRel);
+        debug_assert!(old >= amount);
+        self.held = remaining;
+    }
+}
+impl Drop for SpoolReservation<'_> {
+    fn drop(&mut self) {
+        self.release_to(0);
+    }
+}
 pub(super) struct Spool {
     pub file: File,
     pub size: u64,
     hash: Sha256,
+    // Struct field drop order closes the anonymous file before releasing
+    // its bytes to the global storage budget.
+    reservation: SpoolReservation<'static>,
 }
 impl Spool {
     pub fn create() -> Result<Self> {
@@ -31,6 +87,7 @@ impl Spool {
             file,
             size: 0,
             hash: Sha256::new(),
+            reservation: SPOOL_QUOTA.reservation(),
         })
     }
     pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
@@ -39,6 +96,13 @@ impl Spool {
             .checked_add(bytes.len() as u64)
             .context("file too large")?;
         ensure!(next <= MAX_BYTES, "file too large");
+        ensure!(
+            self.reservation.held == self.size,
+            "temporary upload rollback required"
+        );
+        // Hold the budget even on a partial write error. Rollback or Drop
+        // releases it only after truncating/closing the real file.
+        self.reservation.reserve(bytes.len() as u64)?;
         self.file.write_all(bytes)?;
         self.hash.update(bytes);
         self.size = next;
@@ -52,6 +116,7 @@ impl Spool {
         self.file.seek(SeekFrom::Start(checkpoint.0))?;
         self.size = checkpoint.0;
         self.hash = checkpoint.1;
+        self.reservation.release_to(self.size);
         Ok(())
     }
     pub fn sha256(&self) -> String {
@@ -224,6 +289,30 @@ mod tests {
         }
         assert!(public_ip("1.1.1.1".parse().unwrap()));
         assert!(public_ip("2606:4700::1111".parse().unwrap()));
+    }
+    #[test]
+    fn quota_is_held_until_last_owner_and_rolls_back_exactly() {
+        let quota = SpoolQuota::new(64);
+        let mut first = quota.reservation();
+        let mut second = quota.reservation();
+        let mut third = quota.reservation();
+        first.reserve(40).unwrap();
+        second.reserve(24).unwrap();
+        assert!(third.reserve(1).is_err());
+        assert_eq!(third.held, 0);
+        let shared = std::sync::Arc::new(first);
+        let stalled = shared.clone();
+        drop(shared);
+        assert_eq!(quota.used.load(Ordering::Acquire), 64);
+        assert!(third.reserve(1).is_err());
+        drop(stalled);
+        assert_eq!(quota.used.load(Ordering::Acquire), 24);
+        third.reserve(40).unwrap();
+        third.release_to(5);
+        assert_eq!(quota.used.load(Ordering::Acquire), 29);
+        drop(second);
+        drop(third);
+        assert_eq!(quota.used.load(Ordering::Acquire), 0);
     }
     #[test]
     fn anonymous_spool_hash_and_read() {
