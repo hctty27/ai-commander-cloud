@@ -113,6 +113,14 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             a,ap=make(root/'a','source',ah,bh)
             d,dp=make(root/'d','destination',ah,bh)
             b,bp=make(root/'b','foreign',bh,ah)
+            # Enrollment capacity is resource-backed, not a fixed per-account
+            # or per-device waiting-upload count. These grants reserve only
+            # bounded metadata; cancelling them never starts native work.
+            waiting=[tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(root/'d'/f'queued-{n}.bin')}) for n in range(4)]
+            check('several same-account same-device pending file grants coexist',all(g['phase']=='waiting_upload' for g in waiting))
+            for g in waiting:
+                assert tool(A2,'cancel_file_transfer',{'transferId':g['transfer_id']})['phase']=='cancelled'
+            check('cancelled queued uploads never create destination files',not any((root/'d'/f'queued-{n}.bin').exists() for n in range(4)))
             bad=root/'d'/'forbidden.bin'
             check('same DCR but different account cannot create native transfer',tool(Btoken,'prepare_file_upload',{'deviceId':d,'path':str(bad)},True) and tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(root/'a'/'x'),'destinationDeviceId':b,'destinationPath':str(root/'b'/'x')},True) and not bad.exists())
             check('invalid attachment URLs/private literals refused before network',all(tool(A2,'upload_attachment',{'deviceId':d,'path':str(bad),'file':{'file_id':'file_synthetic','download_url':u}},True) for u in ('https://127.0.0.1/x','https://files.oaiusercontent.com.evil.invalid/x','http://files.oaiusercontent.com/x','https://files.oaiusercontent.com:8443/x')))
@@ -219,6 +227,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 ready(ah,a);ready(ah,device)
                 assert s['transport']==expected_transport,'unexpected actual copy transport: '+s['transport']
                 assert s['sha256']==file_hash(src)==file_hash(dst)
+            # Both actual same-device native copies are accepted; one waits
+            # on the current connection's FIFO lock before its Open.
+            queued_a=root/'d'/'queued-copy-a.bin';queued_b=root/'d'/'queued-copy-b.bin'
+            one=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':d,'destinationPath':str(queued_a)})
+            two=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':d,'destinationPath':str(queued_b)})
+            assert one['transfer_id']!=two['transfer_id']
+            completed_a=await_phase(A2,one['transfer_id'],'completed')
+            completed_b=await_phase(A2,two['transfer_id'],'completed')
+            check('actual same-device transfer queue commits both files exactly',completed_a['sha256']==completed_b['sha256']==expected==file_hash(queued_a)==file_hash(queued_b))
             copy(source,copied,d,dp,'direct',10)
             check('actual two DEBUG native agents negotiate direct TLS, exact digest, separate personal connections',ap.poll() is None and dp.poll() is None and file_hash(source)==expected)
             fallback_id,fp=make(root/'f','direct-fail',ah,bh,direct_fail=True)

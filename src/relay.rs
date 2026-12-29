@@ -255,6 +255,7 @@ struct Connection {
     queue: mpsc::Sender<Dispatch>,
     transfer_queue: Option<mpsc::Sender<file_transfer::TransferDispatch>>,
     transfer_direct: bool,
+    transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3818,6 +3819,7 @@ async fn full_runtime_handshake(
             queue: tx,
             transfer_queue: transfers.then_some(transfer_tx),
             transfer_direct: direct,
+            transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
         remember_device_platform(i, id, scope, generation, platform);
@@ -4059,6 +4061,7 @@ async fn agent_conn(
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
                     audit(&mut i, Some(id), "agent_connection", None, "online");
@@ -6488,6 +6491,7 @@ mod dormant_client_binding_tests {
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
                     binding: Some(b),
@@ -6692,6 +6696,7 @@ mod stale_wire_pending_tests {
                             queue,
                             transfer_queue: None,
                             transfer_direct: false,
+                            transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),
                         binding: Some(grant),

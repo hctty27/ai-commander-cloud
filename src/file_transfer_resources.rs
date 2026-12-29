@@ -1,0 +1,179 @@
+//! Transfer admission and scratch-space safety tied to actual host resources.
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::File,
+    io::Write,
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
+    time::{Duration, Instant},
+};
+
+// Each admitted transfer may hold simultaneous source/sink chunks, framing
+// and request buffers. Reserve data buffers only during actual work and
+// metadata until the final Entry owner drops; never count an arbitrary number
+// of files or impose per-account quota. The remaining host memory is reserved
+// for ordinary MCP, database, HTTP and OS work.
+pub(super) const WORKING_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const METADATA_BYTES: u64 = 64 * 1024;
+#[derive(Default)]
+pub(super) struct MemoryBudget {
+    reserved: AtomicU64,
+}
+pub(super) struct MemoryReservation {
+    budget: Arc<MemoryBudget>,
+    held: u64,
+}
+impl MemoryBudget {
+    fn reserve_at(self: &Arc<Self>, available: u64, held: u64) -> Result<MemoryReservation> {
+        self.reserved.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            old.checked_add(held).filter(|next| *next <= available / 2)
+        }).map_err(|_| anyhow::anyhow!("host memory is unavailable for another transfer"))?;
+        Ok(MemoryReservation { budget: self.clone(), held })
+    }
+    pub fn reserve(self: &Arc<Self>, held: u64) -> Result<MemoryReservation> {
+        self.reserve_at(memory_available()?, held)
+    }
+}
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        let old = self.budget.reserved.fetch_sub(self.held, Ordering::AcqRel);
+        debug_assert!(old >= self.held);
+    }
+}
+fn read_u64(path: &str) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+fn memory_available() -> Result<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").context("host memory availability unknown")?;
+    let mut available = raw.lines().find_map(|line| {
+        let n = line.strip_prefix("MemAvailable:")?.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
+        n.checked_mul(1024)
+    }).context("host memory availability unknown")?;
+    // Container memory can be much smaller than the physical host. The
+    // service's standard Linux cgroup namespace exposes the current scope.
+    // Treat "max" as unbounded; a finite quota without a current value is
+    // not a safe basis for admission.
+    for (limit, current) in [
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ] {
+        if let Some(n) = read_u64(limit) {
+            let used = read_u64(current).context("container memory availability unknown")?;
+            available = available.min(n.saturating_sub(used));
+        }
+    }
+    Ok(available)
+}
+static DISK_WRITE: Mutex<()> = Mutex::new(());
+fn free_after_reserve(free: u64, total: u64, block: u64, additional: u64) -> bool {
+    if block == 0 || total == 0 || free > total {
+        return false;
+    }
+    let Some(round_up) = additional.div_ceil(block).checked_mul(block) else {
+        return false;
+    };
+    // Keep five percent for filesystem/OS work; no file or aggregate product
+    // quota. Anonymous files held by stalled responses already consume the
+    // filesystem's actual free blocks until their last handle closes.
+    free.checked_sub(round_up).is_some_and(|n| n >= total.div_ceil(20))
+}
+pub(super) fn write_scratch(file: &mut File, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() { return Ok(()); }
+    let _guard = DISK_WRITE.lock().map_err(|_| anyhow::anyhow!("scratch resource check unavailable"))?;
+    let mut raw = MaybeUninit::<libc::statvfs>::uninit();
+    // The descriptor is the owned, open, anonymous scratch file; no user
+    // path or symlink can alter the filesystem being measured.
+    ensure!(unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } == 0, "scratch capacity unavailable");
+    let stat = unsafe { raw.assume_init() };
+    let block = stat.f_frsize as u64;
+    let total = (stat.f_blocks as u64).checked_mul(block).context("scratch capacity unavailable")?;
+    let free = (stat.f_bavail as u64).checked_mul(block).context("scratch capacity unavailable")?;
+    ensure!(free_after_reserve(free, total, block, bytes.len() as u64), "insufficient free scratch space");
+    // No network await while holding the resource lock; the write itself
+    // may still fail due to other processes, quotas or filesystem limits.
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+pub(super) const IDLE_LEASE: Duration = Duration::from_secs(600);
+pub(super) struct Lease {
+    deadline: Instant,
+    native_deadline: Option<Instant>,
+}
+impl Lease {
+    pub fn new(now: Instant) -> Self {
+        Self { deadline: now + IDLE_LEASE, native_deadline: None }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.native_deadline.map_or(self.deadline, |hard| hard.min(self.deadline))
+    }
+    pub fn live(&self, now: Instant) -> bool {
+        self.deadline() > now
+    }
+    // Reset only for actual advancing data/progress or an explicit
+    // authenticated owner reauthorization, never a heartbeat or raw GET.
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if !self.live(now) { return false; }
+        self.deadline = now + IDLE_LEASE;
+        true
+    }
+    pub fn start_native(&mut self, now: Instant, legacy_limit: bool) -> bool {
+        if !self.advance(now) { return false; }
+        if legacy_limit && self.native_deadline.is_none() {
+            self.native_deadline = Some(now + IDLE_LEASE);
+        }
+        true
+    }
+    pub fn finish_native(&mut self, now: Instant) -> bool {
+        if !self.live(now) { return false; }
+        self.native_deadline = None;
+        self.deadline = now + IDLE_LEASE;
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn memory_reservation_tracks_last_owner_and_rejects_actual_pressure() {
+        let budget = Arc::new(MemoryBudget::default());
+        let a = Arc::new(budget.reserve_at(WORKING_BYTES * 4, WORKING_BYTES).unwrap());
+        let stalled = a.clone();
+        let b = budget.reserve_at(WORKING_BYTES * 4, WORKING_BYTES).unwrap();
+        assert!(budget.reserve_at(WORKING_BYTES * 4, WORKING_BYTES).is_err());
+        drop(a);
+        assert!(budget.reserve_at(WORKING_BYTES * 4, WORKING_BYTES).is_err());
+        drop(stalled);
+        assert!(budget.reserve_at(WORKING_BYTES * 4, WORKING_BYTES).is_ok());
+        drop(b);
+        assert_eq!(budget.reserved.load(Ordering::Acquire), 0);
+        assert!(budget.reserve_at(WORKING_BYTES, WORKING_BYTES).is_err());
+    }
+    #[test]
+    fn disk_reserve_uses_real_space_and_allocation_rounding() {
+        let block = 4096;
+        let total = block * 100;
+        assert!(free_after_reserve(block * 8, total, block, block * 3));
+        assert!(!free_after_reserve(block * 8, total, block, block * 3 + 1));
+        assert!(free_after_reserve(block * 80, total, block, block * 75));
+        assert!(!free_after_reserve(block * 4, total, block, 1));
+        assert!(!free_after_reserve(u64::MAX, u64::MAX, 4096, u64::MAX));
+    }
+    #[test]
+    fn real_progress_renews_idle_not_legacy_hard_deadline() {
+        let now = Instant::now();
+        let mut legacy = Lease::new(now);
+        assert!(legacy.start_native(now, true));
+        assert!(legacy.advance(now + IDLE_LEASE / 2));
+        assert_eq!(legacy.deadline(), now + IDLE_LEASE);
+        assert!(!legacy.advance(now + IDLE_LEASE));
+        let mut newer = Lease::new(now);
+        assert!(newer.start_native(now, false));
+        assert!(newer.advance(now + IDLE_LEASE / 2));
+        assert!(newer.live(now + IDLE_LEASE));
+        assert!(newer.finish_native(now + IDLE_LEASE));
+        assert!(!newer.live(now + IDLE_LEASE * 2));
+        assert!(!newer.advance(now + IDLE_LEASE * 2));
+    }
+}

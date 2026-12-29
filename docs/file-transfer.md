@@ -42,10 +42,17 @@ or open-ended range. Resume is limited to the same live device generation and
 same current OAuth grant family; disconnected/revoked/expired transfers cannot
 silently restart.
 
-Limits: 1 GiB device-to-device streamed file; 128 MiB attachment/download
-scratch file; at most eight active/ready files globally and two per account;
-ten-minute TTL. Cloud scratch is anonymous, private, bounded, and removed
-when the last file handle closes; aggregate scratch quota is 1 GiB even if a cancelled HTTP response remains stalled. Cancellation and TTL close the shared download file, not just its registry entry. Not persisted across restart. Agent checks exact
+Transfers are limited by the current peer's native capability, OS file offset
+and available resources, not fixed per-account/global file counts. The existing
+v1 native transfer protocol accepts at most 1 GiB and expires native work after
+ten minutes. Cloud queues same-device native operations in order and reserves
+bounded memory against actual host/container availability. Anonymous private
+scratch uses actual filesystem free space with a five-percent reserve for the
+OS, rather than a fixed aggregate scratch quota. Idle transfer entries and
+unused authenticated links expire; genuine transfer progress renews the idle
+lease. Exact same-family status can renew a ready link before idle expiry.
+Cancellation and expiry close the shared download file, not just its registry
+entry. Scratch is not persisted across restart. Agent checks exact
 source identity and SHA256, stages writes privately and commits atomically.
 Existing destination files are never overwritten. Explicit overwrite is
 currently unsupported rather than silently weakening no-clobber behavior.

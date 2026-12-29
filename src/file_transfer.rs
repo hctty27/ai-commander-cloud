@@ -4,6 +4,8 @@ use super::*;
 use anyhow::Context;
 #[path = "file_transfer_attachment.rs"]
 mod attachment;
+#[path = "file_transfer_resources.rs"]
+mod resources;
 use crate::oauth_issuer::TransferGrant;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
@@ -12,7 +14,8 @@ use crate::wire::{
     FileTransferOperation as Op, FileTransferRequest, FileTransferResponse,
     FileTransferResult as Res, FileTransferRole, FileTransferState,
 };
-use attachment::{MAX_BYTES, Spool};
+use attachment::Spool;
+use resources::{IDLE_LEASE, METADATA_BYTES, MemoryBudget, MemoryReservation, WORKING_BYTES, Lease};
 use axum::{
     body::Body,
     extract::Path,
@@ -26,9 +29,6 @@ use std::{
 const CHUNK: usize = 1024 * 1024;
 const STREAM_MAX: u64 = 1024 * 1024 * 1024;
 const HTTP_REQUEST_MAX: u64 = 32 * 1024 * 1024;
-const TTL: Duration = Duration::from_secs(600);
-const MAX_ENTRIES: usize = 8;
-const MAX_ACCOUNT: usize = 2;
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const HASH_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone)]
@@ -37,16 +37,31 @@ pub(super) struct TransferCaller(pub TransferGrant);
 struct Endpoint {
     stamp: FullRuntimeStamp,
     direct: bool,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 struct Entry {
     id: Uuid,
     grant: TransferGrant,
     endpoints: Vec<Endpoint>,
-    expires: Instant,
-    key_hash: [u8; 32],
+    lease: Mutex<Lease>,
+    capability: Mutex<Capability>,
+    native_started: AtomicBool,
+    _metadata: MemoryReservation,
     cancelled: AtomicBool,
     cancel_notify: tokio::sync::Notify,
     state: Mutex<TransferState>,
+}
+struct Capability {
+    hash: [u8; 32],
+    expires: Instant,
+}
+impl Capability {
+    fn new(key: &str) -> Self {
+        Self { hash: digest(key), expires: Instant::now() + IDLE_LEASE }
+    }
+    fn matches(&self, key: &str, now: Instant) -> bool {
+        self.expires > now && bool::from(digest(key).ct_eq(&self.hash))
+    }
 }
 struct TransferState {
     phase: &'static str,
@@ -69,7 +84,8 @@ impl TransferState {
     fn active(&self) -> bool {
         matches!(
             self.phase,
-            "waiting_upload"
+            "queued"
+                | "waiting_upload"
                 | "receiving"
                 | "transferring"
                 | "preparing"
@@ -83,11 +99,13 @@ impl TransferState {
 }
 pub(super) struct TransferStore {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    memory: Arc<MemoryBudget>,
 }
 impl Default for TransferStore {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            memory: Arc::new(MemoryBudget::default()),
         }
     }
 }
@@ -217,7 +235,7 @@ fn scoped_endpoint(
         Endpoint {
             stamp,
             direct: c.transfer_direct,
-        },
+            lock: c.transfer_lock.clone(),        },
         c.transfer_queue.as_ref()?.clone(),
     ))
 }
@@ -232,9 +250,48 @@ impl Entry {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
     }
+    fn deadline(&self) -> Instant {
+        self.lease.lock().unwrap().deadline()
+    }
+    fn advance(&self) -> bool {
+        self.lease.lock().unwrap().advance(Instant::now())
+    }
+    fn start_native(&self) -> bool {
+        if self.native_started.swap(true, Ordering::AcqRel) {
+            return self.deadline() > Instant::now();
+        }
+        self.lease.lock().unwrap().start_native(Instant::now(), true)
+    }
+    fn finish_native(&self) -> bool {
+        self.lease.lock().unwrap().finish_native(Instant::now())
+    }
+    fn touch_upload(&self) {
+        if self.advance() {
+            self.capability.lock().unwrap().expires = Instant::now() + IDLE_LEASE;
+        }
+    }
+    fn ready_capability(&self) {
+        self.capability.lock().unwrap().expires = Instant::now() + IDLE_LEASE;
+    }
+    fn renew_ready(&self) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        if state.phase != "ready" || self.cancelled.load(Ordering::Acquire) || !self.advance() {
+            return None;
+        }
+        let mut capability = self.capability.lock().unwrap();
+        if capability.expires > Instant::now() + Duration::from_secs(60) {
+            return None;
+        }
+        let key = secret();
+        *capability = Capability::new(&key);
+        Some(key)
+    }
+    fn max_bytes(&self) -> u64 {
+        STREAM_MAX
+    }
     fn live(&self, relay: &Relay) -> bool {
         !self.cancelled.load(Ordering::Acquire)
-            && self.expires > Instant::now()
+            && self.deadline() > Instant::now()
             && relay.pairing_issuer.as_ref().and_then(|issuer| {
                 issuer
                     .with_transfer_grant(&self.grant, || {
@@ -255,7 +312,11 @@ impl Entry {
         self.state.lock().unwrap().phase = v;
     }
     fn progress(&self, n: u64) {
-        self.state.lock().unwrap().offset = n;
+        let mut state = self.state.lock().unwrap();
+        if n > state.offset {
+            self.advance();
+        }
+        state.offset = n;
     }
     fn size(&self, n: u64, sha: &str) {
         let mut s = self.state.lock().unwrap();
@@ -282,7 +343,7 @@ impl Entry {
         if cleanup {
             return check();
         }
-        if self.cancelled.load(Ordering::Acquire) || self.expires <= Instant::now() {
+        if self.cancelled.load(Ordering::Acquire) || self.deadline() <= Instant::now() {
             return None;
         }
         relay
@@ -327,37 +388,18 @@ impl Relay {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("transfer store unavailable"))?;
-        entries.retain(|_, entry| entry.expires > Instant::now());
-        let counts = |e: &Arc<Entry>| {
-            let s = e.state.lock().unwrap();
-            s.active() || s.phase == "ready"
-        };
-        ensure!(
-            entries.len() < 128 && entries.values().filter(|e| counts(e)).count() < MAX_ENTRIES,
-            "file transfer capacity reached"
-        );
-        ensure!(
-            entries
-                .values()
-                .filter(|e| e.grant.account == grant.account && counts(e))
-                .count()
-                < MAX_ACCOUNT,
-            "account transfer capacity reached"
-        );
-        ensure!(
-            !entries.values().any(|e| e.state.lock().unwrap().active()
-                && e.endpoints.iter().any(|old| endpoints
-                    .iter()
-                    .any(|ep| ep.stamp.device_id() == old.stamp.device_id()))),
-            "device already transferring a file"
-        );
+        // Reserve bounded metadata, not an arbitrary file/account count.
+        // Working buffers are separately reserved when a queued job runs.
+        let metadata = self.file_transfers.memory.reserve(METADATA_BYTES)?;
         let key = secret();
         let entry = Arc::new(Entry {
             id: Uuid::new_v4(),
             grant,
             endpoints,
-            expires: Instant::now() + TTL,
-            key_hash: digest(&key),
+            lease: Mutex::new(Lease::new(Instant::now())),
+            capability: Mutex::new(Capability::new(&key)),
+            native_started: AtomicBool::new(false),
+            _metadata: metadata,
             cancelled: AtomicBool::new(false),
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(TransferState {
@@ -379,7 +421,12 @@ impl Relay {
         let store = self.file_transfers.clone();
         let expiring = entry.clone();
         tokio::spawn(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(expiring.expires)).await;
+            loop {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(expiring.deadline())).await;
+                if expiring.deadline() <= Instant::now() {
+                    break;
+                }
+            }
             expire_entry(&store, &expiring);
         });
         Ok((entry, key))
@@ -390,7 +437,7 @@ impl Relay {
             .lock()
             .ok()?
             .get(&id)
-            .filter(|e| e.expires > Instant::now())
+            .filter(|e| e.deadline() > Instant::now())
             .cloned()
     }
 }
@@ -581,6 +628,7 @@ async fn open_source(
     ep: &Endpoint,
     path: String,
 ) -> Result<(u64, String)> {
+    ensure!(e.start_native(), "transfer authority expired");
     let v = opened(
         step(relay, e, ep, Op::OpenRead { path }).await?,
         FileTransferRole::Source,
@@ -598,6 +646,7 @@ async fn open_sink(
     sha: &str,
     overwrite: bool,
 ) -> Result<()> {
+    ensure!(e.start_native(), "transfer authority expired");
     opened(
         step(
             relay,
@@ -690,6 +739,9 @@ async fn finish(
 }
 async fn cleanup(relay: &Relay, e: &Arc<Entry>) {
     e.cancel();
+    if !e.native_started.load(Ordering::Acquire) {
+        return;
+    }
     for ep in &e.endpoints {
         let _ = step(relay, e, ep, Op::Cancel).await;
     }
@@ -712,10 +764,64 @@ fn audit_transfer(relay: &Relay, e: &Entry, outcome: &str) {
         }
     }
 }
+async fn acquire_devices(
+    relay: &Relay,
+    e: &Arc<Entry>,
+) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+    let mut endpoints = e.endpoints.clone();
+    endpoints.sort_by_key(|ep| ep.stamp.device_id());
+    let mut guards = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        let wait = endpoint.lock.lock_owned();
+        tokio::pin!(wait);
+        loop {
+            ensure!(e.live(relay), "queued transfer authority expired");
+            tokio::select! {
+                biased;
+                _ = e.cancel_notify.notified() => anyhow::bail!("queued transfer cancelled"),
+                guard = &mut wait => {
+                    guards.push(guard);
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+    ensure!(e.live(relay), "queued transfer authority expired");
+    Ok(guards)
+}
+async fn reserve_work(relay: &Relay, e: &Entry) -> Result<MemoryReservation> {
+    loop {
+        ensure!(e.live(relay), "queued transfer authority expired");
+        if let Ok(reservation) = relay.file_transfers.memory.reserve(WORKING_BYTES) {
+            return Ok(reservation);
+        }
+        tokio::select! {
+            biased;
+            _ = e.cancel_notify.notified() => anyhow::bail!("queued transfer cancelled"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
 async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output = Result<()>>) {
     audit_transfer(&relay, &e, "started");
-    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(e.expires), work).await;
-    if !matches!(result, Ok(Ok(()))) {
+    let prior = e.state.lock().unwrap().phase;
+    e.phase("queued");
+    // Current-generation per-device FIFO locks are held until the worker's
+    // exact cleanup finishes. Two-device work acquires both in UUID order.
+    let guards = acquire_devices(&relay, &e).await;
+    let working = if guards.is_ok() {
+        reserve_work(&relay, &e).await.ok()
+    } else {
+        None
+    };
+    let result = if working.is_some() && e.live(&relay) {
+        e.phase(prior);
+        work.await
+    } else {
+        Err(anyhow::anyhow!("queued transfer unavailable"))
+    };
+    if result.is_err() {
         let prior = e.state.lock().unwrap().phase;
         let terminal = if prior == "finishing" {
             "commit_uncertain"
@@ -733,6 +839,8 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
     } else {
         audit_transfer(&relay, &e, "completed")
     }
+    drop(working);
+    drop(guards);
 }
 // The direct listener descriptor comes only from the already-authenticated
 // source. Both native peers independently check the LAN interface, exact
@@ -888,6 +996,7 @@ async fn copy_worker(
         {
             finish(relay, e, source_ep, size, &sha, false).await?;
             finish(relay, e, sink_ep, size, &sha, true).await?;
+            let _ = e.finish_native();
             e.phase("completed");
             return Ok(());
         }
@@ -933,6 +1042,7 @@ async fn copy_worker(
     }
     finish(relay, e, source_ep, size, &sha, false).await?;
     finish(relay, e, sink_ep, size, &sha, true).await?;
+    let _ = e.finish_native();
     e.phase("completed");
     Ok(())
 }
@@ -950,6 +1060,7 @@ async fn install_spool(
     let ep = &e.endpoints[0];
     open_sink(relay, e, ep, path, size, &sha, overwrite).await?;
     e.phase("transferring");
+    e.progress(0);
     let mut offset = 0;
     while offset < size {
         let chunk = spool.chunk(CHUNK)?;
@@ -960,14 +1071,15 @@ async fn install_spool(
         e.progress(offset);
     }
     finish(relay, e, ep, size, &sha, true).await?;
+    let _ = e.finish_native();
     e.phase("completed");
     Ok(())
 }
 async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Result<()> {
     let ep = &e.endpoints[0];
     let (size, sha) = open_source(relay, e, ep, source).await?;
-    ensure!(size <= MAX_BYTES, "download spool exceeds size quota");
-    let mut spool = Spool::create()?;
+    ensure!(size <= e.max_bytes(), "file exceeds peer or OS offset limit");
+    let mut spool = Spool::create(e.max_bytes())?;
     e.phase("transferring");
     while spool.size < size {
         let chunk = read_data(relay, e, ep, spool.size, size).await?;
@@ -976,10 +1088,11 @@ async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Resul
     }
     ensure!(spool.sha256() == sha, "source digest mismatch");
     finish(relay, e, ep, size, &sha, false).await?;
-    ensure!(e.live(relay), "transfer authority changed");
+    ensure!(e.finish_native() && e.live(relay), "transfer authority changed");
     let mut s = e.state.lock().unwrap();
     s.spool = Some(Arc::new(Mutex::new(Some(spool))));
     s.phase = "ready";
+    e.ready_capability();
     Ok(())
 }
 fn exact_id(a: &Value, key: &str) -> Option<Uuid> {
@@ -1137,9 +1250,18 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             }
         }
         let mut status = e.status();
+        if status["phase"] == "queued" && name == "file_transfer_status" && e.live(relay) {
+            // An exact authenticated caller still waiting is real demand;
+            // a raw link or background heartbeat cannot keep a queue alive.
+            e.advance();
+        }
         if status["phase"] == "ready" && e.live(relay) {
             let url = format!("{origin}/file-transfer/download/{id}");
             status["download_url"] = json!(url);
+            if let Some(key) = e.renew_ready() {
+                status["authorization_header"] = json!(format!("AICTransfer {key}"));
+                status["expires_in_seconds"] = json!(IDLE_LEASE.as_secs());
+            }
             let mut reply = result(status);
             let state = e.state.lock().unwrap();
             if let Some(content) = reply["content"].as_array_mut() {
@@ -1253,7 +1375,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
-                    let spool = attachment::fetch(&url, || entry.live(&r)).await?;
+                    let spool = attachment::fetch(&url, entry.max_bytes(), || entry.live(&r), |n| entry.progress(n)).await?;
                     install_spool(&r, &entry, spool, path, overwrite).await
                 })
                 .await
@@ -1275,7 +1397,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             s.upload_target = Some((path, overwrite));
             drop(s);
             result(
-                json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":600,"max_bytes":MAX_BYTES,"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"}),
+                json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"}),
             )
         }
         "download_device_file" => {
@@ -1296,7 +1418,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 run(r.clone(), entry.clone(), download_worker(&r, &entry, path)).await
             });
             result(
-                json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":600,"note":"Wait for ready, then use authenticated browser or exact HTTP authorization header."}),
+                json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"note":"Wait for ready, then use authenticated browser or exact HTTP authorization header."}),
             )
         }
         _ => fail("file transfer operation unavailable"),
@@ -1309,7 +1431,8 @@ fn entry_capability(e: &Entry, h: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("AICTransfer "))
         .is_some_and(|k| {
-            crate::wire::canonical_device_secret(k) && bool::from(digest(k).ct_eq(&e.key_hash))
+            crate::wire::canonical_device_secret(k)
+                && e.capability.lock().unwrap().matches(k, Instant::now())
         })
         && values.next().is_none()
 }
@@ -1332,7 +1455,7 @@ fn http_error(code: StatusCode) -> Response {
 }
 // Range requests are deliberately one contiguous interval. No range may
 // reopen a consumed grant, skip a byte, change total size, or select a path.
-fn upload_range(h: &HeaderMap) -> Option<Option<(u64, u64, u64)>> {
+fn upload_range(h: &HeaderMap, max_bytes: u64) -> Option<Option<(u64, u64, u64)>> {
     let mut values = h.get_all(header::CONTENT_RANGE).iter();
     let Some(value) = values.next() else {
         return Some(None);
@@ -1351,7 +1474,7 @@ fn upload_range(h: &HeaderMap) -> Option<Option<(u64, u64, u64)>> {
         end.parse::<u64>().ok()?,
         total.parse::<u64>().ok()?,
     );
-    (start <= end && end < total && total <= MAX_BYTES).then_some(Some((start, end + 1, total)))
+    (start <= end && end < total && total <= max_bytes).then_some(Some((start, end + 1, total)))
 }
 fn download_range(h: &HeaderMap, size: u64) -> Option<(u64, u64, bool)> {
     let mut values = h.get_all(header::RANGE).iter();
@@ -1390,7 +1513,7 @@ async fn http_upload(
     {
         return http_error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let Some(range) = upload_range(&h) else {
+    let Some(range) = upload_range(&h, e.max_bytes()) else {
         return http_error(StatusCode::BAD_REQUEST);
     };
     let length = h
@@ -1405,6 +1528,9 @@ async fn http_upload(
     if range.is_some_and(|(start, end, _)| length.is_some_and(|n| n != end - start)) {
         return http_error(StatusCode::BAD_REQUEST);
     }
+    let Ok(_working) = relay.file_transfers.memory.reserve(WORKING_BYTES) else {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let (mut spool, limit, total) = {
         let mut s = e.state.lock().unwrap();
         if s.phase != "waiting_upload" || s.upload_target.is_none() {
@@ -1424,7 +1550,7 @@ async fn http_upload(
         };
         let spool = match s.upload_spool.take() {
             Some(p) => p,
-            None => match Spool::create() {
+            None => match Spool::create(e.max_bytes()) {
                 Ok(p) => p,
                 Err(_) => return http_error(StatusCode::SERVICE_UNAVAILABLE),
             },
@@ -1442,7 +1568,7 @@ async fn http_upload(
             let next = tokio::select! {
                 biased;
                 _ = e.cancel_notify.notified() => anyhow::bail!("upload cancelled"),
-                item = tokio::time::timeout_at(tokio::time::Instant::from_std(e.expires), stream.next()) => item.map_err(|_| anyhow::anyhow!("upload interrupted"))?,
+                item = tokio::time::timeout_at(tokio::time::Instant::from_std(e.deadline()), stream.next()) => item.map_err(|_| anyhow::anyhow!("upload interrupted"))?,
             };
             let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|_| anyhow::anyhow!("upload interrupted"))?;
@@ -1450,6 +1576,9 @@ async fn http_upload(
             ensure!(spool.size.checked_add(chunk.len() as u64).is_some_and(|n| n <= limit), "upload exceeds declared range");
             spool.append(&chunk)?;
             e.progress(spool.size);
+            if !chunk.is_empty() {
+                e.touch_upload();
+            }
         }
         ensure!(range.is_none() && length.is_none() || spool.size == limit, "truncated upload");
         ensure!(e.live(&relay), "transfer authority changed");
@@ -1475,7 +1604,7 @@ async fn http_upload(
     let complete = total.is_none_or(|n| n == received);
     let target = {
         let mut state = e.state.lock().unwrap();
-        if e.cancelled.load(Ordering::Acquire) || e.expires <= Instant::now() {
+        if e.cancelled.load(Ordering::Acquire) || e.deadline() <= Instant::now() {
             state.phase = "cancelled";
             return http_error(StatusCode::NOT_FOUND);
         }
@@ -1539,16 +1668,19 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
         );
         return r;
     };
+    let Ok(working) = relay.file_transfers.memory.reserve(WORKING_BYTES) else {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let stream = futures_util::stream::unfold(
-        (relay, e, spool, start),
-        move |(r, e, p, offset)| async move {
+        (relay, e, spool, start, working),
+        move |(r, e, p, offset, working)| async move {
             if offset >= end {
                 return None;
             }
             if !e.live(&r) {
                 return Some((
                     Err::<bytes::Bytes, _>(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX),
+                    (r, e, p, u64::MAX, working),
                 ));
             }
             let count = (end - offset).min(CHUNK as u64) as usize;
@@ -1568,14 +1700,17 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
             if !e.live(&r) {
                 return Some((
                     Err(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX),
+                    (r, e, p, u64::MAX, working),
                 ));
             }
             match read {
-                Ok(Ok(bytes)) => Some((Ok(bytes), (r, e, p, offset + count as u64))),
+                Ok(Ok(bytes)) => {
+                    e.advance();
+                    Some((Ok(bytes), (r, e, p, offset + count as u64, working)))
+                }
                 _ => Some((
                     Err(std::io::Error::other("download interrupted")),
-                    (r, e, p, u64::MAX),
+                    (r, e, p, u64::MAX, working),
                 )),
             }
         },
@@ -1644,7 +1779,7 @@ mod tests {
     }
     #[test]
     fn cancel_closes_download_even_with_stalled_http_handle() {
-        let mut spool = Spool::create().unwrap();
+        let mut spool = Spool::create(STREAM_MAX).unwrap();
         spool.append(b"synthetic").unwrap();
         let shared = Arc::new(Mutex::new(Some(spool)));
         let stalled = shared.clone();
@@ -1666,7 +1801,7 @@ mod tests {
     }
     #[test]
     fn expiry_closes_stalled_file_even_after_registry_prune() {
-        let mut spool = Spool::create().unwrap();
+        let mut spool = Spool::create(STREAM_MAX).unwrap();
         spool.append(b"synthetic").unwrap();
         let stalled = Arc::new(Mutex::new(Some(spool)));
         let entry = Arc::new(Entry {
@@ -1677,8 +1812,10 @@ mod tests {
                 family: Uuid::new_v4(),
             },
             endpoints: Vec::new(),
-            expires: Instant::now(),
-            key_hash: [0; 32],
+            lease: Mutex::new(Lease::new(Instant::now())),
+            capability: Mutex::new(Capability::new(&secret())),
+            native_started: AtomicBool::new(false),
+            _metadata: Arc::new(MemoryBudget::default()).reserve(METADATA_BYTES).unwrap(),
             cancelled: AtomicBool::new(false),
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(TransferState {
@@ -1713,22 +1850,22 @@ mod tests {
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 0-4/10"),
         );
-        assert_eq!(upload_range(&h), Some(Some((0, 5, 10))));
+        assert_eq!(upload_range(&h, STREAM_MAX), Some(Some((0, 5, 10))));
         h.append(
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 0-4/10"),
         );
-        assert_eq!(upload_range(&h), None);
+        assert_eq!(upload_range(&h, STREAM_MAX), None);
         h.clear();
         for bad in [
             "bytes 0-10/10",
             "bytes 5-4/10",
-            "bytes 0-1/134217729",
+            "bytes 0-1/1073741825",
             "bytes 0-1/*",
             "bytes 0-1/0",
         ] {
             h.insert(header::CONTENT_RANGE, HeaderValue::from_static(bad));
-            assert_eq!(upload_range(&h), None);
+            assert_eq!(upload_range(&h, STREAM_MAX), None);
         }
         h.clear();
         h.insert(header::RANGE, HeaderValue::from_static("bytes=5-"));

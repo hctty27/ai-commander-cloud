@@ -4,75 +4,20 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-
-// Lifetime accounting is independent of the HTTP request/transfer registry.
-// A stalled response cannot evade the aggregate quota by cancelling its ID.
-struct SpoolQuota {
-    used: AtomicU64,
-    limit: u64,
-}
-impl SpoolQuota {
-    const fn new(limit: u64) -> Self {
-        Self {
-            used: AtomicU64::new(0),
-            limit,
-        }
-    }
-    fn reservation(&self) -> SpoolReservation<'_> {
-        SpoolReservation {
-            quota: self,
-            held: 0,
-        }
-    }
-}
-static SPOOL_QUOTA: SpoolQuota = SpoolQuota::new(MAX_TOTAL_BYTES);
-struct SpoolReservation<'a> {
-    quota: &'a SpoolQuota,
-    held: u64,
-}
-impl SpoolReservation<'_> {
-    fn reserve(&mut self, amount: u64) -> Result<()> {
-        let next = self.held.checked_add(amount).context("file too large")?;
-        self.quota
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(amount).filter(|n| *n <= self.quota.limit)
-            })
-            .map_err(|_| anyhow::anyhow!("temporary transfer storage capacity reached"))?;
-        self.held = next;
-        Ok(())
-    }
-    fn release_to(&mut self, remaining: u64) {
-        assert!(remaining <= self.held);
-        let amount = self.held - remaining;
-        let old = self.quota.used.fetch_sub(amount, Ordering::AcqRel);
-        debug_assert!(old >= amount);
-        self.held = remaining;
-    }
-}
-impl Drop for SpoolReservation<'_> {
-    fn drop(&mut self) {
-        self.release_to(0);
-    }
-}
 pub(super) struct Spool {
     pub file: File,
     pub size: u64,
     hash: Sha256,
-    // Struct field drop order closes the anonymous file before releasing
-    // its bytes to the global storage budget.
-    reservation: SpoolReservation<'static>,
+    max_bytes: u64,
 }
 impl Spool {
-    pub fn create() -> Result<Self> {
+    pub fn create(max_bytes: u64) -> Result<Self> {
+        ensure!(max_bytes > 0 && max_bytes <= i64::MAX as u64, "invalid scratch size bound");
         let path = std::env::temp_dir().join(format!("aic-transfer-{}", uuid::Uuid::new_v4()));
         let file = OpenOptions::new()
             .create_new(true)
@@ -87,7 +32,7 @@ impl Spool {
             file,
             size: 0,
             hash: Sha256::new(),
-            reservation: SPOOL_QUOTA.reservation(),
+            max_bytes,
         })
     }
     pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
@@ -95,15 +40,11 @@ impl Spool {
             .size
             .checked_add(bytes.len() as u64)
             .context("file too large")?;
-        ensure!(next <= MAX_BYTES, "file too large");
-        ensure!(
-            self.reservation.held == self.size,
-            "temporary upload rollback required"
-        );
-        // Hold the budget even on a partial write error. Rollback or Drop
-        // releases it only after truncating/closing the real file.
-        self.reservation.reserve(bytes.len() as u64)?;
-        self.file.write_all(bytes)?;
+        ensure!(next <= self.max_bytes, "file exceeds peer or OS offset limit");
+        // Actual block availability includes all anonymous files until their
+        // last descriptor closes. On partial write error, caller rolls back
+        // or drops the file; no logical quota can be released prematurely.
+        super::resources::write_scratch(&mut self.file, bytes)?;
         self.hash.update(bytes);
         self.size = next;
         Ok(())
@@ -116,7 +57,6 @@ impl Spool {
         self.file.seek(SeekFrom::Start(checkpoint.0))?;
         self.size = checkpoint.0;
         self.hash = checkpoint.1;
-        self.reservation.release_to(self.size);
         Ok(())
     }
     pub fn sha256(&self) -> String {
@@ -303,12 +243,12 @@ pub(super) fn provider_rejection(raw: Option<&str>) -> String {
 /// Every hop is independently resolved once; every address must be public
 /// and the exact approved sockets are pinned while TLS verifies the hostname.
 /// No cookies, Referer, proxies, ambient authentication or caller headers.
-pub(super) async fn fetch(raw: &str, live: impl FnMut() -> bool) -> Result<Spool> {
-    tokio::time::timeout(Duration::from_secs(120), fetch_inner(raw, live))
-        .await
-        .map_err(|_| anyhow::anyhow!("attachment download timed out"))?
-}
-async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool> {
+pub(super) async fn fetch(
+    raw: &str,
+    max_bytes: u64,
+    mut live: impl FnMut() -> bool,
+    mut progress: impl FnMut(u64),
+) -> Result<Spool> {
     let mut u = trusted_url(raw).context("invalid attachment URL")?;
     let mut response = {
         let mut redirects = 0;
@@ -333,16 +273,20 @@ async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool>
                 .redirect(reqwest::redirect::Policy::none())
                 .referer(false)
                 .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(120))
+                .read_timeout(Duration::from_secs(120))
                 .resolve_to_addrs(&host, &addresses)
                 .build()
                 .map_err(|_| anyhow::anyhow!("attachment transport unavailable"))?;
-            let response = client
-                .get(u.clone())
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .map_err(|_| anyhow::anyhow!("attachment download failed"))?;
+            let response = tokio::time::timeout(
+                Duration::from_secs(120),
+                client
+                    .get(u.clone())
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .send(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("attachment response timed out"))?
+            .map_err(|_| anyhow::anyhow!("attachment download failed"))?;
             ensure!(live(), "transfer authority expired");
             if response.status() == reqwest::StatusCode::OK {
                 break response;
@@ -365,8 +309,8 @@ async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool>
         }
     };
     ensure!(
-        response.content_length().is_none_or(|n| n <= MAX_BYTES),
-        "file too large"
+        response.content_length().is_none_or(|n| n <= max_bytes),
+        "file exceeds peer or OS offset limit"
     );
     ensure!(
         response
@@ -375,7 +319,7 @@ async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool>
             .is_none_or(|h| h.as_bytes() == b"identity"),
         "encoded attachment refused"
     );
-    let mut out = Spool::create()?;
+    let mut out = Spool::create(max_bytes)?;
     while live() {
         let Some(chunk) = response
             .chunk()
@@ -386,6 +330,9 @@ async fn fetch_inner(raw: &str, mut live: impl FnMut() -> bool) -> Result<Spool>
         };
         ensure!(live(), "transfer authority expired");
         out.append(&chunk)?;
+        if !chunk.is_empty() {
+            progress(out.size);
+        }
     }
     anyhow::bail!("transfer authority expired")
 }
@@ -527,32 +474,8 @@ mod tests {
         }
     }
     #[test]
-    fn quota_is_held_until_last_owner_and_rolls_back_exactly() {
-        let quota = SpoolQuota::new(64);
-        let mut first = quota.reservation();
-        let mut second = quota.reservation();
-        let mut third = quota.reservation();
-        first.reserve(40).unwrap();
-        second.reserve(24).unwrap();
-        assert!(third.reserve(1).is_err());
-        assert_eq!(third.held, 0);
-        let shared = std::sync::Arc::new(first);
-        let stalled = shared.clone();
-        drop(shared);
-        assert_eq!(quota.used.load(Ordering::Acquire), 64);
-        assert!(third.reserve(1).is_err());
-        drop(stalled);
-        assert_eq!(quota.used.load(Ordering::Acquire), 24);
-        third.reserve(40).unwrap();
-        third.release_to(5);
-        assert_eq!(quota.used.load(Ordering::Acquire), 29);
-        drop(second);
-        drop(third);
-        assert_eq!(quota.used.load(Ordering::Acquire), 0);
-    }
-    #[test]
     fn anonymous_spool_hash_and_read() {
-        let mut p = Spool::create().unwrap();
+        let mut p = Spool::create(1024).unwrap();
         p.append(b"hello").unwrap();
         assert_eq!(p.size, 5);
         assert_eq!(
