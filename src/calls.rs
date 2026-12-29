@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RecordedCall {
     pub id: Uuid,

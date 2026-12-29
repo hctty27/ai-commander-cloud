@@ -525,10 +525,14 @@ impl Db {
         // All fragments are static application SQL, not caller inputs.
         let deferred = if deferred_only {
             " AND json_extract(c.record_json,'$.deferred')=1"
-        } else { "" };
+        } else {
+            ""
+        };
         let cursor = if before.is_some() {
             " AND (c.created<?2 OR (c.created=?2 AND c.id<?3))"
-        } else { "" };
+        } else {
+            ""
+        };
         let limit = if before.is_some() { "?4" } else { "?2" };
         let sql = format!(
             "SELECT json_remove(c.record_json,'$.result'),c.id,c.device_id,c.created,c.status

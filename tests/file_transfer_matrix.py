@@ -113,6 +113,38 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             a,ap=make(root/'a','source',ah,bh)
             d,dp=make(root/'d','destination',ah,bh)
             b,bp=make(root/'b','foreign',bh,ah)
+            # Exact new resource-streaming negotiated on an actual signed
+            # native transport. No extra tool names or bearer/cursor authority.
+            def complete_native(token,name,args):
+                out=rpc(token,'tools/call',{'name':name,'arguments':args})
+                deadline=time.monotonic()+20
+                while (out.get('structuredContent') or {}).get('status') in ('pending','executing','deferred'):
+                    assert time.monotonic()<deadline
+                    out=rpc(token,'tools/call',{'name':'get_tool_result','arguments':{'call_id':out['structuredContent']['call_id']}})
+                    time.sleep(.05)
+                if (out.get('structuredContent') or {}).get('status')=='completed':
+                    return out['structuredContent']['result']
+                return out
+            listing={row['id']:row for row in tool(A2,'list_devices',{})}
+            assert listing[a].get('resource_streaming') is True and listing[d].get('resource_streaming') is True
+            sample=root/'a'/'stream.txt';sample_text='abc123中文\n'*12000;sample.write_text(sample_text,encoding='utf-8')
+            arg={'deviceId':a,'path':str(sample),'streaming':True,'byteLength':16384}
+            page=complete_native(A2,'read_file',arg)
+            assert not page.get('isError',False) and page['structuredContent']['byteOffset']==0
+            collected=[page['content'][1]['text']]
+            cursor=page['structuredContent']['nextCursor'];assert cursor
+            assert complete_native(Btoken,'read_file',arg|{'cursor':cursor}).get('isError',False)
+            assert complete_native(A2,'read_file',arg|{'deviceId':d,'cursor':cursor}).get('isError',False)
+            retry=None
+            while cursor:
+                page=complete_native(A2,'read_file',arg|{'cursor':cursor})
+                assert not page.get('isError',False)
+                if retry is None:
+                    retry=complete_native(A2,'read_file',arg|{'cursor':cursor})
+                    assert retry==page
+                collected.append(page['content'][1]['text'])
+                cursor=page['structuredContent']['nextCursor']
+            check('actual negotiated streaming text is byte-identical, retry stable, cursor foreign-account/device denied', ''.join(collected)==sample_text and page['structuredContent']['isComplete'])
             # Enrollment capacity is resource-backed, not a fixed per-account
             # or per-device waiting-upload count. These grants reserve only
             # bounded metadata; cancelling them never starts native work.
@@ -258,6 +290,13 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             legacy_path=os.environ.get('AIC_FILE_TRANSFER_V1_AGENT')
             if legacy_path:
                 legacy,lp=make(root/'v1','legacy-capacity',ah,bh,binary=pathlib.Path(legacy_path).resolve())
+                legacy_file=root/'v1'/'old-read.txt';legacy_file.write_text('legacy unchanged')
+                assert 'resource_streaming' not in {row['id']:row for row in tool(A2,'list_devices',{})}[legacy]
+                denied=complete_native(A2,'read_file',{'deviceId':legacy,'path':str(legacy_file),'streaming':True})
+                ordinary=complete_native(A2,'read_file',{'deviceId':legacy,'path':str(legacy_file)})
+                check('actual old native peer denies new streaming arguments before dispatch while ordinary read works',
+                      denied.get('isError',False) and 'does not support resource streaming' in json.dumps(denied) and
+                      not ordinary.get('isError',False) and 'legacy unchanged' in json.dumps(ordinary))
                 mixed_target=root/'v1'/'mixed.bin'
                 mixed=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':legacy,'destinationPath':str(mixed_target)})
                 done=await_phase(A2,mixed['transfer_id'],'completed')

@@ -1,9 +1,16 @@
 //! Resource-backed fair dispatch admission. The device sender provides FIFO
 //! transport ordering; this queue shares working-memory admission across
 //! accounts without a fixed account call quota or unbounded payload buffering.
-use crate::{account_auth::AccountId, resources::{global_memory_budget, MemoryReservation, WORKING_BYTES}};
+use crate::{
+    account_auth::AccountId,
+    resources::{MemoryReservation, WORKING_BYTES, global_memory_budget},
+};
 use anyhow::{Result, ensure};
-use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -25,7 +32,10 @@ struct Ticket {
 }
 impl FairCalls {
     fn register(self: &Arc<Self>, account: AccountId, id: Uuid) -> Result<Ticket> {
-        let mut s = self.inner.lock().map_err(|_| anyhow::anyhow!("call scheduler unavailable"))?;
+        let mut s = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("call scheduler unavailable"))?;
         if !s.waiting.contains_key(&account) {
             s.round_robin.push_back(account);
         }
@@ -34,10 +44,18 @@ impl FairCalls {
         q.push_back(id);
         drop(s);
         self.changed.notify_waiters();
-        Ok(Ticket { scheduler: self.clone(), account, id, pending: true })
+        Ok(Ticket {
+            scheduler: self.clone(),
+            account,
+            id,
+            pending: true,
+        })
     }
     fn try_grant(&self, ticket: &mut Ticket) -> Result<Option<MemoryReservation>> {
-        let mut s = self.inner.lock().map_err(|_| anyhow::anyhow!("call scheduler unavailable"))?;
+        let mut s = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("call scheduler unavailable"))?;
         if s.round_robin.front() != Some(&ticket.account)
             || s.waiting.get(&ticket.account).and_then(|q| q.front()) != Some(&ticket.id)
         {
@@ -82,7 +100,9 @@ impl FairCalls {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if !self.pending { return; }
+        if !self.pending {
+            return;
+        }
         if let Ok(mut s) = self.scheduler.inner.lock() {
             if let Some(q) = s.waiting.get_mut(&self.account) {
                 q.retain(|id| *id != self.id);

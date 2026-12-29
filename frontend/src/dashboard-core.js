@@ -213,6 +213,24 @@ function showError(error){if(error instanceof StaleSession)return;message(error 
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
 let sessionEpoch=0, sessionController=new AbortController(),authInitController=null,signoutPending=false;
+let sessionRenewAt=Infinity,renewInFlight=false;
+function scheduleSessionRenewal(seconds){sessionRenewAt=Number.isSafeInteger(seconds)&&seconds>=0&&seconds<=604800?Date.now()+seconds*1000:Infinity}
+async function maybeRenewSession(){
+ if(document.hidden||mode!=='oidc'||!csrf||renewInFlight||Date.now()<sessionRenewAt)return;
+ const epoch=sessionEpoch;renewInFlight=true;
+ // Ordinary active user interaction renews only the currently signed-in
+ // browser credential, never a background poll or a remote OAuth grant.
+ sessionRenewAt=Date.now()+60000;
+ try{
+   const response=await fetch('/admin/session/renew',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'X-AIC-CSRF':csrf},signal:sessionController.signal});
+   ensureSession(epoch);
+   if(response.ok){const value=await response.json();ensureSession(epoch);scheduleSessionRenewal(value.session_renew_after)}
+ }catch(e){/* retain the original valid session; existing refresh handles auth failure */}
+ finally{if(epoch===sessionEpoch)renewInFlight=false}
+}
+document.addEventListener('pointerdown',()=>void maybeRenewSession(),{passive:true});
+document.addEventListener('keydown',()=>void maybeRenewSession());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void maybeRenewSession()});
 let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
 let authorizedClientRows=[],authorizedClientRevision=0;
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
@@ -421,7 +439,7 @@ async function extendAuthorizedClient(client,family,days){
  finally{clearTimeout(deadline);if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch)}
 }
 function invalidateSession(){
- sessionController.abort();sessionController=new AbortController();sessionEpoch++;
+ sessionController.abort();sessionController=new AbortController();sessionEpoch++;sessionRenewAt=Infinity;renewInFlight=false;
  owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
  authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
@@ -537,12 +555,14 @@ async function initAuth(){
      }else if(session.authenticated){
        if(typeof session.csrf!=='string'||!session.csrf)throw new UiError('Unexpected response');
        csrf=session.csrf;
+       scheduleSessionRenewal(session.session_renew_after);
        if(accountCapabilities.enabled&&accountFlow.consent){
          // The server resumes consent; this never approves or redirects to a client.
          location.assign('/authorize/resume?consent_id='+encodeURIComponent(accountFlow.consent));
          return
        }
        await enterDashboard(controller.signal,epoch);
+       void maybeRenewSession();
      }else {syncSignIn();$('signin').hidden=false}
    }else if(mode==='local'){
      syncSignIn();$('signin').hidden=false;

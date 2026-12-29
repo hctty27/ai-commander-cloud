@@ -145,6 +145,9 @@ pub(crate) fn session_cookies(h: &HeaderMap) -> Result<(Option<String>, Option<S
 fn cookie(name: &str, token: &str, age: u32) -> String {
     format!("{name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}; Secure")
 }
+pub(crate) fn renew_browser_cookie(local: bool, token: &str, age: u32) -> String {
+    cookie(if local { LOCAL_COOKIE } else { GOOGLE_COOKIE }, token, age)
+}
 pub(crate) fn clear_local_cookie() -> String {
     cookie(LOCAL_COOKIE, "", 0)
 }

@@ -59,12 +59,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 674b7cb9d0213061fbf6667a660c54f3f9457f66
+          ref: d2dc74c99f69db0d9d0e87af5074aced1af55a03
           path: fixture-file-transfer-agent
           persist-credentials: false
       - name: Build exact native transfer fixture once for both database tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 674b7cb9d0213061fbf6667a660c54f3f9457f66
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = d2dc74c99f69db0d9d0e87af5074aced1af55a03
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-agent
           sha256sum target/debug/file-transfer-agent

@@ -236,6 +236,42 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
+        # Real named HTTPS sessions + exact cookies, synthetic expiry only.
+        # GET is read-only; only the same-origin CSRF-gated POST extends the
+        # existing live credential. No OAuth, consent, or account switch.
+        import sqlite3
+        for cs in (A,B):
+            key,raw=cs.split('=',1)
+            if key=='__Host-aic_oidc_session':
+                table,col,dig='browser_sessions','hash',hashlib.sha256(raw.encode()).digest()
+            else:
+                table,col='local_account_sessions','token_hash'
+                # Exact domain-separated local cookie digest implemented by account_auth.rs.
+                # The synthetic fixture has only one local session at this point;
+                # update it without exposing any credential/digest.
+                dig=None
+            near=int(time.time())+1800
+            with sqlite3.connect(authdb) as fixture_db:
+                if dig is None:
+                    cur=fixture_db.execute('UPDATE local_account_sessions SET expires=?',(near,))
+                else:
+                    cur=fixture_db.execute('UPDATE browser_sessions SET expires=? WHERE hash=?',(near,dig))
+                assert cur.rowcount==1
+            status=session(cs)
+            assert status['authenticated'] and status['session_renew_after']==0
+            check('renew missing CSRF, foreign origin, and cross-account CSRF denied',
+                  account('/admin/session/renew',{},cs)[0]==403 and
+                  account('/admin/session/renew',{},cs,status['csrf'],'https://foreign.invalid')[0]==403 and
+                  account('/admin/session/renew',{},cs,session(B if cs==A else A)['csrf'])[0]==403)
+            check('session GET did not renew',session(cs)['session_renew_after']==0)
+            code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
+            check('same-origin authenticated CSRF renewal preserves exact cookie and secure flags',
+                  code==200 and body['session_renew_after']>5*86400 and cookie(headers,key)==cs and
+                  all(x in headers['Set-Cookie'] for x in ('Max-Age=604800','Secure','HttpOnly','SameSite=Lax','Path=/')))
+            stable=session(cs)
+            code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
+            check('renewal preserves CSRF and does not churn fresh cookie',
+                  stable['csrf']==status['csrf'] and code==200 and headers.get('Set-Cookie') is None)
         check('signed OIDC subject with same verified email cannot auto-link',google(linked_subject)[0]==401)
         check('simultaneous valid A and B cookies fail closed',not session(A+'; '+B)['authenticated'])
         check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)

@@ -137,6 +137,7 @@ impl AuthDb {
             )?;
         }
         tx.execute_schema("CREATE TABLE IF NOT EXISTS auth_clients(id TEXT PRIMARY KEY, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser_sessions(hash BLOB PRIMARY KEY CHECK(length(hash)=32), binding BLOB NOT NULL CHECK(length(binding)=32), csrf TEXT NOT NULL CHECK(length(csrf)=43), expires INTEGER NOT NULL);", include_str!("storage/sql/auth_clients_sessions.sql"))?;
+        tx.execute_schema("CREATE INDEX IF NOT EXISTS browser_session_expiry ON browser_sessions(expires)", "CREATE INDEX IF NOT EXISTS browser_session_expiry ON browser_sessions(expires)")?;
         tx.commit()?;
         Ok(Self {
             conn,
@@ -203,7 +204,7 @@ impl AuthDb {
         f: impl FnOnce(&mut AccountStore<'_>) -> Result<R>,
     ) -> Result<R> {
         self.checked_tenant()?;
-        let mut store = AccountStore::open(&mut self.conn)?;
+        let mut store = AccountStore::initialized(&mut self.conn);
         f(&mut store)
     }
     pub(crate) fn finish_account_reset(
@@ -398,16 +399,12 @@ impl AuthDb {
         &mut self,
         binding: &[u8; 32],
         now: i64,
-        max: usize,
     ) -> Result<()> {
         self.checked_tenant()?;
         let tx = self.conn.transaction()?;
         let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tenant_auth_migration WHERE id=1 AND legacy_session_binding=?1)",[binding.as_slice()],|r|r.get(0))?;
         ensure!(matches, "different provider session binding");
         tx.execute("DELETE FROM browser_sessions WHERE expires<=?1", [now])?;
-        let count: usize =
-            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
-        ensure!(count <= max, "browser session capacity exceeded");
         tx.commit()?;
         Ok(())
     }
@@ -439,7 +436,6 @@ impl AuthDb {
         old: Option<[u8; 32]>,
         now: i64,
         expires: i64,
-        max: usize,
     ) -> Result<bool> {
         self.checked_tenant()?;
         let tx = self.conn.transaction()?;
@@ -452,16 +448,6 @@ impl AuthDb {
                 params![old.as_slice(), binding.as_slice(), account.db()],
             )?;
         }
-        let total: usize =
-            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
-        let own: usize = tx.query_row(
-            "SELECT count(*) FROM browser_sessions WHERE account_id=?1",
-            [account.db()],
-            |r| r.get(0),
-        )?;
-        if total >= max || own >= 16 {
-            return Ok(false);
-        }
         ensure!(
             crate::wire::canonical_device_secret(csrf) && expires > now && expires - now <= 604800,
             "invalid session bounds"
@@ -469,6 +455,32 @@ impl AuthDb {
         tx.execute("INSERT INTO browser_sessions(hash,binding,csrf,expires,account_id) VALUES(?1,?2,?3,?4,?5)",params![hash.as_slice(),binding.as_slice(),csrf,expires,account.db()])?;
         tx.commit()?;
         Ok(true)
+    }
+    pub(crate) fn renew_browser_session(&mut self, raw: &str, principal: &BrowserPrincipal, now: i64) -> Result<Option<(i64, bool)>> {
+        self.checked_tenant()?;
+        if principal.is_local() {
+            return self.with_accounts(|store| store.renew_session(raw, principal.account_id(), principal.csrf(), now));
+        }
+        let tx = self.conn.transaction()?;
+        let hash = crate::wire::digest(raw);
+        let current: Option<(String,i64)> = tx.query_row(
+            "SELECT s.csrf,s.expires FROM browser_sessions s JOIN tenant_auth_migration m ON m.id=1 JOIN local_accounts a ON a.id=s.account_id
+             WHERE s.hash=?1 AND s.account_id=?2 AND s.binding=m.legacy_session_binding AND s.expires>?3",
+            params![hash.as_slice(), principal.account_id().db(), now], |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional()?;
+        let Some((csrf,old_expiry)) = current else { return Ok(None); };
+        use subtle::ConstantTimeEq;
+        if !bool::from(crate::wire::digest(&csrf).ct_eq(&crate::wire::digest(principal.csrf()))) { return Ok(None); }
+        if old_expiry > now+86400 { tx.commit()?; return Ok(Some((old_expiry,false))); }
+        let expires = now.checked_add(604800).context("session time overflow")?;
+        let changed = tx.execute(
+            "UPDATE browser_sessions SET expires=?5 WHERE hash=?1 AND account_id=?2 AND csrf=?3 AND expires=?4
+               AND binding=(SELECT legacy_session_binding FROM tenant_auth_migration WHERE id=1)",
+            params![hash.as_slice(),principal.account_id().db(),csrf,old_expiry,expires],
+        )?;
+        if changed != 1 { return Ok(None); }
+        tx.commit()?;
+        Ok(Some((expires,true)))
     }
     pub(crate) fn revoke_tenant_browser_session(
         &mut self,

@@ -29,7 +29,9 @@ pub(super) struct MemoryReservation {
 }
 pub(crate) fn global_memory_budget() -> Arc<MemoryBudget> {
     static BUDGET: OnceLock<Arc<MemoryBudget>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(MemoryBudget::default())).clone()
+    BUDGET
+        .get_or_init(|| Arc::new(MemoryBudget::default()))
+        .clone()
 }
 impl MemoryBudget {
     fn reserve_at(self: &Arc<Self>, available: u64, held: u64) -> Result<MemoryReservation> {

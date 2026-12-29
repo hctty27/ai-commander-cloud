@@ -4,8 +4,8 @@ use super::*;
 use anyhow::Context;
 #[path = "file_transfer_attachment.rs"]
 mod attachment;
-use crate::resources;
 use crate::oauth_issuer::TransferGrant;
+use crate::resources;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
     FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -269,6 +269,7 @@ fn scoped_endpoint(
     let access = Access {
         scope: Scope::Tenant(grant.account),
         client: Some(grant.client_id.clone()),
+        grant: Some(grant.clone()),
     };
     if device.revoked || !device.wire_ready() || !device.allows(&access) {
         return None;
