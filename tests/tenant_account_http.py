@@ -21,7 +21,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     modulus=bytes.fromhex(subprocess.check_output(['openssl','rsa','-in',str(key),'-noout','-modulus'],stderr=subprocess.DEVNULL).decode().strip().split('=')[1])
     ca_cert,ca_key=ca(td)
     cert,tls_key=leaf(td,ca_cert,ca_key,'named-tenant','DNS:localhost')
-    addr=f'127.0.0.1:{port()}';issuer='https://localhost:'+addr.split(':')[1];resource=issuer+'/mcp'
+    routed_fixture=os.environ.get('AIC_TEST_PUBLIC_DIRECT_ROUTED')=='1'
+    addr=f'{"10.251.0.1" if routed_fixture else "127.0.0.1"}:{port()}';issuer='https://localhost:'+addr.split(':')[1];resource=issuer+'/mcp'
     redirect=f'http://127.0.0.1:{port()}/callback'
     anti_callbacks=['https://antigravity.google/oauth-callback','https://antigravity.google.com/oauth/callback']
     unrelated_callback='https://example.invalid/synthetic-callback'
@@ -75,6 +76,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             except ValueError:body={'raw':raw}
             return r.status,body,r.headers
     base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
+    if routed_fixture:base['AIC_TEST_PUBLIC_DIRECT_ROUTED']='1'
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
     if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
         root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
@@ -84,7 +86,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     def launch(env):
         p=subprocess.Popen([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
-        assert 'named HTTPS loopback candidate' in marker,'named tenant startup failed'
+        expected='named HTTPS private-proxy candidate' if routed_fixture else 'named HTTPS loopback candidate'
+        assert expected in marker,'named tenant startup failed'
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)
@@ -323,6 +326,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         ai,bi=introspect(A2),introspect(Btoken)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
         prior_transfer_audit={'A':set(),'B':set()}
+        if routed_fixture:
+            from public_direct_matrix import execute as public_direct_execute
+            public_direct_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check)
+            # Existing normal CI exercises the complete account and transfer
+            # matrices in both databases. This third isolated route fixture
+            # uses real signed accounts and avoids unrelated internet access.
+            raise SystemExit(0)
         if os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
             prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA)

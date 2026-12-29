@@ -137,12 +137,26 @@ impl NamedServer {
             Err(std::env::VarError::NotPresent) => false,
             Err(e) => return Err(e.into()),
         };
-        validate_listener(fixture, addr, loopback_proxy, private_proxy)?;
+        // Only the isolated debug integration harness may bind the fixed
+        // routed fixture address. A release build cannot enable this path,
+        // and existing production/private-proxy validation is untouched.
+        let routed_fixture = cfg!(debug_assertions)
+            && fixture
+            && std::env::var("AIC_TEST_PUBLIC_DIRECT_ROUTED").as_deref() == Ok("1")
+            && addr.ip() == std::net::Ipv4Addr::new(10, 251, 0, 1)
+            && addr.port() != 0
+            && !loopback_proxy
+            && !private_proxy
+            && crate::tls::explicit_ca()
+            && std::env::var("AIC_OIDC_MOCK_LOOPBACK").as_deref() == Ok("1");
+        if !routed_fixture {
+            validate_listener(fixture, addr, loopback_proxy, private_proxy)?;
+        }
         ensure!(
             crate::tls::configured()?,
             "named HTTPS server requires TLS certificate and private key"
         );
-        let proxy = loopback_proxy || private_proxy;
+        let proxy = loopback_proxy || private_proxy || routed_fixture;
         let origin = required("AIC_AUTH_ISSUER")?;
         let u = Url::parse(&origin)?;
         let Some(Host::Domain(host)) = u.host() else {
@@ -281,7 +295,7 @@ impl NamedServer {
             host,
             addr,
             fixture,
-            private_proxy,
+            private_proxy: private_proxy || routed_fixture,
             dcr,
             https_redirects,
             cimd,

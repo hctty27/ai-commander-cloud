@@ -13,6 +13,8 @@ use crate::wire::{
     FILE_TRANSFER_VERSION, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
     FileTransferErrorCode, FileTransferOperation as Op, FileTransferProgress, FileTransferRequest,
     FileTransferResponse, FileTransferResult as Res, FileTransferRole, FileTransferState,
+    PUBLIC_DIRECT_FILE_TRANSFER_HEADER, PUBLIC_DIRECT_FILE_TRANSFER_VERSION, public_direct_addresses,
+    public_direct_ip,
 };
 use attachment::Spool;
 use axum::{
@@ -26,6 +28,7 @@ use resources::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    net::IpAddr,
     os::unix::fs::FileExt,
     sync::{
         OnceLock,
@@ -43,6 +46,7 @@ pub(super) struct TransferCaller(pub TransferGrant);
 struct Endpoint {
     stamp: FullRuntimeStamp,
     direct: bool,
+    public_ip: Option<IpAddr>,
     extended: bool,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -320,7 +324,17 @@ pub(super) fn capacity_negotiated(h: &HeaderMap) -> bool {
         .is_some_and(|v| v.to_str().ok() == Some(FILE_TRANSFER_CAPACITY_VERSION))
         && values.next().is_none()
 }
-pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, extended: bool) {
+pub(super) fn observed_public_direct_ip(h: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    let mut values = h.get_all(PUBLIC_DIRECT_FILE_TRANSFER_HEADER).iter();
+    if !values.next().is_some_and(|v| v.to_str().ok() == Some(PUBLIC_DIRECT_FILE_TRANSFER_VERSION))
+        || values.next().is_some() {
+        return None;
+    }
+    // The peer is the actual TLS socket observation from the acceptor;
+    // no forwarded header, DNS name, or device-provided address is used.
+    public_direct_ip(&peer?.to_string())
+}
+pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, extended: bool, public: bool) {
     if enabled {
         response.headers_mut().insert(
             FILE_TRANSFER_HEADER,
@@ -341,6 +355,12 @@ pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, ex
                 DIRECT_FILE_TRANSFER_HEADER,
                 HeaderValue::from_static(DIRECT_FILE_TRANSFER_VERSION),
             );
+            if public {
+                response.headers_mut().insert(
+                    PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+                    HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
+                );
+            }
         }
     }
 }
@@ -394,6 +414,7 @@ fn scoped_endpoint(
         Endpoint {
             stamp,
             direct: c.transfer_direct,
+            public_ip: c.transfer_public_ip,
             extended: c.transfer_extended,
             lock: c.transfer_lock.clone(),
         },
@@ -742,7 +763,8 @@ pub(super) async fn execute_step(
         let expected_read = match &d.command {
             TransferCommand::Control(request) => {
                 ensure!(
-                    request.valid_for_with_capacity(stamp, extended),
+                    request.valid_for_with_capacity(stamp, extended)
+                        && public_operation_authorized(&d.entry, stamp, &request.operation),
                     "invalid transfer request"
                 );
                 let raw = serde_json::to_string(request)?;
@@ -1154,44 +1176,69 @@ fn direct_state(result: Res, size: u64) -> Result<(DirectStatus, u64)> {
     ensure!(offset <= size, "invalid direct transfer offset");
     Ok((state, offset))
 }
+fn public_pair(source: &Endpoint, sink: &Endpoint) -> Option<(IpAddr, IpAddr)> {
+    if !source.direct || !sink.direct {
+        return None;
+    }
+    public_direct_addresses(&source.public_ip?.to_string(), &sink.public_ip?.to_string())
+}
+fn public_operation_authorized(entry: &Entry, stamp: &FullRuntimeStamp, op: &Op) -> bool {
+    if !op.is_public_direct() {
+        return true;
+    }
+    let [source, sink] = entry.endpoints.as_slice() else { return false; };
+    let Some((source_ip, sink_ip)) = public_pair(source, sink) else { return false; };
+    match op {
+        Op::PublicDirectListen { peer_device_id, source_address, destination_address, .. } =>
+            *stamp == source.stamp && *peer_device_id == sink.stamp.device_id() &&
+            source_address == &source_ip.to_string() && destination_address == &sink_ip.to_string(),
+        Op::PublicDirectConnect { peer_device_id, source_address, destination_address, endpoint, .. } =>
+            *stamp == sink.stamp && *peer_device_id == source.stamp.device_id() &&
+            source_address == &source_ip.to_string() && destination_address == &sink_ip.to_string() &&
+            endpoint.valid() && endpoint.address == source_ip.to_string(),
+        _ => false,
+    }
+}
 async fn attempt_direct(
     relay: &Relay,
     e: &Arc<Entry>,
     source: &Endpoint,
     sink: &Endpoint,
     size: u64,
+    offset: u64,
+    public: Option<(IpAddr, IpAddr)>,
 ) -> Result<()> {
     let key = secret();
-    let Res::DirectOffered { endpoint } = step(
-        relay,
-        e,
-        source,
-        Op::DirectListen {
-            peer_device_id: sink.stamp.device_id(),
-            secret: key.clone(),
-        },
-    )
-    .await?
-    else {
-        anyhow::bail!("direct route unavailable")
-    };
-    ensure!(endpoint.valid(), "invalid direct endpoint");
-    let _ = direct_state(
-        step(
-            relay,
-            e,
-            sink,
-            Op::DirectConnect {
-                peer_device_id: source.stamp.device_id(),
-                secret: key,
-                endpoint,
+    let op = if let Some((source_ip, sink_ip)) = public {
+        let source_address = source_ip.to_string();
+        let destination_address = sink_ip.to_string();
+        let Res::PublicDirectOffered { endpoint } = step(
+            relay, e, source, Op::PublicDirectListen {
+                peer_device_id: sink.stamp.device_id(), source_address: source_address.clone(),
+                destination_address: destination_address.clone(), secret: key.clone(),
             },
-        )
-        .await?,
-        size,
-    )?;
+        ).await? else { anyhow::bail!("public direct route unavailable") };
+        // Source offer must match the actual authenticated socket peer;
+        // no dial to a different claimed IP or arbitrary hostname.
+        ensure!(endpoint.valid() && endpoint.address == source_address, "public direct endpoint mismatch");
+        Op::PublicDirectConnect {
+            peer_device_id: source.stamp.device_id(), source_address, destination_address,
+            secret: key, endpoint,
+        }
+    } else {
+        let Res::DirectOffered { endpoint } = step(
+            relay, e, source, Op::DirectListen {
+                peer_device_id: sink.stamp.device_id(), secret: key.clone(),
+            },
+        ).await? else { anyhow::bail!("direct route unavailable") };
+        ensure!(endpoint.valid(), "invalid direct endpoint");
+        Op::DirectConnect {
+            peer_device_id: source.stamp.device_id(), secret: key, endpoint,
+        }
+    };
+    let _ = direct_state(step(relay, e, sink, op).await?, size)?;
     let mut progressed = Instant::now();
-    let mut last = 0;
+    let mut last = offset;
     loop {
         let (a, b) = tokio::join!(
             step(relay, e, source, Op::DirectStatus),
@@ -1209,6 +1256,7 @@ async fn attempt_direct(
                 && !matches!(sb, DirectStatus::Failed | DirectStatus::Cancelled),
             "direct path unavailable"
         );
+        ensure!(ob >= offset, "direct destination offset regressed");
         if ob > last {
             last = ob;
             progressed = Instant::now();
@@ -1292,7 +1340,7 @@ async fn copy_worker(
     let mut hash = Sha256::new();
     if source_ep.direct && sink_ep.direct && size > 0 {
         e.state.lock().unwrap().transport = "direct";
-        if attempt_direct(relay, e, source_ep, sink_ep, size)
+        if attempt_direct(relay, e, source_ep, sink_ep, size, offset, None)
             .await
             .is_ok()
         {
@@ -1308,6 +1356,24 @@ async fn copy_worker(
         offset = abort_direct(relay, e, source_ep, sink_ep, size, &sha).await?;
         e.state.lock().unwrap().transport = "relay_fallback";
         e.progress(offset);
+        // LAN is always preferred. A second, independently authorized routed
+        // attempt is only available for both exact observed socket peers.
+        // The prior attempt has confirmed terminal cleanup on both sides.
+        if let Some(pair) = public_pair(source_ep, sink_ep) {
+            if offset < size {
+                e.state.lock().unwrap().transport = "public_direct";
+                if attempt_direct(relay, e, source_ep, sink_ep, size, offset, Some(pair)).await.is_ok() {
+                    finish(relay, e, source_ep, size, &sha, false).await?;
+                    finish(relay, e, sink_ep, size, &sha, true).await?;
+                    let _ = e.finish_native();
+                    e.phase("completed");
+                    return Ok(());
+                }
+                offset = abort_direct(relay, e, source_ep, sink_ep, size, &sha).await?;
+                e.state.lock().unwrap().transport = "relay_fallback";
+                e.progress(offset);
+            }
+        }
     }
     let start_offset = offset;
     let mut pending = if offset < size {
@@ -2102,6 +2168,21 @@ mod tests {
         let props = &upload["inputSchema"]["properties"]["file"];
         assert_eq!(props["required"], json!(["download_url", "file_id"]));
         assert_eq!(props["properties"].as_object().unwrap().len(), 4);
+    }
+    #[test]
+    fn public_negotiation_only_uses_actual_socket_global_ip() {
+        let mut h = HeaderMap::new();
+        h.insert(PUBLIC_DIRECT_FILE_TRANSFER_HEADER, HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION));
+        h.insert("cf-connecting-ip", HeaderValue::from_static("8.8.8.8"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("8.8.8.8"));
+        assert!(observed_public_direct_ip(&h, None).is_none());
+        for denied in ["127.0.0.1", "172.19.0.2", "10.0.0.1", "169.254.1.2", "100.64.0.1", "::1", "fe80::1", "192.0.2.1"] {
+            assert!(observed_public_direct_ip(&h, Some(denied.parse().unwrap())).is_none());
+        }
+        let observed: IpAddr = "11.42.0.2".parse().unwrap();
+        assert_eq!(observed_public_direct_ip(&h, Some(observed)), Some(observed));
+        h.append(PUBLIC_DIRECT_FILE_TRANSFER_HEADER, HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION));
+        assert!(observed_public_direct_ip(&h, Some(observed)).is_none());
     }
     #[test]
     fn terminal_diagnostics_use_only_typed_codes_and_never_guess_commit() {

@@ -107,7 +107,7 @@ async fn serve_inner(
         });
         axum_server::from_tcp_rustls(listener, config)
             .handle(handle)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
         ensure!(
