@@ -39,7 +39,7 @@ const ARTICLES: &[Article] = &[
         title: "Long-running MCP calls",
         summary: "Use call_id to retrieve background call status or results.",
         tags: "tool call result pending executing timeout request 超时 任务 查询 状态",
-        text: "If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists retained deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Only a legacy approved terminal review uses its review_id as the exact call_id; the current relay cannot create new reviews. Do not resubmit a blocked or previously approved command. Results are bounded and retained separately from metadata-only audit in the private relay database. Retained call counts are not vendor monthly usage or billing quotas.",
+        text: "If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists retained deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Only a legacy approved terminal review uses its review_id as the exact call_id; the current relay cannot create new reviews. Do not resubmit a blocked or previously approved command. New tenant operations retain only call metadata in the private relay database; full results are available for a short active retrieval window to the exact originating OAuth family, if resources permit. Retained call counts are not vendor monthly usage or billing quotas.",
     },
     Article {
         id: "permission-review",

@@ -325,6 +325,36 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        def inspect_privacy_result(cid,marker,backend):
+            import uuid,sqlite3
+            assert str(uuid.UUID(cid))==cid and re.fullmatch(r'[a-z0-9-]+',marker)
+            if backend=='PostgreSQL':
+                url=os.environ['AIC_TEST_PG_URL']
+                env=dict(os.environ);env['PGDATABASE']=url
+                if __import__('shutil').which('psql'):
+                    command=['psql','-X','-Atq','-v','ON_ERROR_STOP=1']
+                else:
+                    container=os.environ['AIC_TEST_PG_CONTAINER']
+                    assert re.fullmatch(r'[a-f0-9]{12,64}',container)
+                    parsed=urllib.parse.urlsplit(url)
+                    env['PGPASSWORD']=urllib.parse.unquote(parsed.password or '')
+                    command=['docker','exec','-e','PGPASSWORD',container,'psql','-X','-Atq','-v','ON_ERROR_STOP=1','-U',urllib.parse.unquote(parsed.username or ''),'-d',parsed.path.removeprefix('/')]
+                def query(sql):
+                    r=subprocess.run(command+['-c',sql],env=env,capture_output=True,text=True,timeout=25)
+                    assert r.returncode==0,'disposable PostgreSQL metadata verification failed'
+                    return r.stdout.strip()
+                raw=query("SELECT record_json FROM aic_relay.remote_calls WHERE id='"+cid+"'")
+                audit_count=int(query("SELECT count(*) FROM aic_relay.audit WHERE strpos(event_json,'"+marker+"')>0"))
+            else:
+                with sqlite3.connect('file:'+urllib.parse.quote(str(relaydb))+'?mode=ro',uri=True) as sql:
+                    raw=sql.execute('SELECT record_json FROM remote_calls WHERE id=?',(cid,)).fetchone()[0]
+                    audit_count=sql.execute('SELECT count(*) FROM audit WHERE instr(event_json,?)>0',(marker,)).fetchone()[0]
+            assert marker not in raw and audit_count==0
+            record=json.loads(raw)
+            assert record['id']==cid and record['status']=='completed' and record['ephemeral_result'] is True
+            assert record['tool']=='start_process' and record['result'] is None and 'args' not in record and 'arguments' not in record
+            assert record['origin']['family'] and len(record['origin']['client_id_digest'])==32
+            assert isinstance(record['duration_ms'],int) and record['duration_ms']>=0
         prior_transfer_audit={'A':set(),'B':set()}
         if routed_fixture:
             from public_direct_matrix import execute as public_direct_execute
@@ -335,7 +365,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             raise SystemExit(0)
         if os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
-            prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA)
+            prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA,privacy_inspect=inspect_privacy_result)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
@@ -426,7 +456,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         if pg_url and os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
-            migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA)
+            migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA,privacy_inspect=inspect_privacy_result)
             assert prior_transfer_audit['A'].isdisjoint(migrated_transfer_audit['B']) and prior_transfer_audit['B'].isdisjoint(migrated_transfer_audit['A'])
             for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':

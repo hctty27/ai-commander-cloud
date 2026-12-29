@@ -4,7 +4,7 @@ The DEBUG agent permits the trusted test CA and localhost direct TLS only in
 this fixture; release binaries retain normal private-LAN restrictions.
 """
 import hashlib,io,json,os,pathlib,re,secrets,select,shutil,ssl,statistics,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid,zipfile
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None,privacy_inspect=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     native_hash=hashlib.sha256(native.read_bytes()).hexdigest()
@@ -145,6 +145,28 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 if (out.get('structuredContent') or {}).get('status')=='completed':
                     return out['structuredContent']['result']
                 return out
+            # Actual owned deferred command, not a seeded result.
+            if privacy_inspect:
+                marker='synthetic-call-payload-never-durable-c71f'
+                late=rpc(A2,'tools/call',{'name':'start_process','arguments':{'deviceId':a,'command':'sleep 1; printf %s '+marker,'timeout_ms':2000}})
+                cid=(late.get('structuredContent') or {}).get('call_id')
+                assert cid;uuid.UUID(cid)
+                until=time.monotonic()+20
+                completed=late
+                while (completed.get('structuredContent') or {}).get('status') in ('pending','executing','deferred'):
+                    assert time.monotonic()<until
+                    time.sleep(.04)
+                    completed=rpc(A2,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                returned=completed['structuredContent']
+                assert returned['status']=='completed' and returned['result_availability']=='available' and marker in json.dumps(returned['result'])
+                assert same_account_other
+                denied=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                missing=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':str(uuid.uuid4())}})
+                assert denied.get('isError',False) and denied['content']==missing['content']
+                denied=rpc(Btoken,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                assert denied.get('isError',False) and marker not in json.dumps(denied)
+                privacy_inspect(cid,marker,label)
+                check('actual deferred result is available only to its exact OAuth family; durable SQL and audit contain no payload',True)
             listing={row['id']:row for row in tool(A2,'list_devices',{})}
             assert listing[a].get('resource_streaming') is True and listing[d].get('resource_streaming') is True
             sample=root/'a'/'stream.txt';sample_text='abc123中文\n'*12000;sample.write_text(sample_text,encoding='utf-8')

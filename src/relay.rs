@@ -7,7 +7,8 @@ mod release_channel;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
-use crate::calls::RecordedCall;
+use crate::call_results::{MAX_RESULT_BYTES, PreparedResult, ResultAuthority, ResultCache};
+use crate::calls::{CallOrigin, RecordedCall};
 use crate::resources::{METADATA_BYTES, MemoryReservation, global_memory_budget};
 #[path = "call_scheduler.rs"]
 mod call_scheduler;
@@ -117,10 +118,12 @@ pub struct Relay {
     pairing_issuer: Option<crate::oauth_issuer::AuthorizationServer>,
     file_transfers: Arc<file_transfer::TransferStore>,
     call_scheduler: Arc<call_scheduler::FairCalls>,
+    result_cache: Arc<ResultCache>,
 }
 struct CallResources {
     _memory: MemoryReservation,
     _disk: Option<crate::resources::DiskReservation>,
+    started: Instant,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -436,6 +439,7 @@ impl Relay {
             pairing_issuer: None,
             file_transfers: Arc::new(file_transfer::TransferStore::default()),
             call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
+            result_cache: Arc::new(ResultCache::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -1143,9 +1147,10 @@ impl Relay {
             _ => 5,
         };
         for call in i.calls.values().filter(|call| {
-            i.devices.get(&call.device).is_some_and(|d| {
-                !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
-            })
+            Self::origin_matches(call, access)
+                && i.devices.get(&call.device).is_some_and(|d| {
+                    !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
+                })
         }) {
             counts[slot(&call.status)] += 1;
         }
@@ -1156,7 +1161,12 @@ impl Relay {
                 .filter(|(_, d)| !d.revoked && d.wire_ready() && d.allows(access))
             {
                 match i.tenant_db().and_then(|db| {
-                    db.tenant_result_counts(account, *id, d.binding_stamp().as_ref())
+                    db.tenant_result_counts_for(
+                        account,
+                        *id,
+                        d.binding_stamp().as_ref(),
+                        access.grant.as_ref().map(CallOrigin::from_grant).as_ref(),
+                    )
                 }) {
                     Ok(rows) => {
                         for (status, count) in rows {
@@ -1321,7 +1331,74 @@ impl Relay {
         }
         true
     }
+    fn origin_matches(call: &OwnedCall, access: &Access) -> bool {
+        if !call.ephemeral_result {
+            return true; // Existing records keep their original scope.
+        }
+        match (&call.origin, &access.grant) {
+            (Some(origin), Some(grant)) => {
+                access.scope == Scope::Tenant(grant.account)
+                    && access.client_id() == Some(grant.client_id.as_str())
+                    && origin == &CallOrigin::from_grant(grant)
+            }
+            // Browser-owner control calls may record status only; remote
+            // MCP always has an exact authenticated live OAuth family.
+            (None, None) => access.client_id().is_none(),
+            _ => false,
+        }
+    }
+    fn result_authority(call: &OwnedCall) -> Option<ResultAuthority> {
+        let Scope::Tenant(account) = call.scope else {
+            return None;
+        };
+        Some(ResultAuthority {
+            account,
+            origin: call.origin.clone()?,
+            device: call.device,
+            binding: call.binding_stamp.clone(),
+        })
+    }
     fn call_result_scoped(&self, id: Uuid, access: &Access) -> Value {
+        if self.tenant && access.grant.is_some() {
+            let authorize = || {
+                self.with_current_access(access, |i| Self::authorized_call(i, id, access, true))
+                    .unwrap_or_else(|| Err(fail("unknown or expired call_id")))
+            };
+            let mut call = match authorize() {
+                Ok(call) => call,
+                Err(error) => return error,
+            };
+            if !call.ephemeral_result || !call.terminal() {
+                return call.as_tool_result();
+            }
+            let Some(authority) = Self::result_authority(&call) else {
+                return call.as_tool_result();
+            };
+            let Some(data) = self.result_cache.lookup(id, &authority) else {
+                return call.as_tool_result();
+            };
+            // Scratch/cache read is never under the global relay or issuer
+            // lock. Recheck exact current authorization before delivery.
+            let Some(value) = data.read() else {
+                return call.as_tool_result();
+            };
+            return self
+                .with_current_access(access, |i| {
+                    call = match Self::authorized_call(i, id, access, true) {
+                        Ok(call) => call,
+                        Err(error) => return error,
+                    };
+                    if Self::result_authority(&call).as_ref() == Some(&authority)
+                        && call.ephemeral_result
+                        && call.terminal()
+                        && self.result_cache.touch(id, &authority, &data)
+                    {
+                        call.result = Some(value);
+                    }
+                    call.as_tool_result()
+                })
+                .unwrap_or_else(|| fail("unknown or expired call_id"));
+        }
         if let Some(client) = access.client_id() {
             if let Ok(Some(result)) = self.with_pairing_client_scoped(access.scope, client, |_| {
                 Self::call_result_inner(&self.inner.lock().unwrap(), id, access, true)
@@ -1332,27 +1409,46 @@ impl Relay {
         Self::call_result_inner(&self.inner.lock().unwrap(), id, access, false)
     }
     fn call_result_inner(i: &Inner, id: Uuid, access: &Access, bound_authorized: bool) -> Value {
+        match Self::authorized_call(i, id, access, bound_authorized) {
+            Ok(call) => call.as_tool_result(),
+            Err(error) => error,
+        }
+    }
+    fn authorized_call(
+        i: &Inner,
+        id: Uuid,
+        access: &Access,
+        bound_authorized: bool,
+    ) -> std::result::Result<OwnedCall, Value> {
         let c = match i.call(access.scope, id) {
             Ok(Some(c)) => c,
-            Ok(None) => return fail("unknown or expired call_id"),
-            Err(_) => return fail("call storage unavailable; do not retry the operation"),
+            Ok(None) => return Err(fail("unknown or expired call_id")),
+            Err(_) => return Err(fail("call storage unavailable; do not retry the operation")),
         };
         let Some(d) = i.devices.get(&c.device).filter(|d| d.scope == access.scope) else {
-            return fail("unknown or expired call_id");
+            return Err(fail("unknown or expired call_id"));
         };
         if (d.binding.is_some() && (!bound_authorized || !i.healthy))
             || !d.wire_ready()
             || !d.allows(access)
             || !d.call_binding_matches(&c)
+            || !Self::origin_matches(&c, access)
         {
-            return fail("unknown or expired call_id");
+            return Err(fail("unknown or expired call_id"));
         }
         if d.revoked {
-            return fail("device has been revoked");
+            return Err(fail("device has been revoked"));
         }
-        c.as_tool_result()
+        Ok(c)
     }
     fn recent_deferred_scoped(&self, limit: usize, access: &Access) -> Value {
+        if self.tenant && access.grant.is_some() {
+            return self
+                .with_current_access(access, |i| {
+                    Self::recent_deferred_inner(i, limit, access, true)
+                })
+                .unwrap_or_else(|| fail("call authorization unavailable"));
+        }
         if let Some(client) = access.client_id() {
             if let Some(result) = self
                 .with_pairing_client_scoped(access.scope, client, |_| {
@@ -1375,6 +1471,7 @@ impl Relay {
         let limit = limit.clamp(1, 50);
         let allowed = |r: &OwnedCall| {
             r.scope == access.scope
+                && Self::origin_matches(r, access)
                 && r.deferred
                 && i.devices.get(&r.device).is_some_and(|d| {
                     !d.revoked
@@ -1739,6 +1836,8 @@ impl Relay {
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
             if let Scope::Tenant(account) = scope {
+                record.ephemeral_result = true;
+                record.origin = access.grant.as_ref().map(CallOrigin::from_grant);
                 let estimated = serde_json::to_vec(&job.args)
                     .ok()
                     .and_then(|v| (v.len() as u64).checked_mul(2))
@@ -1762,6 +1861,7 @@ impl Relay {
                             Arc::new(CallResources {
                                 _memory: reservation,
                                 _disk: disk,
+                                started: Instant::now(),
                             }),
                         );
                     }
@@ -2013,9 +2113,26 @@ impl Relay {
             .and_then(|r| r)
         };
         let _retained_memory = retained_memory;
-        let result = match result {
+        let mut result = match result {
             Ok(v) => v,
             _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
+        };
+        let mut encoded = serde_json::to_vec(&result).ok();
+        if encoded
+            .as_ref()
+            .is_none_or(|bytes| bytes.len() > MAX_RESULT_BYTES)
+        {
+            result = fail("result exceeds protocol response bound; command was not repeated");
+            encoded = serde_json::to_vec(&result).ok();
+        }
+        // This memory/scratch work is outside global relay and issuer locks.
+        // It is only installed after the exact current authority and durable
+        // completion transaction both succeed. Its absence does not fail
+        // an already-executed task or change its immediate result.
+        let mut prepared = if self.tenant && access.grant.is_some() {
+            encoded.and_then(PreparedResult::stage)
+        } else {
+            None
         };
         if let Some(stamp) = c.runtime.as_ref() {
             // Never persist or return a runtime reply after selected client
@@ -2034,6 +2151,8 @@ impl Relay {
                     &c,
                     value.take().unwrap(),
                     true,
+                    prepared.take(),
+                    &self.result_cache,
                 ))
             };
             let done = if self.tenant {
@@ -2053,11 +2172,23 @@ impl Relay {
                 &c,
                 fail("runtime authorization changed"),
                 false,
+                None,
+                &self.result_cache,
             );
         }
         let mut value = Some(result);
         if let Some(done) = self.with_current_access(&access, |i| {
-            Self::finish_call(i, device, &tool, id, &c, value.take().unwrap(), true)
+            Self::finish_call(
+                i,
+                device,
+                &tool,
+                id,
+                &c,
+                value.take().unwrap(),
+                true,
+                prepared.take(),
+                &self.result_cache,
+            )
         }) {
             return done;
         }
@@ -2069,6 +2200,8 @@ impl Relay {
             &c,
             fail("device authorization changed"),
             false,
+            None,
+            &self.result_cache,
         )
     }
     fn finish_call(
@@ -2079,6 +2212,8 @@ impl Relay {
         c: &Connection,
         result: Value,
         authorization_current: bool,
+        prepared: Option<PreparedResult>,
+        result_cache: &Arc<ResultCache>,
     ) -> Value {
         let Some(mut record) = i.calls.get(&id).filter(|r| r.scope == c.scope).cloned() else {
             return fail("call record unavailable");
@@ -2102,21 +2237,32 @@ impl Relay {
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
-        let encoded = serde_json::to_vec(&result)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        let result = if encoded <= 1024 * 1024 {
-            result
-        } else {
-            fail("result exceeds preview retention bound; command was not repeated")
-        };
         record.status = if result["isError"] == true {
             "failed".into()
         } else {
             "completed".into()
         };
-        record.result = Some(result.clone());
+        let cache_authority = if record.ephemeral_result && still && authorization_current {
+            Self::result_authority(&record)
+        } else {
+            None
+        };
+        if record.ephemeral_result {
+            record.result = None;
+            let duration = i
+                .call_resources
+                .get(&id)
+                .map(|r| u64::try_from(r.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            record.finish_metadata(duration);
+        } else {
+            record.result = Some(result.clone());
+        }
         let saved = Self::remember(i, record);
+        if saved {
+            if let (Some(authority), Some(data)) = (cache_authority, prepared) {
+                result_cache.insert(id, authority, data);
+            }
+        }
         audit(
             i,
             Some(device),
@@ -4831,13 +4977,13 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "list_remote_tool_calls",
-            "List recent remote calls that continued in the background",
+            "List recent deferred remote call metadata that continued in the background",
             json!({"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec![],
         ),
         tool(
             "get_tool_result",
-            "Read the status or result of a running call_id; never retry the original side-effecting call",
+            "Read the exact call_id status or available short-lived result. An expired or unavailable result is not permission to automatically repeat the original operation.",
             json!({"call_id":{"type":"string"}}),
             vec!["call_id"],
         ),
@@ -5111,13 +5257,13 @@ fn legacy_remote_tool_schema() -> Vec<Tool> {
         ),
         tool(
             "list_remote_tool_calls",
-            "List recent remote calls that continued in the background",
+            "List recent deferred remote call metadata that continued in the background",
             json!({"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec![],
         ),
         tool(
             "get_tool_result",
-            "Read the status or result of a running call_id; never retry the original side-effecting call",
+            "Read the exact call_id status or available short-lived result. An expired or unavailable result is not permission to automatically repeat the original operation.",
             json!({"call_id":{"type":"string"}}),
             vec!["call_id"],
         ),

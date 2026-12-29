@@ -421,6 +421,34 @@ mod postgres_tests {
             relay.tenant_call(owner, call.id)?.unwrap().result,
             call.result
         );
+        // New metadata-only rows must not admit payloads or allow the
+        // originating family to change. All old result rows remain readable.
+        let fresh_id = Uuid::new_v4();
+        let mut fresh = crate::calls::RecordedCall::new(fresh_id, device, "read_file".into());
+        let origin = crate::calls::CallOrigin {
+            family: Uuid::new_v4(),
+            client_id_digest: [41; 32],
+        };
+        fresh.ephemeral_result = true;
+        fresh.origin = Some(origin.clone());
+        assert!(relay.tenant_insert_call(owner, &fresh)?);
+        fresh.status = "completed".into();
+        fresh.finish_metadata(Some(42));
+        fresh.result = Some(serde_json::json!("synthetic-private-pg-payload-58"));
+        assert!(relay.tenant_save_call(owner, &fresh).is_err());
+        fresh.result = None;
+        fresh.origin.as_mut().unwrap().family = Uuid::new_v4();
+        assert!(relay.tenant_save_call(owner, &fresh).is_err());
+        fresh.origin = Some(origin.clone());
+        relay.tenant_save_call(owner, &fresh)?;
+        assert_eq!(
+            relay.tenant_result_counts_for(owner, device, None, Some(&origin))?,
+            vec![("completed".into(), 514)]
+        );
+        assert_eq!(
+            relay.tenant_result_counts(owner, device, None)?,
+            vec![("completed".into(), 513)]
+        );
         assert_eq!(
             relay.tenant_devices()?[0].1.alias.as_deref(),
             Some("研发中台_测试")
@@ -439,6 +467,15 @@ mod postgres_tests {
         // Direct database constraints must also reject reparenting and
         // unowned rows; an application-level check alone is not sufficient.
         let c = Connection::postgres(&cfg, Schema::Relay)?;
+        let raw: String = c.query_row(
+            "SELECT record_json FROM remote_calls WHERE id=?1",
+            [fresh_id.to_string()],
+            |r| r.get(0),
+        )?;
+        assert!(!raw.contains("synthetic-private-pg-payload-58"));
+        let metadata: serde_json::Value = serde_json::from_str(&raw)?;
+        assert!(metadata["result"].is_null() && metadata["ephemeral_result"] == true);
+        assert_eq!(metadata["duration_ms"], 42);
         assert!(
             c.execute(
                 "UPDATE devices SET account_id=?1 WHERE id=?2",
