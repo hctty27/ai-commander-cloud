@@ -47,6 +47,10 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "file_transfer_auth.rs"]
+mod file_transfer_auth;
+pub(crate) use file_transfer_auth::TransferGrant;
+
 const SCOPE: &str = "mcp:access";
 const MAX: usize = 2048;
 const MAX_CLIENTS: usize = 64;

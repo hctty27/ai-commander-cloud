@@ -1,0 +1,56 @@
+# Native file transfers
+
+Cloud file transfers require an authenticated personal OAuth grant and a paired,
+online Agent that negotiates both the core and binary transfer capability.
+Existing Agents and ordinary MCP tools are unchanged. The transfer tools never
+grant additional OS permissions and do not serve a public file repository.
+
+- **ChatGPT input**: `upload_attachment` accepts the documented native
+  `openai/fileParams` file reference (download_url and file_id, optional mime_type
+  and file_name). The signed URL is accepted only on HTTPS provider-owned
+  *.oaiusercontent.com DNS names, with globally routable pinned DNS, verified
+  TLS, no redirects or proxy, and no ambient credentials. Other origins are
+  refused; file_id by itself does not authenticate an arbitrary URL.
+- **Other MCP clients**: `prepare_file_upload` returns an exact one-file
+  HTTPS endpoint and a short-lived authorization header. Send the local file
+  with `curl --data-binary @local-file -H 'Content-Type: application/octet-stream' -H 'Authorization: AICTransfer <returned-key>' <returned-url>`.
+  The endpoint is already bound to the requested native device/path and cannot
+  select a new destination. Never publish or log the returned key.
+- **Download**: `download_device_file` produces a private link; wait for
+  `file_transfer_status` to show ready. Open the link in the same signed-in
+  account's browser, or use the returned one-transfer authorization header.
+  A ready transfer also returns an MCP resource-link content item. This is a
+  downloadable HTTPS link, not a claimed native ChatGPT conversation attachment. No public or reusable URL.
+- **Device to device**: `copy_device_file` attempts a bounded authenticated
+  ephemeral direct TLS transfer only when both current Agents advertise direct
+  capability. Otherwise the Cloud streams raw binary chunks (1 MiB, two-chunk
+  pipeline). If direct fails, both native peers must acknowledge abort/cleanup
+  and the exact staged offset before relay fallback. No NAT traversal promise,
+  and no retry after an unknown commit outcome.
+
+`file_transfer_status` reports phase, staged bytes, size, digest and transport
+without file contents. `cancel_file_transfer` invalidates the transfer and
+uncommitted data. Each HTTP request is capped at 32 MiB (below Cloudflare Free/Pro's
+published 100 MB maximum for proxied requests; a zone may configure less).
+For larger files or resume, send successive contiguous HTTP
+Content-Range intervals (`bytes START-END/TOTAL`) to the same endpoint;
+the response reports the exact next offset. A duplicated/gapped interval or
+changed total is refused. Downloads accept a single `Range: bytes=START-END`
+or open-ended range. Resume is limited to the same live device generation and
+same current OAuth grant family; disconnected/revoked/expired transfers cannot
+silently restart.
+
+Limits: 1 GiB device-to-device streamed file; 128 MiB attachment/download
+scratch file; at most eight active/ready files globally and two per account;
+ten-minute TTL. Cloud scratch is anonymous, private, bounded, and removed
+when the last file handle closes; aggregate scratch quota is 1 GiB even if a cancelled HTTP response remains stalled. Cancellation and TTL close the shared download file, not just its registry entry. Not persisted across restart. Agent checks exact
+source identity and SHA256, stages writes privately and commits atomically.
+Existing destination files are never overwritten. Explicit overwrite is
+currently unsupported rather than silently weakening no-clobber behavior.
+
+The official ChatGPT file-input format is documented at
+https://developers.openai.com/plugins/reference (Define file inputs).
+Actual host availability depends on the client; a generic remote MCP client
+does not automatically gain access to arbitrary local attachments.
+
+Cloudflare per-request plan limits: https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/

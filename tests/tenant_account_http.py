@@ -245,6 +245,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        prior_transfer_audit={'A':set(),'B':set()}
+        if os.environ.get('AIC_FILE_TRANSFER_AGENT'):
+            from file_transfer_matrix import execute as file_transfer_execute
+            prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
@@ -253,7 +257,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
                 from tenant_account_browser import check_live_devices
                 browser_check=lambda:check_live_devices(issuer,A,email,password,check)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -331,9 +335,14 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
+        if pg_url and os.environ.get('AIC_FILE_TRANSFER_AGENT'):
+            from file_transfer_matrix import execute as file_transfer_execute
+            migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA)
+            assert prior_transfer_audit['A'].isdisjoint(migrated_transfer_audit['B']) and prior_transfer_audit['B'].isdisjoint(migrated_transfer_audit['A'])
+            for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit)
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)

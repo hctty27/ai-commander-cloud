@@ -58,6 +58,8 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
+#[path = "file_transfer.rs"]
+mod file_transfer;
 
 // Fixture scope exists only for the explicitly unbound legacy test relay.
 // Real named-service requests never fall back to this scope or to a missing
@@ -107,6 +109,7 @@ pub struct Relay {
     admin_session: Option<(String, crate::oidc_login::OidcLogin)>,
     oauth: Option<crate::oauth_resource::OAuthResource>,
     pairing_issuer: Option<crate::oauth_issuer::AuthorizationServer>,
+    file_transfers: Arc<file_transfer::TransferStore>,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -219,6 +222,8 @@ struct Connection {
     release_version: Option<String>,
     update: Option<web_update::ConnectionUpdates>,
     queue: mpsc::Sender<Dispatch>,
+    transfer_queue: Option<mpsc::Sender<file_transfer::TransferDispatch>>,
+    transfer_direct: bool,
     stop: watch::Sender<ConnectionStop>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,6 +397,7 @@ impl Relay {
             admin_session: None,
             oauth: None,
             pairing_issuer: None,
+            file_transfers: Arc::new(file_transfer::TransferStore::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -803,6 +809,7 @@ impl Relay {
             .route("/agent", get(agent))
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
+            .merge(file_transfer::routes())
             .with_state(self);
         // No bundle retains all existing fixture/static route behavior.
         // The exact historic paths take precedence over version parameters.
@@ -2617,6 +2624,18 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                 "authorization storage unavailable",
             );
         }
+        if let Scope::Tenant(account) = access.scope {
+            let caller = s.pairing_issuer.as_ref().and_then(|issuer| {
+                issuer
+                    .capture_transfer_grant(account, access.client_id()?, bearer(req.headers())?)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(grant) = caller {
+                req.extensions_mut()
+                    .insert(file_transfer::TransferCaller(grant));
+            }
+        }
         req.extensions_mut().insert(AuthenticatedClient(access));
         return next.run(req).await;
     }
@@ -3560,6 +3579,8 @@ async fn full_runtime_handshake(
     release_version: Option<String>,
     platform: Option<DevicePlatform>,
     updates: bool,
+    transfers: bool,
+    direct: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -3752,6 +3773,7 @@ async fn full_runtime_handshake(
     let (tx, rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
+    let (transfer_tx, transfer_rx) = mpsc::channel(2);
     let update = web_update::offer(updates, release_version.as_deref(), platform, update_tx);
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
@@ -3773,6 +3795,8 @@ async fn full_runtime_handshake(
             release_version,
             update,
             queue: tx,
+            transfer_queue: transfers.then_some(transfer_tx),
+            transfer_direct: direct,
             stop: stop_tx,
         });
         remember_device_platform(i, id, scope, generation, platform);
@@ -3789,7 +3813,18 @@ async fn full_runtime_handshake(
         return;
     }
     drop(slot);
-    full_runtime_conn(s, socket, transcript, stamp, scope, rx, stop_rx, update_rx).await;
+    full_runtime_conn(
+        s,
+        socket,
+        transcript,
+        stamp,
+        scope,
+        rx,
+        stop_rx,
+        update_rx,
+        transfer_rx,
+    )
+    .await;
 }
 
 async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -3869,7 +3904,10 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                 "full runtime authorization unavailable",
             );
         }
-        return ws
+        let transfers = s.tenant && file_transfer::negotiated(&h);
+        let direct = transfers && file_transfer::direct_negotiated(&h);
+        let updates = web_update::negotiated(&h);
+        let mut response = ws
             // Application handshake frames still have their strict 8KiB
             // cap. The negotiated runtime result transport is bounded at 2MiB.
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
@@ -3881,10 +3919,14 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                     sha,
                     release_version,
                     platform,
-                    web_update::negotiated(&h),
+                    updates,
+                    transfers,
+                    direct,
                     socket,
                 )
             });
+        file_transfer::advertise(&mut response, transfers, direct);
+        return response;
     }
     if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
@@ -3994,6 +4036,8 @@ async fn agent_conn(
                         release_version,
                         update: None,
                         queue: tx,
+                        transfer_queue: None,
+                        transfer_direct: false,
                         stop: stop_tx,
                     });
                     audit(&mut i, Some(id), "agent_connection", None, "online");
@@ -4090,12 +4134,14 @@ async fn full_runtime_conn(
     mut rx: mpsc::Receiver<Dispatch>,
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
+    mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
 ) {
     let id = stamp.device_id();
     let generation = stamp.session_generation();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
+    let mut prefer_transfer = true;
     loop {
         tokio::select! {
             biased;
@@ -4116,6 +4162,12 @@ async fn full_runtime_conn(
                 if last_heard.elapsed() > Duration::from_secs(20)
                     || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
             },
+            Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
+                prefer_transfer=false;
+                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx).await{
+                    Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
+                }
+            },
             Some(update) = update_rx.recv() => {
                 let outcome = tokio::select! {
                     biased;
@@ -4126,7 +4178,8 @@ async fn full_runtime_conn(
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }
-            msg = rx.recv() => {
+            msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
+                prefer_transfer=true;
                 let Some(dispatch) = msg else { break; };
                 if dispatch.reply.is_closed() { continue; }
                 let expected = dispatch.job.id;
@@ -4273,6 +4326,8 @@ fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
         | "list_sessions"
         | "list_remote_tool_calls"
         | "get_tool_result"
+        | "file_transfer_status"
+        | "download_device_file"
         | "ping" => (true, false, false),
         "start_process" | "interact_with_process" => (false, true, true),
         "create_directory"
@@ -4932,10 +4987,18 @@ impl ServerHandler for Mcp {
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let mut r = ListToolsResult::default();
         r.tools = list_tools();
+        if ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<file_transfer::TransferCaller>())
+            .is_some()
+        {
+            r.tools.extend(file_transfer::tools());
+        }
         Ok(r)
     }
     async fn call_tool(
@@ -4963,6 +5026,17 @@ impl ServerHandler for Mcp {
                     rows
                 } else {
                     ok(rows.to_string())
+                }
+            }
+            name if file_transfer::is_tool(name) => {
+                if let Some(caller) = ctx
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|p| p.extensions.get::<file_transfer::TransferCaller>())
+                {
+                    file_transfer::call(&self.0, caller.0.clone(), name, a).await
+                } else {
+                    fail("authenticated file transfer grant required")
                 }
             }
             "who_am_i" => self.0.who_am_i(&access),
@@ -6387,6 +6461,8 @@ mod dormant_client_binding_tests {
                         release_version: None,
                         update: None,
                         queue: tx,
+                        transfer_queue: None,
+                        transfer_direct: false,
                         stop,
                     }),
                     binding: Some(b),
@@ -6589,6 +6665,8 @@ mod stale_wire_pending_tests {
                             release_version: None,
                             update: None,
                             queue,
+                            transfer_queue: None,
+                            transfer_direct: false,
                             stop,
                         }),
                         binding: Some(grant),
