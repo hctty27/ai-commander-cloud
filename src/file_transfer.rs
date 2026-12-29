@@ -91,6 +91,23 @@ impl Default for TransferStore {
         }
     }
 }
+// Expiry owns the actual entry, not just its registry ID. An eager
+// registry prune cannot leave a stalled response's anonymous file alive.
+fn expire_entry(store: &TransferStore, entry: &Arc<Entry>) {
+    if let Ok(mut rows) = store.entries.lock() {
+        if rows
+            .get(&entry.id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            rows.remove(&entry.id);
+        }
+    }
+    entry.cancel();
+    let mut state = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+    state.clear_download();
+    state.upload_spool = None;
+    state.upload_target = None;
+}
 pub(super) struct TransferDispatch {
     entry: Arc<Entry>,
     command: TransferCommand,
@@ -360,18 +377,10 @@ impl Relay {
         entries.insert(entry.id, entry.clone());
         drop(entries);
         let store = self.file_transfers.clone();
-        let expiry = entry.expires;
-        let id = entry.id;
+        let expiring = entry.clone();
         tokio::spawn(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(expiry)).await;
-            if let Ok(mut rows) = store.entries.lock() {
-                if let Some(e) = rows.remove(&id) {
-                    e.cancel();
-                    let mut state = e.state.lock().unwrap();
-                    state.clear_download();
-                    state.upload_spool = None;
-                }
-            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(expiring.expires)).await;
+            expire_entry(&store, &expiring);
         });
         Ok((entry, key))
     }
@@ -1654,6 +1663,44 @@ mod tests {
         };
         state.clear_download();
         assert!(state.spool.is_none());
+        assert!(stalled.lock().unwrap().is_none());
+    }
+    #[test]
+    fn expiry_closes_stalled_file_even_after_registry_prune() {
+        let mut spool = Spool::create().unwrap();
+        spool.append(b"synthetic").unwrap();
+        let stalled = Arc::new(Mutex::new(Some(spool)));
+        let entry = Arc::new(Entry {
+            id: Uuid::new_v4(),
+            grant: TransferGrant {
+                account: AccountId::from_db(&Uuid::new_v4().to_string()).unwrap(),
+                client_id: "synthetic".into(),
+                family: Uuid::new_v4(),
+            },
+            endpoints: Vec::new(),
+            expires: Instant::now(),
+            key_hash: [0; 32],
+            cancelled: AtomicBool::new(false),
+            cancel_notify: tokio::sync::Notify::new(),
+            state: Mutex::new(TransferState {
+                phase: "ready",
+                offset: 9,
+                size: Some(9),
+                sha: None,
+                transport: "relay",
+                spool: Some(stalled.clone()),
+                filename: "fixture.bin".into(),
+                upload_target: None,
+                upload_spool: None,
+                upload_total: None,
+            }),
+        });
+        let store = TransferStore::default();
+        store.entries.lock().unwrap().insert(entry.id, entry.clone());
+        store.entries.lock().unwrap().remove(&entry.id);
+        expire_entry(&store, &entry);
+        assert!(entry.cancelled.load(Ordering::Acquire));
+        assert!(entry.state.lock().unwrap().spool.is_none());
         assert!(stalled.lock().unwrap().is_none());
     }
     #[test]
