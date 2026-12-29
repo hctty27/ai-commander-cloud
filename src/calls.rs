@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub(crate) const MAX_ACTIVE_CALLS: usize = 8192;
+pub(crate) const MAX_ACTIVE_PER_ACCOUNT: usize = 512;
+pub(crate) const MAX_RESULTS_PER_ACCOUNT: usize = 512;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RecordedCall {
     pub id: Uuid,

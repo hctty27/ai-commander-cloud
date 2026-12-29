@@ -46,6 +46,8 @@ pub(super) fn query(sql: &str) -> Result<String> {
         .replace("account_id IS ?4", "account_id IS NOT DISTINCT FROM ?4")
         .replace("runtime_contract IS ?8", "runtime_contract IS NOT DISTINCT FROM ?8")
         .replace("json_extract(record_json,'$.device')", "(record_json::jsonb ->> 'device')")
+        .replace("json_extract(record_json,'$.deferred')", "(record_json::jsonb ->> 'deferred')")
+        .replace("json_remove(c.record_json,'$.result')", "(c.record_json::jsonb - 'result')::text")
         .replace("FROM sqlite_master WHERE type='table' AND name=", "FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE' AND table_name=")
         .replace("FROM (SELECT token_hash FROM devices GROUP BY token_hash HAVING count(*)>1)", "FROM (SELECT token_hash FROM devices GROUP BY token_hash HAVING count(*)>1) AS duplicates")
         .replace("local_account_limits(bucket,subject,window,n,expires)", "local_account_limits(bucket,subject,\"window\",n,expires)")
