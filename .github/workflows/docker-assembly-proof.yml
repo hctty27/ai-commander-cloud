@@ -1,0 +1,76 @@
+name: Cloud Docker assembly proof
+on:
+  push:
+    branches: ['proof/cloud-split-docker-assembly']
+permissions:
+  contents: read
+  actions: read
+  packages: read
+jobs:
+  assemble-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: v0.3.10
+      AIC_PACKAGE_BUILD_RUN: '52489651218'
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cb532c74d3d6492df83c5e8f3779bc1946e197cd
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-package
+          path: ${{ runner.temp }}/dist
+          run-id: 52489651218
+          github-token: ${{ github.token }}
+      - name: Confirm exact nonpublishing proof build
+        run: |
+          test "$(git rev-parse HEAD)" = cb532c74d3d6492df83c5e8f3779bc1946e197cd
+      - name: Verify archive, build image with frozen Agent channel and prove HTTP routes
+        run: |
+          set -euo pipefail
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/image" "$RUNNER_TEMP/image/release-channel" "$RUNNER_TEMP/legacy"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/source"
+          python3 cloud/scripts/package_cloud.py verify --component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist" --record "$RUNNER_TEMP/linux-server.record.json"
+          cmp "$RUNNER_TEMP/linux-server.record.json" "$RUNNER_TEMP/dist/linux-server.record.json"
+          gh release download v0.3.9 -R hctty27/ai-commander -D "$RUNNER_TEMP/legacy" -p release-channel.tar.gz
+          echo "f3a88a59f271ec6f97848a91c9d581a6a218a5d7febbf30f0201cbbae3de1dea  $RUNNER_TEMP/legacy/release-channel.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/legacy/release-channel.tar.gz" -C "$RUNNER_TEMP/image/release-channel"
+          chmod -R a+rX "$RUNNER_TEMP/image/release-channel"
+          tar -xOf "$RUNNER_TEMP/dist/ai-commander-$VERSION-linux-x86_64-server.tar.gz" server > "$RUNNER_TEMP/image/server"
+          python3 - <<'PY'
+          import os,hashlib,json,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          record=json.loads((root/"dist/linux-server.record.json").read_text())
+          assert hashlib.sha256((root/"image/server").read_bytes()).hexdigest()==record["members"]["server"]
+          PY
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$SOURCE" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:cloud-$VERSION" -f cloud/Dockerfile.release "$RUNNER_TEMP/image"
+          test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:cloud-$VERSION")" = '65532:65532'
+          cid="$(docker run -d --network host --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:cloud-$VERSION" 127.0.0.1:18765)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18765/install/cloud-release.json > "$RUNNER_TEMP/version.json"; then break; fi
+            sleep 1
+          done
+          python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))=={"version":sys.argv[2]}' "$RUNNER_TEMP/version.json" "$VERSION"
+          python3 .github/scripts/verify_channel_http.py --origin http://127.0.0.1:18765 --bundle "$RUNNER_TEMP/image/release-channel" --mode published
+          docker cp "$cid:/server" "$RUNNER_TEMP/container-server"
+          cmp "$RUNNER_TEMP/container-server" "$RUNNER_TEMP/image/server"
+      - name: Ephemeral signed Cloud manifest, no publication
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"; trap 'rm -f "$key"' EXIT
+          openssl genpkey -algorithm ED25519 -out "$key"
+          public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 32)"
+          python3 .github/scripts/cloud_release.py assemble --dist "$RUNNER_TEMP/dist" --key "$key" --public-key "$public" --run "$AIC_PACKAGE_BUILD_RUN"
+          (cd "$RUNNER_TEMP/dist"; sha256sum -c SHA256SUMS; rm linux-server.record.json)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-cloud-assembly-proof
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
