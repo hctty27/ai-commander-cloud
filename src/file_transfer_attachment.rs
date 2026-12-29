@@ -183,6 +183,59 @@ pub(super) fn trusted_url(raw: &str) -> Option<url::Url> {
     }
     Some(u)
 }
+/// Authenticated caller-facing diagnostic only. Never log or return a raw
+/// reference, path, query, fragment, credentials, file id or IP literal.
+pub(super) fn provider_rejection(raw: Option<&str>) -> String {
+    let Some(raw) = raw.filter(|s| s.len() <= 8192 && !s.chars().any(|c| c.is_control())) else {
+        return "unsupported attachment provider (missing or malformed URL)".into();
+    };
+    let Ok(u) = url::Url::parse(raw) else {
+        return "unsupported attachment provider (malformed URL)".into();
+    };
+    // Fixed scheme names only; a caller-controlled custom scheme can contain
+    // sensitive data. For non-network references, never report any host.
+    let scheme = match u.scheme() {
+        "https" => "https",
+        "http" => "http",
+        "file" => "file",
+        "sandbox" => "sandbox",
+        "attachment" => "attachment",
+        _ => "other",
+    };
+    if !matches!(scheme, "https" | "http") {
+        return format!("unsupported attachment provider (non-HTTPS scheme: {scheme})");
+    }
+    let host = match u.domain() {
+        Some(domain)
+            if domain.len() <= 128
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 32
+                        && !(label.len() >= 16
+                            && label.bytes().all(|b| b.is_ascii_hexdigit()))
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) =>
+        {
+            domain
+        }
+        Some(_) => "domain-withheld",
+        None => "host-unavailable-or-ip-literal",
+    };
+    let reason = if scheme != "https" {
+        "non-HTTPS scheme"
+    } else if u.port_or_known_default() != Some(443) {
+        "unsupported port"
+    } else if !u.username().is_empty() || u.password().is_some() {
+        "userinfo not permitted"
+    } else if u.fragment().is_some() {
+        "fragment not permitted"
+    } else {
+        "unsupported host"
+    };
+    format!("unsupported attachment provider ({reason}; scheme={scheme}; host={host})")
+}
 /// Fetch only documented provider-owned content domains. DNS is resolved once
 /// and every answer must be globally routed; the exact approved socket set is
 /// pinned while TLS still verifies the provider hostname. No redirect, proxy,
@@ -289,6 +342,44 @@ mod tests {
         }
         assert!(public_ip("1.1.1.1".parse().unwrap()));
         assert!(public_ip("2606:4700::1111".parse().unwrap()));
+    }
+    #[test]
+    fn provider_diagnostic_does_not_expose_reference_secrets() {
+        let cases = [
+            (
+                Some("https://different.example.invalid/private-file-id?secret=opaque#private-fragment"),
+                "unsupported attachment provider (fragment not permitted; scheme=https; host=different.example.invalid)",
+            ),
+            (
+                Some("https://secret-user:secret-password@files.oaiusercontent.com/private-path"),
+                "unsupported attachment provider (userinfo not permitted; scheme=https; host=files.oaiusercontent.com)",
+            ),
+            (
+                Some("https://127.0.0.1/private-path?secret=opaque"),
+                "unsupported attachment provider (unsupported host; scheme=https; host=host-unavailable-or-ip-literal)",
+            ),
+            (
+                Some("sandbox:/mnt/data/private-file"),
+                "unsupported attachment provider (non-HTTPS scheme: sandbox)",
+            ),
+            (
+                Some("https://abcdefghijklmnopqrstuvwxyz0123456789.example.invalid/private"),
+                "unsupported attachment provider (unsupported host; scheme=https; host=domain-withheld)",
+            ),
+            (
+                Some("https://0123456789abcdef.example.invalid/private"),
+                "unsupported attachment provider (unsupported host; scheme=https; host=domain-withheld)",
+            ),
+            (
+                Some("https://files.oaiusercontent.com:444/private?secret=opaque"),
+                "unsupported attachment provider (unsupported port; scheme=https; host=files.oaiusercontent.com)",
+            ),
+            (None, "unsupported attachment provider (missing or malformed URL)"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(provider_rejection(raw), expected);
+            assert!(raw.and_then(trusted_url).is_none());
+        }
     }
     #[test]
     fn quota_is_held_until_last_owner_and_rolls_back_exactly() {

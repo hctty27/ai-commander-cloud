@@ -116,6 +116,11 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             bad=root/'d'/'forbidden.bin'
             check('same DCR but different account cannot create native transfer',tool(Btoken,'prepare_file_upload',{'deviceId':d,'path':str(bad)},True) and tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(root/'a'/'x'),'destinationDeviceId':b,'destinationPath':str(root/'b'/'x')},True) and not bad.exists())
             check('arbitrary attachment hosts/private addresses refused before network',all(tool(A2,'upload_attachment',{'deviceId':d,'path':str(bad),'file':{'file_id':'file_synthetic','download_url':u}},True) for u in ('https://127.0.0.1/x','https://files.oaiusercontent.com.evil.invalid/x','http://files.oaiusercontent.com/x','https://files.oaiusercontent.com:8443/x')))
+            # Only the normalized host/scheme and rejection class reach the
+            # authenticated caller; sensitive reference components never do.
+            denied=rpc(A2,'tools/call',{'name':'upload_attachment','arguments':{'deviceId':d,'path':str(bad),'file':{'file_id':'file_sensitive_identifier','download_url':'https://different.example.invalid/private-path?token=secret-query'}}})
+            denial=json.dumps(denied)
+            check('attachment diagnostic reveals only normalized unsupported provider origin',denied.get('isError') is True and 'scheme=https; host=different.example.invalid' in denial and all(x not in denial for x in ('file_sensitive_identifier','private-path','secret-query','token=')) and not bad.exists())
             data=secrets.token_bytes(10*1024*1024);expected=hashlib.sha256(data).hexdigest()
             target=root/'d'/'incoming.bin'
             grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})

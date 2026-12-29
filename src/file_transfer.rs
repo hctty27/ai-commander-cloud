@@ -1238,13 +1238,12 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             }) {
                 return fail("invalid attachment metadata");
             }
-            let Some(url) = file
-                .get("download_url")
-                .and_then(Value::as_str)
+            let raw_url = file.get("download_url").and_then(Value::as_str);
+            let Some(url) = raw_url
                 .filter(|u| attachment::trusted_url(u).is_some())
                 .map(str::to_owned)
             else {
-                return fail("unsupported attachment provider");
+                return fail(&attachment::provider_rejection(raw_url));
             };
             let Ok((e, _)) =
                 relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into())
