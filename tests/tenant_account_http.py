@@ -330,18 +330,27 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert str(uuid.UUID(cid))==cid and re.fullmatch(r'[a-z0-9-]+',marker)
             if backend=='PostgreSQL':
                 url=os.environ['AIC_TEST_PG_URL']
-                env=dict(os.environ);env['PGDATABASE']=url
-                if __import__('shutil').which('psql'):
-                    command=['psql','-X','-Atq','-v','ON_ERROR_STOP=1']
-                else:
-                    container=os.environ['AIC_TEST_PG_CONTAINER']
+                parsed=urllib.parse.urlsplit(url)
+                assert parsed.scheme in ('postgresql','postgres') and parsed.hostname in ('127.0.0.1','localhost')
+                env=dict(os.environ)
+                env.update(PGHOST=parsed.hostname,PGPORT=str(parsed.port or 5432),PGUSER=urllib.parse.unquote(parsed.username or ''),PGPASSWORD=urllib.parse.unquote(parsed.password or ''),PGDATABASE=urllib.parse.unquote(parsed.path.removeprefix('/')),PGSSLMODE='disable')
+                # Existing CI provisions a disposable PostgreSQL container.
+                # Use the exact database and app role over its local TCP
+                # socket; do not depend on a host client's URI defaults.
+                container=os.environ.get('AIC_TEST_PG_CONTAINER')
+                if container:
                     assert re.fullmatch(r'[a-f0-9]{12,64}',container)
-                    parsed=urllib.parse.urlsplit(url)
-                    env['PGPASSWORD']=urllib.parse.unquote(parsed.password or '')
-                    command=['docker','exec','-e','PGPASSWORD',container,'psql','-X','-Atq','-v','ON_ERROR_STOP=1','-U',urllib.parse.unquote(parsed.username or ''),'-d',parsed.path.removeprefix('/')]
+                    command=['docker','exec','-e','PGPASSWORD','-e','PGSSLMODE',container,'psql','-X','-Atq','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p','5432','-U',env['PGUSER'],'-d',env['PGDATABASE']]
+                else:
+                    command=['psql','-X','-Atq','-v','ON_ERROR_STOP=1']
                 def query(sql):
                     r=subprocess.run(command+['-c',sql],env=env,capture_output=True,text=True,timeout=25)
-                    assert r.returncode==0,'disposable PostgreSQL metadata verification failed'
+                    if r.returncode:
+                        # Report only a fixed diagnostic class, never the
+                        # connection string, role/password, query or raw stderr.
+                        known=('password authentication failed','connection refused','permission denied','does not exist','timeout','invalid connection option')
+                        category=next((kind for kind in known if kind in r.stderr.lower()),'unknown client error')
+                        raise AssertionError('disposable PostgreSQL metadata verification failed: '+category)
                     return r.stdout.strip()
                 raw=query("SELECT record_json FROM aic_relay.remote_calls WHERE id='"+cid+"'")
                 audit_count=int(query("SELECT count(*) FROM aic_relay.audit WHERE strpos(event_json,'"+marker+"')>0"))
