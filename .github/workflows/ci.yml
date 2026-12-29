@@ -59,12 +59,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: d238f1f0566c2e393baba9f3d23759160ba06ad2
+          ref: ae083c84f124ef38489e817c4130b8a5ab0091e3
           path: fixture-file-transfer-agent
           persist-credentials: false
       - name: Build exact native transfer fixture once for both database tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = d238f1f0566c2e393baba9f3d23759160ba06ad2
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = ae083c84f124ef38489e817c4130b8a5ab0091e3
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-agent
           sha256sum target/debug/file-transfer-agent
@@ -94,6 +94,8 @@ jobs:
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
           AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+      - name: Actual isolated public direct and relay fallback on routed native peers
+        run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP
         run: |
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent

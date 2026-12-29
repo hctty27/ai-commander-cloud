@@ -27,10 +27,10 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::Request,
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -255,6 +256,8 @@ struct Connection {
     queue: mpsc::Sender<Dispatch>,
     transfer_queue: Option<mpsc::Sender<file_transfer::TransferDispatch>>,
     transfer_direct: bool,
+    // Ephemeral authenticated socket observation, not a self-reported IP.
+    transfer_public_ip: Option<IpAddr>,
     transfer_extended: bool,
     resource_streaming: bool,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
@@ -3864,6 +3867,7 @@ async fn full_runtime_handshake(
     updates: bool,
     transfers: bool,
     direct: bool,
+    public_ip: Option<IpAddr>,
     extended: bool,
     resource_streaming: bool,
     mut socket: WebSocket,
@@ -4082,6 +4086,7 @@ async fn full_runtime_handshake(
             queue: tx,
             transfer_queue: transfers.then_some(transfer_tx),
             transfer_direct: direct,
+            transfer_public_ip: public_ip,
             transfer_extended: extended,
             resource_streaming,
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -4115,7 +4120,12 @@ async fn full_runtime_handshake(
     .await;
 }
 
-async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+async fn agent(
+    State(s): State<Relay>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    h: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
     let Some(token) = bearer(&h) else {
         return status(StatusCode::UNAUTHORIZED, "device token required");
     };
@@ -4194,6 +4204,12 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         }
         let transfers = s.tenant && file_transfer::negotiated(&h);
         let direct = transfers && file_transfer::direct_negotiated(&h);
+        // Never infer socket evidence from forwarded/client-IP headers. Only
+        // the TLS acceptor supplies this extension, and the ReadyAck installs
+        // it into this exact authenticated generation.
+        let public_ip = direct
+            .then(|| file_transfer::observed_public_direct_ip(&h, peer.map(|p| p.0.0.ip())))
+            .flatten();
         let extended = transfers && file_transfer::capacity_negotiated(&h);
         let updates = web_update::negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
@@ -4212,12 +4228,19 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                     updates,
                     transfers,
                     direct,
+                    public_ip,
                     extended,
                     resource_streaming,
                     socket,
                 )
             });
-        file_transfer::advertise(&mut response, transfers, direct, extended);
+        file_transfer::advertise(
+            &mut response,
+            transfers,
+            direct,
+            extended,
+            public_ip.is_some(),
+        );
         if resource_streaming {
             response.headers_mut().insert(
                 crate::local_tool_catalog::RESOURCE_STREAMING_HEADER,
@@ -4346,6 +4369,7 @@ async fn agent_conn(
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_public_ip: None,
                         transfer_extended: false,
                         resource_streaming: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -6841,6 +6865,7 @@ mod dormant_client_binding_tests {
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_public_ip: None,
                         transfer_extended: false,
                         resource_streaming: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -7048,6 +7073,7 @@ mod stale_wire_pending_tests {
                             queue,
                             transfer_queue: None,
                             transfer_direct: false,
+                            transfer_public_ip: None,
                             transfer_extended: false,
                             resource_streaming: false,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
