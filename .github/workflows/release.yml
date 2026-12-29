@@ -1,6 +1,7 @@
 name: Cloud release
 on:
   push:
+    branches: ['proof/cloud-split-release-rehearsal']
     tags: ['cloud-v*']
   workflow_dispatch:
 permissions:
@@ -68,7 +69,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
+      packages: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -155,7 +156,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: [build, assemble]
-    if: github.ref_type == 'tag'
+    if: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -190,7 +191,7 @@ jobs:
           gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false
   mirror-r2:
     needs: [build, publish]
-    if: github.ref_type == 'tag' && vars.AIC_CLOUD_R2_ENABLED == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
