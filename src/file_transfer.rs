@@ -9,11 +9,11 @@ mod resources;
 use crate::oauth_issuer::TransferGrant;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
-    FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_HEADER,
-    FILE_TRANSFER_VERSION, FILE_TRANSFER_CAPACITY_HEADER, FILE_TRANSFER_CAPACITY_VERSION,
-    FILE_TRANSFER_MAX_NATIVE_BYTES, FileTransferProgress, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
-    FileTransferOperation as Op, FileTransferRequest, FileTransferResponse, FileTransferErrorCode,
-    FileTransferResult as Res, FileTransferRole, FileTransferState,
+    FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
+    FILE_TRANSFER_CAPACITY_VERSION, FILE_TRANSFER_HEADER, FILE_TRANSFER_MAX_NATIVE_BYTES,
+    FILE_TRANSFER_VERSION, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
+    FileTransferErrorCode, FileTransferOperation as Op, FileTransferProgress, FileTransferRequest,
+    FileTransferResponse, FileTransferResult as Res, FileTransferRole, FileTransferState,
 };
 use attachment::Spool;
 use axum::{
@@ -22,12 +22,16 @@ use axum::{
     http::{HeaderValue, header},
 };
 use resources::{
-    IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, ScratchSpaceUnavailable, WORKING_BYTES,
+    IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, ScratchSpaceUnavailable,
+    WORKING_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::FileExt,
-    sync::{OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 const CHUNK: usize = 1024 * 1024;
 const STREAM_MAX: u64 = 1024 * 1024 * 1024;
@@ -204,7 +208,9 @@ pub(super) fn direct_negotiated(h: &HeaderMap) -> bool {
 }
 pub(super) fn capacity_negotiated(h: &HeaderMap) -> bool {
     let mut values = h.get_all(FILE_TRANSFER_CAPACITY_HEADER).iter();
-    values.next().is_some_and(|v| v.to_str().ok() == Some(FILE_TRANSFER_CAPACITY_VERSION))
+    values
+        .next()
+        .is_some_and(|v| v.to_str().ok() == Some(FILE_TRANSFER_CAPACITY_VERSION))
         && values.next().is_none()
 }
 pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, extended: bool) {
@@ -309,16 +315,18 @@ impl Entry {
         } else {
             self.id
         };
-        self.native_id.set(id).map_err(|_| anyhow::anyhow!("native transfer already scheduled"))
+        self.native_id
+            .set(id)
+            .map_err(|_| anyhow::anyhow!("native transfer already scheduled"))
     }
     fn start_native(&self) -> bool {
         if self.native_started.swap(true, Ordering::AcqRel) {
             return self.deadline() > Instant::now();
         }
-        self.lease.lock().unwrap().start_native(
-            Instant::now(),
-            self.endpoints.iter().any(|e| !e.extended),
-        )
+        self.lease
+            .lock()
+            .unwrap()
+            .start_native(Instant::now(), self.endpoints.iter().any(|e| !e.extended))
     }
     fn finish_native(&self) -> bool {
         self.lease.lock().unwrap().finish_native(Instant::now())
@@ -370,7 +378,11 @@ impl Entry {
     fn status(&self) -> Value {
         let mut value = self.state.lock().unwrap().status(self.id);
         value["max_bytes"] = json!(self.max_bytes());
-        value["capacity"] = json!(if self.endpoints.iter().all(|e| e.extended) { "native_v2" } else { "legacy_v1" });
+        value["capacity"] = json!(if self.endpoints.iter().all(|e| e.extended) {
+            "native_v2"
+        } else {
+            "legacy_v1"
+        });
         value
     }
     fn phase(&self, v: &'static str) {
@@ -517,7 +529,8 @@ async fn exchange_step(
 ) -> Result<TransferReply> {
     let cleanup = command.cleanup();
     let timeout = command.timeout() + Duration::from_secs(2);
-    let extended_hash = ep.extended && matches!(&command, TransferCommand::Control(r) if matches!(r.operation, Op::OpenRead { .. } | Op::Finish));
+    let extended_hash = ep.extended
+        && matches!(&command, TransferCommand::Control(r) if matches!(r.operation, Op::OpenRead { .. } | Op::Finish));
     let q = e
         .lookup_queue(relay, ep, cleanup)
         .context("transfer authority unavailable")?;
@@ -566,7 +579,9 @@ async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Re
         anyhow::bail!("unexpected binary response")
     };
     match reply.result {
-        Res::Error { code: FileTransferErrorCode::LimitExceeded } => Err(PeerFileLimit.into()),
+        Res::Error {
+            code: FileTransferErrorCode::LimitExceeded,
+        } => Err(PeerFileLimit.into()),
         Res::Error { .. } => anyhow::bail!("native transfer refused"),
         result => Ok(result),
     }
@@ -613,7 +628,10 @@ pub(super) async fn execute_step(
         let mut deadline = tokio::time::Instant::now() + timeout;
         let expected_read = match &d.command {
             TransferCommand::Control(request) => {
-                ensure!(request.valid_for_with_capacity(stamp, extended), "invalid transfer request");
+                ensure!(
+                    request.valid_for_with_capacity(stamp, extended),
+                    "invalid transfer request"
+                );
                 let raw = serde_json::to_string(request)?;
                 ensure!(raw.len() <= 256 * 1024, "transfer control frame bound");
                 tokio::time::timeout_at(deadline, socket.send(Message::Text(raw.into()))).await??;
@@ -636,7 +654,8 @@ pub(super) async fn execute_step(
                     extended,
                 )
                 .map_err(|_| anyhow::anyhow!("invalid binary request"))?;
-                tokio::time::timeout_at(deadline, socket.send(Message::Binary(frame.into()))).await??;
+                tokio::time::timeout_at(deadline, socket.send(Message::Binary(frame.into())))
+                    .await??;
                 None
             }
         };
@@ -684,16 +703,24 @@ pub(super) async fn execute_step(
                             anyhow::bail!("unexpected transfer progress")
                         };
                         ensure!(
-                            extended && advancing_hash_progress(
-                                &frame,
-                                request,
-                                progress,
-                                if extended { FILE_TRANSFER_MAX_NATIVE_BYTES } else { STREAM_MAX },
-                                d.entry.state.lock().unwrap().size,
-                            ),
+                            extended
+                                && advancing_hash_progress(
+                                    &frame,
+                                    request,
+                                    progress,
+                                    if extended {
+                                        FILE_TRANSFER_MAX_NATIVE_BYTES
+                                    } else {
+                                        STREAM_MAX
+                                    },
+                                    d.entry.state.lock().unwrap().size,
+                                ),
                             "transfer progress mismatch"
                         );
-                        ensure!(d.entry.live(relay) && d.entry.advance(), "transfer authority expired");
+                        ensure!(
+                            d.entry.live(relay) && d.entry.advance(),
+                            "transfer authority expired"
+                        );
                         progress = Some((frame.processed_bytes, frame.total_bytes));
                         // Heartbeats and duplicate/non-advancing progress
                         // cannot extend this operation's deadline.
@@ -709,15 +736,21 @@ pub(super) async fn execute_step(
                         "transfer response context mismatch"
                     );
                     if let Some((_, total)) = progress {
-                        ensure!(match &reply.result {
-                            Res::Opened { size, .. } | Res::Finished { size, .. } => *size == total,
-                            Res::Error { .. } => true,
-                            _ => false,
-                        }, "transfer progress total mismatch");
+                        ensure!(
+                            match &reply.result {
+                                Res::Opened { size, .. } | Res::Finished { size, .. } =>
+                                    *size == total,
+                                Res::Error { .. } => true,
+                                _ => false,
+                            },
+                            "transfer progress total mismatch"
+                        );
                     }
                     return Ok(TransferReply::Control(reply));
                 }
-                Message::Ping(p) => tokio::time::timeout_at(deadline, socket.send(Message::Pong(p))).await??,
+                Message::Ping(p) => {
+                    tokio::time::timeout_at(deadline, socket.send(Message::Pong(p))).await??
+                }
                 Message::Pong(_) => {}
                 _ => anyhow::bail!("transfer connection terminated"),
             }
@@ -958,12 +991,14 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
     } else {
         None
     };
-    let result = if working.is_some() && e.live(&relay) && e.assign_native_id(&relay.file_transfers).is_ok() {
-        e.phase(prior);
-        work.await
-    } else {
-        Err(anyhow::anyhow!("queued transfer unavailable"))
-    };
+    let result =
+        if working.is_some() && e.live(&relay) && e.assign_native_id(&relay.file_transfers).is_ok()
+        {
+            e.phase(prior);
+            work.await
+        } else {
+            Err(anyhow::anyhow!("queued transfer unavailable"))
+        };
     if let Err(error) = result {
         if error.is::<ScratchSpaceUnavailable>() {
             e.state.lock().unwrap().failure = Some("insufficient_free_scratch_space");
@@ -1756,7 +1791,11 @@ async fn http_upload(
                 "failed"
             };
         }
-        return http_error(if no_space { StatusCode::INSUFFICIENT_STORAGE } else { StatusCode::BAD_REQUEST });
+        return http_error(if no_space {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            StatusCode::BAD_REQUEST
+        });
     }
     let received = spool.size;
     if received > start {
@@ -2027,30 +2066,86 @@ mod tests {
                 Uuid::new_v4(),
                 1,
                 "a".repeat(64),
-            ).unwrap(),
+            )
+            .unwrap(),
         };
-        let request = FileTransferRequest::new(ctx.clone(), Op::OpenRead { path: "/synthetic".into() });
+        let request = FileTransferRequest::new(
+            ctx.clone(),
+            Op::OpenRead {
+                path: "/synthetic".into(),
+            },
+        );
         let first = FileTransferProgress::new(ctx.clone(), 20, STREAM_MAX + 1);
         let second = FileTransferProgress::new(ctx.clone(), 30, STREAM_MAX + 1);
-        assert!(!advancing_hash_progress(&first, &request, None, STREAM_MAX, None));
-        assert!(advancing_hash_progress(&first, &request, None, FILE_TRANSFER_MAX_NATIVE_BYTES, None));
-        assert!(advancing_hash_progress(&second, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
-        assert!(!advancing_hash_progress(&first, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        assert!(!advancing_hash_progress(
+            &first, &request, None, STREAM_MAX, None
+        ));
+        assert!(advancing_hash_progress(
+            &first,
+            &request,
+            None,
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            None
+        ));
+        assert!(advancing_hash_progress(
+            &second,
+            &request,
+            Some((20, STREAM_MAX + 1)),
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            None
+        ));
+        assert!(!advancing_hash_progress(
+            &first,
+            &request,
+            Some((20, STREAM_MAX + 1)),
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            None
+        ));
         let wrong_total = FileTransferProgress::new(ctx.clone(), 30, STREAM_MAX + 2);
-        assert!(!advancing_hash_progress(&wrong_total, &request, Some((20, STREAM_MAX + 1)), FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        assert!(!advancing_hash_progress(
+            &wrong_total,
+            &request,
+            Some((20, STREAM_MAX + 1)),
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            None
+        ));
         let mut foreign = ctx.clone();
         foreign.request_id = Uuid::from_u128(3);
-        assert!(!advancing_hash_progress(&FileTransferProgress::new(foreign, 20, STREAM_MAX + 1), &request, None, FILE_TRANSFER_MAX_NATIVE_BYTES, None));
+        assert!(!advancing_hash_progress(
+            &FileTransferProgress::new(foreign, 20, STREAM_MAX + 1),
+            &request,
+            None,
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            None
+        ));
         let finish = FileTransferRequest::new(ctx, Op::Finish);
-        assert!(!advancing_hash_progress(&second, &finish, None, FILE_TRANSFER_MAX_NATIVE_BYTES, Some(50)));
-        assert!(advancing_hash_progress(&second, &finish, None, FILE_TRANSFER_MAX_NATIVE_BYTES, Some(STREAM_MAX + 1)));
+        assert!(!advancing_hash_progress(
+            &second,
+            &finish,
+            None,
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            Some(50)
+        ));
+        assert!(advancing_hash_progress(
+            &second,
+            &finish,
+            None,
+            FILE_TRANSFER_MAX_NATIVE_BYTES,
+            Some(STREAM_MAX + 1)
+        ));
     }
     #[test]
     fn exact_capacity_capability_and_short_lived_download_key() {
         let mut h = HeaderMap::new();
-        h.insert(FILE_TRANSFER_CAPACITY_HEADER, HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION));
+        h.insert(
+            FILE_TRANSFER_CAPACITY_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION),
+        );
         assert!(capacity_negotiated(&h));
-        h.append(FILE_TRANSFER_CAPACITY_HEADER, HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION));
+        h.append(
+            FILE_TRANSFER_CAPACITY_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION),
+        );
         assert!(!capacity_negotiated(&h));
         let now = Instant::now();
         let key = secret();
@@ -2062,9 +2157,15 @@ mod tests {
         cap = Capability::new(&new_key);
         assert!(!cap.matches(&key, now) && cap.matches(&new_key, now));
         h.clear();
-        h.insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes 1073741824-1073741824/1073741825"));
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 1073741824-1073741824/1073741825"),
+        );
         assert_eq!(upload_range(&h, STREAM_MAX), None);
-        assert_eq!(upload_range(&h, FILE_TRANSFER_MAX_NATIVE_BYTES), Some(Some((1073741824, 1073741825, 1073741825))));
+        assert_eq!(
+            upload_range(&h, FILE_TRANSFER_MAX_NATIVE_BYTES),
+            Some(Some((1073741824, 1073741825, 1073741825)))
+        );
     }
     #[test]
     fn exact_ranges_reject_gaps_duplicates_overflows_and_bad_filename() {

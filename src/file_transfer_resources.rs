@@ -63,14 +63,17 @@ fn constrain_cgroup(
     // service uses a nested scope. All its finite ancestor limits apply.
     let mut path = root.join(scope.strip_prefix("/").unwrap_or(scope));
     ensure!(path.starts_with(root), "container memory path unavailable");
-    if scope.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if scope
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         anyhow::bail!("container memory path unavailable");
     }
     loop {
         let limit_path = path.join(limit);
         if let Some(n) = read_u64(&limit_path) {
-            let used = read_u64(&path.join(current))
-                .context("container memory availability unknown")?;
+            let used =
+                read_u64(&path.join(current)).context("container memory availability unknown")?;
             available = available.min(n.saturating_sub(used));
         }
         if path == root || !path.pop() {
@@ -97,21 +100,29 @@ fn memory_available() -> Result<u64> {
     let scopes = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     for (root, limit, current, version2) in [
         ("/sys/fs/cgroup", "memory.max", "memory.current", true),
-        ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", false),
+        (
+            "/sys/fs/cgroup/memory",
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            false,
+        ),
     ] {
-        let scope = scopes.lines().find_map(|line| {
-            let mut fields = line.splitn(3, ':');
-            let hierarchy = fields.next()?;
-            let controllers = fields.next()?;
-            let path = fields.next()?;
-            if (version2 && hierarchy == "0" && controllers.is_empty())
-                || (!version2 && controllers.split(',').any(|c| c == "memory"))
-            {
-                Some(path)
-            } else {
-                None
-            }
-        }).unwrap_or("/");
+        let scope = scopes
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.splitn(3, ':');
+                let hierarchy = fields.next()?;
+                let controllers = fields.next()?;
+                let path = fields.next()?;
+                if (version2 && hierarchy == "0" && controllers.is_empty())
+                    || (!version2 && controllers.split(',').any(|c| c == "memory"))
+                {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("/");
         available = constrain_cgroup(
             available,
             std::path::Path::new(root),
@@ -261,7 +272,16 @@ mod tests {
         std::fs::write(root.join("parent/memory.current"), "900")?;
         std::fs::write(leaf.join("memory.max"), "400")?;
         std::fs::write(leaf.join("memory.current"), "200")?;
-        assert_eq!(constrain_cgroup(10000, &root, std::path::Path::new("/parent/child"), "memory.max", "memory.current")?, 100);
+        assert_eq!(
+            constrain_cgroup(
+                10000,
+                &root,
+                std::path::Path::new("/parent/child"),
+                "memory.max",
+                "memory.current"
+            )?,
+            100
+        );
         Ok(())
     }
     #[test]
