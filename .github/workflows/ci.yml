@@ -67,7 +67,7 @@ jobs:
           test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = ca33701f797d2eddf4fb159dafc2fdbcff51b78d
           # Preserve cached third-party dependencies, but never reuse a
           # previous checked-out native/protocol package fingerprint.
-          CARGO_TARGET_DIR="$PWD/target" cargo clean --manifest-path fixture-file-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-file-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-agent
           sha256sum target/debug/file-transfer-agent
@@ -80,7 +80,7 @@ jobs:
       - name: Build immutable legacy capacity fixture for mixed wire compatibility
         run: |
           test "$(git -C fixture-v1-transfer-agent rev-parse HEAD)" = 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
-          CARGO_TARGET_DIR="$PWD/target" cargo clean --manifest-path fixture-v1-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-v1-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-v1-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-v1-agent
           sha256sum target/debug/file-transfer-v1-agent

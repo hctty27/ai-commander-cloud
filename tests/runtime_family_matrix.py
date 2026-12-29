@@ -177,7 +177,7 @@ def execute(req,issuer,ca_cert,A,Acsrf,Btoken,grant_rows,refresh,revoke,introspe
             cid=(delayed.get('structuredContent') or {}).get('call_id');assert cid
             wait(marker.exists);assert marker.read_text()=='once'
             proxy.cut();wait(offline);wait(lambda:retained_status(t1))
-            check(label+' actual transport loss marks offline/reconnecting, not online; no new work and no cross-account device visibility',owner_row().get('reconnecting') is True and call(t1,'read_file',{'path':str(sample)}).get('isError',False) and not mcp_row(Btoken) and all(map(still,(p1,p2,p3))))
+            check(label+' actual transport loss marks offline/reconnecting, not online; no new work and no cross-account device visibility',owner_row().get('reconnecting') is True and not retained_status(t4) and retained_status(t2) and retained_status(t3) and call(t1,'read_file',{'path':str(sample)}).get('isError',False) and not mcp_row(Btoken) and all(map(still,(p1,p2,p3))))
             proxy.restore();wait(online,20)
             check(label+' same live agent resumes exact family handles without new pairing or replay',runtime.pid==native_pid and runtime.poll() is None and (prefix/'os-user-pair.json').read_bytes()==pair_before and marker.read_text()=='once' and p1[0] in owned(t1) and owned(t2)=={p2[0]} and owned(t3)=={p3[0]} and all(map(still,(p1,p2,p3))) and 'reconnecting' not in owner_row())
             check(label+' actual search and streaming file continuation remain same family after reconnect',not call(t1,'get_more_search_results',{'sessionId':search,'length':1}).get('isError',False) and good(t1,'read_file',pargs|{'cursor':cursor})['structuredContent']['byteOffset']==4096)

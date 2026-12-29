@@ -4828,6 +4828,7 @@ async fn full_runtime_conn(
                         let _ = dispatch.reply.send(r.result.into());
                     }
                     _ => {
+                        if recoverable && let (Some(session),Some(lease))=(families.as_mut(),family_lease) { session.discard_uncertain(lease); }
                         let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried").into()});
                         break;
                     }

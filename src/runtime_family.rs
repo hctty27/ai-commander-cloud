@@ -240,6 +240,12 @@ impl Session {
             open_sequence: 0,
         }
     }
+    pub(super) fn discard_uncertain(&mut self, lease_id: Uuid) {
+        // A foreground invocation lost on the transport may have side
+        // effects, and the native working family context is not coherent.
+        // Never advertise or accept this old lease on the next generation.
+        self.leases.remove(&lease_id);
+    }
 }
 
 async fn send_frame(socket: &mut WebSocket, frame: Frame) -> Result<()> {
@@ -976,6 +982,20 @@ mod tests {
         assert!(!session.leases.contains_key(&id));
         assert!(session.leases.contains_key(&sibling_id));
     }
+    #[test]
+    fn uncertain_foreground_discards_only_exact_family_candidate() {
+        let mut session = Session::empty();
+        let working = lease();
+        let sibling = lease();
+        let working_id = working.binding.lease_id;
+        let sibling_id = sibling.binding.lease_id;
+        session.leases.insert(working_id, working);
+        session.leases.insert(sibling_id, sibling);
+        session.discard_uncertain(working_id);
+        assert!(!session.leases.contains_key(&working_id));
+        assert!(session.leases.contains_key(&sibling_id));
+    }
+
     #[test]
     fn only_exact_retryable_close_codes_retain_and_header_requires_singleton() {
         assert!(!retryable_close(&None));
