@@ -5139,6 +5139,61 @@ fn shared_catalog_preserves_exact_remote_schema() {
             .contains("unique device_name")
     );
     changed["description"] = previous["description"].clone();
+    let catalog = crate::local_tool_catalog::native_tool_catalog();
+    // Only these explicitly negotiated additions may differ from the old
+    // remote schema; every legacy property, annotation and required field
+    // must remain exactly the same.
+    for (name, fields) in [
+        (
+            "read_file",
+            &["streaming", "cursor", "byteOffset", "byteLength", "cancel"][..],
+        ),
+        (
+            "list_directory",
+            &["streaming", "cursor", "length", "cancel"][..],
+        ),
+        ("read_multiple_files", &["offset", "length"][..]),
+        ("start_search", &["streaming"][..]),
+        ("get_more_search_results", &["ackOffset"][..]),
+        ("read_process_output", &["absoluteOffset"][..]),
+    ] {
+        let tool = current
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let previous = old
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let spec = catalog.iter().find(|t| t.name == name).unwrap();
+        let props = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+        for field in fields {
+            let expected = spec
+                .remote_properties()
+                .get(*field)
+                .cloned()
+                .expect("negotiated property must exist");
+            assert_eq!(props.remove(*field), Some(expected));
+            assert!(previous["inputSchema"]["properties"].get(*field).is_none());
+        }
+        if matches!(name, "read_file" | "list_directory" | "read_multiple_files") {
+            assert_eq!(tool["description"], spec.remote_description);
+            assert!(spec.remote_description.contains("capable devices"));
+            tool["description"] = previous["description"].clone();
+        }
+        if name == "read_multiple_files" {
+            assert_eq!(
+                tool["inputSchema"].as_object_mut().unwrap().remove("allOf"),
+                Some(
+                    json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}])
+                )
+            );
+        }
+    }
     assert_eq!(current, old);
 }
 // Presentation-only advice for a closed set of ordinary read-tool typos.
