@@ -179,8 +179,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     deadline=time.monotonic()+12
                     while not package_started.exists():
                         assert time.monotonic()<deadline;time.sleep(.03)
+                    blocked=tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
                     check('accepted signed update blocks new exact device calls and transfers rather than queueing them',
-                          tool(A2,'ping',{'deviceId':a}).get('isError',False)
+                          blocked.get('isError',False) and 'device update pending; call was not dispatched' in message(blocked)
                           and tool(A2,'prepare_file_upload',{'deviceId':a,'path':str(ar/'refused-upload.bin')}).get('isError',False)
                           and not (ar/'refused-upload.bin').exists())
                     assert not marker.exists()
@@ -195,9 +196,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                       ap.returncode==0 and marker.read_text()==fresh['id']
                       and (ar/'installed'/'agent').read_bytes()==before_agent
                       and (ar/'installed'/'os-user-pair.json').read_bytes()==before_pair)
-                check('sibling verified account unaffected and old consumed intent cannot replay',
-                      bp.poll() is None and not tool(Btoken,'ping',{'deviceId':b}).get('isError',False)
-                      and do_update(a,fresh,Aheaders)[0] in (404,409))
+                sibling=complete(Btoken,tool(Btoken,'read_file',{'deviceId':b,'path':str(br/'proof.txt')}))
+                check('sibling verified account unaffected',bp.poll() is None and not sibling.get('isError',False) and sb in message(sibling))
+                check('old consumed intent cannot replay',do_update(a,fresh,Aheaders)[0] in (404,409))
                 return
             if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
                 root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
