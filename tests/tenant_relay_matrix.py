@@ -6,11 +6,17 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
     Bheaders={'Cookie':B,'Origin':issuer,'X-AIC-CSRF':Bcsrf}
+    # Optional earlier native file-transfer fixture returns exact synthetic
+    # pair IDs, independently known before querying the durable audit. These
+    # legitimate historical rows must survive migration without admitting any
+    # unknown or other-account device ID.
+    prior_audit_devices=prior_audit_devices or {'A':set(),'B':set()}
+    assert set(prior_audit_devices)=={'A','B'} and prior_audit_devices['A'].isdisjoint(prior_audit_devices['B'])
     native=BIN/'agent'
     binary_hash=hashlib.sha256(native.read_bytes()).hexdigest()
     env={**{k:v for k,v in os.environ.items() if not k.startswith('AIC_')},'AIC_TLS_CA':str(ca_cert)}
@@ -303,7 +309,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     f=req(path,obj={'device_id':own},headers=foreign)[:2]
                     check('foreign management action indistinguishable from unknown',f[0]==404 and f==req(path,obj={'device_id':str(uuid.uuid4())},headers=foreign)[:2])
                 st,rows,_=req('/audit',headers=owner)
-                check('durable browser audit contains only own device',st==200 and isinstance(rows,list) and all(row.get('device') in (None,own) for row in rows) and any(row.get('device')==own for row in rows))
+                account_key='A' if owner==Aheaders else 'B'
+                other_key='B' if account_key=='A' else 'A'
+                allowed={None,own}|prior_audit_devices[account_key]
+                denied={other}|prior_audit_devices[other_key]
+                assert allowed.isdisjoint(denied)
+                check('durable browser audit contains only own device',st==200 and isinstance(rows,list) and all(row.get('device') in allowed and row.get('device') not in denied for row in rows) and any(row.get('device')==own for row in rows))
             # Explicit owner-only revoke terminates actual A session, never B
             # despite the identical selected OAuth client ID.
             assert req('/device/revoke',obj={'device_id':a},headers=Aheaders)[0]==200

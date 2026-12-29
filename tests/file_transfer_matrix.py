@@ -236,3 +236,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 if p.poll() is None:p.terminate()
                 try:p.wait(timeout=8)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
+    # Exact known synthetic device IDs, captured at real pairing (not from
+    # the audit API), remain in the durable historical audit after revocation.
+    known={'A':{id for owner,id in devices if owner==ah},'B':{id for owner,id in devices if owner==bh}}
+    assert known['A'].isdisjoint(known['B']) and sum(map(len,known.values()))==len(devices)
+    return known
