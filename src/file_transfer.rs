@@ -107,7 +107,26 @@ impl TransferState {
         )
     }
     fn status(&self, id: Uuid) -> Value {
-        json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport,"failure":self.failure})
+        let mut value = json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport,"failure":self.failure});
+        let recovery = match self.failure {
+            Some("destination_path_not_found") => Some(
+                "A required destination path or parent directory was not found. Use authorized get_file_info on the requested parent to check. If confirmed absent, explain the parent from the user's request and ask whether to create it. Use create_directory only after explicit approval, then retry the original transfer. Request a fresh attachment if its reference has expired.",
+            ),
+            Some("destination_unavailable") => Some(
+                "The destination is unavailable; this Agent may not distinguish missing paths, conflicts or permissions. Check the requested parent using authorized get_file_info before suggesting any change.",
+            ),
+            Some("destination_conflict_or_exists") => Some(
+                "The destination conflicts with an existing entry or transfer. Do not overwrite; ask the user for a different destination.",
+            ),
+            Some("commit_uncertain") => Some(
+                "The final commit outcome is unknown. Check the requested destination; do not automatically retry or overwrite.",
+            ),
+            _ => None,
+        };
+        if let Some(recovery) = recovery {
+            value["failure_recovery"] = json!(recovery);
+        }
+        value
     }
 }
 pub(super) struct TransferStore {
@@ -183,6 +202,95 @@ impl std::fmt::Display for PeerFileLimit {
     }
 }
 impl std::error::Error for PeerFileLimit {}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeTransferStage {
+    SourceOpen,
+    DestinationOpen,
+    SourceRead,
+    DestinationWrite,
+    SourceFinish,
+    Control,
+}
+#[derive(Debug)]
+struct NativeTransferFailure {
+    stage: NativeTransferStage,
+    code: FileTransferErrorCode,
+}
+impl std::fmt::Display for NativeTransferFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No paths, IDs, remote text or credential data may reach diagnostics.
+        f.write_str(self.safe_reason())
+    }
+}
+impl std::error::Error for NativeTransferFailure {}
+impl NativeTransferFailure {
+    fn safe_reason(&self) -> &'static str {
+        use FileTransferErrorCode as Code;
+        use NativeTransferStage as Stage;
+        match (self.stage, self.code) {
+            (Stage::SourceOpen, Code::NotFound) => "source_path_not_found",
+            (Stage::DestinationOpen, Code::NotFound) => "destination_path_not_found",
+            (_, Code::NotFound) => "native_path_or_transfer_not_found",
+            (
+                Stage::SourceOpen | Stage::SourceRead | Stage::SourceFinish,
+                Code::PermissionDenied,
+            ) => "source_permission_denied",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::PermissionDenied) => {
+                "destination_permission_denied"
+            }
+            (_, Code::PermissionDenied) => "native_permission_denied",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::PendingConflict) => {
+                "destination_conflict_or_exists"
+            }
+            (_, Code::PendingConflict) => "native_transfer_conflict",
+            (_, Code::HashMismatch) => "integrity_mismatch",
+            (_, Code::OffsetMismatch) => "offset_mismatch",
+            (_, Code::LimitExceeded) => "peer_capacity_limit",
+            (_, Code::Stale) => "native_transfer_stale",
+            (_, Code::Unsupported) => "native_operation_unsupported",
+            (_, Code::InvalidRequest) => "native_invalid_request",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::IoFailure) => {
+                "destination_unavailable"
+            }
+            (Stage::SourceOpen | Stage::SourceRead | Stage::SourceFinish, Code::IoFailure) => {
+                "source_unavailable"
+            }
+            (_, Code::IoFailure) => "native_io_failure",
+        }
+    }
+}
+fn native_failure(stage: NativeTransferStage, code: FileTransferErrorCode) -> anyhow::Error {
+    if code == FileTransferErrorCode::LimitExceeded {
+        PeerFileLimit.into()
+    } else {
+        NativeTransferFailure { stage, code }.into()
+    }
+}
+fn safe_terminal_failure(
+    error: &anyhow::Error,
+    terminal: &str,
+    authority_live: bool,
+) -> Option<&'static str> {
+    if terminal == "commit_uncertain" {
+        // Even an authenticated error can follow a publish/fsync boundary.
+        // Never imply failure-before-commit or encourage a blind retry.
+        Some("commit_uncertain")
+    } else if terminal == "cancelled" {
+        None
+    } else if error.is::<ScratchSpaceUnavailable>() {
+        Some("insufficient_free_scratch_space")
+    } else if error.is::<PeerFileLimit>() {
+        Some("peer_capacity_limit")
+    } else if let Some(native) = error.downcast_ref::<NativeTransferFailure>() {
+        Some(native.safe_reason())
+    } else if !authority_live {
+        Some("transfer_authority_or_peer_unavailable")
+    } else {
+        Some("transfer_failed")
+    }
+}
+
 enum TransferReply {
     Control(FileTransferResponse),
     Chunk { offset: u64, data: Vec<u8> },
@@ -568,6 +676,14 @@ async fn exchange_step(
     Ok(reply)
 }
 async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Res> {
+    let stage = match &op {
+        Op::OpenRead { .. } => NativeTransferStage::SourceOpen,
+        Op::OpenWrite { .. } => NativeTransferStage::DestinationOpen,
+        Op::Finish if e.state.lock().unwrap().phase != "finishing" => {
+            NativeTransferStage::SourceFinish
+        }
+        _ => NativeTransferStage::Control,
+    };
     let TransferReply::Control(reply) = exchange_step(
         relay,
         e,
@@ -579,10 +695,7 @@ async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Re
         anyhow::bail!("unexpected binary response")
     };
     match reply.result {
-        Res::Error {
-            code: FileTransferErrorCode::LimitExceeded,
-        } => Err(PeerFileLimit.into()),
-        Res::Error { .. } => anyhow::bail!("native transfer refused"),
+        Res::Error { code } => Err(native_failure(stage, code)),
         result => Ok(result),
     }
 }
@@ -853,12 +966,14 @@ async fn read_data(
         context(e, ep)?,
         Op::Read { offset, limit },
     ));
-    let TransferReply::Chunk {
-        offset: actual,
-        data,
-    } = exchange_step(relay, e, ep, cmd).await?
-    else {
-        anyhow::bail!("source read refused")
+    let (actual, data) = match exchange_step(relay, e, ep, cmd).await? {
+        TransferReply::Chunk { offset, data } => (offset, data),
+        TransferReply::Control(reply) => match reply.result {
+            Res::Error { code } => {
+                return Err(native_failure(NativeTransferStage::SourceRead, code));
+            }
+            _ => anyhow::bail!("source read refused"),
+        },
     };
     ensure!(
         offset == actual && data.len() == limit as usize,
@@ -882,8 +997,12 @@ async fn write_data(
     let TransferReply::Control(reply) = exchange_step(relay, e, ep, cmd).await? else {
         anyhow::bail!("unexpected destination response")
     };
-    let Res::Ack { offset: next } = reply.result else {
-        anyhow::bail!("destination write refused")
+    let next = match reply.result {
+        Res::Ack { offset } => offset,
+        Res::Error { code } => {
+            return Err(native_failure(NativeTransferStage::DestinationWrite, code));
+        }
+        _ => anyhow::bail!("destination write refused"),
     };
     ensure!(next == offset + len, "destination offset mismatch");
     Ok(())
@@ -1000,11 +1119,6 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
             Err(anyhow::anyhow!("queued transfer unavailable"))
         };
     if let Err(error) = result {
-        if error.is::<ScratchSpaceUnavailable>() {
-            e.state.lock().unwrap().failure = Some("insufficient_free_scratch_space");
-        } else if error.is::<PeerFileLimit>() {
-            e.state.lock().unwrap().failure = Some("peer_capacity_limit");
-        }
         let prior = e.state.lock().unwrap().phase;
         let terminal = if prior == "finishing" {
             "commit_uncertain"
@@ -1016,8 +1130,13 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
         if prior != "finishing" {
             e.phase("cancelling");
         }
+        let failure = safe_terminal_failure(&error, terminal, e.live(&relay));
         cleanup(&relay, &e).await;
-        e.phase(terminal);
+        {
+            let mut state = e.state.lock().unwrap();
+            state.failure = failure;
+            state.phase = terminal;
+        }
         audit_transfer(&relay, &e, "failed_or_cancelled");
     } else {
         audit_transfer(&relay, &e, "completed")
@@ -1379,7 +1498,7 @@ pub(super) fn tools() -> Vec<Tool> {
         ),
         tool(
             "file_transfer_status",
-            "Inspect only a transfer created by this exact OAuth account and grant family.",
+            "Inspect only a transfer created by this exact OAuth account and grant family. On failure read the safe failure code and recovery hint: check a requested missing parent with authorized get_file_info; ask the user before create_directory or retrying. Never automatically create a directory or overwrite a file.",
             json!({"transferId":{"type":"string"}}),
             vec!["transferId"],
         ),
@@ -1790,6 +1909,13 @@ async fn http_upload(
             } else {
                 "failed"
             };
+            if state.phase == "failed" {
+                state.failure = Some(if no_space {
+                    "insufficient_free_scratch_space"
+                } else {
+                    "upload_failed"
+                });
+            }
         }
         return http_error(if no_space {
             StatusCode::INSUFFICIENT_STORAGE
@@ -1976,6 +2102,66 @@ mod tests {
         let props = &upload["inputSchema"]["properties"]["file"];
         assert_eq!(props["required"], json!(["download_url", "file_id"]));
         assert_eq!(props["properties"].as_object().unwrap().len(), 4);
+    }
+    #[test]
+    fn terminal_diagnostics_use_only_typed_codes_and_never_guess_commit() {
+        use FileTransferErrorCode as Code;
+        use NativeTransferStage as Stage;
+        for (stage, code, expected) in [
+            (Stage::SourceOpen, Code::NotFound, "source_path_not_found"),
+            (
+                Stage::DestinationOpen,
+                Code::NotFound,
+                "destination_path_not_found",
+            ),
+            (
+                Stage::DestinationOpen,
+                Code::IoFailure,
+                "destination_unavailable",
+            ),
+            (Stage::SourceOpen, Code::IoFailure, "source_unavailable"),
+            (
+                Stage::SourceRead,
+                Code::PermissionDenied,
+                "source_permission_denied",
+            ),
+            (
+                Stage::DestinationWrite,
+                Code::PermissionDenied,
+                "destination_permission_denied",
+            ),
+            (
+                Stage::DestinationOpen,
+                Code::PendingConflict,
+                "destination_conflict_or_exists",
+            ),
+            (
+                Stage::SourceFinish,
+                Code::HashMismatch,
+                "integrity_mismatch",
+            ),
+            (Stage::Control, Code::LimitExceeded, "peer_capacity_limit"),
+        ] {
+            let error = native_failure(stage, code);
+            assert_eq!(
+                safe_terminal_failure(&error, "failed", true),
+                Some(expected)
+            );
+            assert_eq!(
+                safe_terminal_failure(&error, "commit_uncertain", true),
+                Some("commit_uncertain")
+            );
+            assert_eq!(safe_terminal_failure(&error, "cancelled", true), None);
+        }
+        let untrusted = anyhow::anyhow!("private path /tmp/secret?token=123");
+        assert_eq!(
+            safe_terminal_failure(&untrusted, "failed", true),
+            Some("transfer_failed")
+        );
+        assert_eq!(
+            safe_terminal_failure(&untrusted, "failed", false),
+            Some("transfer_authority_or_peer_unavailable")
+        );
     }
     #[test]
     fn cancel_closes_download_even_with_stalled_http_handle() {
