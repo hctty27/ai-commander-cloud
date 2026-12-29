@@ -34,9 +34,10 @@ def one(source, old, new):
 base=Path.cwd().resolve()
 assert os.environ.get('GITHUB_ACTIONS')=='true'
 assert base.is_relative_to(Path(os.environ['RUNNER_TEMP']).resolve()) and not (base/'.git').exists()
-component=os.environ.get('AIC_COMPONENT_RELEASE_FIXTURE')=='1'
-version='v0.3.11' if component else 'v0.3.1'
-sequence=6291467 if component else 2
+hot=os.environ.get('AIC_COMPONENT_RELEASE_FIXTURE')=='hot'
+component=os.environ.get('AIC_COMPONENT_RELEASE_FIXTURE') in ('1','hot')
+version='v0.3.12' if hot else ('v0.3.11' if component else 'v0.3.1')
+sequence=6291468 if hot else (6291467 if component else 2)
 manifest_path=f'{version}/manifest/linux' if component else 'official-release.json'
 web=base/'public/install'
 web.mkdir(parents=True)
@@ -66,11 +67,46 @@ with tempfile.TemporaryDirectory() as tmp:
     sig=openssl('pkeyutl','-sign','-rawin','-inkey',secret,'-in',message)
     (web/manifest_path).parent.mkdir(parents=True,exist_ok=True)
     (web/manifest_path).write_text(json.dumps(dict(payload=b64(payload),signature=b64(sig))))
+    if hot:
+        def bundle(platform, v):
+            seq=6291456+int(v.rsplit('.',1)[1])
+            root=base/'components'/platform/v
+            archive_name=f'ai-commander-{v}-'+('linux-x86_64-agent.tar.gz' if platform=='linux' else 'windows-x64-agent.zip')
+            artifact=dict(platform=platform,arch='x86_64',archive=pin(archive),agent=pin(b'fixture'),tray=None,boot_helper=None)
+            if platform=='windows':
+                artifact.update(tray=pin(b'tray'),boot_helper=pin(b'helper'))
+            body=json.dumps(dict(manifest_version=1,publisher_key_id=hashlib.sha256(pub).hexdigest(),version=v,sequence=seq,published_at=now-10,expires_at=now+3600,artifacts=[artifact]),separators=(',',':')).encode()
+            message.write_bytes(b'AI-COMMANDER/official-release-manifest/v1\0'+body)
+            signed=json.dumps(dict(payload=b64(body),signature=b64(openssl('pkeyutl','-sign','-rawin','-inkey',secret,'-in',message)))).encode()
+            entries={f'packages/{archive_name}':archive,'official-release.json':signed}
+            # Channel archive_name is packages/...
+            if platform=='linux':
+                entries[f'versions/{v}/linux.sh']=b'#!/bin/sh\ntrue\n'
+            else:
+                entries[f'versions/{v}/windows.ps1']=b'& {\nWrite-Host Test\n}\n'
+                entries[f'versions/{v}/windows-repair.ps1']=b'& {\nWrite-Host Test\n} -RepairStartup\n'
+            for name,data in entries.items():
+                f=root/name; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(data)
+            idx=json.dumps(dict(format=1,version=v,files={name:pin(data) for name,data in entries.items()})).encode()
+            (root/'index.json').write_bytes(idx)
+            message.write_bytes(b'AI-COMMANDER/release-channel-index/v1\0'+idx)
+            (root/'index.sig').write_bytes(openssl('pkeyutl','-sign','-rawin','-inkey',secret,'-in',message))
+            if platform=='linux':
+                static=web/v/'manifest/linux'; static.parent.mkdir(parents=True,exist_ok=True); static.write_bytes(signed)
+                static=web/v/'packages'/archive_name; static.parent.mkdir(parents=True,exist_ok=True); static.write_bytes(archive)
+        for platform in ('linux','windows'):
+            for v in ('v0.3.11','v0.3.12'):
+                bundle(platform,v)
+            (base/'components'/platform/'active').write_text('v0.3.11\n')
+        bundle('linux','v0.3.13')
 openssl('req','-newkey','rsa:2048','-nodes','-x509','-days','1','-subj','/CN=localhost',
         '-addext','subjectAltName=DNS:localhost','-addext','basicConstraints=critical,CA:FALSE',
         '-keyout','tls-key.pem','-out','tls-cert.pem')
 cloud=base/'cloud/src/web_update.rs'
-cloud.write_text(one(cloud.read_text(), 'const RELEASE: Option<(&[u8; 32], &[u8])> = None;',
+if hot:
+    cloud.write_text(one(cloud.read_text(),'ai_commander_protocol::official_update::PUBLISHER_PUBLIC_KEY;',str(list(pub))+';'))
+else:
+    cloud.write_text(one(cloud.read_text(), 'const RELEASE: Option<(&[u8; 32], &[u8])> = None;',
     'const RELEASE: Option<(&[u8; 32], &[u8])> = Some((&'+str(list(pub))+', include_bytes!("../../public/install/'+manifest_path+'")));'))
 agent=base/'agent/src/web_update.rs'
 raw=one(agent.read_text(),"""const POLICY: Option<Policy> = Some(Policy {

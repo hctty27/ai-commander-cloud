@@ -157,7 +157,7 @@ def activate(bundle,platform,version,root,public=PUBLISHER):
         fcntl.flock(fd,fcntl.LOCK_EX)
         _activate_locked(base,files,version)
     finally: os.close(fd)
-    print("Activated",platform,version,"; restart only Cloud relay to reload channel and device offers")
+    print("Activated",platform,version,"; hot-reload-enabled Cloud refreshes automatically; older Cloud binaries require restart")
 
 
 def _activate_locked(base,files,version):

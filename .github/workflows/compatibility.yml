@@ -118,6 +118,9 @@ jobs:
           - component: '1'
             source: v0.3.10
             target: v0.3.11
+          - component: 'hot'
+            source: v0.3.10
+            target: v0.3.12
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -158,15 +161,26 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/signed-fixture"
           python3 -u - <<'PYWEB' &
-          import ssl,http.server,os
+          import ssl,http.server,os,time,pathlib
+          marker=pathlib.Path.cwd()/"download-started"
+          gate=pathlib.Path.cwd()/"download-resume"
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def do_GET(self):
+                  if os.environ.get("COMPONENT")=="hot" and self.path.endswith("v0.3.12-linux-x86_64-agent.tar.gz"):
+                      marker.touch()
+                      deadline=time.monotonic()+20
+                      while not gate.exists() and time.monotonic()<deadline:time.sleep(.05)
+                      if not gate.exists():return self.send_error(503)
+                  return super().do_GET()
           ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
           os.chdir('public')
-          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),Handler)
           server.socket=ctx.wrap_socket(server.socket,server_side=True)
           server.serve_forever()
           PYWEB
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           if [ "$COMPONENT" = 0 ]; then AIC_TEST_SIGNED_UPDATE=1 python3 -u cloud/tests/oidc_login.py; fi
+          if [ "$COMPONENT" = hot ]; then export AIC_TEST_HOT_RELOAD=1 AIC_TEST_COMPONENT_ROOT="$PWD/components"; fi
           AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION="$TARGET" AIC_TENANT_RELAY_MATRIX=1 python3 -u cloud/tests/tenant_account_http.py

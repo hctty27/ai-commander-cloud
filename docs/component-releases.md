@@ -52,12 +52,20 @@ to `/data/release-components` (override via `AIC_COMPONENT_RELEASE_ROOT`).
 The command verifies the publisher key, signature, platform, version, archive,
 every file and size bound; it creates immutable versioned files and atomically
 sets only that platform's active pointer. It refuses to overwrite different
-bytes or activate a lower version. Then restart **only the existing Cloud relay**
-to reload its channels and recalculate authenticated update offers. No new Cloud
-tag/image is needed. The other platform and all paired identities remain
-unchanged. The current and earlier activated signed component installer paths
-remain usable. A malformed active pointer or channel fails closed; it is not
-silently promoted to an unverified package.
+bytes or activate a lower version. A Cloud relay supporting hot channels observes
+each pointer every two seconds, validates the complete signed component before
+swapping its immutable snapshot, and refreshes authenticated update offers on
+the next dashboard request without reconnecting the device. No Cloud restart,
+tag or image is needed. Older relay binaries still require a restart after
+activation. The other platform, paired identities and already accepted updates
+remain unchanged. The current and historical signed component installer paths
+stay usable. A missing, malformed, invalid or lowered pointer suspends new web
+offers for that platform and retains the last verified installer snapshot; the
+relay logs the transition. Restore the valid pointer atomically to resume.
+A running relay rejects rollback and replacement bytes at the same version;
+on a fresh process the trusted operator's active pointer determines startup,
+so use the activation utility rather than editing/deleting pointers by hand.
+Set the component root before starting a relay without a unified bundle.
 
 Current installation commands do not change. Configuration, pairing, and
 approved local execution authority remain untouched by selecting a release.
