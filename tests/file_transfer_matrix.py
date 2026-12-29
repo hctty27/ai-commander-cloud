@@ -3,7 +3,7 @@ Invoke from tenant_account_http only. All files/identities are disposable.
 The DEBUG agent permits the trusted test CA and localhost direct TLS only in
 this fixture; release binaries retain normal private-LAN restrictions.
 """
-import hashlib,io,json,os,pathlib,re,secrets,select,ssl,statistics,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid,zipfile
+import hashlib,io,json,os,pathlib,re,secrets,select,shutil,ssl,statistics,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid,zipfile
 def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
@@ -113,9 +113,29 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             a,ap=make(root/'a','source',ah,bh)
             d,dp=make(root/'d','destination',ah,bh)
             b,bp=make(root/'b','foreign',bh,ah)
+            # Enrollment capacity is resource-backed, not a fixed per-account
+            # or per-device waiting-upload count. These grants reserve only
+            # bounded metadata; cancelling them never starts native work.
+            waiting=[tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(root/'d'/f'queued-{n}.bin')}) for n in range(4)]
+            check('several same-account same-device pending file grants coexist',all(g['phase']=='waiting_upload' for g in waiting))
+            for g in waiting:
+                assert tool(A2,'cancel_file_transfer',{'transferId':g['transfer_id']})['phase']=='cancelled'
+            check('cancelled queued uploads never create destination files',not any((root/'d'/f'queued-{n}.bin').exists() for n in range(4)))
             bad=root/'d'/'forbidden.bin'
             check('same DCR but different account cannot create native transfer',tool(Btoken,'prepare_file_upload',{'deviceId':d,'path':str(bad)},True) and tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(root/'a'/'x'),'destinationDeviceId':b,'destinationPath':str(root/'b'/'x')},True) and not bad.exists())
-            check('arbitrary attachment hosts/private addresses refused before network',all(tool(A2,'upload_attachment',{'deviceId':d,'path':str(bad),'file':{'file_id':'file_synthetic','download_url':u}},True) for u in ('https://127.0.0.1/x','https://files.oaiusercontent.com.evil.invalid/x','http://files.oaiusercontent.com/x','https://files.oaiusercontent.com:8443/x')))
+            check('invalid attachment URLs/private literals refused before network',all(tool(A2,'upload_attachment',{'deviceId':d,'path':str(bad),'file':{'file_id':'file_synthetic','download_url':u}},True) for u in ('https://127.0.0.1/x','https://files.oaiusercontent.com.evil.invalid/x','http://files.oaiusercontent.com/x','https://files.oaiusercontent.com:8443/x')))
+            # Only the normalized host/scheme and rejection class reach the
+            # authenticated caller; sensitive reference components never do.
+            denied=rpc(A2,'tools/call',{'name':'upload_attachment','arguments':{'deviceId':d,'path':str(bad),'file':{'file_id':'file_sensitive_identifier','download_url':'https://different.example.invalid/private-path?token=secret-query'}}})
+            denial=json.dumps(denied)
+            check('attachment diagnostic reveals only normalized unsupported provider origin',denied.get('isError') is True and 'scheme=https; host=different.example.invalid' in denial and all(x not in denial for x in ('file_sensitive_identifier','private-path','secret-query','token=')) and not bad.exists())
+            # Actual public HTTPS attachment intake: only a tiny immutable
+            # public repo version file, no real user attachment or credential.
+            fixture_url='https://raw.githubusercontent.com/hctty27/ai-commander-cloud/780c417cfbaaf6da8e48b71076a602d77bc45067/release.version'
+            fixture_target=root/'d'/'public-version.txt'
+            ref=tool(A2,'upload_attachment',{'deviceId':d,'path':str(fixture_target),'file':{'file_id':'file_public_synthetic','download_url':fixture_url}})
+            result=await_phase(A2,ref['transfer_id'],'completed')
+            check('actual authorized public HTTPS attachment fetch and native commit byte-identical',fixture_target.read_bytes()==b'v0.4.1\n' and result['sha256']==hashlib.sha256(b'v0.4.1\n').hexdigest())
             data=secrets.token_bytes(10*1024*1024);expected=hashlib.sha256(data).hexdigest()
             target=root/'d'/'incoming.bin'
             grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
@@ -207,6 +227,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 ready(ah,a);ready(ah,device)
                 assert s['transport']==expected_transport,'unexpected actual copy transport: '+s['transport']
                 assert s['sha256']==file_hash(src)==file_hash(dst)
+            # Both actual same-device native copies are accepted; one waits
+            # on the current connection's FIFO lock before its Open.
+            queued_a=root/'d'/'queued-copy-a.bin';queued_b=root/'d'/'queued-copy-b.bin'
+            one=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':d,'destinationPath':str(queued_a)})
+            two=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':d,'destinationPath':str(queued_b)})
+            assert one['transfer_id']!=two['transfer_id']
+            completed_a=await_phase(A2,one['transfer_id'],'completed')
+            completed_b=await_phase(A2,two['transfer_id'],'completed')
+            check('actual same-device transfer queue commits both files exactly',completed_a['sha256']==completed_b['sha256']==expected==file_hash(queued_a)==file_hash(queued_b))
             copy(source,copied,d,dp,'direct',10)
             check('actual two DEBUG native agents negotiate direct TLS, exact digest, separate personal connections',ap.poll() is None and dp.poll() is None and file_hash(source)==expected)
             fallback_id,fp=make(root/'f','direct-fail',ah,bh,direct_fail=True)
@@ -224,6 +253,59 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                         for _ in range(mb):output_file.write(unit)
                     copy(p,root/'d'/f'direct-{mb}.bin',d,dp,'direct',mb)
                     copy(p,root/'r'/f'relay-{mb}.bin',r,rp,'relay',mb)
+            # Test latest versus actual legacy-capable v1 native peer, not
+            # a fabricated v1 handshake or a change to the old Agent.
+            legacy_path=os.environ.get('AIC_FILE_TRANSFER_V1_AGENT')
+            if legacy_path:
+                legacy,lp=make(root/'v1','legacy-capacity',ah,bh,binary=pathlib.Path(legacy_path).resolve())
+                mixed_target=root/'v1'/'mixed.bin'
+                mixed=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':legacy,'destinationPath':str(mixed_target)})
+                done=await_phase(A2,mixed['transfer_id'],'completed')
+                check('actual mixed v2 and v1 transfer preserves legacy 1GiB wire capability',done['capacity']=='legacy_v1' and done['max_bytes']==1024**3 and done['sha256']==expected==file_hash(mixed_target))
+                cap=tool(A2,'prepare_file_upload',{'deviceId':legacy,'path':str(root/'v1'/'too-large.bin')})
+                check('legacy peer above 1GiB refused before upload',cap['max_bytes']==1024**3 and http(cap['upload_url'],{'Authorization':cap['authorization_header'],'Content-Type':'application/octet-stream','Content-Range':f'bytes 0-0/{1024**3+1}'},b'x')[0]==400)
+                tool(A2,'cancel_file_transfer',{'transferId':cap['transfer_id']})
+            if label=='SQLite' and os.environ.get('AIC_FILE_TRANSFER_V2_LARGE')=='1':
+                # CI needs actual storage for the staged destination; avoid an
+                # enormous Python buffer. Fail visibly if runner disk is too
+                # small rather than claiming large-file proof passed.
+                disk=shutil.disk_usage(root)
+                assert disk.free>=disk.total//20+3*1024**3,'runner lacks scratch disk for >1GiB native proof'
+                large=root/'a'/'large-v2.bin';large_size=1024**3+1024*1024
+                with large.open('wb') as output:
+                    output.write(b'first synthetic marker')
+                    output.seek(large_size-1);output.write(b'Z')
+                expected_large=file_hash(large)
+                large_target=root/'d'/'large-v2.bin'
+                large_grant=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(large),'destinationDeviceId':d,'destinationPath':str(large_target)})
+                large_done=await_phase(A2,large_grant['transfer_id'],'completed',timeout=1200)
+                check('actual v2 native copy exceeds old 1GiB ceiling with exact streamed SHA',large_done['capacity']=='native_v2' and large_done['max_bytes']==2**63-1 and large_done['size']==large_size==large_target.stat().st_size and large_done['sha256']==expected_large==file_hash(large_target))
+                large_target.unlink();large.unlink()
+                # The former 128MiB Cloud scratch file quota is gone. Send
+                # physical bounded HTTP ranges and stream the download hash.
+                mb=129*1024*1024;target_upload=root/'d'/'large-http.bin'
+                grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target_upload)})
+                assert grant['max_bytes']==2**63-1
+                dig=hashlib.sha256();off=0
+                while off<mb:
+                    block=b'Q'*min(grant['max_request_bytes'],mb-off)
+                    dig.update(block)
+                    st,body,_=http(grant['upload_url'],{'Authorization':grant['authorization_header'],'Content-Type':'application/octet-stream','Content-Range':f'bytes {off}-{off+len(block)-1}/{mb}'},block)
+                    off+=len(block);assert st==202 and json.loads(body)['offset']==off
+                expected_http=dig.hexdigest()
+                done=await_phase(A2,grant['transfer_id'],'completed',timeout=600)
+                assert done['sha256']==expected_http==file_hash(target_upload)
+                dl=tool(A2,'download_device_file',{'deviceId':d,'path':str(target_upload)})
+                ready_dl=await_phase(A2,dl['transfer_id'],'ready',timeout=600)
+                dig=hashlib.sha256();received=0
+                request=urllib.request.Request(dl['download_url'],headers={'Authorization':dl['authorization_header']})
+                with opener.open(request,timeout=120) as response:
+                    assert response.status==200
+                    while block:=response.read(1024*1024):
+                        received+=len(block);dig.update(block)
+                check('actual resource-backed HTTP scratch upload/download exceeds former 128MiB cap',received==mb and dig.hexdigest()==ready_dl['sha256']==expected_http)
+                tool(A2,'cancel_file_transfer',{'transferId':dl['transfer_id']})
+                target_upload.unlink()
             # Revoking the real destination invalidates a pending HTTP
             # grant irrespective of the still-live originating OAuth family.
             revoked_target=tool(A2,'prepare_file_upload',{'deviceId':fallback_id,'path':str(root/'f'/'revoked.bin')})

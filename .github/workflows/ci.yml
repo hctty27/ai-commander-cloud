@@ -59,15 +59,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          ref: 674b7cb9d0213061fbf6667a660c54f3f9457f66
           path: fixture-file-transfer-agent
           persist-credentials: false
       - name: Build exact native transfer fixture once for both database tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 674b7cb9d0213061fbf6667a660c54f3f9457f66
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/file-transfer-agent
           sha256sum target/debug/file-transfer-agent
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          path: fixture-v1-transfer-agent
+          persist-credentials: false
+      - name: Build immutable legacy capacity fixture for mixed wire compatibility
+        run: |
+          test "$(git -C fixture-v1-transfer-agent rev-parse HEAD)" = 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-v1-transfer-agent/Cargo.toml --bin agent
+          cp target/debug/agent target/debug/file-transfer-v1-agent
+          sha256sum target/debug/file-transfer-v1-agent
       - name: Test fresh PostgreSQL and offline SQLite migration
         env:
           AIC_POSTGRES_TLS: disable
@@ -81,7 +93,7 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
-          AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Published current Agent with actual SQLite, WSS and MCP
         run: |
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
