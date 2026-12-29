@@ -5,7 +5,8 @@ import type { AuthorizedClient, GrantFamily } from './authorized-clients-contrac
 import './authorized-clients.css'
 type Translate=(key:string,values?:Record<string,unknown>)=>string
 const props=defineProps<{rows:AuthorizedClient[];locale:string;status:'loading'|'ready'|'error';epoch:number;translate:Translate;refresh:()=>void;revoke:(client:AuthorizedClient)=>Promise<void>;extend:(client:AuthorizedClient,family:GrantFamily,days:number)=>Promise<boolean>}>()
-const selection=shallowRef<AuthorizedClient|null>(null),busy=ref(false)
+const selection=shallowRef<AuthorizedClient|null>(null),busy=ref(false),paging=ref(false)
+async function changePage(direction:'previous'|'next',cursor:string,row?:AuthorizedClient){if(paging.value||busy.value)return;paging.value=true;try{if(row)await props.pageFamilies(row,direction,cursor);else await props.pageClients(direction,cursor)}finally{paging.value=false}}
 const family=shallowRef<GrantFamily|null>(null),days=ref(7),extendError=ref(false)
 let trigger:HTMLElement|null=null,generation=0
 const date=(seconds:number)=>new Intl.DateTimeFormat(props.locale,{dateStyle:'medium',timeStyle:'short'}).format(new Date(seconds*1000))
@@ -61,7 +62,7 @@ watch(()=>props.rows,rows=>{if(selection.value&&!rows.some(row=>row.client_id===
         <svg class="client-mark icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="m8 12 2.5 2.5L16 9"/></svg>
         <div class="client-row-main">
           <div class="client-name">{{ name(row) }}</div>
-          <span class="subtle client-expiry" v-if="row.expires_at!==null">{{ label(row.grant_families.length>1?'Latest expiry: {time}':'Expires {time}',{time:date(row.expires_at)}) }} · {{ label('{days} days remaining',{days:remaining(row.expires_at)}) }}</span>
+          <span class="subtle client-expiry" v-if="row.expires_at!==null">{{ label(row.grant_family_count>1?'Latest expiry: {time}':'Expires {time}',{time:date(row.expires_at)}) }} · {{ label('{days} days remaining',{days:remaining(row.expires_at)}) }}</span>
           <span class="subtle" v-else>{{ label('Authorization expiry unknown') }}</span>
           <div v-if="time(row)!==null" class="subtle client-authorized-time">{{ label('Authorized at {time}',{time:time(row)}) }}</div>
         </div>
@@ -79,11 +80,19 @@ watch(()=>props.rows,rows=>{if(selection.value&&!rows.some(row=>row.client_id===
               <span class="subtle">{{ label('Expires {time}',{time:date(grant.expires_at)}) }}</span>
               <button type="button" class="quiet client-extend" :disabled="busy||remaining(grant.expires_at)===0" @click="askExtend(row,grant,$event)">{{ label('Extend authorization') }}</button>
             </div>
+            <div v-if="row.grant_families_previous||row.grant_families_next" class="client-page-nav">
+              <button v-if="row.grant_families_previous" type="button" class="quiet" :disabled="paging||busy" @click="changePage('previous',row.grant_families_previous,row)">{{ label('Previous page') }}</button>
+              <button v-if="row.grant_families_next" type="button" class="quiet" :disabled="paging||busy" @click="changePage('next',row.grant_families_next,row)">{{ label('Next page') }}</button>
+            </div>
             <button type="button" class="quiet danger client-revoke" :disabled="busy" @click="ask(row,$event)">{{ label('Revoke') }}</button>
           </div>
         </details>
       </div>
     </template>
+    <div v-if="status==='ready'&&(navigation.previous||navigation.next)" class="client-page-nav">
+      <button v-if="navigation.previous" type="button" class="ghost" :disabled="paging||busy" @click="changePage('previous',navigation.previous)">{{ label('Previous page') }}</button>
+      <button v-if="navigation.next" type="button" class="ghost" :disabled="paging||busy" @click="changePage('next',navigation.next)">{{ label('Next page') }}</button>
+    </div>
     <AlertDialogRoot :open="selection!==null" @update:open="openChanged">
       <AlertDialogPortal>
         <AlertDialogOverlay class="device-dialog-overlay"/>

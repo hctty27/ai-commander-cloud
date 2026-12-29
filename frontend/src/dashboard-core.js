@@ -7,7 +7,7 @@ import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 import { mountAccountViews } from './account-view';
 import { mountAuthorizedClients } from './authorized-clients';
-import { readAuthorizedClients } from './authorized-clients-contract';
+import { readAuthorizedClientPage } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
 import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle } from './account-http';
 const zh={
@@ -35,6 +35,8 @@ const zh={
   "Sign out": "退出登录",
   "Checking sign-in status…": "正在检查登录状态…",
   "Try again": "重试",
+  "Previous page": "上一页",
+  "Next page": "下一页",
   "Show credential": "显示凭据",
   "Enter your credential": "请输入凭据",
   "Device": "设备",
@@ -232,7 +234,7 @@ document.addEventListener('pointerdown',()=>void maybeRenewSession(),{passive:tr
 document.addEventListener('keydown',()=>void maybeRenewSession());
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void maybeRenewSession()});
 let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
-let authorizedClientRows=[],authorizedClientRevision=0;
+let authorizedClientRows=[],authorizedClientRevision=0,authorizedClientNavigation={previous:null,next:null};
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
 function ensureSession(epoch){if(epoch!==sessionEpoch)throw new StaleSession()}
 function combineSignal(outer){
@@ -395,20 +397,38 @@ async function refresh(signal,epoch=sessionEpoch){
  }
  if(revision!==groupRevision)return;devices=d;renderDevices()
 }
-async function refreshAuthorizedClients(epoch=sessionEpoch){
+async function refreshAuthorizedClients(epoch=sessionEpoch,query={}){
  ensureSession(epoch);
  if(!loggedIn()||!accountCapabilities.authorizedClients)return;
  const revision=++authorizedClientRevision,controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),12000);
  authorizedClientView.update(authorizedClientRows,'loading',epoch);
  try{
-   const result=readAuthorizedClients(await request('/account/clients','GET',undefined,controller.signal,epoch));
+   const suffix=new URLSearchParams(query).toString();
+   const result=readAuthorizedClientPage(await request('/account/clients'+(suffix?'?'+suffix:''),'GET',undefined,controller.signal,epoch));
    ensureSession(epoch);
    if(revision!==authorizedClientRevision)return;
-   authorizedClientRows=result;authorizedClientView.update(result,'ready',epoch);
+   authorizedClientRows=result.rows;authorizedClientNavigation={previous:result.previous,next:result.next};authorizedClientView.update(result.rows,'ready',epoch,authorizedClientNavigation);
  }catch(e){
    if(epoch!==sessionEpoch||revision!==authorizedClientRevision)return;
    authorizedClientRows=[];authorizedClientView.update([],'error',epoch);
  }finally{clearTimeout(deadline)}
+}
+async function pageAuthorizedClients(direction,cursor){
+ return refreshAuthorizedClients(sessionEpoch,{[direction==='previous'?'before_client':'after_client']:cursor});
+}
+async function pageAuthorizedFamilies(client,direction,cursor){
+ const epoch=sessionEpoch,revision=authorizedClientRevision;
+ if(!loggedIn()||!authorizedClientRows.some(row=>row.client_id===client.client_id))return;
+ const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),12000);
+ try{
+   const query=new URLSearchParams({client:client.client_id,[direction==='previous'?'before_family':'after_family']:cursor});
+   const result=readAuthorizedClientPage(await request('/account/clients?'+query,'GET',undefined,controller.signal,epoch));
+   ensureSession(epoch);if(revision!==authorizedClientRevision)return;
+   if(result.rows.length!==1||result.rows[0].client_id!==client.client_id){await refreshAuthorizedClients(epoch);return}
+   authorizedClientRows=authorizedClientRows.map(row=>row.client_id===client.client_id?result.rows[0]:row);
+   authorizedClientView.update(authorizedClientRows,'ready',epoch,authorizedClientNavigation);
+ }catch(e){if(epoch===sessionEpoch&&revision===authorizedClientRevision)showError(e)}
+ finally{clearTimeout(deadline)}
 }
 async function revokeAuthorizedClient(client){
  const epoch=sessionEpoch;
@@ -441,7 +461,7 @@ async function extendAuthorizedClient(client,family,days){
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;sessionRenewAt=Infinity;renewInFlight=false;
  owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
- authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
+ authorizedClientRows=[];authorizedClientNavigation={previous:null,next:null};++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
  accountViews.setIdentity(null);deviceView.update([],locale,emptyGroups(),false,sessionEpoch);pairView.setLocalizedInstallers(false);pairView.reset();
@@ -616,7 +636,7 @@ const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  error=>error instanceof StaleSession?'':t(error instanceof UiError?error.key:'Request failed. Please try again.',error instanceof UiError?error.values:{}),
  ()=>{});
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
-const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient);
+const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient,pageAuthorizedClients,pageAuthorizedFamilies);
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);

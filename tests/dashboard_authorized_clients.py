@@ -1,5 +1,5 @@
 """Actual generated dashboard, exact synthetic account-scoped authorized client HTTP."""
-import json,sys,time,copy
+import json,sys,time,copy,urllib.parse
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
@@ -37,12 +37,30 @@ def fixture(page,enabled=True):
         if path=='/devices':
             assert state['account'] and q.method=='GET' and not csrf and 'authorization' not in q.headers
             return reply([])
-        if path=='/account/clients':
+        if path=='/account/clients' or path.startswith('/account/clients?'):
             assert state['enabled'] and state['account'] and q.method=='GET' and not csrf and 'authorization' not in q.headers
             if state['hold']:
                 state['hold']=False;state['held']=r;return
             if state['list_error']:return reply({'error':'account_service_unavailable'},503)
             rows=state['rows'][state['account']]
+            if state.get('paged'):
+                assert state['account']=='A'
+                params=urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                first=copy.deepcopy(A);second=copy.deepcopy(A2)
+                one=first['grant_families'][0];other={'id':'B'*43+'=','redirect_uri':one['redirect_uri'],'expires_at':one['expires_at']-86400}
+                first.update(grant_family_count=2,grant_families_previous=None,grant_families_next=one['id'])
+                if params.get('client'):
+                    assert params['client']==[A['client_id']]
+                    if params.get('after_family'):
+                        assert params['after_family']==[one['id']]
+                        first.update(grant_families=[other],grant_families_previous=other['id'],grant_families_next=None)
+                    else:assert params['before_family']==[other['id']]
+                    return reply({'clients':[first]})
+                if params.get('after_client'):
+                    assert params['after_client']==[A['client_id']]
+                    return reply({'clients':[second],'previous_client':A2['client_id']})
+                if params.get('before_client'):assert params['before_client']==[A2['client_id']]
+                return reply({'clients':[first],'next_client':A['client_id']})
             if state['malformed']:return reply({'clients':[rows[0],rows[0]]})
             return reply({'clients':rows})
         if path=='/account/clients/extend':
@@ -192,6 +210,28 @@ def check(page,locale,width,engine):
     assert ('HTTPS 直接执行安装脚本' if zh else 'HTTPS runs the installer directly') not in app.inner_text()
     assert ('本机确认系统账号权限' if zh else 'Confirm OS account access locally') not in app.inner_text()
     print('PASS exact client list/revoke/cancel/CSRF/unknown time/stale account response and concise pairing',engine,locale,width,flush=True)
+def paged(page,locale,width,engine):
+    state=fixture(page);state['paged']=True;zh=locale=='zh-CN'
+    page.goto(ORIGIN+'/')
+    card=page.locator('#authorized-clients');rows=card.locator('.client-row')
+    def act(target):return target.tap() if width<400 else target.click()
+    expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
+    next_label='下一页' if zh else 'Next page';prev_label='上一页' if zh else 'Previous page'
+    act(rows.locator('summary'))
+    expect(rows.locator('.client-grant')).to_have_count(1)
+    act(rows.get_by_role('button',name=next_label))
+    expect(rows.locator('.client-grant')).to_have_count(1)
+    expect(rows.get_by_role('button',name=prev_label)).to_be_visible()
+    act(rows.get_by_role('button',name=prev_label))
+    expect(rows.get_by_role('button',name=next_label)).to_be_visible()
+    act(rows.locator('summary'))
+    act(card.locator('.clients-panel > .client-page-nav').get_by_role('button',name=next_label))
+    expect(rows.locator('.client-name')).to_have_text([A2['client_name_unverified']])
+    act(card.locator('.clients-panel > .client-page-nav').get_by_role('button',name=prev_label))
+    expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
+    assert card.evaluate("""e=>{const w=document.documentElement.clientWidth;return document.documentElement.scrollWidth<=w+1&&[...e.querySelectorAll('.client-row,button')].filter(n=>n.getClientRects().length).every(n=>{const r=n.getBoundingClientRect();return r.left>=-1&&r.right<=w+1})}""")
+    assert not state['errors'],state['errors']
+    print('PASS bounded authorized client and family pagination',engine,locale,width,flush=True)
 engine=sys.argv[1]
 assert engine in ('chromium','webkit')
 with sync_playwright() as p:
@@ -200,6 +240,9 @@ with sync_playwright() as p:
         for locale in ('en','zh-CN'):
             ctx=browser.new_context(locale=locale,color_scheme='dark' if locale=='zh-CN' else 'light',viewport={'width':w,'height':h},is_mobile=w<400,has_touch=w<400)
             check(ctx.new_page(),locale,w,engine);ctx.close()
+    for locale in ('en','zh-CN'):
+        ctx=browser.new_context(locale=locale,viewport={'width':320,'height':720},is_mobile=True,has_touch=True)
+        paged(ctx.new_page(),locale,320,engine);ctx.close()
     ctx=browser.new_context(locale='en');page=ctx.new_page();state=fixture(page,enabled=False)
     page.goto(ORIGIN+'/');expect(page.locator('#app')).to_be_visible();expect(page.locator('#authorized-clients')).to_be_hidden()
     assert not [r for r in state['calls'] if r[0].startswith('/account/clients')]

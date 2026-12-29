@@ -1,5 +1,8 @@
 export type GrantFamily={id:string;redirect_uri:string;expires_at:number}
-export type AuthorizedClient={client_id:string;client_name_unverified:string;active_redirect_uris:string[];authorized_at:number|null;expires_at:number|null;grant_families:GrantFamily[]}
+export type AuthorizedClient={client_id:string;client_name_unverified:string;active_redirect_uris:string[];authorized_at:number|null;expires_at:number|null;grant_families:GrantFamily[];grant_family_count:number;grant_families_previous:string|null;grant_families_next:string|null}
+const validFamilyCursor=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9+/]{43}=$/.test(x)
+const validClientCursor=(x:unknown):x is string=>typeof x==='string'&&x.length>0&&x.length<=2048&&!/\p{Cc}/u.test(x)
+const cursor=(value:unknown,valid:(x:unknown)=>boolean):string|null=>{if(value===undefined||value===null)return null;if(!valid(value))throw new Error('Invalid page cursor');return value as string}
 export function readAuthorizedClients(value:unknown):AuthorizedClient[]{
   const data=value as Record<string,unknown>|null
   if(!data||!Array.isArray(data.clients))throw new Error('Invalid client list')
@@ -15,9 +18,16 @@ export function readAuthorizedClients(value:unknown):AuthorizedClient[]{
       if(!item||typeof item.id!=='string'||!(/^[A-Za-z0-9+/]{43}=$/.test(item.id))||ids.has(item.id)||typeof item.redirect_uri!=='string'||!(row.active_redirect_uris as string[]).includes(item.redirect_uri)||!validTime(item.expires_at))throw new Error('Invalid authorization family')
       ids.add(item.id);return {id:item.id,redirect_uri:item.redirect_uri,expires_at:item.expires_at}
     })
-    const expiry=families.length?Math.max(...families.map(f=>f.expires_at)):null
-    if((row.expires_at??null)!==expiry)throw new Error('Invalid authorization expiry')
+    const loadedExpiry=families.length?Math.max(...families.map(f=>f.expires_at)):null
+    const count=row.grant_family_count??families.length
+    if(typeof count!=='number'||!Number.isSafeInteger(count)||count<families.length)throw new Error('Invalid authorization count')
+    const previous=cursor(row.grant_families_previous,validFamilyCursor),next=cursor(row.grant_families_next,validFamilyCursor)
+    const expiry=(row.expires_at??null) as number|null
+    if(count===families.length){if(expiry!==loadedExpiry||previous||next)throw new Error('Invalid authorization expiry')}
+    else if(expiry===null||!validTime(expiry)||(loadedExpiry!==null&&expiry<loadedExpiry)||(!previous&&!next))throw new Error('Invalid partial authorization page')
     seen.add(row.client_id)
-    return {client_id:row.client_id,client_name_unverified:row.client_name_unverified,active_redirect_uris:row.active_redirect_uris as string[],authorized_at:row.authorized_at as number|null,expires_at:expiry,grant_families:families}
+    return {client_id:row.client_id,client_name_unverified:row.client_name_unverified,active_redirect_uris:row.active_redirect_uris as string[],authorized_at:row.authorized_at as number|null,expires_at:expiry,grant_families:families,grant_family_count:count,grant_families_previous:previous,grant_families_next:next}
   })
 }
+
+export function readAuthorizedClientPage(value:unknown){const data=value as Record<string,unknown>;return {rows:readAuthorizedClients(value),previous:cursor(data.previous_client,validClientCursor),next:cursor(data.next_client,validClientCursor)}}

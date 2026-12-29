@@ -185,6 +185,47 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert account('/account/clients/revoke',{'client_id':one},cs,csrf)[0]==200
         assert account('/account/clients/revoke',{'client_id':ordinary},cs,csrf)[0]==200
         check(backend+' exact revocation preserves independent strict client',anti_refresh(issued_rt,one)[0]==400 and anti_refresh(unrelated_rt,ordinary,resource)[0]==400)
+    def scalability_pages(cs,csrf,foreign,foreigncsrf,protected,backend,registered_ids=None):
+        if registered_ids is None:
+            registered_ids=[]
+            for n in range(66):
+                st,body,h=req('/register',obj={'client_name':f'Pagination synthetic {n}','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+                if st==429:
+                    # Only the real public short-window abuse guard may delay
+                    # registration; never assert a fabricated total cap removal.
+                    assert h.get('Retry-After')=='60'
+                    time.sleep(60)
+                    st,body,_=req('/register',obj={'client_name':f'Pagination synthetic {n}','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+                assert st==201
+                registered_ids.append(body['client_id'])
+            check('actual public DCR succeeds beyond former 64 lifetime count',len(set(registered_ids))==66)
+        selected=registered_ids[:21]
+        for ident in selected:exchange(cs,ident)
+        for _ in range(33):exchange(cs,selected[0])
+        seen=set();after=None;pages=0
+        while True:
+            path='/account/clients'+('?'+urllib.parse.urlencode({'after_client':after}) if after else '')
+            st,body,_=req(path,headers={'Cookie':cs});assert st==200
+            assert len(body['clients'])<=20
+            for row in body['clients']:
+                assert row['client_id'] not in seen;seen.add(row['client_id'])
+            pages+=1;after=body.get('next_client')
+            if not after:break
+            assert pages<10
+        check(backend+' actual authorized client pagination traverses all distinct clients',set(selected).issubset(seen) and pages>=2)
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0]}),headers={'Cookie':cs})
+        first=body['clients'][0];assert st==200 and first['grant_family_count']==34 and len(first['grant_families'])==32
+        next=first['grant_families_next'];assert next
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'after_family':next}),headers={'Cookie':cs})
+        last=body['clients'][0];assert st==200 and len(last['grant_families'])==2 and set(g['id'] for g in last['grant_families']).isdisjoint(g['id'] for g in first['grant_families'])
+        selected_family=last['grant_families'][0]
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'before_family':last['grant_families_previous']}),headers={'Cookie':cs});assert st==200 and body['clients'][0]['grant_families']==first['grant_families']
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'after_family':next}),headers={'Cookie':foreign});assert st==200 and body['clients']==[]
+        check(backend+' actual family cursor exact page and independent account, indexed extension',
+              extend(foreign,foreigncsrf,selected[0],selected_family)[0]==409 and extend(cs,csrf,selected[0],selected_family)[0]==200)
+        for ident in selected:assert revoke_client(cs,csrf,ident)[0]==200
+        check(backend+' scoped revoke of paged registrations preserves existing authorizations',introspect(protected)['active'])
+        return registered_ids
     def account(path,payload,cs=None,csrf=None,origin=issuer):
         headers={'Origin':origin}
         if cs:headers['Cookie']=cs
@@ -342,6 +383,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('revoked family cannot extend',extend(B,bcsrf,shared,b_grant)[0]==409)
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
         anti_matrix(A,currentA['csrf'],shared,A2refresh,'SQLite')
+        scalable_clients=scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'SQLite')
         expired_client=anti_registration([anti_callbacks[0]])
         expired_access,expired_refresh=exchange(A,expired_client,consent(A,expired_client,anti_callbacks[0]))
         stop(proc);proc=None
@@ -369,6 +411,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
         check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
+        if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         if pg_url and os.environ.get('AIC_FILE_TRANSFER_AGENT'):
