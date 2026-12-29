@@ -93,6 +93,7 @@ fn connect(relay: &Relay, device: Uuid) -> (Uuid, mpsc::Receiver<Dispatch>) {
         transfer_public_ip: None,
         transfer_extended: false,
         resource_streaming: false,
+        family_runtime: false,
         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
         stop: watch::channel(ConnectionStop::Running).0,
     });
@@ -127,7 +128,7 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         relay.call_result_scoped(Uuid::new_v4(), &b)
     );
     work.reply
-        .send(ok("synthetic-sensitive-result-never-durable-42"))
+        .send(ok("synthetic-sensitive-result-never-durable-42").into())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !relay.inner.lock().unwrap().calls.is_empty() {
@@ -352,7 +353,7 @@ async fn large_live_metadata_count_is_not_an_artificial_quota() -> Result<()> {
     assert_eq!(response["structuredContent"]["call_id"], json!(work.job.id));
     assert!(relay.mark_executing_scoped(device, generation, work.job.id, &a));
     let id = work.job.id;
-    work.reply.send(ok("done")).unwrap();
+    work.reply.send(ok("done").into()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while relay.inner.lock().unwrap().calls.contains_key(&id) {
             tokio::task::yield_now().await;
@@ -398,13 +399,13 @@ async fn queue_delay_does_not_consume_native_execution_deadline() -> Result<()> 
     let work = rx.try_recv()?;
     assert_eq!(work.job.id, first_id);
     assert!(relay.mark_executing_scoped(device, generation, first_id, &a));
-    work.reply.send(ok("one")).unwrap();
+    work.reply.send(ok("one").into()).unwrap();
     let work = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await?
         .unwrap();
     assert_eq!(work.job.id, second_id);
     assert!(relay.mark_executing_scoped(device, generation, second_id, &a));
-    work.reply.send(ok("two")).unwrap();
+    work.reply.send(ok("two").into()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !relay.inner.lock().unwrap().calls.is_empty() {
             tokio::task::yield_now().await;
@@ -503,7 +504,7 @@ async fn immediate_result_delivered_without_persisting_and_restart_interrupts_ne
             let work = rx.recv().await.unwrap();
             assert!(relay.mark_executing_scoped(device, generation, work.job.id, &access));
             let id = work.job.id;
-            work.reply.send(ok(marker)).unwrap();
+            work.reply.send(ok(marker).into()).unwrap();
             id
         }
     );

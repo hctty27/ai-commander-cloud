@@ -784,7 +784,18 @@ pub(super) async fn execute_step(
     stamp: &FullRuntimeStamp,
     d: TransferDispatch,
     stop: &mut watch::Receiver<ConnectionStop>,
+    mut families: Option<&mut runtime_family::Session>,
+    recoverable: &mut bool,
 ) -> Option<bool> {
+    #[derive(Debug)]
+    struct OriginEnded;
+    impl std::fmt::Display for OriginEnded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("transfer origin ended")
+        }
+    }
+    impl std::error::Error for OriginEnded {}
+    let family_negotiated = families.is_some();
     let cleanup = d.command.cleanup();
     let timeout = d.command.timeout();
     let ctx = d.command.context();
@@ -846,16 +857,17 @@ pub(super) async fn execute_step(
             let frame = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => anyhow::bail!("native transfer progress timed out"),
                 _ = heartbeat.tick() => {
-                    ensure!(cleanup || d.entry.live(relay), "transfer authority changed");
+                    if let Some(session)=families.as_mut() { session.maintain(relay,socket,stamp).await?; }
+                    if !cleanup && !d.entry.live(relay) { return Err(OriginEnded.into()); }
                     tokio::time::timeout_at(deadline, socket.send(Message::Ping(vec![1].into()))).await??;
                     continue;
                 }
                 frame = socket.next() => frame,
             };
             let Some(frame) = frame else {
-                break;
+                return Err(runtime_family::transport_error());
             };
-            match frame? {
+            match frame.map_err(|_| runtime_family::transport_error())? {
                 Message::Binary(bytes) => {
                     let Some((offset, limit)) = expected_read else {
                         anyhow::bail!("unexpected binary response")
@@ -876,6 +888,11 @@ pub(super) async fn execute_step(
                 }
                 Message::Text(text) => {
                     ensure!(text.len() <= 256 * 1024, "transfer response bound");
+                    if let Some(session) = families.as_mut() {
+                        if session.control_text(text.as_bytes())? {
+                            continue;
+                        }
+                    }
                     if let Ok(frame) = serde_json::from_str::<FileTransferProgress>(&text) {
                         let TransferCommand::Control(request) = &d.command else {
                             anyhow::bail!("unexpected transfer progress")
@@ -895,10 +912,9 @@ pub(super) async fn execute_step(
                                 ),
                             "transfer progress mismatch"
                         );
-                        ensure!(
-                            d.entry.live(relay) && d.entry.advance(),
-                            "transfer authority expired"
-                        );
+                        if !d.entry.live(relay) || !d.entry.advance() {
+                            return Err(OriginEnded.into());
+                        }
                         progress = Some((frame.processed_bytes, frame.total_bytes));
                         // Heartbeats and duplicate/non-advancing progress
                         // cannot extend this operation's deadline.
@@ -930,12 +946,28 @@ pub(super) async fn execute_step(
                     tokio::time::timeout_at(deadline, socket.send(Message::Pong(p))).await??
                 }
                 Message::Pong(_) => {}
+                Message::Close(close) if runtime_family::retryable_close(&close) => {
+                    return Err(runtime_family::transport_error());
+                }
                 _ => anyhow::bail!("transfer connection terminated"),
             }
         }
-        anyhow::bail!("transfer connection terminated")
     };
-    let r = tokio::select! {biased;_=stop.changed()=>None,v=exchange=>v.ok()};
+    let outcome = tokio::select! {biased;_=stop.changed()=>None,v=exchange=>Some(v)};
+    if family_negotiated
+        && outcome.as_ref().is_some_and(|result| {
+            result.as_ref().err().is_some_and(|error| {
+                runtime_family::transport_lost(error) || error.is::<OriginEnded>()
+            })
+        })
+        && relay.with_current_runtime(stamp, |_| Some(())).is_some()
+    {
+        // Keep the existing exact stage cleanup/no replay. A grant-origin
+        // cancellation can require closing the transport mid-hash; only
+        // independently live sibling background leases may resume.
+        *recoverable = true;
+    }
+    let r = outcome.and_then(Result::ok);
     let alive = r.is_some();
     let r = r.filter(|_| cleanup || d.entry.live(relay));
     let _ = d.reply.send(r);

@@ -45,6 +45,8 @@ pub struct RecordedCall {
     pub(crate) finished_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) outcome_uncertain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding_stamp: Option<BindingStamp>,
 }
@@ -65,6 +67,7 @@ impl RecordedCall {
             origin: None,
             finished_at: None,
             duration_ms: None,
+            outcome_uncertain: false,
             binding_stamp: None,
         }
     }
@@ -73,6 +76,7 @@ impl RecordedCall {
     }
     pub fn interrupt(&mut self) {
         if !self.terminal() {
+            self.outcome_uncertain = self.ephemeral_result && self.status == "executing";
             self.status = "interrupted".into();
             if self.ephemeral_result {
                 self.result = None;
@@ -87,6 +91,9 @@ impl RecordedCall {
     }
     pub fn overview(&self) -> Value {
         let mut value = json!({"call_id":self.id,"device_id":self.device,"tool_name":self.tool,"status":self.status,"created_at":self.created});
+        if self.outcome_uncertain {
+            value["outcome_uncertain"] = json!(true);
+        }
         if self.ephemeral_result {
             value["finished_at"] = json!(self.finished_at);
             value["duration_ms"] = json!(self.duration_ms);
@@ -99,6 +106,9 @@ impl RecordedCall {
     }
     pub fn as_tool_result(&self) -> Value {
         let mut value = json!({"content":[{"type":"text","text":format!("Remote call {}: {}",self.id,self.status)}],"structuredContent":{"call_id":self.id,"device_id":self.device,"status":self.status,"result":self.result}});
+        if self.outcome_uncertain {
+            value["structuredContent"]["outcome_uncertain"] = json!(true);
+        }
         if self.ephemeral_result && self.terminal() {
             let available = self.result.is_some();
             value["structuredContent"]["result_availability"] = json!(if available {
