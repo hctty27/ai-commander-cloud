@@ -1,0 +1,220 @@
+name: Cloud release
+on:
+  push:
+    tags: ['cloud-v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cloud-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cloud
+          key: release-cloud
+      - id: version
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git merge-base --is-ancestor HEAD origin/main
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          version="$(python3 .github/scripts/cloud_release.py check "${args[@]}")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build static server and independently verify package
+        env:
+          AIC_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/dist"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/source"
+          cargo build --manifest-path cloud/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server
+          b=cloud/target/x86_64-unknown-linux-musl/release/server
+          ! readelf -l "$b" | grep -q INTERP
+          "$b" version | grep -Fx "AI Commander Cloud $AIC_RELEASE_VERSION"
+          args=(--component-release --version "$AIC_RELEASE_VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
+          python3 cloud/scripts/package_cloud.py pack "${args[@]}" --bin-dir "$(dirname "$b")"
+          python3 cloud/scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/dist/linux-server.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud-package
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  assemble:
+    needs: [ci, compatibility, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+      CLOUD_PUBLISHER_KEY: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-package
+          path: ${{ runner.temp }}/dist
+      - name: Verify archive, build image with frozen Agent channel and prove HTTP routes
+        run: |
+          set -euo pipefail
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/image" "$RUNNER_TEMP/image/release-channel" "$RUNNER_TEMP/legacy"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/source"
+          python3 cloud/scripts/package_cloud.py verify --component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist" --record "$RUNNER_TEMP/linux-server.record.json"
+          cmp "$RUNNER_TEMP/linux-server.record.json" "$RUNNER_TEMP/dist/linux-server.record.json"
+          gh release download v0.3.9 -R hctty27/ai-commander -D "$RUNNER_TEMP/legacy" -p release-channel.tar.gz
+          echo "f3a88a59f271ec6f97848a91c9d581a6a218a5d7febbf30f0201cbbae3de1dea  $RUNNER_TEMP/legacy/release-channel.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/legacy/release-channel.tar.gz" -C "$RUNNER_TEMP/image/release-channel"
+          chmod -R a+rX "$RUNNER_TEMP/image/release-channel"
+          tar -xOf "$RUNNER_TEMP/dist/ai-commander-$VERSION-linux-x86_64-server.tar.gz" server > "$RUNNER_TEMP/image/server"
+          python3 - <<'PY'
+          import os,hashlib,json,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          record=json.loads((root/"dist/linux-server.record.json").read_text())
+          assert hashlib.sha256((root/"image/server").read_bytes()).hexdigest()==record["members"]["server"]
+          PY
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$SOURCE" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:cloud-$VERSION" -f cloud/Dockerfile.release "$RUNNER_TEMP/image"
+          test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:cloud-$VERSION")" = '65532:65532'
+          cid="$(docker run -d --network host --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:cloud-$VERSION" 127.0.0.1:18765)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18765/install/cloud-release.json > "$RUNNER_TEMP/version.json"; then break; fi
+            sleep 1
+          done
+          python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))=={"version":sys.argv[2]}' "$RUNNER_TEMP/version.json" "$VERSION"
+          python3 .github/scripts/verify_channel_http.py --origin http://127.0.0.1:18765 --bundle "$RUNNER_TEMP/image/release-channel" --mode published
+          docker cp "$cid:/server" "$RUNNER_TEMP/container-server"
+          cmp "$RUNNER_TEMP/container-server" "$RUNNER_TEMP/image/server"
+      - name: Sign Cloud-only manifest and conditionally upload immutable image
+        env:
+          CLOUD_SIGNING_PEM: ${{ github.ref_type == 'tag' && secrets.AIC_CLOUD_RELEASE_SIGNING_KEY_PEM || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"; trap 'rm -f "$key"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          args=()
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test -n "$CLOUD_SIGNING_PEM" && test -n "$CLOUD_PUBLISHER_KEY"
+            printf '%s\n' "$CLOUD_SIGNING_PEM" > "$key"
+            public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 32)"
+            test "$public" = "$CLOUD_PUBLISHER_KEY"
+            # Verify the Cloud key is distinct before publication.
+            PYTHONPATH=.github/scripts python3 -c 'import os;from cloud_release import public_key;public_key(os.environ["CLOUD_PUBLISHER_KEY"])'
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            if docker manifest inspect "$IMAGE:cloud-$VERSION" >/dev/null 2>&1; then
+              docker pull "$IMAGE:cloud-$VERSION"
+              test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:cloud-$VERSION")" = "$(git rev-parse HEAD)"
+              prior="$(docker create "$IMAGE:cloud-$VERSION")"
+              docker cp "$prior:/server" "$RUNNER_TEMP/prior-server"
+              docker cp "$prior:/release-channel" "$RUNNER_TEMP/prior-channel"
+              docker rm "$prior"
+              cmp "$RUNNER_TEMP/prior-server" "$RUNNER_TEMP/image/server"
+              diff -qr "$RUNNER_TEMP/prior-channel" "$RUNNER_TEMP/image/release-channel"
+            else docker push "$IMAGE:cloud-$VERSION"; fi
+            digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:cloud-$VERSION" | grep "^$IMAGE@sha256:" | head -1)"
+            test -n "$digest"
+            args+=(--published --image "$digest")
+          else
+            openssl genpkey -algorithm ED25519 -out "$key"
+            public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 32)"
+          fi
+          python3 .github/scripts/cloud_release.py assemble --dist "$RUNNER_TEMP/dist" --key "$key" --public-key "$public" --run "$GITHUB_RUN_ID" "${args[@]}"
+          (cd "$RUNNER_TEMP/dist"; sha256sum -c SHA256SUMS; rm linux-server.record.json)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-cloud
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  publish:
+    needs: [build, assemble]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      CLOUD_PUBLIC_KEY: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-cloud
+          path: ${{ runner.temp }}/dist
+      - name: Publish exactly verified Cloud artifacts
+        run: |
+          set -euo pipefail
+          tag="cloud-$VERSION"
+          test "$tag" = "$GITHUB_REF_NAME"
+          ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/prior.json"
+          PYTHONPATH=.github/scripts python3 - "$RUNNER_TEMP/prior.json" "$VERSION" <<'PY'
+          import sys,json
+          from activate_agent import numbers
+          assert all(numbers(r["tagName"].removeprefix("cloud-"))<numbers(sys.argv[2]) for r in json.load(open(sys.argv[1])) if r["tagName"].startswith("cloud-") and not r["isDraft"] and not r["isPrerelease"])
+          PY
+          digest="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["cloud_image"])' "$RUNNER_TEMP/dist/release-manifest.json")"
+          python3 .github/scripts/cloud_release.py verify --dist "$RUNNER_TEMP/dist" --public-key "$CLOUD_PUBLIC_KEY" --published --image "$digest"
+          cd "$RUNNER_TEMP/dist"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander Cloud $VERSION" --notes "Independent Cloud release; deploy separately. Existing Agent releases and pairings are unchanged." ./*
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false
+  mirror-r2:
+    needs: [build, publish]
+    if: github.ref_type == 'tag' && vars.AIC_CLOUD_R2_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+      AIC_CLOUD_R2_ENDPOINT: ${{ vars.AIC_CLOUD_R2_ENDPOINT }}
+      AIC_CLOUD_R2_BUCKET: ${{ vars.AIC_CLOUD_R2_BUCKET || 'ai-commander' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AIC_CLOUD_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AIC_CLOUD_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify public Cloud release, mirror only its archive
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY"
+          test "$(gh release view "cloud-$VERSION" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          mkdir "$RUNNER_TEMP/mirror"
+          gh release download "cloud-$VERSION" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/mirror"
+          python3 .github/scripts/mirror_cloud_r2.py "$RUNNER_TEMP/mirror"

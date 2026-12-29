@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Stage a byte-pinned public Agent archive for Cloud integration, no compilation."""
+import hashlib, pathlib, re, subprocess, sys, tarfile, tempfile
+PINS = {
+    "v0.3.9": ("v0.3.9", "c0262938861a9d2cebc67cfdf68602484fb8521d07b75453827bf9dc55b6ee2b", 6945876),
+    "v0.3.10": ("linux-agent-v0.3.10", "fb77359732a9aeaf99ed07875141314b3258986e71283ea4d25888f18e43612e", 6949059),
+}
+version, output = sys.argv[1:]
+tag, digest, size = PINS[version]
+output = pathlib.Path(output)
+with tempfile.TemporaryDirectory() as td:
+    archive=pathlib.Path(td)/"agent.tar.gz"
+    url=f"https://github.com/hctty27/ai-commander/releases/download/{tag}/ai-commander-{version}-linux-x86_64-agent.tar.gz"
+    subprocess.run(["curl","-fsSL","--proto","=https","--proto-redir","=https","--retry","3","--max-time","180",url,"-o",str(archive)],check=True)
+    assert archive.stat().st_size==size and hashlib.sha256(archive.read_bytes()).hexdigest()==digest
+    with tarfile.open(archive,"r:gz") as t:
+        files=[m for m in t.getmembers() if m.name=="agent" and m.isfile()]
+        assert len(files)==1 and 0<files[0].size<128*1024*1024
+        b=t.extractfile(files[0]).read()
+    output.parent.mkdir(parents=True,exist_ok=True);output.write_bytes(b);output.chmod(0o755)
+assert subprocess.check_output([str(output.resolve()),"version"],text=True).strip()=="AI Commander "+version

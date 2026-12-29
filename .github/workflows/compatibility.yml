@@ -1,0 +1,173 @@
+name: Cloud compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  integration-dashboard:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: cloud/frontend/package-lock.json
+      - working-directory: cloud/frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Browser language, preference and exact clipboard commands
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium webkit
+          python cloud/tests/dashboard_update.py
+          python cloud/tests/dashboard_installer_locale.py
+
+  dashboard-browser:
+    defaults:
+      run:
+        working-directory: cloud
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Slow session, early theme and accessible theme controls
+        run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
+      - name: App-owned field validation and actual pairing code format
+        run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
+      - name: Connector, inline copy/refresh feedback, top errors and platform icons
+        run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
+      - name: Actual authorized-client cards, expiry, extension and revoke
+        run: python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
+      - name: Actual device confirmation dialogs
+        run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
+      - name: Full and legacy owner pairing contract (synthetic API)
+        run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
+      - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
+        run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-simulated-preview
+          path: cloud/apple-dashboard-preview/*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.engine == 'chromium'
+        with:
+          name: apple-dashboard-review-simulated
+          path: |
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
+          if-no-files-found: warn
+      - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
+        run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+      - name: Existing desktop locale and session/copy behavior
+        if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - name: Existing full mobile matrix and interactions
+        if: always()
+        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
+          path: |
+            cloud/device-dialog-preview/*.png
+            cloud/dashboard-mobile-screenshots/*.png
+            cloud/aic-dashboard-*.png
+          if-no-files-found: warn
+
+
+  signed-web-update:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: '0'
+            source: v0.3.0
+            target: v0.3.1
+          - component: '1'
+            source: v0.3.10
+            target: v0.3.11
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 779a588b2c04f54b735b7648496e496e3f3c6d6a
+          path: fixture-agent
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - name: Build disposable signed Linux Agent and current Cloud
+        env:
+          COMPONENT: ${{ matrix.component }}
+          SOURCE: ${{ matrix.source }}
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-agent rev-parse HEAD)" = 779a588b2c04f54b735b7648496e496e3f3c6d6a
+          work="$RUNNER_TEMP/signed-fixture"
+          mkdir "$work"
+          git archive HEAD cloud | tar -xf - -C "$work"
+          git -C fixture-agent archive HEAD agent | tar -xf - -C "$work"
+          cd "$work"
+          AIC_COMPONENT_RELEASE_FIXTURE="$COMPONENT" python3 cloud/tests/stage_web_update_fixture.py
+          AIC_RELEASE_VERSION="$SOURCE" cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+          cp agent/target/debug/agent cloud/target/debug/agent
+      - name: Actual signed TLS relay and tenant handoff
+        env:
+          COMPONENT: ${{ matrix.component }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/signed-fixture"
+          python3 -u - <<'PYWEB' &
+          import ssl,http.server,os
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
+          os.chdir('public')
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server.socket=ctx.wrap_socket(server.socket,server_side=True)
+          server.serve_forever()
+          PYWEB
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          if [ "$COMPONENT" = 0 ]; then AIC_TEST_SIGNED_UPDATE=1 python3 -u cloud/tests/oidc_login.py; fi
+          AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION="$TARGET" AIC_TENANT_RELAY_MATRIX=1 python3 -u cloud/tests/tenant_account_http.py
