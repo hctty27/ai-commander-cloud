@@ -241,8 +241,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # existing live credential. No OAuth, consent, or account switch.
         import sqlite3
         for cs in (A,B):
-            key,raw=cs.split('=',1)
-            if key=='__Host-aic_oidc_session':
+            cookie_name,raw=cs.split('=',1)
+            if cookie_name=='__Host-aic_oidc_session':
                 table,col,dig='browser_sessions','hash',hashlib.sha256(raw.encode()).digest()
             else:
                 table,col='local_account_sessions','token_hash'
@@ -266,7 +266,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             check('session GET did not renew',session(cs)['session_renew_after']==0)
             code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
             check('same-origin authenticated CSRF renewal preserves exact cookie and secure flags',
-                  code==200 and body['session_renew_after']>5*86400 and cookie(headers,key)==cs and
+                  code==200 and body['session_renew_after']>5*86400 and cookie(headers,cookie_name)==cs and
                   all(x in headers['Set-Cookie'] for x in ('Max-Age=604800','Secure','HttpOnly','SameSite=Lax','Path=/')))
             stable=session(cs)
             code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
