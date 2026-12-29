@@ -380,7 +380,11 @@ mod postgres_tests {
         let summaries = relay.tenant_results(owner)?;
         assert_eq!(summaries.len(), crate::calls::MAX_RESULTS_PER_ACCOUNT);
         assert!(summaries.iter().all(|row| row.result.is_none()));
-        assert!(summaries.iter().any(|row| row.id == call.id && row.deferred));
+        assert!(
+            summaries
+                .iter()
+                .any(|row| row.id == call.id && row.deferred)
+        );
         assert_eq!(
             relay.tenant_call(owner, call.id)?.unwrap().result,
             call.result
