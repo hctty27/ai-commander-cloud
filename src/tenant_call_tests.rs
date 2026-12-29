@@ -126,7 +126,9 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         relay.call_result_scoped(id, &b),
         relay.call_result_scoped(Uuid::new_v4(), &b)
     );
-    work.reply.send(ok("done")).unwrap();
+    work.reply
+        .send(ok("synthetic-sensitive-result-never-durable-42"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !relay.inner.lock().unwrap().calls.is_empty() {
             tokio::task::yield_now().await;
@@ -140,12 +142,20 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         let mut i = relay.inner.lock().unwrap();
         let mut completed = i.call(a.scope, id)?.unwrap();
         assert_eq!(completed.status, "completed");
+        assert!(completed.ephemeral_result && completed.result.is_none());
         let result = completed.result.clone();
         completed.deferred = true;
         assert!(Relay::remember(&mut i, completed));
         assert!(i.calls.is_empty());
         assert_eq!(i.call(a.scope, id)?.unwrap().result, result);
     }
+    let raw: String = store.sql()?.query_row(
+        "SELECT record_json FROM remote_calls WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert!(!raw.contains("synthetic-sensitive-result-never-durable-42"));
+    assert!(serde_json::from_str::<Value>(&raw)?["result"].is_null());
     let duplicate = ReviewAuthorization { id, generation };
     let denied = relay
         .dispatch_inner_scoped(
@@ -176,10 +186,13 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
             ok("retained")
         );
     }
+    let metadata = relay.call_result_scoped(id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
     assert_eq!(
-        relay.call_result_scoped(id, &a)["structuredContent"]["result"],
-        ok("done")
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
     );
+    assert!(metadata["structuredContent"]["result"].is_null());
     assert_eq!(
         relay.call_result_scoped(id, &b),
         relay.call_result_scoped(Uuid::new_v4(), &b)
@@ -350,10 +363,13 @@ async fn large_live_metadata_count_is_not_an_artificial_quota() -> Result<()> {
         relay.call_result_scoped(first, &a)["structuredContent"]["result"],
         ok("retained")
     );
+    let metadata = relay.call_result_scoped(id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
     assert_eq!(
-        relay.call_result_scoped(id, &a)["structuredContent"]["result"],
-        ok("done")
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
     );
+    assert!(metadata["structuredContent"]["result"].is_null());
     assert!(relay.inner.lock().unwrap().call_resources.is_empty());
     Ok(())
 }
@@ -395,10 +411,13 @@ async fn queue_delay_does_not_consume_native_execution_deadline() -> Result<()> 
         }
     })
     .await?;
+    let metadata = relay.call_result_scoped(second_id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
     assert_eq!(
-        relay.call_result_scoped(second_id, &a)["structuredContent"]["result"],
-        ok("two")
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
     );
+    assert!(metadata["structuredContent"]["result"].is_null());
     Ok(())
 }
 
@@ -463,5 +482,130 @@ async fn failed_completion_write_and_restart_interrupts_without_replay() -> Resu
     assert!(!relay.inner.lock().unwrap().healthy);
     assert!(rx.try_recv().is_err());
     assert_eq!(audit_rows(&relay.inner.lock().unwrap(), a.scope)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_result_delivered_without_persisting_and_restart_interrupts_new_rows()
+-> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (access, device, _) = seed(&db, &store, 1)?;
+    let Scope::Tenant(account) = access.scope else {
+        unreachable!()
+    };
+    let relay = Relay::persistent_tenant(db)?;
+    let (generation, mut rx) = connect(&relay, device);
+    let marker = "synthetic-immediate-payload-privacy-632";
+    let (reply, id) = tokio::join!(
+        relay.dispatch_mcp_scoped(device, "ping".into(), json!({}), &access),
+        async {
+            let work = rx.recv().await.unwrap();
+            assert!(relay.mark_executing_scoped(device, generation, work.job.id, &access));
+            let id = work.job.id;
+            work.reply.send(ok(marker)).unwrap();
+            id
+        }
+    );
+    assert_eq!(reply, ok(marker));
+    let sql = store.sql()?;
+    let raw: String = sql.query_row(
+        "SELECT record_json FROM remote_calls WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert!(!raw.contains(marker));
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw)?["ephemeral_result"],
+        true
+    );
+    let pending = Uuid::new_v4();
+    let mut record = RecordedCall::new(pending, device, "ping".into());
+    record.ephemeral_result = true;
+    let mut i = relay.inner.lock().unwrap();
+    assert!(i.tenant_db()?.tenant_insert_call(account, &record)?);
+    record.status = "executing".into();
+    i.tenant_db()?.tenant_save_call(account, &record)?;
+    drop(i);
+    drop(relay);
+    let restored = Relay::persistent_tenant(store.open()?)?;
+    let interrupted = restored.call_result_scoped(pending, &access);
+    assert_eq!(interrupted["structuredContent"]["status"], "interrupted");
+    assert!(interrupted["structuredContent"]["result"].is_null());
+    assert!(
+        interrupted
+            .to_string()
+            .contains("Do not automatically retry")
+    );
+    let old = restored.call_result_scoped(id, &access);
+    assert_eq!(old["structuredContent"]["status"], "completed");
+    assert_eq!(
+        old["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
+    );
+    assert!(old["structuredContent"]["result"].is_null());
+    Ok(())
+}
+
+#[test]
+fn same_database_metadata_only_completion_write_cost() -> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (access, device, _) = seed(&db, &store, 1)?;
+    let Scope::Tenant(account) = access.scope else {
+        unreachable!()
+    };
+    let payload = ok("x".repeat(256 * 1024));
+    let sql = store.sql()?;
+    let mut previous = Vec::new();
+    let mut current = Vec::new();
+    let mut previous_bytes = 0i64;
+    let mut current_bytes = 0i64;
+    for n in 0..24 {
+        for metadata in if n % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        } {
+            let mut c = RecordedCall::new(Uuid::new_v4(), device, "read_file".into());
+            c.ephemeral_result = metadata;
+            assert!(db.tenant_insert_call(account, &c)?);
+            c.status = "completed".into();
+            if metadata {
+                c.finish_metadata(Some(42));
+            } else {
+                c.result = Some(payload.clone());
+            }
+            let now = Instant::now();
+            db.tenant_save_call(account, &c)?;
+            let micros = now.elapsed().as_micros();
+            let length = sql.query_row(
+                "SELECT length(record_json) FROM remote_calls WHERE id=?1",
+                [c.id.to_string()],
+                |r| r.get::<_, i64>(0),
+            )?;
+            if metadata {
+                current.push(micros);
+                current_bytes += length;
+            } else {
+                previous.push(micros);
+                previous_bytes += length;
+            }
+        }
+    }
+    previous.sort_unstable();
+    current.sort_unstable();
+    let old = (
+        previous[previous.len() / 2],
+        previous[(previous.len() * 95 / 100).min(previous.len() - 1)],
+    );
+    let new = (
+        current[current.len() / 2],
+        current[(current.len() * 95 / 100).min(current.len() - 1)],
+    );
+    assert!(current_bytes < previous_bytes / 100);
+    println!(
+        "PERF SQLite completion SQL/serialization 24 paired samples 256KiB synthetic outputs: old P50/P95 us={old:?} metadata-only={new:?}; actual durable record bytes old={previous_bytes} new={current_bytes}"
+    );
     Ok(())
 }

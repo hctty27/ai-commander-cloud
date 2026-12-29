@@ -93,7 +93,7 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
-          AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP

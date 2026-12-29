@@ -1,5 +1,5 @@
 use crate::account_auth::AccountId;
-use crate::calls::RecordedCall;
+use crate::calls::{CallOrigin, RecordedCall};
 use crate::device_binding::{BindingStamp, DeviceBinding};
 use crate::storage::{Connection, OptionalExtension, params};
 use crate::support::Case;
@@ -449,17 +449,22 @@ impl Db {
     }
     pub(crate) fn reserve_call_storage(&self) -> Result<Option<crate::resources::DiskReservation>> {
         // SQLite owns an already validated database file descriptor. Reserve
-        // worst-case retained frame plus journal headroom across live work.
+        // journal/index headroom for metadata-only new records across live work.
+        // Full payloads are never written here for new operations.
         // Remote PostgreSQL disk capacity is enforced by its actual server;
         // do not estimate it from this client's local filesystem.
         self._lock
             .as_ref()
-            .map(|file| crate::resources::reserve_disk(file, 4 * 1024 * 1024))
+            .map(|file| crate::resources::reserve_disk(file, 256 * 1024))
             .transpose()
     }
     pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
         self.checked_tenant()?;
         ensure!(c.status == "pending", "expected new call");
+        ensure!(
+            !c.ephemeral_result || c.result.is_none(),
+            "ephemeral payload must not be persisted"
+        );
         let value = serde_json::to_string(c)?;
         ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
         // A retained review ID is still used even when it is no longer in memory.
@@ -483,12 +488,19 @@ impl Db {
     }
     pub(crate) fn tenant_save_call(&self, account: AccountId, c: &RecordedCall) -> Result<()> {
         self.checked_tenant()?;
+        ensure!(
+            !c.ephemeral_result || c.result.is_none(),
+            "ephemeral payload must not be persisted"
+        );
         let value = serde_json::to_string(c)?;
         ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
         let changed = self.conn.execute(
             "UPDATE remote_calls SET status=?3,record_json=?4
              WHERE id=?1 AND created=?2 AND account_id=?5 AND device_id=?6
                AND (status=?3 OR status NOT IN ('completed','failed','interrupted'))
+               AND COALESCE(json_extract(record_json,'$.ephemeral_result'),0)=?7
+               AND json_extract(record_json,'$.origin') IS ?8
+               AND json_extract(record_json,'$.binding_stamp') IS ?9
                AND EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5)",
             params![
                 c.id.to_string(),
@@ -496,7 +508,13 @@ impl Db {
                 c.status,
                 value,
                 account.db(),
-                c.device.to_string()
+                c.device.to_string(),
+                c.ephemeral_result,
+                c.origin.as_ref().map(serde_json::to_string).transpose()?,
+                c.binding_stamp
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?
             ],
         )?;
         ensure!(changed == 1, "call owner/device changed");
@@ -508,8 +526,9 @@ impl Db {
             call.id.to_string() == row.get::<_, String>(1)?
                 && call.device.to_string() == row.get::<_, String>(2)?
                 && call.created == row.get::<_, u64>(3)?
-                && call.status == row.get::<_, String>(4)?,
-            "stored call identity mismatch"
+                && call.status == row.get::<_, String>(4)?
+                && (!call.ephemeral_result || call.result.is_none()),
+            "stored call identity or privacy marker mismatch"
         );
         Ok(call)
     }
@@ -570,13 +589,25 @@ impl Db {
         device: Uuid,
         stamp: Option<&BindingStamp>,
     ) -> Result<Vec<(String, usize)>> {
+        self.tenant_result_counts_for(account, device, stamp, None)
+    }
+    pub(crate) fn tenant_result_counts_for(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        stamp: Option<&BindingStamp>,
+        origin: Option<&CallOrigin>,
+    ) -> Result<Vec<(String, usize)>> {
         self.checked_tenant()?;
         let stamp = stamp.map(serde_json::to_string).transpose()?;
+        let origin = origin.map(serde_json::to_string).transpose()?;
         // Three terminal status groups maximum per eligible physical device.
         // Always validate durable identity, even rows with a stale binding.
         self.conn.prepare(
             "SELECT c.status,
-             SUM(CASE WHEN json_extract(c.record_json,'$.binding_stamp') IS ?3 THEN 1 ELSE 0 END),
+             SUM(CASE WHEN json_extract(c.record_json,'$.binding_stamp') IS ?3
+                AND (json_extract(c.record_json,'$.ephemeral_result') IS NULL OR json_extract(c.record_json,'$.origin') IS ?4)
+                THEN 1 ELSE 0 END),
              SUM(CASE WHEN COALESCE(json_extract(c.record_json,'$.id'),'')<>c.id
                OR COALESCE(json_extract(c.record_json,'$.device'),'')<>c.device_id
                OR COALESCE(json_extract(c.record_json,'$.status'),'')<>c.status
@@ -585,7 +616,7 @@ impl Db {
              FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
              WHERE c.account_id=?1 AND c.device_id=?2 AND c.status IN ('completed','failed','interrupted')
              GROUP BY c.status",
-        )?.query_map(params![account.db(), device.to_string(), stamp], |r| {
+        )?.query_map(params![account.db(), device.to_string(), stamp, origin], |r| {
             ensure!(r.get::<_, i64>(2)? == 0, "stored call identity mismatch");
             Ok((r.get(0)?, usize::try_from(r.get::<_, i64>(1)?)?))
         })?.collect()
