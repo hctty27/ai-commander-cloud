@@ -106,7 +106,8 @@ impl TransferCommand {
         }
     }
     fn timeout(&self) -> Duration {
-        if matches!(self, Self::Control(r) if matches!(r.operation, Op::OpenRead { .. } | Op::Finish)) {
+        if matches!(self, Self::Control(r) if matches!(r.operation, Op::OpenRead { .. } | Op::Finish))
+        {
             HASH_OPERATION_TIMEOUT
         } else {
             NATIVE_TIMEOUT
@@ -1067,12 +1068,26 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         let Some(id) = exact_id(&a, "transferId").filter(|_| fields(&a, &["transferId"])) else {
             return fail("invalid transfer ID");
         };
-        let Some(e) = relay
-            .transfer_entry(id)
-            .filter(|e| e.grant == grant && relay.pairing_issuer.as_ref().and_then(|issuer| issuer.with_transfer_grant(&e.grant, || true).ok().flatten()) == Some(true))
+        let Some(e) =
+            relay.transfer_entry(id).filter(|e| {
+                e.grant == grant
+                    && relay.pairing_issuer.as_ref().and_then(|issuer| {
+                        issuer.with_transfer_grant(&e.grant, || true).ok().flatten()
+                    }) == Some(true)
+            })
         else {
             return fail("transfer unavailable");
         };
+        if !e.live(relay) && !e.cancelled.load(Ordering::Acquire) {
+            let mut state = e.state.lock().unwrap();
+            if matches!(state.phase, "waiting_upload" | "ready") {
+                e.cancel();
+                state.upload_target = None;
+                state.upload_spool = None;
+                state.spool = None;
+                state.phase = "authorization_lost";
+            }
+        }
         if name == "cancel_file_transfer" {
             let mut state = e.state.lock().unwrap();
             if state.phase == "ready" {
@@ -1284,21 +1299,44 @@ fn http_error(code: StatusCode) -> Response {
 // reopen a consumed grant, skip a byte, change total size, or select a path.
 fn upload_range(h: &HeaderMap) -> Option<Option<(u64, u64, u64)>> {
     let mut values = h.get_all(header::CONTENT_RANGE).iter();
-    let Some(value) = values.next() else { return Some(None) };
-    if values.next().is_some() { return None }
-    let (range, total) = value.to_str().ok()?.strip_prefix("bytes ")?.split_once('/')?;
+    let Some(value) = values.next() else {
+        return Some(None);
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let (range, total) = value
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes ")?
+        .split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    let (start, end, total) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
-    (start <= end && end < total && total <= MAX_BYTES)
-        .then_some(Some((start, end + 1, total)))
+    let (start, end, total) = (
+        start.parse::<u64>().ok()?,
+        end.parse::<u64>().ok()?,
+        total.parse::<u64>().ok()?,
+    );
+    (start <= end && end < total && total <= MAX_BYTES).then_some(Some((start, end + 1, total)))
 }
 fn download_range(h: &HeaderMap, size: u64) -> Option<(u64, u64, bool)> {
     let mut values = h.get_all(header::RANGE).iter();
-    let Some(value) = values.next() else { return Some((0, size, false)) };
-    if values.next().is_some() { return None }
-    let (start, end) = value.to_str().ok()?.strip_prefix("bytes=")?.split_once('-')?;
+    let Some(value) = values.next() else {
+        return Some((0, size, false));
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let (start, end) = value
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
     let start = start.parse::<u64>().ok()?;
-    let end = if end.is_empty() { size } else { end.parse::<u64>().ok()?.checked_add(1)?.min(size) };
+    let end = if end.is_empty() {
+        size
+    } else {
+        end.parse::<u64>().ok()?.checked_add(1)?.min(size)
+    };
     (start < end && end <= size).then_some((start, end, true))
 }
 async fn http_upload(
@@ -1307,14 +1345,23 @@ async fn http_upload(
     h: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(e) = relay.transfer_entry(id).filter(|e| entry_capability(e, &h) && e.live(&relay)) else {
+    let Some(e) = relay
+        .transfer_entry(id)
+        .filter(|e| entry_capability(e, &h) && e.live(&relay))
+    else {
         return http_error(StatusCode::NOT_FOUND);
     };
-    if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("application/octet-stream") {
+    if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
+    {
         return http_error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let Some(range) = upload_range(&h) else { return http_error(StatusCode::BAD_REQUEST) };
-    let length = h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let Some(range) = upload_range(&h) else {
+        return http_error(StatusCode::BAD_REQUEST);
+    };
+    let length = h
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
     if length.is_some_and(|n| n > MAX_BYTES) {
         return http_error(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -1328,8 +1375,14 @@ async fn http_upload(
         }
         let offset = s.upload_spool.as_ref().map_or(0, |p| p.size);
         let (limit, total) = match range {
-            Some((start, end, total)) if start == offset && s.upload_total.is_none_or(|n| n == total) => (end, Some(total)),
-            None if offset == 0 && s.upload_total.is_none() => (length.unwrap_or(MAX_BYTES), length),
+            Some((start, end, total))
+                if start == offset && s.upload_total.is_none_or(|n| n == total) =>
+            {
+                (end, Some(total))
+            }
+            None if offset == 0 && s.upload_total.is_none() => {
+                (length.unwrap_or(MAX_BYTES), length)
+            }
             _ => return http_error(StatusCode::CONFLICT),
         };
         let spool = match s.upload_spool.take() {
@@ -1373,7 +1426,11 @@ async fn http_upload(
             state.offset = start;
             state.phase = "waiting_upload";
         } else {
-            state.phase = if e.cancelled.load(Ordering::Acquire) { "cancelled" } else { "failed" };
+            state.phase = if e.cancelled.load(Ordering::Acquire) {
+                "cancelled"
+            } else {
+                "failed"
+            };
         }
         return http_error(StatusCode::BAD_REQUEST);
     }
@@ -1398,53 +1455,105 @@ async fn http_upload(
     };
     let (r, entry) = (relay.clone(), e.clone());
     tokio::spawn(async move {
-        run(r.clone(), entry.clone(), install_spool(&r, &entry, spool, target.0, target.1)).await
+        run(
+            r.clone(),
+            entry.clone(),
+            install_spool(&r, &entry, spool, target.0, target.1),
+        )
+        .await
     });
-    private_response((StatusCode::ACCEPTED, Json(json!({"accepted":true,"transfer_id":id,"offset":received,"complete":true}))).into_response())
+    private_response(
+        (
+            StatusCode::ACCEPTED,
+            Json(json!({"accepted":true,"transfer_id":id,"offset":received,"complete":true})),
+        )
+            .into_response(),
+    )
 }
 async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: HeaderMap) -> Response {
     let Some(e) = relay.transfer_entry(id).filter(|e| {
-        (relay.admin_get(&h) == Some(Scope::Tenant(e.grant.account)) || entry_capability(e, &h)) && e.live(&relay)
-    }) else { return http_error(StatusCode::NOT_FOUND) };
+        (relay.admin_get(&h) == Some(Scope::Tenant(e.grant.account)) || entry_capability(e, &h))
+            && e.live(&relay)
+    }) else {
+        return http_error(StatusCode::NOT_FOUND);
+    };
     let (spool, name) = {
         let s = e.state.lock().unwrap();
-        if s.phase != "ready" { return http_error(StatusCode::CONFLICT) }
-        let Some(p) = s.spool.clone() else { return http_error(StatusCode::NOT_FOUND) };
+        if s.phase != "ready" {
+            return http_error(StatusCode::CONFLICT);
+        }
+        let Some(p) = s.spool.clone() else {
+            return http_error(StatusCode::NOT_FOUND);
+        };
         (p, s.filename.clone())
     };
     let size = spool.size;
     let Some((start, end, partial)) = download_range(&h, size) else {
         let mut r = http_error(StatusCode::RANGE_NOT_SATISFIABLE);
-        r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap());
+        r.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+        );
         return r;
     };
-    let stream = futures_util::stream::unfold((relay, e, spool, start), move |(r, e, p, offset)| async move {
-        if offset >= end { return None }
-        if !e.live(&r) {
-            return Some((Err::<bytes::Bytes,_>(std::io::Error::other("authorization changed")), (r,e,p,u64::MAX)));
-        }
-        let count=(end-offset).min(CHUNK as u64) as usize;
-        let file=p.clone();
-        let read=tokio::task::spawn_blocking(move || {
-            let mut bytes=vec![0;count];
-            file.file.read_exact_at(&mut bytes,offset)?;
-            Ok::<_,std::io::Error>(bytes::Bytes::from(bytes))
-        }).await;
-        if !e.live(&r) {return Some((Err(std::io::Error::other("authorization changed")), (r,e,p,u64::MAX)))}
-        match read {
-            Ok(Ok(bytes)) => Some((Ok(bytes),(r,e,p,offset+count as u64))),
-            _=>Some((Err(std::io::Error::other("download interrupted")),(r,e,p,u64::MAX))),
-        }
-    });
-    let mut response=Body::from_stream(stream).into_response();
+    let stream = futures_util::stream::unfold(
+        (relay, e, spool, start),
+        move |(r, e, p, offset)| async move {
+            if offset >= end {
+                return None;
+            }
+            if !e.live(&r) {
+                return Some((
+                    Err::<bytes::Bytes, _>(std::io::Error::other("authorization changed")),
+                    (r, e, p, u64::MAX),
+                ));
+            }
+            let count = (end - offset).min(CHUNK as u64) as usize;
+            let file = p.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                let mut bytes = vec![0; count];
+                file.file.read_exact_at(&mut bytes, offset)?;
+                Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
+            })
+            .await;
+            if !e.live(&r) {
+                return Some((
+                    Err(std::io::Error::other("authorization changed")),
+                    (r, e, p, u64::MAX),
+                ));
+            }
+            match read {
+                Ok(Ok(bytes)) => Some((Ok(bytes), (r, e, p, offset + count as u64))),
+                _ => Some((
+                    Err(std::io::Error::other("download interrupted")),
+                    (r, e, p, u64::MAX),
+                )),
+            }
+        },
+    );
+    let mut response = Body::from_stream(stream).into_response();
     if partial {
-        *response.status_mut()=StatusCode::PARTIAL_CONTENT;
-        response.headers_mut().insert(header::CONTENT_RANGE,HeaderValue::from_str(&format!("bytes {start}-{}/{size}",end-1)).unwrap());
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{}/{size}", end - 1)).unwrap(),
+        );
     }
-    response.headers_mut().insert(header::ACCEPT_RANGES,HeaderValue::from_static("bytes"));
-    response.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("application/octet-stream"));
-    response.headers_mut().insert(header::CONTENT_LENGTH,HeaderValue::from_str(&(end-start).to_string()).unwrap());
-    response.headers_mut().insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).unwrap());
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&(end - start).to_string()).unwrap(),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).unwrap(),
+    );
     private_response(response)
 }
 pub(super) fn routes() -> Router<Relay> {
@@ -1461,39 +1570,61 @@ mod tests {
     use super::*;
     #[test]
     fn binary_negotiation_and_native_attachment_schema() {
-        let mut h=HeaderMap::new();
-        h.insert(FILE_TRANSFER_HEADER,HeaderValue::from_static(FILE_TRANSFER_VERSION));
+        let mut h = HeaderMap::new();
+        h.insert(
+            FILE_TRANSFER_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_VERSION),
+        );
         assert!(!negotiated(&h));
-        h.insert(FILE_TRANSFER_BINARY_HEADER,HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION));
+        h.insert(
+            FILE_TRANSFER_BINARY_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION),
+        );
         assert!(negotiated(&h));
-        h.append(FILE_TRANSFER_BINARY_HEADER,HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION));
+        h.append(
+            FILE_TRANSFER_BINARY_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION),
+        );
         assert!(!negotiated(&h));
-        let tools=tools();
-        let upload=serde_json::to_value(&tools[0]).unwrap();
-        assert_eq!(upload["_meta"]["openai/fileParams"],json!(["file"]));
-        let props=&upload["inputSchema"]["properties"]["file"];
-        assert_eq!(props["required"],json!(["download_url","file_id"]));
-        assert_eq!(props["properties"].as_object().unwrap().len(),4);
+        let tools = tools();
+        let upload = serde_json::to_value(&tools[0]).unwrap();
+        assert_eq!(upload["_meta"]["openai/fileParams"], json!(["file"]));
+        let props = &upload["inputSchema"]["properties"]["file"];
+        assert_eq!(props["required"], json!(["download_url", "file_id"]));
+        assert_eq!(props["properties"].as_object().unwrap().len(), 4);
     }
     #[test]
     fn exact_ranges_reject_gaps_duplicates_overflows_and_bad_filename() {
-        let mut h=HeaderMap::new();
-        h.insert(header::CONTENT_RANGE,HeaderValue::from_static("bytes 0-4/10"));
-        assert_eq!(upload_range(&h),Some(Some((0,5,10))));
-        h.append(header::CONTENT_RANGE,HeaderValue::from_static("bytes 0-4/10"));
-        assert_eq!(upload_range(&h),None);
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-4/10"),
+        );
+        assert_eq!(upload_range(&h), Some(Some((0, 5, 10))));
+        h.append(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-4/10"),
+        );
+        assert_eq!(upload_range(&h), None);
         h.clear();
-        for bad in ["bytes 0-10/10","bytes 5-4/10","bytes 0-1/134217729","bytes 0-1/*","bytes 0-1/0"] {
-            h.insert(header::CONTENT_RANGE,HeaderValue::from_static(bad));
-            assert_eq!(upload_range(&h),None);
+        for bad in [
+            "bytes 0-10/10",
+            "bytes 5-4/10",
+            "bytes 0-1/134217729",
+            "bytes 0-1/*",
+            "bytes 0-1/0",
+        ] {
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_static(bad));
+            assert_eq!(upload_range(&h), None);
         }
-        h.clear();h.insert(header::RANGE,HeaderValue::from_static("bytes=5-"));
-        assert_eq!(download_range(&h,10),Some((5,10,true)));
-        h.insert(header::RANGE,HeaderValue::from_static("bytes=10-"));
-        assert_eq!(download_range(&h,10),None);
-        h.insert(header::RANGE,HeaderValue::from_static("bytes=0-1,5-6"));
-        assert_eq!(download_range(&h,10),None);
-        assert_eq!(safe_name(".."),"download.bin");
-        assert!(!safe_name("foo\r\nbar").contains(['\r','\n']));
+        h.clear();
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=5-"));
+        assert_eq!(download_range(&h, 10), Some((5, 10, true)));
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=10-"));
+        assert_eq!(download_range(&h, 10), None);
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=0-1,5-6"));
+        assert_eq!(download_range(&h, 10), None);
+        assert_eq!(safe_name(".."), "download.bin");
+        assert!(!safe_name("foo\r\nbar").contains(['\r', '\n']));
     }
 }

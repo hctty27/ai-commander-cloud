@@ -234,10 +234,10 @@ mod tests {
             p.sha256(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
-        let checkpoint=p.checkpoint();
+        let checkpoint = p.checkpoint();
         p.append(b"discard").unwrap();
         p.rollback(checkpoint).unwrap();
-        assert_eq!(p.size,5);
+        assert_eq!(p.size, 5);
         p.rewind().unwrap();
         assert_eq!(p.chunk(64).unwrap(), b"hello");
     }

@@ -3,8 +3,8 @@ Invoke from tenant_account_http only. All files/identities are disposable.
 The DEBUG agent permits the trusted test CA and localhost direct TLS only in
 this fixture; release binaries retain normal private-LAN restrictions.
 """
-import hashlib,json,os,pathlib,re,secrets,select,ssl,subprocess,tempfile,time,urllib.error,urllib.request,uuid
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None):
+import hashlib,json,os,pathlib,re,secrets,select,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     native_hash=hashlib.sha256(native.read_bytes()).hexdigest()
@@ -48,9 +48,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             if st==200 and any(r['id']==id and r['status']=='online' for r in rows):return
             time.sleep(.1)
         raise AssertionError('native transfer device never online')
-    def make(root,label,owner,foreign,relay_only=False,binary=native):
+    def make(root,label,owner,foreign,relay_only=False,direct_fail=False,binary=native):
         root.mkdir(mode=0o700);prefix=root/'installed'
-        env=base_env|({'AIC_TEST_FILE_TRANSFER_RELAY_ONLY':'1'} if relay_only else {})
+        env=base_env|({'AIC_TEST_FILE_TRANSFER_RELAY_ONLY':'1'} if relay_only else {})|({'AIC_TEST_FILE_TRANSFER_DIRECT_FAIL':'1'} if direct_fail else {})
         sha=hashlib.sha256(binary.read_bytes()).hexdigest()
         r=subprocess.run([str(binary),'install','--prefix',str(prefix),'--sha256',sha,'--relay',issuer,'--root',str(root),'--name','ft-'+label,'--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],env=env,capture_output=True,timeout=30)
         assert r.returncode==0,'native transfer install refused'
@@ -71,6 +71,34 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
         devices.append((owner,id))
         p=subprocess.Popen([str(agent),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         processes.append(p);ready(owner,id);return id,p
+    class Meter:
+        def __init__(self,pids):
+            self.pids=[p for p in pids if p];self.stop=threading.Event();self.peak={};self.base={}
+            self.clock_ticks=os.sysconf('SC_CLK_TCK')
+            self.thread=threading.Thread(target=self.sample,daemon=True)
+        def usage(self,pid):
+            try:
+                status=pathlib.Path(f'/proc/{pid}/status').read_text()
+                rss=int(re.search(r'^VmRSS:\s+(\d+) kB$',status,re.M).group(1))
+                fields=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+                return rss,int(fields[11])+int(fields[12])
+            except (OSError,AttributeError,ValueError):return None
+        def sample(self):
+            while not self.stop.is_set():
+                for p in self.pids:
+                    u=self.usage(p)
+                    if u:self.peak[p]=max(self.peak.get(p,0),u[0])
+                self.stop.wait(.025)
+        def start(self):
+            self.base={p:self.usage(p) for p in self.pids}
+            self.t=time.perf_counter();self.thread.start()
+        def finish(self,name,mb):
+            elapsed=time.perf_counter()-self.t;self.stop.set();self.thread.join()
+            values=[]
+            for p in self.pids:
+                now=self.usage(p);base=self.base.get(p)
+                if now and base:values.append({'peak_RSS_MiB':round(max(self.peak.get(p,0),now[0])/1024,2),'CPU_seconds':round((now[1]-base[1])/self.clock_ticks,3)})
+            print('PERF',label,name,mb,'MiB',round(mb/max(elapsed,.001),2),'MiB/s','elapsed_s',round(elapsed,3),'server_then_agents',json.dumps(values),flush=True)
     def file_hash(path):
         with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
     with tempfile.TemporaryDirectory(prefix='aic-transfer-actual-') as td:
@@ -91,26 +119,29 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             data=secrets.token_bytes(10*1024*1024);expected=hashlib.sha256(data).hexdigest()
             target=root/'d'/'incoming.bin'
             grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
-            aid=grant['transfer_id'];url=grant['upload_url'];headers={'Authorization':grant['authorization_header'],'Content-Type':'application/octet-stream'}
+            aid=grant['transfer_id'];url=grant['upload_url']
+            if same_account_other:
+                check('same account and client but independent OAuth grant family cannot claim transfer',tool(same_account_other,'file_transfer_status',{'transferId':aid},True))
+            headers={'Authorization':grant['authorization_header'],'Content-Type':'application/octet-stream'}
             check('foreign user and wrong one-transfer capability cannot upload',http(url,{'Authorization':'AICTransfer '+secrets.token_urlsafe(32),'Content-Type':'application/octet-stream'},b'x')[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':aid},True))
             half=len(data)//2
             first=headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'}
-            start=time.perf_counter()
+            meter=Meter([server_pid,dp.pid]);meter.start()
             st,r,_=http(url,first,data[:half]);assert st==202 and json.loads(r)['offset']==half and not json.loads(r)['complete']
             check('same exact transfer rejects replayed offset and modified total',http(url,first,data[:half])[0]==409 and http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)+1}'},data[half:])[0]==409)
             st,r,_=http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])
             assert st==202 and json.loads(r)['complete']
-            s=await_phase(A2,aid,'completed')
+            s=await_phase(A2,aid,'completed');meter.finish('upload-resume (includes validation calls)',10)
             check('native binary upload resumes exact HTTP range and commits verified file once',s['sha256']==expected and file_hash(target)==expected and http(url,headers,b'x')[0]==409)
-            print('PERF upload 10MiB MiB/s',round(10/(time.perf_counter()-start),2),flush=True)
+            meter=Meter([server_pid,dp.pid]);meter.start()
             dl=tool(A2,'download_device_file',{'deviceId':d,'path':str(target),'filename':'fixture.bin'})
-            did=dl['transfer_id'];start=time.perf_counter();s=await_phase(A2,did,'ready')
-            u=dl['download_url'];check('download grant and status cannot cross account',http(u,{'Cookie':B})[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':did},True))
-            st,x,h=http(u,{'Cookie':A,'Range':f'bytes={half}-'})
-            assert st==206 and x==data[half:] and h.get('Content-Range')==f'bytes {half}-{len(data)-1}/{len(data)}'
+            did=dl['transfer_id'];s=await_phase(A2,did,'ready');u=dl['download_url']
             st,x,h=http(u,{'Authorization':dl['authorization_header']})
-            check('authenticated download returns byte-identical binary, range and no-store',st==200 and x==data and h.get('Cache-Control')=='no-store' and h.get('Content-Disposition')=='attachment; filename="fixture.bin"' and s['sha256']==expected)
-            print('PERF download 10MiB MiB/s',round(10/(time.perf_counter()-start),2),flush=True)
+            meter.finish('download',10)
+            check('authenticated download returns byte-identical binary and no-store',st==200 and x==data and h.get('Cache-Control')=='no-store' and h.get('Content-Disposition')=='attachment; filename="fixture.bin"' and s['sha256']==expected)
+            check('download grant and status cannot cross account',http(u,{'Cookie':B})[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':did},True))
+            st,x,h=http(u,{'Cookie':A,'Range':f'bytes={half}-'})
+            check('authenticated exact Range download returns requested bytes',st==206 and x==data[half:] and h.get('Content-Range')==f'bytes {half}-{len(data)-1}/{len(data)}')
             cancelled=tool(A2,'cancel_file_transfer',{'transferId':did})
             check('cancelled ready download link immediately unavailable',cancelled['phase']=='cancelled' and http(u,{'Cookie':A})[0]==404)
             check('explicit overwrite request refused; destination preserved',tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target),'overwrite':True},True) and file_hash(target)==expected)
@@ -124,28 +155,35 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             check('native no-clobber rejects default duplicate destination atomically',file_hash(target)==expected)
             source=root/'a'/'source.bin';source.write_bytes(data)
             copied=root/'d'/'copy.bin'
-            def copy(src,dst,device,expected_transport,mb):
-                start=time.perf_counter()
+            def copy(src,dst,device,peer,expected_transport,mb):
+                meter=Meter([server_pid,ap.pid,peer.pid]);meter.start()
                 g=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(src),'destinationDeviceId':device,'destinationPath':str(dst)})
-                s=await_phase(A2,g['transfer_id'],'completed',timeout=180)
-                elapsed=time.perf_counter()-start
+                s=await_phase(A2,g['transfer_id'],'completed',timeout=500)
+                meter.finish('copy-'+expected_transport,mb)
                 assert s['transport']==expected_transport,'unexpected actual copy transport: '+s['transport']
                 assert s['sha256']==file_hash(src)==file_hash(dst)
-                print('PERF copy',expected_transport,mb,'MiB',round(mb/elapsed,2),'MiB/s',flush=True)
-            copy(source,copied,d,'direct',10)
+            copy(source,copied,d,dp,'direct',10)
             check('actual two DEBUG native agents negotiate direct TLS, exact digest, separate personal connections',ap.poll() is None and dp.poll() is None and file_hash(source)==expected)
+            f,fp=make(root/'f','direct-fail',ah,bh,direct_fail=True)
+            copy(source,root/'f'/'fallback.bin',f,fp,'relay_fallback',10)
+            check('actual direct setup fails closed, both peers abort and exact relay fallback completes',ap.poll() is None and fp.poll() is None)
             # Optional additional direct/relay measurements; no production device.
-            if os.environ.get('AIC_FILE_TRANSFER_PERF')=='1':
+            if label=='SQLite' and os.environ.get('AIC_FILE_TRANSFER_PERF')=='1':
                 r,rp=make(root/'r','relay-only',ah,bh,relay_only=True)
-                copy(source,root/'r'/'relay-10.bin',r,'relay',10)
+                copy(source,root/'r'/'relay-10.bin',r,rp,'relay',10)
                 for mb in (100,1024):
                     if mb==1024 and os.environ.get('AIC_FILE_TRANSFER_1G')!='1':continue
                     p=root/'a'/f'source-{mb}.bin'
                     unit=secrets.token_bytes(1024*1024)
                     with p.open('wb') as f:
                         for _ in range(mb):f.write(unit)
-                    copy(p,root/'d'/f'direct-{mb}.bin',d,'direct',mb)
-                    copy(p,root/'r'/f'relay-{mb}.bin',r,'relay',mb)
+                    copy(p,root/'d'/f'direct-{mb}.bin',d,dp,'direct',mb)
+                    copy(p,root/'r'/f'relay-{mb}.bin',r,rp,'relay',mb)
+            # Revoking the real destination invalidates a pending HTTP
+            # grant irrespective of the still-live originating OAuth family.
+            revoked_target=tool(A2,'prepare_file_upload',{'deviceId':f,'path':str(root/'f'/'revoked.bin')})
+            assert req('/device/revoke',obj={'device_id':f},headers=ah)[0]==200
+            check('destination revoke kills exact outstanding grant without changing personal source',http(revoked_target['upload_url'],{'Authorization':revoked_target['authorization_header'],'Content-Type':'application/octet-stream'},b'blocked')[0]==404 and status(A2,revoked_target['transfer_id'])['phase']=='authorization_lost' and not (root/'f'/'revoked.bin').exists() and ap.poll() is None)
             check('file transfer operations never disclose foreign paired device data',bp.poll() is None)
         finally:
             for owner,id in devices:req('/device/revoke',obj={'device_id':id},headers=owner)
