@@ -4,6 +4,9 @@ const HOST = "ai-commander.hcsi.cc";
 const versionPattern = /^v(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/;
 const scripts = new Set(["linux.sh", "windows.ps1", "windows-repair.ps1"]);
 const suffixes = ["linux-x86_64-agent.tar.gz", "windows-x64-agent.zip", "linux-x86_64-server.tar.gz"];
+// Last versions published under flat storage. Each public immutable URL
+// resolves to exactly one layout for its component, never both.
+const legacyThrough = Object.freeze({linux:"v0.3.10",windows:"v0.3.11",cloud:"v0.3.10"});
 export function versionParts(v) {
   if (!versionPattern.test(v)) return undefined;
   const n = v.slice(1).split(".").map(Number);
@@ -34,7 +37,8 @@ export function match(request, host=HOST) {
   } else return;
   const legacyKey = version + "/" + leaf;
   const prefix = component === "cloud" ? "cloud" : "agent/" + component;
-  return {version, component, key: prefix + "/" + legacyKey, legacyKey, mime};
+  const key = isActivated(version, legacyThrough[component]) ? legacyKey : prefix + "/" + legacyKey;
+  return {version, component, key, mime};
 }
 function noStore(response) {
   const headers = new Headers(response.headers);
@@ -61,12 +65,10 @@ export async function serve(request, env, ctx, origin=fetch, edgeCache=caches.de
     const cacheKey = new Request(request.url, {method:"GET"});
     const cached = await edgeCache.match(cacheKey);
     if (cached) return noStore(cached);
-    // New independent publishers write disjoint component prefixes. A missing
-    // object (R2 returns null) may be an immutable historical release: read the
-    // original flat key without copying or deleting anything. An ambiguous,
-    // malformed or failed new lookup falls through to Cloud, not another key.
-    let object = await env.RELEASES.get(item.key);
-    if (object === null) object = await env.RELEASES.get(item.legacyKey);
+    // A public versioned URL is permanently mapped to the layout that its
+    // component used when released. Never allow unexpected bytes at another
+    // prefix to shadow an old package or fill a missing future object.
+    const object = await env.RELEASES.get(item.key);
     if (!object) return origin(request);
     const sha = object.customMetadata?.sha256;
     if (!sha || !/^[a-f0-9]{64}$/.test(sha) || object.size <= 0 || object.size > 67108864) return origin(request);

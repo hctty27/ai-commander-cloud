@@ -125,7 +125,7 @@ and `AIC_CLOUD_R2_ENDPOINT` (S3 HTTPS endpoint) and optionally
 a separate bucket-scoped credential in secrets `AIC_CLOUD_R2_ACCESS_KEY_ID`
 and `AIC_CLOUD_R2_SECRET_ACCESS_KEY`. This optional job verifies the signed
 Cloud release and performs create-only write/readback of exactly the Cloud
-archive; no Agent assets or metadata are touched. Historical Cloud v0.3.10 and earlier objects stay in the original flat version paths; the writer refuses to republish these historical versions. Public `/install/vX.Y.Z/packages/...` URLs do not change. The compatible Worker checks new keys first, then reads original historical keys only on a missing object. R2 remains disabled by default.
+archive; no Agent assets or metadata are touched. Historical Cloud v0.3.10 and earlier objects stay in the original flat version paths; the writer refuses to republish these historical versions. Public `/install/vX.Y.Z/packages/...` URLs do not change. The compatible Worker permanently maps historical Cloud versions to their original keys and future Cloud versions to the new prefix only; a missing canonical key falls back to origin, never another layout. R2 remains disabled by default.
 
 Runtime environment, PostgreSQL/SQLite data, Google OAuth and Resend credentials
 remain on the deployment host only. Copy no existing production secrets into

@@ -19,7 +19,7 @@ test("immutable cache hits still gate on live release, R2 misses use origin",asy
   const edgeCache={match:async()=>cached?.clone(),put:async(k,v)=>{assert.match(v.headers.get("cache-control"),/immutable/);cached=v;}};
   const ctx={waitUntil:p=>pending.push(p)};
   const env={RELEASES:{get:async(key)=>{
-    reads++; assert.equal(key,"agent/linux/v0.3.2/linux.sh");
+    reads++; assert.equal(key,"v0.3.2/linux.sh");
     return {size:3,body:"123",customMetadata:{sha256:"a".repeat(64)}};
   }}};
   let response=await serve(req("/install/v0.3.2/linux.sh"),env,ctx,origin,edgeCache);
@@ -43,7 +43,7 @@ test("custom host remains explicit and uses its own live metadata", async () => 
   const base="https://downloads.example.invalid";
   const request=new Request(base+"/install/v0.3.2/linux.sh");
   assert.equal(match(request),undefined);
-  assert.equal(match(request,"downloads.example.invalid").key,"agent/linux/v0.3.2/linux.sh");
+  assert.equal(match(request,"downloads.example.invalid").key,"v0.3.2/linux.sh");
   const returned=await serve(request,{RELEASE_HOST:"downloads.example.invalid",RELEASES:{get:async()=>null}},
     {waitUntil(){}},async request=>{
       if (request.url.endsWith("linux-release.json")){
@@ -68,39 +68,56 @@ test("platform release activation is independent, including previously cached by
   assert.equal((await serve(req("/install/v0.3.10/windows.ps1"),env,ctx,origin,cache)).status,404);
   assert.equal(await (await serve(req("/install/v0.3.11/packages/ai-commander-v0.3.11-linux-x86_64-server.tar.gz"),env,ctx,origin,cache)).text(),"ok");
   assert.equal((await serve(req("/install/v0.3.11/linux.sh"),env,ctx,origin,cache)).status,404);
-  assert.deepEqual(reads,["agent/linux/v0.3.10/linux.sh","cloud/v0.3.11/packages/ai-commander-v0.3.11-linux-x86_64-server.tar.gz"]);
+  assert.deepEqual(reads,["v0.3.10/linux.sh","cloud/v0.3.11/packages/ai-commander-v0.3.11-linux-x86_64-server.tar.gz"]);
 });
 
-test("component-qualified keys are exact, historical flat keys remain readable", async()=>{
+test("historical keys are fixed per component; future objects resolve only to new prefix", async()=>{
   const paths=[
-    ["linux.sh","agent/linux","linux"],
-    ["windows.ps1","agent/windows","windows"],
-    ["windows-repair.ps1","agent/windows","windows"],
-    ["packages/ai-commander-v0.3.9-linux-x86_64-agent.tar.gz","agent/linux","linux"],
-    ["packages/ai-commander-v0.3.9-windows-x64-agent.zip","agent/windows","windows"],
-    ["packages/ai-commander-v0.3.9-linux-x86_64-server.tar.gz","cloud","cloud"],
+    ["v0.3.10","linux.sh","agent/linux","linux",true],
+    ["v0.3.11","linux.sh","agent/linux","linux",false],
+    ["v0.3.11","windows.ps1","agent/windows","windows",true],
+    ["v0.3.12","windows.ps1","agent/windows","windows",false],
+    ["v0.3.11","windows-repair.ps1","agent/windows","windows",true],
+    ["v0.3.12","windows-repair.ps1","agent/windows","windows",false],
+    ["v0.3.10","packages/ai-commander-v0.3.10-linux-x86_64-agent.tar.gz","agent/linux","linux",true],
+    ["v0.3.11","packages/ai-commander-v0.3.11-linux-x86_64-agent.tar.gz","agent/linux","linux",false],
+    ["v0.3.11","packages/ai-commander-v0.3.11-windows-x64-agent.zip","agent/windows","windows",true],
+    ["v0.3.12","packages/ai-commander-v0.3.12-windows-x64-agent.zip","agent/windows","windows",false],
+    ["v0.3.10","packages/ai-commander-v0.3.10-linux-x86_64-server.tar.gz","cloud","cloud",true],
+    ["v0.3.11","packages/ai-commander-v0.3.11-linux-x86_64-server.tar.gz","cloud","cloud",false],
   ];
-  for (const [leaf,prefix,component] of paths) {
-    const url="/install/v0.3.9/"+leaf;
+  for (const [version,leaf,prefix,component,historical] of paths) {
+    const flat=version+"/"+leaf,newKey=prefix+"/"+flat;
+    const expectedKey=historical?flat:newKey;
+    const url="/install/"+version+"/"+leaf;
     const item=match(req(url));
-    assert.deepEqual([item.key,item.legacyKey,item.component],[prefix+"/v0.3.9/"+leaf,"v0.3.9/"+leaf,component]);
-    for (const missingNew of [false,true]) {
-      const reads=[];
-      const env={RELEASES:{get:async key=>{
-        reads.push(key);if (missingNew&&key===item.key) return null;
-        assert.equal(key,missingNew?item.legacyKey:item.key);
-        return {size:3,body:"abc",customMetadata:{sha256:"a".repeat(64)}};
-      }}};
-      const origin=async request=>{
-        assert.ok(request.url.endsWith(component+"-release.json"));
-        return Response.json({version:"v0.3.9"});
-      };
-      const response=await serve(req(url),env,{waitUntil(){}},origin,{match:async()=>null,put:async()=>{}});
-      assert.equal(await response.text(),"abc");
-      assert.equal(response.headers.get("Cache-Control"),"no-store");
-      assert.equal(response.headers.get("X-AIC-Download-Source"),"r2");
-      assert.deepEqual(reads,missingNew?[item.key,item.legacyKey]:[item.key]);
-    }
+    assert.deepEqual([item.key,item.component],[expectedKey,component]);
+    // Both keys intentionally exist with different bytes. Only the canonical
+    // immutable layout for this component/version can ever be read.
+    const reads=[];
+    const env={RELEASES:{get:async key=>{
+      reads.push(key);
+      return {size:3,body:key===flat?"old":"new",customMetadata:{sha256:"a".repeat(64)}};
+    }}};
+    const origin=async request=>{
+      assert.ok(request.url.endsWith(component+"-release.json"));
+      return Response.json({version:"v0.3.12"});
+    };
+    const response=await serve(req(url),env,{waitUntil(){}},origin,{match:async()=>null,put:async()=>{}});
+    assert.equal(await response.text(),historical?"old":"new");
+    assert.equal(response.headers.get("Cache-Control"),"no-store");
+    assert.equal(response.headers.get("X-AIC-Download-Source"),"r2");
+    assert.deepEqual(reads,[expectedKey]);
+    // Missing canonical object returns origin, even if alternate conflicting
+    // bytes are present. This also prevents an old object shadowing a future release.
+    const missingReads=[];
+    env.RELEASES.get=async key=>{
+      missingReads.push(key);
+      return key===expectedKey?null:{size:3,body:"bad",customMetadata:{sha256:"a".repeat(64)}};
+    };
+    const missingOrigin=async request=>request.url.endsWith(component+"-release.json")?Response.json({version:"v0.3.12"}):new Response("origin");
+    assert.equal(await (await serve(req(url),env,{waitUntil(){}},missingOrigin,{match:async()=>null})).text(),"origin");
+    assert.deepEqual(missingReads,[expectedKey]);
   }
 });
 
@@ -116,7 +133,7 @@ test("malformed or unavailable new object fails to origin, never falls through t
   }
 });
 
-test("legacy fallback has the same live gate, including Cloud legacy metadata",async()=>{
+test("legacy-only read has the same live gate, including Cloud legacy metadata",async()=>{
   let live="v0.3.9", cached=null;
   const metaReads=[], r2Reads=[];
   const origin=async request=>{
@@ -127,17 +144,17 @@ test("legacy fallback has the same live gate, including Cloud legacy metadata",a
     return new Response("origin",{status:404});
   };
   const env={RELEASES:{get:async key=>{
-    r2Reads.push(key);if(key.startsWith("cloud/"))return null;
+    r2Reads.push(key);assert.ok(!key.startsWith("cloud/"));
     return {size:3,body:"old",customMetadata:{sha256:"1".repeat(64)}};
   }}};
   const pending=[],ctx={waitUntil:p=>pending.push(p)},cache={match:async()=>cached?.clone(),put:async(k,r)=>{cached=r}};
   const old=req("/install/v0.3.9/packages/ai-commander-v0.3.9-linux-x86_64-server.tar.gz");
   assert.equal(await (await serve(old,env,ctx,origin,cache)).text(),"old");
   await Promise.all(pending);
-  assert.deepEqual(r2Reads,["cloud/v0.3.9/packages/ai-commander-v0.3.9-linux-x86_64-server.tar.gz","v0.3.9/packages/ai-commander-v0.3.9-linux-x86_64-server.tar.gz"]);
+  assert.deepEqual(r2Reads,["v0.3.9/packages/ai-commander-v0.3.9-linux-x86_64-server.tar.gz"]);
   live="v0.3.8";
   assert.equal((await serve(old,env,ctx,origin,cache)).status,404);
   assert.equal((await serve(req("/install/v0.3.10/packages/ai-commander-v0.3.10-linux-x86_64-server.tar.gz"),env,ctx,origin,cache)).status,404);
-  assert.equal(r2Reads.length,2);
+  assert.equal(r2Reads.length,1);
   assert.equal(metaReads.filter(p=>p==="/install/linux-release.json").length,2);
 });
