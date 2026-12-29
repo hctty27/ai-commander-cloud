@@ -336,6 +336,15 @@ mod postgres_tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].1.alias.as_deref(), Some("研发中台_测试"));
         assert_eq!(saved[0].0, owner);
+        let mut call = crate::calls::RecordedCall::new(Uuid::new_v4(), device, "ping".into());
+        assert!(relay.tenant_insert_call(owner, &call)?);
+        call.deferred = true;
+        call.status = "completed".into();
+        call.result = Some(serde_json::json!("private"));
+        relay.tenant_save_call(owner, &call)?;
+        assert!(relay.tenant_active_calls()?.is_empty());
+        assert!(relay.tenant_call(other, call.id)?.is_none());
+        assert!(relay.tenant_results(other)?.is_empty());
         drop(relay);
         drop(auth);
         let (mut auth, prepared) =
@@ -345,6 +354,13 @@ mod postgres_tests {
         let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
         assert_eq!(ready.legacy_account(), owner);
+        let summaries = relay.tenant_results(owner)?;
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].deferred && summaries[0].result.is_none());
+        assert_eq!(
+            relay.tenant_call(owner, call.id)?.unwrap().result,
+            call.result
+        );
         assert_eq!(
             relay.tenant_devices()?[0].1.alias.as_deref(),
             Some("研发中台_测试")

@@ -7,7 +7,7 @@ mod release_channel;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
-use crate::calls::RecordedCall;
+use crate::calls::{MAX_ACTIVE_CALLS, MAX_ACTIVE_PER_ACCOUNT, RecordedCall};
 use crate::db::{Db, DevicePlatform};
 use crate::support::Support;
 use crate::{
@@ -114,11 +114,42 @@ struct Inner {
     // Dormant handshake slots are distinct from live agent Connections.
     full_handshake_slots: HashMap<Uuid, (Scope, Uuid)>,
     audit: HashMap<Scope, VecDeque<Audit>>,
+    // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
     db: Option<Db>,
     healthy: bool,
+}
+impl Inner {
+    fn tenant_db(&self) -> Result<&Db> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("tenant database unavailable"))
+    }
+    fn call(&self, scope: Scope, id: Uuid) -> Result<Option<OwnedCall>> {
+        if let Some(c) = self.calls.get(&id) {
+            return Ok((c.scope == scope).then(|| c.clone()));
+        }
+        match scope {
+            Scope::Fixture => Ok(None),
+            Scope::Tenant(account) => Ok(self
+                .tenant_db()?
+                .tenant_call(account, id)?
+                .map(|record| OwnedCall { scope, record })),
+        }
+    }
+    fn result_summaries(&self, scope: Scope) -> Result<Vec<OwnedCall>> {
+        match scope {
+            Scope::Fixture => Ok(Vec::new()),
+            Scope::Tenant(account) => Ok(self
+                .tenant_db()?
+                .tenant_results(account)?
+                .into_iter()
+                .map(|record| OwnedCall { scope, record })
+                .collect()),
+        }
+    }
 }
 struct Review {
     scope: Scope,
@@ -435,23 +466,6 @@ impl Relay {
                 .map(|d| (Scope::Fixture, d))
                 .collect()
         };
-        let mut calls = if s.tenant {
-            db.tenant_calls()?
-                .into_iter()
-                .map(|(a, record)| OwnedCall {
-                    scope: Scope::Tenant(a),
-                    record,
-                })
-                .collect::<Vec<_>>()
-        } else {
-            db.calls()?
-                .into_iter()
-                .map(|record| OwnedCall {
-                    scope: Scope::Fixture,
-                    record,
-                })
-                .collect()
-        };
         let support = if s.tenant {
             db.tenant_support_cases()?
                 .into_iter()
@@ -471,18 +485,9 @@ impl Relay {
             vec![(Scope::Fixture, db.recent_audit()?)]
         };
         ensure!(
-            !s.tenant || (calls.len() <= 8192 && support.len() <= 8192),
+            !s.tenant || support.len() <= 8192,
             "tenant retained-state capacity exceeded"
         );
-        for c in &mut calls {
-            if !c.terminal() {
-                c.interrupt();
-                match c.scope {
-                    Scope::Fixture => db.save_call(&c.record)?,
-                    Scope::Tenant(account) => db.tenant_save_call(account, &c.record)?,
-                }
-            }
-        }
         {
             let mut i = s.inner.lock().unwrap();
             for (scope, d) in devices {
@@ -514,12 +519,29 @@ impl Relay {
                     push_audit(&mut i, scope, event);
                 }
             }
-            for c in calls {
-                ensure!(
-                    !s.tenant || i.devices.get(&c.device).is_some_and(|d| d.scope == c.scope),
-                    "call tenant/device mismatch"
-                );
-                ensure!(i.calls.insert(c.id, c).is_none(), "duplicate call identity");
+            if s.tenant {
+                for (account, mut call) in db.tenant_active_calls()? {
+                    ensure!(
+                        i.devices
+                            .get(&call.device)
+                            .is_some_and(|d| d.scope == Scope::Tenant(account)),
+                        "call tenant/device mismatch"
+                    );
+                    call.interrupt();
+                    db.tenant_save_call(account, &call)?;
+                }
+            } else {
+                for mut record in db.calls()? {
+                    if !record.terminal() {
+                        record.interrupt();
+                        db.save_call(&record)?;
+                    }
+                    let c = OwnedCall {
+                        scope: Scope::Fixture,
+                        record,
+                    };
+                    ensure!(i.calls.insert(c.id, c).is_none(), "duplicate call identity");
+                }
             }
             let mut groups = HashMap::new();
             for (scope, case) in support {
@@ -1082,7 +1104,10 @@ impl Relay {
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
         // access, not monthly, all-time, per-user billing or token usage.
-        for call in i.calls.values().filter(|call| {
+        let history = i.result_summaries(access.scope);
+        let available = i.healthy && history.is_ok();
+        let history = history.unwrap_or_default();
+        for call in i.calls.values().chain(&history).filter(|call| {
             i.devices.get(&call.device).is_some_and(|d| {
                 !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
             })
@@ -1097,7 +1122,7 @@ impl Relay {
             }] += 1;
         }
         let total: usize = counts.iter().sum();
-        let usage = if i.healthy {
+        let usage = if available {
             json!({
                 "available": true,
                 "scope": "retained_remote_calls_for_non_revoked_devices",
@@ -1113,7 +1138,7 @@ impl Relay {
         } else {
             json!({"available": false, "reason": "relay state unavailable"})
         };
-        let summary = if i.healthy {
+        let summary = if available {
             format!(
                 "\nPaired devices: {devices} ({online} online). Retained remote calls: {total} ({} completed, {} failed, {} interrupted).",
                 counts[2], counts[3], counts[4]
@@ -1229,48 +1254,38 @@ impl Relay {
         })
     }
     fn remember(i: &mut Inner, c: OwnedCall) -> bool {
-        if let Some(db) = &i.db {
-            let saved = match c.scope {
-                Scope::Fixture => db.save_call(&c.record),
-                Scope::Tenant(account) => db.tenant_save_call(account, &c.record),
-            };
-            if saved.is_err() {
-                i.healthy = false;
-                return false;
-            }
+        let saved = match c.scope {
+            Scope::Fixture => i.db.as_ref().map_or(Ok(()), |db| db.save_call(&c)),
+            Scope::Tenant(account) => i
+                .tenant_db()
+                .and_then(|db| db.tenant_save_call(account, &c)),
+        };
+        if saved.is_err() {
+            i.healthy = false;
+            return false;
         }
-        i.calls.insert(c.id, c);
+        if matches!(c.scope, Scope::Tenant(_)) && c.terminal() {
+            i.calls.remove(&c.id);
+        } else {
+            i.calls.insert(c.id, c);
+        }
         true
     }
     fn call_result_scoped(&self, id: Uuid, access: &Access) -> Value {
-        let bound = {
-            let i = self.inner.lock().unwrap();
-            let Some(c) = i.calls.get(&id).filter(|c| c.scope == access.scope) else {
-                return fail("unknown or expired call_id");
-            };
-            let Some(d) = i.devices.get(&c.device).filter(|d| d.scope == access.scope) else {
-                return fail("unknown or expired call_id");
-            };
-            d.binding.is_some()
-        };
-        if bound {
-            let Some(client) = access.client_id() else {
-                return fail("unknown or expired call_id");
-            };
-            return self
-                .with_pairing_client_scoped(access.scope, client, |_| {
-                    let i = self.inner.lock().unwrap();
-                    Self::call_result_inner(&i, id, access, true)
-                })
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| fail("unknown or expired call_id"));
+        if let Some(client) = access.client_id() {
+            if let Ok(Some(result)) = self.with_pairing_client_scoped(access.scope, client, |_| {
+                Self::call_result_inner(&self.inner.lock().unwrap(), id, access, true)
+            }) {
+                return result;
+            }
         }
         Self::call_result_inner(&self.inner.lock().unwrap(), id, access, false)
     }
     fn call_result_inner(i: &Inner, id: Uuid, access: &Access, bound_authorized: bool) -> Value {
-        let Some(c) = i.calls.get(&id).filter(|c| c.scope == access.scope) else {
-            return fail("unknown or expired call_id");
+        let c = match i.call(access.scope, id) {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail("unknown or expired call_id"),
+            Err(_) => return fail("call storage unavailable; do not retry the operation"),
         };
         let Some(d) = i.devices.get(&c.device).filter(|d| d.scope == access.scope) else {
             return fail("unknown or expired call_id");
@@ -1278,7 +1293,7 @@ impl Relay {
         if (d.binding.is_some() && (!bound_authorized || !i.healthy))
             || !d.wire_ready()
             || !d.allows(access)
-            || !d.call_binding_matches(c)
+            || !d.call_binding_matches(&c)
         {
             return fail("unknown or expired call_id");
         }
@@ -1307,9 +1322,13 @@ impl Relay {
         access: &Access,
         bound_authorized: bool,
     ) -> Value {
+        let Ok(history) = i.result_summaries(access.scope) else {
+            return fail("call storage unavailable");
+        };
         let mut rows = i
             .calls
             .values()
+            .chain(&history)
             .filter(|r| {
                 r.scope == access.scope
                     && r.deferred
@@ -1617,43 +1636,49 @@ impl Relay {
             if i.calls.contains_key(&id) {
                 return Err(fail("call ID already used; nothing ran"));
             }
-            if i.calls.values().filter(|r| r.scope == access.scope).count() >= 512 {
-                let oldest = i
-                    .calls
-                    .values()
-                    .filter(|r| r.scope == access.scope && r.terminal())
-                    .min_by_key(|r| (r.created, r.id))
-                    .map(|r| r.id);
-                let Some(old) = oldest else {
-                    return Err(fail("remote queue capacity reached"));
-                };
-                if let Some(db) = &i.db {
-                    let removed = match access.scope {
-                        Scope::Fixture => db.delete_call(old),
-                        Scope::Tenant(account) => db.tenant_delete_call(account, old),
-                    };
-                    if removed.is_err() {
-                        return Err(fail("could not prune call history"));
-                    }
-                }
-                i.calls.remove(&old);
-            }
-            // Shared memory pressure must never evict another account's
-            // retained calls. Return the generic service-capacity error.
-            if self.tenant && i.calls.len() >= 8192 {
-                return Err(fail("remote queue capacity reached"));
-            }
+            let scope = access.scope;
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
-            if !Self::remember(
-                i,
-                OwnedCall {
-                    scope: access.scope,
-                    record,
-                },
-            ) {
-                return Err(fail("could not persist call; not dispatched"));
-            };
+            if let Scope::Tenant(account) = scope {
+                if i.calls.len() >= MAX_ACTIVE_CALLS
+                    || i.calls.values().filter(|r| r.scope == scope).count()
+                        >= MAX_ACTIVE_PER_ACCOUNT
+                {
+                    return Err(fail("remote queue capacity reached"));
+                }
+                match i
+                    .tenant_db()
+                    .and_then(|db| db.tenant_insert_call(account, &record))
+                {
+                    Ok(true) => {
+                        i.calls.insert(id, OwnedCall { scope, record });
+                    }
+                    Ok(false) => return Err(fail("call ID already used; nothing ran")),
+                    Err(_) => {
+                        i.healthy = false;
+                        return Err(fail("could not persist call; not dispatched"));
+                    }
+                }
+            } else {
+                if i.calls.len() >= 512 {
+                    let oldest = i
+                        .calls
+                        .values()
+                        .filter(|r| r.terminal())
+                        .min_by_key(|r| (r.created, r.id))
+                        .map(|r| r.id);
+                    let Some(old) = oldest else {
+                        return Err(fail("remote queue capacity reached"));
+                    };
+                    if i.db.as_ref().is_some_and(|db| db.delete_call(old).is_err()) {
+                        return Err(fail("could not prune call history"));
+                    }
+                    i.calls.remove(&old);
+                }
+                if !Self::remember(i, OwnedCall { scope, record }) {
+                    return Err(fail("could not persist call; not dispatched"));
+                }
+            }
             Ok(c)
         };
         let prepared = if let Some(stamp) = snapshot.as_ref() {
@@ -1681,13 +1706,9 @@ impl Relay {
             }
             Err(_) => {
                 let defer = |i: &mut Inner| {
-                    let Some(mut c) = i
-                        .calls
-                        .get(&id)
-                        .filter(|c| c.scope == access.scope)
-                        .cloned()
-                    else {
-                        return fail("call record unavailable");
+                    // Completion can commit between the timeout and taking this lock.
+                    let Ok(Some(mut c)) = i.call(access.scope, id) else {
+                        return fail("call record unavailable; do not retry automatically");
                     };
                     if i.devices.get(&device).is_none_or(|d| {
                         d.scope != access.scope
@@ -5009,6 +5030,10 @@ impl ServerHandler for Mcp {
         Ok(result.into())
     }
 }
+
+#[cfg(test)]
+#[path = "tenant_call_tests.rs"]
+mod tenant_call_tests;
 
 #[cfg(test)]
 mod legacy_review_tests {

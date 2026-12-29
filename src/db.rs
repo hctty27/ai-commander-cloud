@@ -1,5 +1,5 @@
 use crate::account_auth::AccountId;
-use crate::calls::RecordedCall;
+use crate::calls::{MAX_ACTIVE_CALLS, MAX_RESULTS_PER_ACCOUNT, RecordedCall};
 use crate::device_binding::DeviceBinding;
 use crate::storage::{Connection, OptionalExtension, params};
 use crate::support::Case;
@@ -181,6 +181,11 @@ impl Db {
         let marker = migrate_relay(&mut db.conn, prepared, cfg)?;
         db.conn
             .execute_batch(include_str!("storage/sql/device_groups.sql"))?;
+        // Avoid parsing every retained payload while choosing the next result to expire.
+        db.conn.execute_schema(
+            "CREATE INDEX IF NOT EXISTS tenant_results ON remote_calls(account_id,json_extract(record_json,'$.deferred'),created,id) WHERE status IN ('completed','failed','interrupted')",
+            "CREATE INDEX IF NOT EXISTS tenant_results ON remote_calls(account_id,(record_json::jsonb ->> 'deferred'),created,id) WHERE status IN ('completed','failed','interrupted')",
+        )?;
         Ok((db, marker))
     }
     pub(crate) fn finish_tenant_auth(
@@ -436,45 +441,120 @@ impl Db {
         rows.reverse();
         Ok(rows)
     }
+    pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
+        self.checked_tenant()?;
+        ensure!(c.status == "pending", "expected new call");
+        let value = serde_json::to_string(c)?;
+        ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
+        // A retained review ID is still used even when it is no longer in memory.
+        let inserted = self.conn.execute(
+            "INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id)
+             SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5)
+             ON CONFLICT(id) DO NOTHING",
+            params![c.id.to_string(), c.created, c.status, value, account.db(), c.device.to_string()],
+        )?;
+        if inserted == 0 {
+            ensure!(
+                self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND account_id=?2)",
+                    params![c.device.to_string(), account.db()],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                "call owner/device changed"
+            );
+        }
+        Ok(inserted == 1)
+    }
     pub(crate) fn tenant_save_call(&self, account: AccountId, c: &RecordedCall) -> Result<()> {
         self.checked_tenant()?;
         let value = serde_json::to_string(c)?;
         ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
-        let changed=self.conn.execute("INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id) SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5) ON CONFLICT(id) DO UPDATE SET status=excluded.status,record_json=excluded.record_json WHERE remote_calls.account_id=excluded.account_id AND remote_calls.device_id=excluded.device_id AND remote_calls.created=excluded.created",params![c.id.to_string(),c.created,c.status,value,account.db(),c.device.to_string()])?;
-        ensure!(changed == 1, "call owner/device changed");
-        Ok(())
-    }
-    pub(crate) fn tenant_calls(&self) -> Result<Vec<(AccountId, RecordedCall)>> {
-        self.checked_tenant()?;
-        let accounts = self.tenant_accounts()?;
-        let mut out = Vec::new();
-        let mut stmt=self.conn.prepare("SELECT c.id,c.device_id,c.record_json FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id WHERE c.account_id=?1 ORDER BY c.created DESC LIMIT 512")?;
-        for account in accounts {
-            for row in stmt.query_map([account.db()], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, device, raw) = row?;
-                let call: RecordedCall = serde_json::from_str(&raw)?;
-                ensure!(
-                    call.id.to_string() == id && call.device.to_string() == device,
-                    "stored call identity mismatch"
-                );
-                out.push((account, call));
-            }
-        }
-        Ok(out)
-    }
-    pub(crate) fn tenant_delete_call(&self, account: AccountId, id: Uuid) -> Result<()> {
-        self.checked_tenant()?;
-        self.conn.execute(
-            "DELETE FROM remote_calls WHERE id=?1 AND account_id=?2",
-            params![id.to_string(), account.db()],
+        let tx = c
+            .terminal()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let changed = self.conn.execute(
+            "UPDATE remote_calls SET status=?3,record_json=?4
+             WHERE id=?1 AND created=?2 AND account_id=?5 AND device_id=?6
+               AND (status=?3 OR status NOT IN ('completed','failed','interrupted'))
+               AND EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5)",
+            params![
+                c.id.to_string(),
+                c.created,
+                c.status,
+                value,
+                account.db(),
+                c.device.to_string()
+            ],
         )?;
+        ensure!(changed == 1, "call owner/device changed");
+        if let Some(tx) = tx {
+            // Keep the just-finished call even if it started first. Prefer deferred results.
+            tx.execute(
+                "DELETE FROM remote_calls WHERE account_id=?1 AND id<>?2
+                 AND status IN ('completed','failed','interrupted') AND id NOT IN (
+                    SELECT id FROM remote_calls WHERE account_id=?1 AND id<>?2
+                    AND status IN ('completed','failed','interrupted')
+                    ORDER BY json_extract(record_json,'$.deferred') DESC,created DESC,id DESC
+                    LIMIT ?3)",
+                params![account.db(), c.id.to_string(), MAX_RESULTS_PER_ACCOUNT - 1],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
+    }
+    fn read_call(row: &crate::storage::Row<'_>) -> Result<RecordedCall> {
+        let call: RecordedCall = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        ensure!(
+            call.id.to_string() == row.get::<_, String>(1)?
+                && call.device.to_string() == row.get::<_, String>(2)?
+                && call.created == row.get::<_, u64>(3)?
+                && call.status == row.get::<_, String>(4)?,
+            "stored call identity mismatch"
+        );
+        Ok(call)
+    }
+    pub(crate) fn tenant_call(&self, account: AccountId, id: Uuid) -> Result<Option<RecordedCall>> {
+        self.checked_tenant()?;
+        self.conn
+            .query_row(
+                "SELECT c.record_json,c.id,c.device_id,c.created,c.status FROM remote_calls c
+             JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+             WHERE c.account_id=?1 AND c.id=?2",
+                params![account.db(), id.to_string()],
+                Self::read_call,
+            )
+            .optional()
+    }
+    pub(crate) fn tenant_results(&self, account: AccountId) -> Result<Vec<RecordedCall>> {
+        self.checked_tenant()?;
+        self.conn
+            .prepare(
+                "SELECT json_remove(c.record_json,'$.result'),c.id,c.device_id,c.created,c.status
+             FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+             WHERE c.account_id=?1 AND c.status IN ('completed','failed','interrupted')
+             ORDER BY c.created DESC,c.id DESC LIMIT ?2",
+            )?
+            .query_map(
+                params![account.db(), MAX_RESULTS_PER_ACCOUNT],
+                Self::read_call,
+            )?
+            .collect()
+    }
+    pub(crate) fn tenant_active_calls(&self) -> Result<Vec<(AccountId, RecordedCall)>> {
+        self.checked_tenant()?;
+        let rows = self.conn.prepare(
+            "SELECT c.record_json,c.id,c.device_id,c.created,c.status,c.account_id FROM remote_calls c
+             JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+             WHERE c.status NOT IN ('completed','failed','interrupted') ORDER BY c.created,c.id LIMIT ?1",
+        )?.query_map([MAX_ACTIVE_CALLS + 1], |row| {
+            Ok((AccountId::from_db(&row.get::<_, String>(5)?)?, Self::read_call(row)?))
+        })?;
+        ensure!(
+            rows.len() <= MAX_ACTIVE_CALLS,
+            "tenant active call capacity exceeded"
+        );
+        rows.collect()
     }
     pub(crate) fn tenant_support_cases(&self) -> Result<Vec<(AccountId, Case)>> {
         self.checked_tenant()?;
