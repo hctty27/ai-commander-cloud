@@ -3,7 +3,7 @@ Invoke from tenant_account_http only. All files/identities are disposable.
 The DEBUG agent permits the trusted test CA and localhost direct TLS only in
 this fixture; release binaries retain normal private-LAN restrictions.
 """
-import hashlib,json,os,pathlib,re,secrets,select,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid
+import hashlib,io,json,os,pathlib,re,secrets,select,ssl,statistics,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid,zipfile
 def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
@@ -124,11 +124,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                 check('same account and client but independent OAuth grant family cannot claim transfer',tool(same_account_other,'file_transfer_status',{'transferId':aid},True))
             headers={'Authorization':grant['authorization_header'],'Content-Type':'application/octet-stream'}
             check('foreign user and wrong one-transfer capability cannot upload',http(url,{'Authorization':'AICTransfer '+secrets.token_urlsafe(32),'Content-Type':'application/octet-stream'},b'x')[0]==404 and tool(Btoken,'file_transfer_status',{'transferId':aid},True))
+            check('proxied HTTP upload rejects an oversize individual range early',grant['max_request_bytes']==32*1024*1024 and http(url,headers|{'Content-Range':'bytes 0-33554432/134217728'},b'x')[0]==413)
             half=len(data)//2
             first=headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'}
             meter=Meter([server_pid,dp.pid]);meter.start()
             st,r,_=http(url,first,data[:half]);assert st==202 and json.loads(r)['offset']==half and not json.loads(r)['complete']
-            check('same exact transfer rejects replayed offset and modified total',http(url,first,data[:half])[0]==409 and http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)+1}'},data[half:])[0]==409)
+            check('same exact transfer rejects replayed offset and modified total',http(url,headers|{'Content-Range':f'bytes 0-0/{len(data)}'},b'x')[0]==409 and http(url,headers|{'Content-Range':f'bytes {half}-{half}/{len(data)+1}'},b'x')[0]==409)
             st,r,_=http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])
             assert st==202 and json.loads(r)['complete']
             s=await_phase(A2,aid,'completed');meter.finish('upload-resume (includes validation calls)',10)
@@ -145,6 +146,22 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             cancelled=tool(A2,'cancel_file_transfer',{'transferId':did})
             check('cancelled ready download link immediately unavailable',cancelled['phase']=='cancelled' and http(u,{'Cookie':A})[0]==404)
             check('explicit overwrite request refused; destination preserved',tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target),'overwrite':True},True) and file_hash(target)==expected)
+            # Tiny ZIP through the generic binary client bridge, not a
+            # claimed native ChatGPT host attachment test.
+            archive=io.BytesIO()
+            with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED) as z:z.writestr('synthetic.txt','AI Commander disposable file proof')
+            zipped=archive.getvalue();zip_sha=hashlib.sha256(zipped).hexdigest()
+            zip_path=root/'d'/'fixture.zip'
+            upload_zip=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(zip_path)})
+            assert http(upload_zip['upload_url'],{'Authorization':upload_zip['authorization_header'],'Content-Type':'application/octet-stream'},zipped)[0]==202
+            assert await_phase(A2,upload_zip['transfer_id'],'completed')['sha256']==zip_sha
+            zip_dl=tool(A2,'download_device_file',{'deviceId':d,'path':str(zip_path)})
+            assert await_phase(A2,zip_dl['transfer_id'],'ready')['sha256']==zip_sha
+            link_result=rpc(A2,'tools/call',{'name':'file_transfer_status','arguments':{'transferId':zip_dl['transfer_id']}})
+            assert any(x['type']=='resource_link' and x['uri']==zip_dl['download_url'] for x in link_result['content'])
+            st,zipped_back,_=http(zip_dl['download_url'],{'Cookie':A})
+            check('tiny ZIP generic MCP bridge byte-identical SHA and authenticated resource link',st==200 and zipped_back==zipped and file_hash(zip_path)==zip_sha)
+            tool(A2,'cancel_file_transfer',{'transferId':zip_dl['transfer_id']})
             # Default no-clobber is independently enforced by actual native sink.
             conflict=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
             assert http(conflict['upload_url'],{'Authorization':conflict['authorization_header'],'Content-Type':'application/octet-stream'},b'cannot overwrite')[0]==202
@@ -155,11 +172,39 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             check('native no-clobber rejects default duplicate destination atomically',file_hash(target)==expected)
             source=root/'a'/'source.bin';source.write_bytes(data)
             copied=root/'d'/'copy.bin'
+            def ping_sample():
+                start=time.perf_counter()
+                response=rpc(A2,'tools/call',{'name':'get_file_info','arguments':{'deviceId':a,'path':str(source)}})
+                deadline=time.monotonic()+130
+                while (response.get('structuredContent') or {}).get('status') in ('pending','executing','deferred'):
+                    cid=response['structuredContent']['call_id']
+                    assert time.monotonic()<deadline
+                    time.sleep(.025)
+                    response=rpc(A2,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                assert not response.get('isError',False),'small MCP metadata read failed during transfer'
+                return (time.perf_counter()-start)*1000
+            baseline=[ping_sample() for _ in range(5)]
+            def summarize(values):
+                if not values:return {'samples':0}
+                ordered=sorted(values)
+                return {'samples':len(values),'p50_ms':round(statistics.median(values),3),'p95_ms':round(ordered[min(len(ordered)-1,int(0.95*len(ordered)))],3)}
+            print('PERF',label,'small MCP idle',json.dumps(summarize(baseline)),flush=True)
             def copy(src,dst,device,peer,expected_transport,mb):
                 meter=Meter([server_pid,ap.pid,peer.pid]);meter.start()
+                stop_ping=threading.Event();samples=[];errors=[]
+                def sample():
+                    while not stop_ping.is_set():
+                        try:samples.append(ping_sample())
+                        except Exception as exc:errors.append(type(exc).__name__);return
+                        stop_ping.wait(.05)
+                worker=threading.Thread(target=sample,daemon=True);worker.start()
                 g=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(src),'destinationDeviceId':device,'destinationPath':str(dst)})
                 s=await_phase(A2,g['transfer_id'],'completed',timeout=500)
                 meter.finish('copy-'+expected_transport,mb)
+                stop_ping.set();worker.join(timeout=15)
+                assert not errors and not worker.is_alive(),'concurrent small MCP probe failed'
+                print('PERF',label,'small MCP during '+expected_transport,json.dumps(summarize(samples)),flush=True)
+                ready(ah,a);ready(ah,device)
                 assert s['transport']==expected_transport,'unexpected actual copy transport: '+s['transport']
                 assert s['sha256']==file_hash(src)==file_hash(dst)
             copy(source,copied,d,dp,'direct',10)

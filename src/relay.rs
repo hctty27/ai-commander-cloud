@@ -4141,6 +4141,7 @@ async fn full_runtime_conn(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
+    let mut prefer_transfer = true;
     loop {
         tokio::select! {
             biased;
@@ -4161,7 +4162,8 @@ async fn full_runtime_conn(
                 if last_heard.elapsed() > Duration::from_secs(20)
                     || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
             },
-            Some(dispatch)=transfer_rx.recv()=>{
+            Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
+                prefer_transfer=false;
                 match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx).await{
                     Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
                 }
@@ -4176,7 +4178,8 @@ async fn full_runtime_conn(
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }
-            msg = rx.recv() => {
+            msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
+                prefer_transfer=true;
                 let Some(dispatch) = msg else { break; };
                 if dispatch.reply.is_closed() { continue; }
                 let expected = dispatch.job.id;

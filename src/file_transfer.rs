@@ -25,6 +25,7 @@ use std::{
 };
 const CHUNK: usize = 1024 * 1024;
 const STREAM_MAX: u64 = 1024 * 1024 * 1024;
+const HTTP_REQUEST_MAX: u64 = 32 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(600);
 const MAX_ENTRIES: usize = 8;
 const MAX_ACCOUNT: usize = 2;
@@ -471,7 +472,21 @@ pub(super) async fn execute_step(
                 None
             }
         };
-        while let Some(frame) = socket.next().await {
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        loop {
+            let frame = tokio::select! {
+                _ = heartbeat.tick() => {
+                    socket.send(Message::Ping(vec![1].into())).await?;
+                    continue;
+                }
+                frame = socket.next() => frame,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             match frame? {
                 Message::Binary(bytes) => {
                     let Some((offset, limit)) = expected_read else {
@@ -1109,7 +1124,14 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         }
         let mut status = e.status();
         if status["phase"] == "ready" && e.live(relay) {
-            status["download_url"] = json!(format!("{origin}/file-transfer/download/{id}"));
+            let url = format!("{origin}/file-transfer/download/{id}");
+            status["download_url"] = json!(url);
+            let mut reply = result(status);
+            let state = e.state.lock().unwrap();
+            if let Some(content) = reply["content"].as_array_mut() {
+                content.push(json!({"type":"resource_link","uri":url,"name":state.filename,"mimeType":"application/octet-stream","size":state.size}));
+            }
+            return reply;
         }
         return result(status);
     }
@@ -1240,7 +1262,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             s.upload_target = Some((path, overwrite));
             drop(s);
             result(
-                json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":600,"max_bytes":MAX_BYTES,"method":"POST","content_type":"application/octet-stream"}),
+                json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":600,"max_bytes":MAX_BYTES,"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"}),
             )
         }
         "download_device_file" => {
@@ -1362,7 +1384,9 @@ async fn http_upload(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    if length.is_some_and(|n| n > MAX_BYTES) {
+    if length.is_some_and(|n| n > HTTP_REQUEST_MAX)
+        || range.is_some_and(|(start, end, _)| end - start > HTTP_REQUEST_MAX)
+    {
         return http_error(StatusCode::PAYLOAD_TOO_LARGE);
     }
     if range.is_some_and(|(start, end, _)| length.is_some_and(|n| n != end - start)) {
@@ -1381,7 +1405,7 @@ async fn http_upload(
                 (end, Some(total))
             }
             None if offset == 0 && s.upload_total.is_none() => {
-                (length.unwrap_or(MAX_BYTES), length)
+                (length.unwrap_or(HTTP_REQUEST_MAX), length)
             }
             _ => return http_error(StatusCode::CONFLICT),
         };

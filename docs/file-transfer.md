@@ -19,8 +19,8 @@ grant additional OS permissions and do not serve a public file repository.
 - **Download**: `download_device_file` produces a private link; wait for
   `file_transfer_status` to show ready. Open the link in the same signed-in
   account's browser, or use the returned one-transfer authorization header.
-  This is a downloadable HTTPS link, not a claimed native ChatGPT conversation
-  attachment. No public or reusable URL.
+  A ready transfer also returns an MCP resource-link content item. This is a
+  downloadable HTTPS link, not a claimed native ChatGPT conversation attachment. No public or reusable URL.
 - **Device to device**: `copy_device_file` attempts a bounded authenticated
   ephemeral direct TLS transfer only when both current Agents advertise direct
   capability. Otherwise the Cloud streams raw binary chunks (1 MiB, two-chunk
@@ -30,7 +30,9 @@ grant additional OS permissions and do not serve a public file repository.
 
 `file_transfer_status` reports phase, staged bytes, size, digest and transport
 without file contents. `cancel_file_transfer` invalidates the transfer and
-uncommitted data. To resume an HTTP upload, send successive contiguous HTTP
+uncommitted data. Each HTTP request is capped at 32 MiB (below Cloudflare Free/Pro's
+published 100 MB maximum for proxied requests; a zone may configure less).
+For larger files or resume, send successive contiguous HTTP
 Content-Range intervals (`bytes START-END/TOTAL`) to the same endpoint;
 the response reports the exact next offset. A duplicated/gapped interval or
 changed total is refused. Downloads accept a single `Range: bytes=START-END`
@@ -50,3 +52,5 @@ The official ChatGPT file-input format is documented at
 https://developers.openai.com/plugins/reference (Define file inputs).
 Actual host availability depends on the client; a generic remote MCP client
 does not automatically gain access to arbitrary local attachments.
+
+Cloudflare per-request plan limits: https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/
