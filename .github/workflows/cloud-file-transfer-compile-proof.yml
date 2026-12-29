@@ -1,0 +1,76 @@
+name: Isolated actual Cloud and native file-transfer proof
+on:
+  push:
+    branches: [experiment/cloud-file-transfer-compile-20261229]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Verify exact Cloud source, format and bounded transfer tests
+        run: |
+          test "$(git rev-parse HEAD^)" = 3dc9d0920f1bcdfa4bd93db49271e75ee70edae6
+          grep -F 'rev = "3a00569ac3be6db5a768564b22df56f1fddbf46c"' Cargo.toml
+          grep -F '#3a00569ac3be6db5a768564b22df56f1fddbf46c' Cargo.lock
+          python3 -m py_compile tests/file_transfer_matrix.py tests/tenant_account_http.py
+          cargo fmt --all -- --check
+          cargo test --locked --lib file_transfer:: -- --nocapture
+          cargo build --locked --release --bins
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          path: fixture-file-transfer-agent
+          persist-credentials: false
+      - name: Build exact release-optimized native test Agent with synthetic assertions only
+        run: |
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 7ccb944ed8ffd84dec2dee7ba24993948f5653d8
+          CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --locked --release --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
+          mkdir -p target/debug
+          cp target/release/server target/release/auth_server target/debug/
+          sha256sum target/release/agent target/release/server target/debug/server
+      - name: Actual signed named HTTPS native raw upload, download, direct and fallback on SQLite and PostgreSQL
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
+          AIC_FILE_TRANSFER_PERF: "1"
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
+          available_kib="$(df -Pk "$PWD" | awk 'NR==2{print $4}')"
+          if [ "$available_kib" -ge 6291456 ]; then
+            export AIC_FILE_TRANSFER_1G=1
+          else
+            echo "1GiB optional benchmark skipped: less than 6GiB free"
+          fi
+          AIC_FILE_TRANSFER_AGENT="$PWD/target/release/agent" python3 -u tests/tenant_account_http.py
