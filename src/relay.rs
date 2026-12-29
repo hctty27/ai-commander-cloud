@@ -4234,7 +4234,13 @@ async fn agent(
                     socket,
                 )
             });
-        file_transfer::advertise(&mut response, transfers, direct, extended, public_ip.is_some());
+        file_transfer::advertise(
+            &mut response,
+            transfers,
+            direct,
+            extended,
+            public_ip.is_some(),
+        );
         if resource_streaming {
             response.headers_mut().insert(
                 crate::local_tool_catalog::RESOURCE_STREAMING_HEADER,
