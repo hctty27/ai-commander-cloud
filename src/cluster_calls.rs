@@ -154,12 +154,16 @@ impl Db {
             "cluster interruption must contain exact metadata"
         );
         let tx = self.conn.unchecked_immediate_transaction()?;
-        if tx.query_row(
-            "SELECT id FROM aic_cluster.nodes WHERE id=?1 AND phase IN ('ready','draining')
+        if tx
+            .query_row(
+                "SELECT id FROM aic_cluster.nodes WHERE id=?1 AND phase IN ('ready','draining')
              AND expires_at>clock_timestamp() FOR UPDATE",
-            [route.node.to_string()],
-            |row| row.get::<_,String>(0),
-        ).optional()?.is_none() {
+                [route.node.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .is_none()
+        {
             return Ok(false);
         }
         let meter = tx.query_row(
@@ -169,16 +173,21 @@ impl Db {
                 route.generation.to_string(),route.fence],
             |row| row.get::<_,bool>(0),
         ).optional()?;
-        let Some(metered) = meter else { return Ok(false); };
-        Self::save_call_sql(&tx,grant.account,call)?;
+        let Some(metered) = meter else {
+            return Ok(false);
+        };
+        Self::save_call_sql(&tx, grant.account, call)?;
         if metered {
-            crate::usage::settle(&tx,grant.account,call.id,false)?;
+            crate::usage::settle(&tx, grant.account, call.id, false)?;
         }
-        ensure!(tx.execute(
-            "UPDATE aic_cluster.dispatches SET phase='uncertain',settled_at=clock_timestamp()
+        ensure!(
+            tx.execute(
+                "UPDATE aic_cluster.dispatches SET phase='uncertain',settled_at=clock_timestamp()
              WHERE id=?1 AND phase='admitted'",
-            [call.id.to_string()],
-        )?==1,"cluster interruption changed");
+                [call.id.to_string()],
+            )? == 1,
+            "cluster interruption changed"
+        );
         tx.commit()?;
         Ok(true)
     }

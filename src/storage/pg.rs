@@ -120,29 +120,52 @@ impl ClusterStartup {
         let worker_config = config.clone();
         let (close, closed) = mpsc::channel();
         let (init, ready) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new().name("postgres-cluster-startup".into()).spawn(move || {
-            let result = (|| -> Result<Client> {
-                let mut client = worker_config.connect()?;
-                ensure!(client.query_one("SELECT pg_try_advisory_lock($1)", &[&CLUSTER_STARTUP_LOCK])?.get::<_,bool>(0),
-                    "another cluster startup is in progress");
-                // Prove standalone exclusion before schema work starts. The
-                // normal runtime connections obtain their own shared locks.
-                for schema in [Schema::Auth,Schema::Relay] {
-                    ensure!(client.query_one("SELECT pg_try_advisory_lock_shared($1)", &[&schema.lock()])?.get::<_,bool>(0),
-                        "standalone PostgreSQL server must stop before cluster startup");
+        let worker = thread::Builder::new()
+            .name("postgres-cluster-startup".into())
+            .spawn(move || {
+                let result = (|| -> Result<Client> {
+                    let mut client = worker_config.connect()?;
+                    ensure!(
+                        client
+                            .query_one("SELECT pg_try_advisory_lock($1)", &[&CLUSTER_STARTUP_LOCK])?
+                            .get::<_, bool>(0),
+                        "another cluster startup is in progress"
+                    );
+                    // Prove standalone exclusion before schema work starts. The
+                    // normal runtime connections obtain their own shared locks.
+                    for schema in [Schema::Auth, Schema::Relay] {
+                        ensure!(
+                            client
+                                .query_one(
+                                    "SELECT pg_try_advisory_lock_shared($1)",
+                                    &[&schema.lock()]
+                                )?
+                                .get::<_, bool>(0),
+                            "standalone PostgreSQL server must stop before cluster startup"
+                        );
+                    }
+                    Ok(client)
+                })();
+                match result {
+                    Ok(client) => {
+                        if init.send(Ok(())).is_ok() {
+                            let _ = closed.recv();
+                        }
+                        drop(client);
+                    }
+                    Err(error) => {
+                        let _ = init.send(Err(redact_error(error)));
+                    }
                 }
-                Ok(client)
-            })();
-            match result {
-                Ok(client) => {
-                    if init.send(Ok(())).is_ok() { let _ = closed.recv(); }
-                    drop(client);
-                }
-                Err(error) => { let _ = init.send(Err(redact_error(error))); }
-            }
-        })?;
-        ready.recv().context("cluster startup guard unavailable")??;
-        Ok(Self { config, close: Some(close), worker: Some(worker) })
+            })?;
+        ready
+            .recv()
+            .context("cluster startup guard unavailable")??;
+        Ok(Self {
+            config,
+            close: Some(close),
+            worker: Some(worker),
+        })
     }
 
     pub(crate) fn config(&self) -> &PostgresConfig {
@@ -153,7 +176,9 @@ impl ClusterStartup {
 impl Drop for ClusterStartup {
     fn drop(&mut self) {
         self.close.take();
-        if let Some(worker)=self.worker.take() { let _=worker.join(); }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

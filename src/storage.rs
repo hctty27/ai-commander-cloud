@@ -5,8 +5,8 @@
 #[allow(dead_code)]
 mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
-pub(crate) use cluster::runtime as cluster_runtime;
 pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Work as ClusterWork};
+pub(crate) use cluster::runtime as cluster_runtime;
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -546,27 +546,50 @@ mod postgres_tests {
         // the serialized cluster startup token. Standalone remains excluded.
         let first = ClusterStartup::open(&cfg)?;
         assert!(ClusterStartup::open(&cfg).is_err());
-        let (mut a_auth, a_prepared) = AuthDb::open_tenant_prepare_backend(no_sqlite,&legacy,1020,Some(first.config()))?;
-        let (mut a_relay,a_marker)=Db::open_tenant_prepare_backend(no_sqlite,&a_prepared,&legacy,Some(first.config()))?;
-        let a_ready=a_auth.finish_tenant(&a_relay,&a_prepared,&a_marker,&legacy)?;
+        let (mut a_auth, a_prepared) =
+            AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1020, Some(first.config()))?;
+        let (mut a_relay, a_marker) =
+            Db::open_tenant_prepare_backend(no_sqlite, &a_prepared, &legacy, Some(first.config()))?;
+        let a_ready = a_auth.finish_tenant(&a_relay, &a_prepared, &a_marker, &legacy)?;
         a_relay.set_tenant_ready(&a_ready)?;
         drop(first);
-        assert!(Connection::postgres(&cfg,Schema::Auth).is_err());
-        assert!(Connection::postgres(&cfg,Schema::Relay).is_err());
-        let second=ClusterStartup::open(&cfg)?;
-        let (mut b_auth,b_prepared)=AuthDb::open_tenant_prepare_backend(no_sqlite,&legacy,1030,Some(second.config()))?;
-        let (mut b_relay,b_marker)=Db::open_tenant_prepare_backend(no_sqlite,&b_prepared,&legacy,Some(second.config()))?;
-        let b_ready=b_auth.finish_tenant(&b_relay,&b_prepared,&b_marker,&legacy)?;
+        assert!(Connection::postgres(&cfg, Schema::Auth).is_err());
+        assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
+        let second = ClusterStartup::open(&cfg)?;
+        let (mut b_auth, b_prepared) =
+            AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1030, Some(second.config()))?;
+        let (mut b_relay, b_marker) = Db::open_tenant_prepare_backend(
+            no_sqlite,
+            &b_prepared,
+            &legacy,
+            Some(second.config()),
+        )?;
+        let b_ready = b_auth.finish_tenant(&b_relay, &b_prepared, &b_marker, &legacy)?;
         b_relay.set_tenant_ready(&b_ready)?;
         drop(second);
-        assert_eq!(a_ready.legacy_account(),b_ready.legacy_account());
-        let shared=Uuid::new_v4();
-        a_relay.tenant_insert_device(owner,shared,"shared-fixture",&[4;32],"{}")?;
-        assert_eq!(b_relay.tenant_device_revoked(owner,shared,&[4;32])?,Some(false));
-        assert!(b_relay.tenant_revoke_owner(owner,shared,"{}")?);
-        assert_eq!(a_relay.tenant_device_revoked(owner,shared,&[4;32])?,Some(true));
-        drop((a_auth,a_relay,b_auth,b_relay));
-        assert!(Connection::postgres(&cfg,Schema::Relay).is_ok());
+        assert_eq!(a_ready.legacy_account(), b_ready.legacy_account());
+        let shared = Uuid::new_v4();
+        a_relay.tenant_insert_device(owner, shared, "shared-fixture", &[4; 32], "{}")?;
+        assert_eq!(
+            b_relay.tenant_device_revoked(owner, shared, &[4; 32])?,
+            Some(false)
+        );
+        let (credential_owner, snapshot) = b_relay.tenant_device_for_token(&[4; 32])?.unwrap();
+        assert_eq!((credential_owner, snapshot.id), (owner, shared));
+        assert!(b_relay.tenant_device_snapshot(other, shared)?.is_none());
+        assert!(b_relay.tenant_device_for_token(&[255; 32])?.is_none());
+        assert!(!b_relay.tenant_account_devices(other)?.iter().any(|d| d.id == shared));
+        assert!(b_relay.save_device_alias(Some(owner), shared, Some("peer-alias"))?);
+        assert_eq!(a_relay.tenant_device_snapshot(owner, shared)?.unwrap().alias.as_deref(), Some("peer-alias"));
+        assert!(b_relay.tenant_revoke_owner(owner, shared, "{}")?);
+        assert_eq!(
+            a_relay.tenant_device_revoked(owner, shared, &[4; 32])?,
+            Some(true)
+        );
+        assert!(a_relay.tenant_device_snapshot(owner, shared)?.unwrap().revoked);
+        assert!(a_relay.tenant_device_for_token(&[4; 32])?.is_none());
+        drop((a_auth, a_relay, b_auth, b_relay));
+        assert!(Connection::postgres(&cfg, Schema::Relay).is_ok());
         Ok(())
     }
     #[test]

@@ -139,7 +139,13 @@ struct Inner {
     // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
     call_resources: HashMap<Uuid, Arc<CallResources>>,
-    cluster_calls: HashMap<Uuid, (crate::storage::ClusterRoute, crate::oauth_issuer::TransferGrant)>,
+    cluster_calls: HashMap<
+        Uuid,
+        (
+            crate::storage::ClusterRoute,
+            crate::oauth_issuer::TransferGrant,
+        ),
+    >,
     cluster_enabled: bool,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
@@ -151,6 +157,47 @@ impl Inner {
         self.db
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("tenant database unavailable"))
+    }
+    fn refresh_cluster_credential(&mut self, hash: &[u8; 32]) -> Result<bool> {
+        let Some((account, durable)) = self.tenant_db()?.tenant_device_for_token(hash)? else {
+            return Ok(false);
+        };
+        let id = durable.id;
+        let scope = Scope::Tenant(account);
+        // Never replace a live connection or the state of an in-flight
+        // handshake. Its next authorization check compares durable state.
+        if let Some(local) = self.devices.get(&id) {
+            ensure!(local.scope == scope && bool::from(local.token_hash.ct_eq(hash)),
+                "cluster device identity changed");
+            if local.conn.is_some() || self.full_handshake_slots.contains_key(&id) {
+                return Ok(true);
+            }
+        }
+        self.devices.insert(id, Device {
+            scope,
+            name: durable.name,
+            alias: durable.alias,
+            token_hash: durable.hash,
+            revoked: durable.revoked,
+            conn: None,
+            binding: durable.binding,
+            platform: durable.platform,
+        });
+        Ok(true)
+    }
+    fn durable_cluster_device_matches(&self, id: Uuid, local: &Device) -> bool {
+        if !self.cluster_enabled {
+            return true;
+        }
+        let Scope::Tenant(account) = local.scope else {
+            return false;
+        };
+        let Ok(Some(durable)) = self.tenant_db().and_then(|db| db.tenant_device_snapshot(account,id)) else {
+            return false;
+        };
+        !durable.revoked && bool::from(local.token_hash.ct_eq(&durable.hash))
+            && durable.binding.as_ref().map(|b| (b.stamp(),b.wire_pending(),b.runtime_activated()))
+                == local.binding.as_ref().map(|b| (b.stamp(),b.wire_pending(),b.runtime_activated()))
     }
     fn call(&self, scope: Scope, id: Uuid) -> Result<Option<OwnedCall>> {
         if let Some(c) = self.calls.get(&id) {
@@ -495,9 +542,14 @@ impl Relay {
     // Runtime injection is kept internal until shared startup, authenticated
     // cross-node routing, and all rolling-update release gates are complete.
     #[allow(dead_code)]
-    pub(crate) fn with_cluster(mut self, runtime: Arc<crate::storage::cluster_runtime::Runtime>) -> Result<Self> {
-        ensure!(self.tenant && self.inner.lock().unwrap().tenant_db()?.cluster_compatible(),
-            "cluster requires a prepared PostgreSQL tenant");
+    pub(crate) fn with_cluster(
+        mut self,
+        runtime: Arc<crate::storage::cluster_runtime::Runtime>,
+    ) -> Result<Self> {
+        ensure!(
+            self.tenant && self.inner.lock().unwrap().tenant_db()?.cluster_compatible(),
+            "cluster requires a prepared PostgreSQL tenant"
+        );
         ensure!(runtime.ready(), "cluster runtime not ready");
         self.inner.lock().unwrap().cluster_enabled = true;
         self.cluster = Some(runtime);
@@ -1384,12 +1436,12 @@ impl Relay {
         let saved = match c.scope {
             Scope::Fixture => i.db.as_ref().map_or(Ok(()), |db| db.save_call(&c)),
             Scope::Tenant(account) => {
-                if let Some((route,grant))=i.cluster_calls.get(&c.id) {
-                    let result=i.tenant_db().and_then(|db| {
-                        if c.status=="interrupted" {
-                            db.tenant_interrupt_cluster_call(grant,&c,*route)
+                if let Some((route, grant)) = i.cluster_calls.get(&c.id) {
+                    let result = i.tenant_db().and_then(|db| {
+                        if c.status == "interrupted" {
+                            db.tenant_interrupt_cluster_call(grant, &c, *route)
                         } else {
-                            db.tenant_save_cluster_call(grant,&c,*route,consumed)
+                            db.tenant_save_cluster_call(grant, &c, *route, consumed)
                         }
                     });
                     match result {
@@ -1401,9 +1453,10 @@ impl Relay {
                 } else if i.cluster_enabled {
                     return false;
                 } else {
-                    i.tenant_db().and_then(|db| db.tenant_save_call_metered(account, &c, consumed))
+                    i.tenant_db()
+                        .and_then(|db| db.tenant_save_call_metered(account, &c, consumed))
                 }
-            },
+            }
         };
         if saved.is_err() {
             i.healthy = false;
@@ -1955,26 +2008,26 @@ impl Relay {
                     return Err(fail("database disk pressure; call was not dispatched"));
                 };
                 let (cluster_guard, cluster_call) = if let Some(cluster) = &self.cluster {
-                    let Some(route)=c.cluster_route else {
+                    let Some(route) = c.cluster_route else {
                         return Err(fail("cluster device route unavailable; nothing ran"));
                     };
-                    let Some(grant)=access.grant.as_ref() else {
+                    let Some(grant) = access.grant.as_ref() else {
                         return Err(fail("cluster call requires authenticated OAuth family"));
                     };
-                    let Some(guard)=cluster.admit(crate::storage::ClusterWork::Call) else {
+                    let Some(guard) = cluster.admit(crate::storage::ClusterWork::Call) else {
                         return Err(fail("cluster node draining or unavailable; nothing ran"));
                     };
-                    (Some(guard),Some((route,grant.clone())))
+                    (Some(guard), Some((route, grant.clone())))
                 } else {
-                    (None,None)
+                    (None, None)
                 };
-                let admission=i.tenant_db().and_then(|db| {
-                    if let Some((route,grant))=&cluster_call {
-                        match db.tenant_insert_cluster_call(grant,&record,*route,quota_period)? {
-                            crate::db::ClusterAdmission::Admitted=>Ok(Some(true)),
-                            crate::db::ClusterAdmission::QuotaExhausted=>Ok(None),
-                            crate::db::ClusterAdmission::Duplicate=>Ok(Some(false)),
-                            crate::db::ClusterAdmission::Unavailable=>Ok(Some(false)),
+                let admission = i.tenant_db().and_then(|db| {
+                    if let Some((route, grant)) = &cluster_call {
+                        match db.tenant_insert_cluster_call(grant, &record, *route, quota_period)? {
+                            crate::db::ClusterAdmission::Admitted => Ok(Some(true)),
+                            crate::db::ClusterAdmission::QuotaExhausted => Ok(None),
+                            crate::db::ClusterAdmission::Duplicate => Ok(Some(false)),
+                            crate::db::ClusterAdmission::Unavailable => Ok(Some(false)),
                         }
                     } else {
                         match quota_period {
@@ -1985,8 +2038,8 @@ impl Relay {
                 });
                 match admission {
                     Ok(Some(true)) => {
-                        if let Some(cluster_call)=cluster_call {
-                            i.cluster_calls.insert(id,cluster_call);
+                        if let Some(cluster_call) = cluster_call {
+                            i.cluster_calls.insert(id, cluster_call);
                         }
                         i.calls.insert(id, OwnedCall { scope, record });
                         i.call_resources.insert(
@@ -2117,6 +2170,7 @@ impl Relay {
         i.healthy
             && i.devices.get(&stamp.device_id()).is_some_and(|d| {
                 !d.revoked
+                    && i.durable_cluster_device_matches(stamp.device_id(),d)
                     && d.wire_ready()
                     && d.allows(access)
                     && d.binding.as_ref().and_then(|b| b.access_grant()).as_ref()
@@ -2392,7 +2446,8 @@ impl Relay {
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
-        let interrupted = (c.family_runtime || c.cluster_route.is_some()) && (interrupted || !still || !authorization_current);
+        let interrupted = (c.family_runtime || c.cluster_route.is_some())
+            && (interrupted || !still || !authorization_current);
         let outcome_unknown = interrupted && record.status == "executing";
         record.status = if interrupted {
             "interrupted".into()
@@ -3925,7 +3980,8 @@ fn bound_full_snapshot(
         return None;
     }
     let device = i.devices.get(&id)?;
-    if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash)) {
+    if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash))
+        || !i.durable_cluster_device_matches(id,device) {
         return None;
     }
     let binding = device.binding.as_ref().filter(|b| {
@@ -4397,7 +4453,7 @@ async fn full_runtime_handshake(
             send_agent_close(&mut socket, 1013, "cluster requires a tenant device").await;
             return;
         };
-        match cluster.claim_device(account,id,generation).await {
+        match cluster.claim_device(account, id, generation).await {
             Ok(Some(lease)) => Some(lease),
             _ => {
                 // This is a transient route/drain refusal, not revoked pairing.
@@ -4507,7 +4563,14 @@ async fn agent(
     };
     let sha = digest(token);
     let (id, scope, wire) = {
-        let i = s.inner.lock().unwrap();
+        let mut i = s.inner.lock().unwrap();
+        if i.cluster_enabled {
+            match i.refresh_cluster_credential(&sha) {
+                Ok(true) => (),
+                Ok(false) => return status(StatusCode::UNAUTHORIZED, "unknown or revoked device token"),
+                Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, "persistent relay state unavailable"),
+            }
+        }
         if !i.healthy {
             return status(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -4568,7 +4631,10 @@ async fn agent(
         .map(str::to_owned);
     let platform = authenticated_platform_claim(&h);
     if s.cluster.is_some() && wire != AgentWire::Runtime {
-        return status(StatusCode::SERVICE_UNAVAILABLE, "cluster native runtime required");
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cluster native runtime required",
+        );
     }
     if wire == AgentWire::Runtime {
         if s.with_current_bound_full(id, &sha, false, |i, _| {
@@ -4762,7 +4828,7 @@ async fn agent_conn(
                     d.conn = Some(Connection {
                         scope,
                         generation,
-            cluster_route: None,
+                        cluster_route: None,
                         runtime: None,
                         release_version,
                         update: None,
@@ -7329,7 +7395,7 @@ mod dormant_client_binding_tests {
                     conn: Some(Connection {
                         scope: Scope::Fixture,
                         generation,
-            cluster_route: None,
+                        cluster_route: None,
                         runtime: Some(runtime.clone()),
                         release_version: None,
                         update: None,
@@ -7539,7 +7605,7 @@ mod stale_wire_pending_tests {
                         conn: Some(Connection {
                             scope: Scope::Fixture,
                             generation,
-            cluster_route: None,
+                            cluster_route: None,
                             runtime: None,
                             release_version: None,
                             update: None,

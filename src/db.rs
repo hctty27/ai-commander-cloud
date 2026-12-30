@@ -267,6 +267,53 @@ impl Db {
         }
         Ok(out)
     }
+    // Cluster callers must refresh exact durable device state instead of
+    // interpreting the process-local startup cache as authority.
+    pub(crate) fn tenant_device_snapshot(
+        &self,
+        account: AccountId,
+        id: Uuid,
+    ) -> Result<Option<SavedDevice>> {
+        self.checked_tenant()?;
+        let mut rows = self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id WHERE d.account_id=?1 AND d.id=?2",
+            params![account.db(), id.to_string()],
+        )?;
+        ensure!(rows.len() <= 1, "duplicate durable device identity");
+        Ok(rows.pop())
+    }
+    pub(crate) fn tenant_device_for_token(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<(AccountId, SavedDevice)>> {
+        self.checked_tenant()?;
+        // The unique durable token index is shared by both nodes; take the
+        // tenant from that exact row, never from an agent-supplied account.
+        let owner: Option<String> = self.conn.query_row(
+            "SELECT d.account_id FROM devices d JOIN tenant_owners o ON o.account_id=d.account_id
+             WHERE d.token_hash=?1 AND d.revoked=0",
+            [hash.as_slice()],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let account = AccountId::from_db(&owner)?;
+        let mut rows = self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id
+              WHERE d.token_hash=?1 AND d.account_id=?2 AND d.revoked=0",
+            params![hash.as_slice(), owner],
+        )?;
+        ensure!(rows.len() <= 1, "duplicate durable device credential");
+        Ok(rows.pop().map(|device| (account,device)))
+    }
+    pub(crate) fn tenant_account_devices(&self, account: AccountId) -> Result<Vec<SavedDevice>> {
+        self.checked_tenant()?;
+        self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id WHERE d.account_id=?1",
+            [account.db()],
+        )
+    }
     pub(crate) fn tenant_insert_device(
         &self,
         account: AccountId,
@@ -744,10 +791,13 @@ impl Db {
         self.load_devices()
     }
     fn load_devices(&self) -> Result<Vec<SavedDevice>> {
-        let mut q = self
-            .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id")?;
-        let rows = q.query_map([], |r| {
+        self.load_devices_where("", [])
+    }
+    fn load_devices_where<P: crate::storage::Params>(&self, suffix: &str, params: P) -> Result<Vec<SavedDevice>> {
+        // All suffixes above are fixed SQL; values remain bound parameters.
+        let sql = format!("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id{suffix}");
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

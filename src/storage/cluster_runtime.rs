@@ -69,7 +69,12 @@ impl Runtime {
                 }
             }
         });
-        Ok(Self { controller, broker, responder, heartbeat })
+        Ok(Self {
+            controller,
+            broker,
+            responder,
+            heartbeat,
+        })
     }
 
     pub(crate) fn node(&self) -> Uuid {
@@ -101,8 +106,15 @@ impl Runtime {
         self.ready().then(|| self.controller.admit(work)).flatten()
     }
 
-    pub(crate) async fn lookup(&self, account: crate::account_auth::AccountId, device: Uuid) -> Result<Option<Route>> {
-        self.controller.actor().call(move |r| r.lookup(account, device)).await
+    pub(crate) async fn lookup(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+    ) -> Result<Option<Route>> {
+        self.controller
+            .actor()
+            .call(move |r| r.lookup(account, device))
+            .await
     }
 
     pub(crate) async fn claim_device(
@@ -111,9 +123,14 @@ impl Runtime {
         device: Uuid,
         generation: Uuid,
     ) -> Result<Option<DeviceLease>> {
-        let Some(guard) = self.admit(Work::Connection) else { return Ok(None); };
+        let Some(guard) = self.admit(Work::Connection) else {
+            return Ok(None);
+        };
         let registry = self.controller.actor();
-        let Some(route) = registry.call(move |r| r.claim(account,device,generation)).await? else {
+        let Some(route) = registry
+            .call(move |r| r.claim(account, device, generation))
+            .await?
+        else {
             return Ok(None);
         };
         let (lost, wait) = watch::channel(false);
@@ -125,14 +142,27 @@ impl Runtime {
             loop {
                 timer.tick().await;
                 if matches!(controller.snapshot().phase, Phase::Faulted | Phase::Sealed)
-                    || !matches!(renew_registry.call(move |r| r.renew(account,device,route)).await, Ok(true))
+                    || !matches!(
+                        renew_registry
+                            .call(move |r| r.renew(account, device, route))
+                            .await,
+                        Ok(true)
+                    )
                 {
                     let _ = lost.send(true);
                     break;
                 }
             }
         });
-        Ok(Some(DeviceLease { route, account, device, registry, renew, wait, guard: Some(guard) }))
+        Ok(Some(DeviceLease {
+            route,
+            account,
+            device,
+            registry,
+            renew,
+            wait,
+            guard: Some(guard),
+        }))
     }
 }
 
@@ -171,7 +201,10 @@ impl DeviceLease {
         let account = self.account;
         let device = self.device;
         let route = self.route;
-        let released = self.registry.call(move |r| r.release(account,device,route)).await?;
+        let released = self
+            .registry
+            .call(move |r| r.release(account, device, route))
+            .await?;
         ensure!(released || self.lost(), "device route release refused");
         self.guard.take();
         Ok(())
@@ -191,7 +224,9 @@ impl Drop for DeviceLease {
                 let route = self.route;
                 runtime.spawn(async move {
                     let _guard = guard;
-                    let _ = registry.call(move |r| r.release(account,device,route)).await;
+                    let _ = registry
+                        .call(move |r| r.release(account, device, route))
+                        .await;
                 });
             }
         }
@@ -231,24 +266,36 @@ mod tests {
         let setup = cfg.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut registry = super::super::Registry::connect(&setup)?;
+            // Durable relay triggers use the same schema search path as the
+            // normal relay connection; a raw registry fixture must set it too.
+            registry.client.batch_execute("SET search_path TO aic_relay, pg_catalog")
+                .map_err(|e| anyhow::anyhow!("fixture relay schema: {:?}", e.code()))?;
             let hash = crate::wire::digest(&crate::wire::secret());
             registry.client.execute(
                 "INSERT INTO aic_relay.tenant_owners(account_id) VALUES($1)",
                 &[&account.db()],
-            )?;
+            ).map_err(|e| anyhow::anyhow!("fixture owner insert: {:?}", e.code()))?;
             registry.client.execute(
                 "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
                  VALUES($1,'cluster-runtime-fixture',$2,0,$3)",
                 &[&device.to_string(), &hash.as_slice(), &account.db()],
-            )?;
+            ).map_err(|e| anyhow::anyhow!("fixture device insert: {:?}", e.code()))?;
             Ok(())
-        }).await??;
+        })
+        .await??;
         let a = Runtime::open(cfg.clone(), broker()?).await?;
         let b = Runtime::open(cfg, broker()?).await?;
         assert!(a.ready() && b.ready());
-        let lease = a.claim_device(account,device,Uuid::new_v4()).await?.unwrap();
-        assert_eq!(b.lookup(account,device).await?,Some(lease.route()));
-        assert!(b.claim_device(account,device,Uuid::new_v4()).await?.is_none());
+        let lease = a
+            .claim_device(account, device, Uuid::new_v4())
+            .await?
+            .unwrap();
+        assert_eq!(b.lookup(account, device).await?, Some(lease.route()));
+        assert!(
+            b.claim_device(account, device, Uuid::new_v4())
+                .await?
+                .is_none()
+        );
         assert!(a.begin_drain(b.node()).await?);
         assert!(!a.ready());
         assert!(a.admit(Work::Call).is_none());
@@ -256,9 +303,12 @@ mod tests {
         let old = lease.route();
         lease.release().await?;
         assert!(a.finish_drain(b.node()).await?);
-        let next = b.claim_device(account,device,Uuid::new_v4()).await?.unwrap();
-        assert!(next.route().fence>old.fence);
-        assert_eq!(a.lookup(account,device).await?,Some(next.route()));
+        let next = b
+            .claim_device(account, device, Uuid::new_v4())
+            .await?
+            .unwrap();
+        assert!(next.route().fence > old.fence);
+        assert_eq!(a.lookup(account, device).await?, Some(next.route()));
         next.release().await?;
         Ok(())
     }
