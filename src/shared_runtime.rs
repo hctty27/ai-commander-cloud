@@ -1086,6 +1086,11 @@ pub(super) async fn execute(
             Frame::Job { lease: entry.lease.clone(), job_sequence: sequence, job },
             true,
         ).await? {
+            if entry.current(s, stamp) {
+                retain = true;
+                outcome = "denied";
+                return Ok(fail("shared call not admitted; nothing ran"));
+            }
             close_lease(socket, &entry.binding, entry.lease.clone(), None).await?;
             outcome = "revoked";
             return Ok(fail("shared authorization revoked; nothing ran"));
@@ -1096,10 +1101,10 @@ pub(super) async fn execute(
         loop {
             tokio::select! {
                 _ = check.tick() => {
-                    if !entry.current(s, stamp) || call.reply.as_ref().is_none_or(|r| r.is_closed()) {
+                    if !entry.current(s, stamp) {
                         close_lease(socket, &entry.binding, entry.lease.clone(), Some(sequence)).await?;
                         outcome = "revoked";
-                        return Ok(fail("shared authorization revoked or caller disconnected; outcome uncertain"));
+                        return Ok(fail("shared authorization revoked; outcome uncertain"));
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -1137,11 +1142,11 @@ pub(super) async fn execute(
                     audit_record(store, &call, lease_id, outcome)?;
                     Ok(reply.take().is_some_and(|tx| tx.send(value).is_ok()))
                 });
-            if matches!(&published, Ok(Some(true))) && retain {
+            if matches!(&published, Ok(Some(_))) && retain {
                 session.entries.insert(key, entry);
             } else {
-                // Do not keep inaccessible process/search handles when the
-                // result cannot be published or its exact authority is revoked.
+                // A disappeared HTTP waiter is not revocation. Retire only
+                // when the authorization/audit fence itself fails.
                 close_lease(socket, &entry.binding, entry.lease, None).await?;
                 let message = if matches!(&published, Ok(None)) {
                     let _ = audit_shared(s, &call, lease_id, "revoked");
@@ -1157,6 +1162,9 @@ pub(super) async fn execute(
         }
         Ok(value) => {
             let _ = audit_shared(s, &call, lease_id, outcome);
+            if retain {
+                session.entries.insert(key, entry);
+            }
             if let Some(tx) = reply.take() {
                 let _ = tx.send(value);
             }
