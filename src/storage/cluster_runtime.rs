@@ -555,6 +555,13 @@ mod tests {
             registry
                 .client
                 .execute(
+                    "INSERT INTO aic_auth.local_accounts(id,created,auth_version) VALUES($1,1,1)",
+                    &[&account.db()],
+                )
+                .map_err(|e| anyhow::anyhow!("fixture auth account insert: {:?}", e.code()))?;
+            registry
+                .client
+                .execute(
                     "INSERT INTO aic_relay.tenant_owners(account_id) VALUES($1)",
                     &[&account.db()],
                 )

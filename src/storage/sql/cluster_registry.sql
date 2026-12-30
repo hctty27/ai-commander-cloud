@@ -24,11 +24,24 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transient_routes (
     kind TEXT NOT NULL CHECK (kind IN ('oidc_state','consent','authorization_code','pairing','review','mcp_session','transfer')),
     route_hash BYTEA NOT NULL CHECK (length(route_hash)=32),
     node_id TEXT NOT NULL REFERENCES aic_cluster.nodes(id),
-    account_id TEXT REFERENCES aic_relay.tenant_owners(account_id),
+    -- OAuth users can authorize before any device or relay owner row exists.
+    account_id TEXT REFERENCES aic_auth.local_accounts(id),
     expires_at TIMESTAMPTZ NOT NULL,
     retired BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY(kind,route_hash)
 );
+-- Upgrade only the exact earlier candidate constraint. The authenticated
+-- account store, not the device registry, is authoritative for this binding.
+DO $ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint
+        WHERE conrelid='aic_cluster.transient_routes'::regclass
+          AND conname='transient_routes_account_id_fkey'
+          AND confrelid='aic_relay.tenant_owners'::regclass) THEN
+        ALTER TABLE aic_cluster.transient_routes DROP CONSTRAINT transient_routes_account_id_fkey;
+        ALTER TABLE aic_cluster.transient_routes ADD CONSTRAINT transient_routes_account_id_fkey
+            FOREIGN KEY(account_id) REFERENCES aic_auth.local_accounts(id);
+    END IF;
+END $;
 CREATE INDEX IF NOT EXISTS cluster_transient_routes_node
     ON aic_cluster.transient_routes(node_id,expires_at);
 CREATE INDEX IF NOT EXISTS cluster_transient_routes_expiry
