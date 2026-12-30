@@ -3,9 +3,12 @@ Only synthetic clients, verified temporary CA, native temporary roots, private
 loopback peer routes. Credentials and bytes are never printed in diagnostics.
 """
 import concurrent.futures
+import contextlib
 import hashlib
 import http.client
 import json
+import math
+import statistics
 import os
 import secrets
 import shutil
@@ -23,7 +26,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             rpc, check, *, a_device, a_root, b_device, b_root, main,
             sibling_space, create_space, add_device, remove_member, listing,
             usage, wait, http_connections, pg_probe=None, new_http_family=None,
-            mixed_copy=None, old_cloud_peer=None):
+            mixed_copy=None, old_cloud_peer=None, renew_access=None):
     assert os.environ.get('AIC_TEST_SHARED_HTTP') == '1'
     assert member_sibling and len(http_connections) == 2
     origin = urllib.parse.urlsplit(issuer)
@@ -73,16 +76,16 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         assert row['digest'] == hashlib.sha256(row['receipt'].encode()).hexdigest(), 'durable receipt digest mismatch'
         if pg_probe: pg_probe(value,device,space,direction)
 
-    def actor_tool(node, name, args, token=member):
-        return rpc(requests[node], token, name, args)
+    def actor_tool(node, name, args, token=None):
+        return rpc(requests[node], member if token is None else token, name, args)
 
-    def status(grant, node=1, token=member):
+    def status(grant, node=1, token=None):
         result = actor_tool(node, 'file_transfer_status', {'transferId': grant['transfer_id']}, token)
         if result.get('isError', False):
             return None
         return json.loads(result['content'][0]['text'])
 
-    def phase(grant, expected, node=1, token=member):
+    def phase(grant, expected, node=1, token=None):
         end = time.monotonic() + 60
         while time.monotonic() < end:
             value = status(grant, node, token)
@@ -95,7 +98,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             time.sleep(.1)
         raise AssertionError('shared raw HTTP phase deadline')
 
-    def grant(node, device, path, name, space=None, token=member):
+    def grant(node, device, path, name, space=None, token=None):
         args = {'deviceId': device, 'path': str(path)}
         if space is not None:
             args['spaceId'] = space
@@ -116,8 +119,8 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         assert not parsed.query and not parsed.fragment and parsed.username is None
         return parsed.path
 
-    def headers(value, token=member):
-        return [('Authorization', 'Bearer ' + token),
+    def headers(value, token=None):
+        return [('Authorization', 'Bearer ' + (member if token is None else token)),
                 ('X-AIC-Transfer-Capability', value['transfer_capability'])]
 
     def open_request(node, value, upload, fields, length=None, timeout=20, path_override=None):
@@ -417,6 +420,81 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     check('four cluster shared HTTP transfers charged actual actor once, not physical owner or range requests',
           usage()['used'] == baseline + 4 and owner_used() == physical_owner_before)
 
+    # Exercise actual native route renewal concurrently with repeated HTTP
+    # authority transactions. Small bounded ranges retain real SQL/HTTPS
+    # behavior without changing production heartbeat or transfer timers.
+    def fresh_access():
+        nonlocal owner, member, member_sibling
+        if renew_access is not None:
+            owner, member, member_sibling = renew_access()
+    def deadlocks():
+        return int(query("SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()"))
+    def heartbeat_snapshot():
+        for device in (a_device,b_device):uuid.UUID(device)
+        rows = query("SELECT device_id||':'||extract(epoch FROM expires_at)::text FROM aic_cluster.device_routes "
+                     f"WHERE device_id IN ('{a_device}','{b_device}') AND ready ORDER BY device_id")
+        result = {line.split(':',1)[0]:float(line.split(':',1)[1]) for line in rows.splitlines()}
+        assert set(result)=={a_device,b_device}
+        return result
+    def owner_read():
+        result=actor_tool(1,'read_file',{'deviceId':a_device,'path':str(legacy_source)},owner)
+        deadline=time.monotonic()+15
+        while (result.get('structuredContent') or {}).get('status') in ('pending','executing') and time.monotonic()<deadline:
+            result=actor_tool(1,'get_tool_result',{'call_id':result['structuredContent']['call_id']},owner)
+        assert not result.get('isError',False) and legacy_payload.decode() in json.dumps(result)
+    @contextlib.contextmanager
+    def unaffected_pressure(label):
+        # Keep one independently admitted shared download reading both actual
+        # ingress routes throughout the revocation/heartbeat stress. Only
+        # fixed status/byte-equality diagnostics escape the test.
+        value,payload=retained[1]
+        token=member
+        finished=threading.Event();started=threading.Event();errors=[];successful=[]
+        def worker():
+            index=0
+            try:
+                while not finished.is_set():
+                    start=(index*4093)%(len(payload)-4096)
+                    code,body,_=http(index%2,value,False,headers(value,token)+[('Range',f'bytes={start}-{start+4095}')])
+                    matched=body==payload[start:start+4096]
+                    if code!=206 or not matched:
+                        errors.append((code,matched));return
+                    successful.append(True);started.set();index+=1
+                    if finished.wait(.025):break
+            except (OSError,http.client.HTTPException,AssertionError) as exc:
+                errors.append((type(exc).__name__,False))
+            finally:started.set()
+        thread=threading.Thread(target=worker,daemon=True);thread.start()
+        try:
+            assert started.wait(30) and successful and not errors, ('sibling pressure start',errors)
+            yield successful
+        finally:
+            finished.set();thread.join(timeout=35)
+        assert not thread.is_alive() and successful and not errors, ('sibling pressure',label,errors)
+        owner_read()
+        print('PASS uninterrupted independent shared range and physical owner read during',label,'samples',len(successful),flush=True)
+    fresh_access()
+    deadlock_baseline=deadlocks()
+    stress_target=a_root/'cluster-shared-http-heartbeat-stress.bin'
+    stress_payload=os.urandom(32*16384+19)
+    stress=grant(1,a_device,stress_target,'prepare_file_upload',main[0])
+    initial_heartbeat=heartbeat_snapshot()
+    started=time.monotonic()
+    with unaffected_pressure('continuous upload and native route heartbeats') as samples:
+        for index,offset in enumerate(range(0,len(stress_payload),16384)):
+            part=stress_payload[offset:offset+16384]
+            code,body,_=http(index%2,stress,True,headers(stress)+[('Content-Range',f'bytes {offset}-{offset+len(part)-1}/{len(stress_payload)}')],part)
+            assert code==202 and json.loads(body)['offset']==offset+len(part), ('heartbeat concurrent range',code,index)
+            # Actual operations span two heartbeat intervals even on a very
+            # fast runner; keep data requests active, not synthetic PG writes.
+            if index<32:time.sleep(max(0,started+(index+1)*.35-time.monotonic()))
+        final=phase(stress,'completed',1)
+        assert final['sha256']==hashlib.sha256(stress_payload).hexdigest() and stress_target.read_bytes()==stress_payload
+        later_heartbeat=heartbeat_snapshot()
+        check('continuous shared raw upload and download overlap both exact real route heartbeat renewals',
+              min(later_heartbeat[k]-initial_heartbeat[k] for k in initial_heartbeat)>0 and len(samples)>=2)
+    assert deadlocks()==deadlock_baseline, 'PostgreSQL deadlock during real raw heartbeat traffic'
+
     # A newly minted, distinct synthetic OAuth family may rotate its own
     # token without borrowing any primary-family or owner credential. The
     # new token of that same family must access its exact original grant;
@@ -437,16 +515,34 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             if not introspect(extra)['active']:
                 for node in (0, 1):
                     denies_bytes(node, family_dl, False, headers(family_dl, extra))
-            revoke()
-            assert not introspect(fresh)['active']
-            for node in (0, 1):
-                denies_bytes(node, family_dl, False, headers(family_dl, fresh))
-            # A revoked bearer may be refused before MCP JSON-RPC dispatch
-            # (HTTP 401), so only query the still-authorized primary actor.
-            check('fresh token of same exact HTTP family works; revoked family cannot retrieve bytes',
-                  denied_status(family_dl, member) and
-                  http(0, retained[0][0], False, headers(retained[0][0]) + [('Range', 'bytes=0-255')])[:2]
-                    == (206, retained[0][1][:256]))
+            family_target=a_root/'cluster-shared-http-family-revoked.bin'
+            family_payload=retained[0][1]
+            family_up=grant(1,a_device,family_target,'prepare_file_upload',main[0],fresh)
+            family_conn=open_request(1,family_up,True,headers(family_up,fresh)+[
+                ('Content-Range',f'bytes 0-{len(family_payload)-1}/{len(family_payload)}')],len(family_payload))
+            try:
+                half=len(family_payload)//2;family_conn.send(family_payload[:half])
+                wait(lambda:(status(family_up,0,fresh) or {}).get('bytes_transferred',0)>0)
+                with unaffected_pressure('exact OAuth family revoke during upload and sibling download'):
+                    revoke()
+                    assert not introspect(fresh)['active']
+                    try:
+                        family_conn.send(family_payload[half:])
+                        response=family_conn.getresponse();assert response.status!=202
+                        response.read()
+                    except (OSError,http.client.HTTPException):pass
+                    for node in (0,1):
+                        denies_bytes(node,family_dl,False,headers(family_dl,fresh))
+                        denies_bytes(node,family_up,True,headers(family_up,fresh),b'x')
+                    # A revoked bearer may be refused before MCP JSON-RPC.
+                    # Query the still-authorized primary only and keep its
+                    # exact original ready range unchanged.
+                    check('fresh token of same exact HTTP family works; revoked family cannot retrieve bytes',
+                          denied_status(family_dl,member) and
+                          http(0,retained[0][0],False,headers(retained[0][0])+[('Range','bytes=0-255')])[:2]==(206,retained[0][1][:256]))
+                    check('revoked exact OAuth family interrupts active upload without native commit',
+                          not family_target.exists() and denied_status(family_up,member))
+            finally:family_conn.close()
         finally:
             revoke()
 
@@ -462,14 +558,15 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     try:
         conn.send(payload[:half])
         wait(lambda: (status(up, 0) or {}).get('bytes_transferred', 0) > 0)
-        remove_member(revoked, peer_req)
-        try:
-            conn.send(payload[half:])
-            response = conn.getresponse()
-            assert response.status != 202
-            response.read()
-        except (OSError, http.client.HTTPException):
-            pass
+        with unaffected_pressure('exact member revoke during upload'):
+            remove_member(revoked, peer_req)
+            try:
+                conn.send(payload[half:])
+                response = conn.getresponse()
+                assert response.status != 202
+                response.read()
+            except (OSError, http.client.HTTPException):
+                pass
     finally:
         conn.close()
     for node in (0, 1):
@@ -489,9 +586,10 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     dl = grant(0, b_device, large, 'download_device_file', stream_space[0])
     phase(dl, 'ready', 1)
 
-    # Same-host sample, not a production benchmark: compare the same file
-    # bytes through the same remote HTTP ingress once under shared and owned
-    # authority. Stream hashes in bounded chunks, not a large in-memory read.
+    # Same-host samples, not a production benchmark. Alternate the same
+    # shared and personal ready grant/file/ingress three times. Report nearest
+    # rank P95 latency (n=3), median latency and measured throughput; no
+    # production inference. Stream hashes in bounded 1MiB reads.
     def measure_download(value, fields):
         began = time.monotonic()
         conn = open_request(0, value, False, fields, timeout=30)
@@ -507,22 +605,40 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         finally:
             conn.close()
         assert size == total
-        return measured.hexdigest(), size / CHUNK / (time.monotonic() - began)
+        elapsed=time.monotonic()-began
+        return measured.hexdigest(),elapsed,size/CHUNK/elapsed
 
-    shared_sha, shared_rate = measure_download(dl, headers(dl))
+    fresh_access()
     personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
     assert not personal.get('isError', False), 'personal HTTP benchmark admission refused'
     personal = json.loads(personal['content'][0]['text'])
     phase(personal, 'ready', 1, owner)
-    personal_sha, personal_rate = measure_download(personal, [('Authorization', personal['authorization_header'])])
     zero_hash = hashlib.sha256()
     for _ in range(total // CHUNK):
         zero_hash.update(b'\0' * CHUNK)
     zero_hash.update(b'\0' * (total % CHUNK))
-    check('32 MiB cross-node shared and personal HTTP download hashes match using bounded client reads',
-          shared_sha == personal_sha == zero_hash.hexdigest())
-    print('MEASURE same-host 32MiB HTTP download MiB/s shared', round(shared_rate,2),
-          'personal',round(personal_rate,2),'single sample',flush=True)
+    expected_hash=zero_hash.hexdigest()
+    timings={'shared':[],'personal':[]}
+    for index in range(3):
+        for mode in (('shared','personal') if index%2==0 else ('personal','shared')):
+            fresh_access()
+            value,fields=(dl,headers(dl)) if mode=='shared' else (personal,[('Authorization',personal['authorization_header'])])
+            actual,elapsed,rate=measure_download(value,fields)
+            assert actual==expected_hash, ('32 MiB exact benchmark hash',mode,index)
+            timings[mode].append((elapsed,rate))
+            # Keep exact original sibling grant live under its own capability;
+            # validity here is an independent check, not a benchmark sample.
+            for retained_grant,retained_payload in retained:
+                code,body,_=http(0,retained_grant,False,headers(retained_grant)+[('Range','bytes=0-255')])
+                assert code==206 and body==retained_payload[:256]
+    for mode,samples in timings.items():
+        elapsed=sorted(x[0] for x in samples);rates=[x[1] for x in samples]
+        print('MEASURE same-host 32MiB HTTP download',mode,'n',len(samples),
+              'P50 seconds',round(statistics.median(elapsed),3),'P95 seconds',round(elapsed[math.ceil(.95*len(elapsed))-1],3),
+              'P50 MiB/s',round(statistics.median(rates),2),'raw seconds',[round(x,3) for x in elapsed],flush=True)
+    check('32 MiB cross-node shared and personal HTTP download each exact SHA in three samples',
+          all(len(x)==3 for x in timings.values()))
+    fresh_access()
     conn = open_request(0, dl, False, headers(dl), timeout=15)
     read = 0
     try:
@@ -532,14 +648,15 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         assert first == b'\0' * len(first) and len(first) == 65536
         read = len(first)
         row = next(row for row in stream_space[3] if row[1] == b_device)
-        assert req(row[0] + '/cancel', obj={'device_id': b_device, 'share_epoch': row[2]}, headers=ah)[0] == 200
-        try:
-            while read < total:
-                part = response.read(CHUNK)
-                if not part: break
-                read += len(part)
-        except (OSError, http.client.HTTPException):
-            pass
+        with unaffected_pressure('exact device withdrawal during streaming'):
+            assert req(row[0] + '/cancel', obj={'device_id': b_device, 'share_epoch': row[2]}, headers=ah)[0] == 200
+            try:
+                while read < total:
+                    part = response.read(CHUNK)
+                    if not part: break
+                    read += len(part)
+            except (OSError, http.client.HTTPException):
+                pass
     finally:
         conn.close()
     for node in (0, 1):
@@ -551,6 +668,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         code, body, _ = http(0, dl, False, headers(dl) + [('Range', 'bytes=0-255')])
         assert code == 206 and body == payload[:256]
     wait(lambda: usage()['reserved'] == 0)
+    check('real raw transfer heartbeat/revocation pressure produced no new PostgreSQL deadlocks',deadlocks()==deadlock_baseline)
     check('revoked HTTP grants preserve other shared receipts and physical owner scope',
           a_device in listing(req, owner) and b_device in listing(peer_req, owner)
           and main[0] in {s['id'] for s in listing(req, member)[a_device]['shared_spaces']}

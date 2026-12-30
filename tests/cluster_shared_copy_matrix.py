@@ -241,6 +241,10 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
         if os.environ.get('AIC_TEST_SHARED_HTTP') == '1':
             if renew_tokens: owner_token,_,member_token,member_sibling=renew_tokens(240)
             from cluster_shared_http_matrix import execute as shared_http
+            def renew_http_access():
+                nonlocal owner_token,member_token,member_sibling
+                if renew_tokens:owner_token,_,member_token,member_sibling=renew_tokens(240)
+                return owner_token,member_token,member_sibling
             def mixed_copy(ingress=peer_req,label="metadata"):
                 before_mixed = usage()['used']
                 destination = b_root / ('cluster-mixed-legacy-shared-copy-'+label+'.bin')
@@ -252,7 +256,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
                 a_device=a_device,a_root=a_root,b_device=b_device,b_root=b_root,main=main,
                 sibling_space=sibling_space,create_space=create_space,add_device=add_device,
                 remove_member=remove_member,listing=listing,usage=usage,wait=wait,
-                http_connections=http_connections,new_http_family=new_http_family,mixed_copy=mixed_copy,old_cloud_peer=old_cloud_peer)
+                http_connections=http_connections,new_http_family=new_http_family,mixed_copy=mixed_copy,old_cloud_peer=old_cloud_peer,renew_access=renew_http_access)
         else:
             # Existing v0.5.0 compatibility fixture explicitly refuses raw
             # clustered HTTP unless the new synthetic fixture mode is on.
