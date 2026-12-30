@@ -4823,6 +4823,7 @@ async fn full_runtime_conn(
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
     let mut share_cursor = 0usize;
+    let mut share_pending = None;
     let mut recoverable = false;
     loop {
         tokio::select! {
@@ -4851,7 +4852,7 @@ async fn full_runtime_conn(
                 if share_runtime {
                     let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
                     if session.quiesce(&mut socket).await.is_err() {break;}
-                    if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor).await.is_err(){break;}
+                    if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
                 }
                 if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
@@ -5792,7 +5793,11 @@ impl ServerHandler for Mcp {
         let mut r = ListToolsResult::default();
         r.tools = list_tools();
         if shared_runtime::enabled() {
-            if let Some(entry) = r.tools.iter_mut().find(|tool| tool.name.as_ref() == "list_devices") {
+            if let Some(entry) = r
+                .tools
+                .iter_mut()
+                .find(|tool| tool.name.as_ref() == "list_devices")
+            {
                 *entry = tool(
                     "list_devices",
                     "List this account's own and explicitly shared devices, optionally filtered by shared space.",
@@ -5886,7 +5891,11 @@ impl ServerHandler for Mcp {
             {
                 let id = self.0.select_device_scoped(a.get("deviceId"), &access);
                 if let Some(id) = id {
-                    if shared_runtime::conflicts_owned_selection(&self.0, &access, a.get("deviceId")) {
+                    if shared_runtime::conflicts_owned_selection(
+                        &self.0,
+                        &access,
+                        a.get("deviceId"),
+                    ) {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                             "device selection ambiguous; use exact device ID",
                         )])

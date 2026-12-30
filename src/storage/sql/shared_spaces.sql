@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS shared_space_runtime_audit(
     client_digest TEXT NOT NULL,
     oauth_family_id TEXT NOT NULL,
     tool TEXT NOT NULL,
-    outcome TEXT NOT NULL CHECK(outcome IN ('started','completed','denied','interrupted')),
+    outcome TEXT NOT NULL CHECK(outcome IN ('started','completed','denied','interrupted','failed','revoked')),
     created BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shared_space_runtime_audit_actor ON shared_space_runtime_audit(actor_account_id,created,id);
