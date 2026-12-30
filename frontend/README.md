@@ -6,3 +6,30 @@ The Rust relay continues to serve the committed `web/index.html`, `web/dashboard
     npm run build
 
 Vite regenerates the two static assets; the Node build also emits deterministic gzip/Brotli variants and representation ETags in `../web`; commit the source and matching output together. The browser downloads only its negotiated representation. Rust embeds precompressed bytes; no compressor or Node process runs on the server. The main/PR frontend build CI verifies regeneration. Existing browser CI exercises actual generated pages; only the development proof measures controlled mobile transfer and timing. The dashboard uses Vue 3, TypeScript, Vite, tree-shaken Reka UI accessibility primitives (the component approach used by shadcn-vue), and selected Tailwind CSS utilities without its reset. The header locale selector, device list, pairing/installation workflow and MCP connector are real Vue components. The existing request/session and login boundary stays in the core; components receive narrow callbacks without access to session credentials. A full-account verification response selects only an eligible owner-authorized MCP client in the same pairing card; it does not grant or expand the device-local OS-account scope. Legacy verification and approval shapes are unchanged. There is no dependency or runtime change to the device agent.
+
+
+## Independent Web artifact (v0.5.0 candidate)
+
+The embedded deployment is unchanged. To build a separately deployable static
+dashboard from the same sources:
+
+    npm ci --ignore-scripts
+    npm run build
+    node scripts/package-static.mjs /absolute/empty/output-directory
+
+This emits an HTML entry point, four full-SHA256 named assets, integrity hashes,
+an exact manifest, and exact-path Cloudflare-style response headers. The entry
+point is no-store; immutable assets can be cached for one year. Hosting must
+route only the root HTML and the listed immutable assets to the static origin;
+`/assets/dashboard-config.js` **must** be forwarded, uncached, to the Cloud
+backend with the same public origin. All API, MCP, WebSocket, sign-in and OAuth
+routes remain on that backend. The config script contains only validated
+release/repository settings and a regional-language hint, not credentials.
+
+The static package can be validated and deployed separately from the Cloud
+image. Retain older hashed assets for previously opened pages during rolling
+updates. Deploy the compatible backend configuration route before activating
+the static package. CI builds reproducible candidate artifacts and exercises
+the actual package in Chromium/WebKit. Formal signed Web tag publication and
+deployment/rollback orchestration are separate release gates; a candidate
+artifact is not a published or deployed Web release.
