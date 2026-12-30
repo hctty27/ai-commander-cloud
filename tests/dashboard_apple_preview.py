@@ -93,7 +93,7 @@ with sync_playwright() as p:
                 assert not any(word in signin_text.lower() for word in ("beta","preview","测试版","预览版")),signin_text
                 label=f"{engine}-{w}-{lang}-{scheme}"
                 style=check_layout(page,label+"-signin")
-                assert style["bg"]==("#11141d" if scheme=="dark" else "#f2f4f8"),(label,style)
+                assert style["bg"]==("#101317" if scheme=="dark" else "#f5f6f8"),(label,style)
                 if w!=320:page.screenshot(path=OUT/f"{label}-signin.png",animations="disabled",full_page=True)
                 state["authenticated"]=True
                 page.reload()
@@ -110,6 +110,7 @@ with sync_playwright() as p:
                 assert page.locator("#install-hint").count()==0
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
+                page.locator('[data-console-nav="pair"]').click()
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
                 assert page.locator("#install-hint").count()==0
@@ -117,6 +118,7 @@ with sync_playwright() as p:
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()
                 assert page.evaluate("document.activeElement.id")=="copy-install"
+                page.locator('[data-console-nav="devices"]').click()
                 state["empty"]=True
                 page.locator("#reload").click()
                 page.locator(".empty").wait_for(state="visible")

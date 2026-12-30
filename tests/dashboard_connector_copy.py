@@ -39,6 +39,7 @@ def check(browser,engine,origin,local,width,locale):
     page.route("**/*",route)
     page.goto(origin+"/");expect(page.locator("#app")).to_be_visible()
     expect(page.locator("#project-help")).to_have_attribute("href","https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/pair-device.md")
+    page.locator('[data-console-nav="clients"]').click()
     endpoint=page.locator("#endpoint")
     expect(endpoint).to_have_value(origin+"/mcp")
     assert endpoint.evaluate("e=>e.readOnly")
@@ -70,6 +71,7 @@ def check(browser,engine,origin,local,width,locale):
     if local:
         expect(note).to_have_text("This preview uses a loopback address. Public deployment is not enabled." if zh else "当前预览使用本地回环地址，未启用公网部署。")
     else:assert note.count()==0
+    page.locator('[data-console-nav="pair"]').click()
     # The install button has the same inline success treatment, with exact commands.
     for platform,command in [
         ("linux","curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"),
@@ -85,6 +87,7 @@ def check(browser,engine,origin,local,width,locale):
         assert page.evaluate("window.__connectorCopied")==command
         assert page.locator("#message").text_content()==""
     if not local:
+        page.locator('[data-console-nav="devices"]').click()
         # Manual refresh is an actual same-origin GET. Keep its response pending
         # long enough to observe the button's loading state, then show new data.
         refresh["hold"]=True
@@ -147,6 +150,7 @@ def check(browser,engine,origin,local,width,locale):
         expect(page.locator("#message")).to_have_attribute("aria-atomic","true")
         if width==320:
             page.evaluate("() => {for(const n of document.querySelectorAll('.header, .header *, #message'))n.style.fontSize=''}")
+        page.locator('[data-console-nav="clients"]').click()
         # A denied clipboard still shows the actionable error, not success.
         page.evaluate("window.__clipboardFail=true")
         expect(copy).to_have_text("Copy" if zh else "复制",timeout=3500)
@@ -161,7 +165,7 @@ def check(browser,engine,origin,local,width,locale):
         assert page.locator("#message").text_content()==""
     layout=page.evaluate("""() => {
       const v=document.documentElement.clientWidth;
-      return {v,width:document.documentElement.scrollWidth,bad:[...document.querySelectorAll('.connector-card,#endpoint,#copy-endpoint')].filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>v+1}).map(e=>e.id||e.className)};
+      return {v,width:document.documentElement.scrollWidth,bad:[...document.querySelectorAll('.connector-card,#endpoint,#copy-endpoint')].filter(e=>e.getClientRects().length).filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>v+1}).map(e=>e.id||e.className)};
     }""")
     assert layout["width"]<=layout["v"]+1 and not layout["bad"],layout
     assert not errors,errors

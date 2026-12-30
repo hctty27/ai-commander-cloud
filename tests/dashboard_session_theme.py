@@ -79,7 +79,7 @@ def check_theme(page,mode,dark):
     html=page.locator("html")
     if mode=="system":assert html.get_attribute("data-theme") is None
     else:expect(html).to_have_attribute("data-theme",mode)
-    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()")==("#11141d" if dark else "#f2f4f8")
+    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()")==("#101317" if dark else "#f5f6f8")
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme")==("dark" if dark else "light dark" if mode=="system" else "light")
 
 def layout(page,label):

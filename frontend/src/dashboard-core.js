@@ -11,6 +11,29 @@ import { readAuthorizedClientPage } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
 import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle } from './account-http';
 const zh={
+  "Main navigation":"主导航",
+  "Devices":"设备",
+  "Pairing":"配对",
+  "AI assistants":"AI 助手",
+  "Account":"账户",
+  "Your devices, connected.":"连接你的设备",
+  "Device summary":"设备概览",
+  "Total devices":"全部设备",
+  "Search devices":"搜索设备",
+  "All statuses":"全部状态",
+  "All groups":"全部分组",
+  "No matching devices":"没有符合条件的设备",
+  "Updating…":"正在更新…",
+  "Update result unconfirmed":"更新结果未确认",
+  "Updated successfully":"更新成功",
+  "Device actions for {name}":"{name} 的操作",
+  "Client actions for {name}":"{name} 的操作",
+  "Device status filter":"设备状态筛选",
+  "Device group filter":"设备分组筛选",
+  "{from}–{to} of {total}":"第 {from}–{to} 台，共 {total} 台",
+  "Update request failed":"更新请求失败",
+
+
   "Groups":"分组",
   "New group":"新建分组",
   "Ungrouped":"未分组",
@@ -336,19 +359,24 @@ async function deviceAction(kind,d){
  try{
   if(kind==='update'){
    if(!d.update || !devices.some(row=>row.id===d.id&&row.status==='online'&&row.update?.id===d.update.id)){
-    throw new UiError('Update unavailable. Refresh the device list.');
+    message('Update unavailable. Refresh the device list.',true);return 'rejected';
    }
+   let outcome='unknown';
+   const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),30000);
    try{
-    const result=await request('/device/update','POST',{device_id:d.id,offer_id:d.update.id},undefined,epoch);
+    const result=await request('/device/update','POST',{device_id:d.id,offer_id:d.update.id},controller.signal,epoch);
     if(result?.status!=='requested'||result.version!==d.update.version)throw new UiError('Unexpected response');
-    message('Update requested. Check the version after reconnection.');
+    outcome='requested';
    }catch(error){
     ensureSession(epoch);
+    const refused=error instanceof UiError&&(error.key==='Device has active tasks. Wait and manually retry the update.'||[404,409].includes(error.values?.status));
+    outcome=refused?'rejected':'unknown';
     message(error instanceof UiError && error.key==='Device has active tasks. Wait and manually retry the update.'?
      error.key:error instanceof UiError && [404,409].includes(error.values?.status)?
      'Update unavailable. Refresh the device list.':'Update status unknown. Check the device before retrying.',true);
-   }
-   await refresh(undefined,epoch);
+   }finally{clearTimeout(deadline)}
+   try{await refresh(undefined,epoch)}catch(error){showError(error)}
+   return outcome;
   }else if(kind==='disconnect'){
    const result=await request('/device/disconnect','POST',{device_id:d.id},undefined,epoch);
    if(result.isError)throw new UiError('Device rejected disconnect');
@@ -390,7 +418,12 @@ async function groupAction(kind,payload){
  }
 }
 const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice,groupAction);
-function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale,groupRows,groupingEnabled&&groupsAvailable,sessionEpoch)}
+function renderDevices(){
+ const d=devices,online=d.filter(row=>row.status==='online').length;
+ $('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});
+ $('summary-total').textContent=String(d.length);$('summary-online').textContent=String(online);$('summary-offline').textContent=String(d.length-online);
+ deviceView.update(d,locale,groupRows,groupingEnabled&&groupsAvailable,sessionEpoch)
+}
 async function refresh(signal,epoch=sessionEpoch){
  ensureSession(epoch);if(!loggedIn())return;const revision=++groupRevision;
  const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;
@@ -463,12 +496,54 @@ async function extendAuthorizedClient(client,family,days){
  }catch(e){if(epoch===sessionEpoch)showError(e);return false}
  finally{clearTimeout(deadline);if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch)}
 }
+document.addEventListener('toggle',event=>{
+ const menu=event.target;
+ if(!(menu instanceof HTMLDetailsElement)||!menu.matches('.compact-menu')||!menu.open)return;
+ for(const other of document.querySelectorAll('details.compact-menu[open]'))if(other!==menu)other.open=false;
+ const content=menu.querySelector('.compact-menu-content');
+ if(content){menu.removeAttribute('data-up');const b=content.getBoundingClientRect();const trigger=menu.getBoundingClientRect();if(b.bottom>window.innerHeight&&trigger.top>=b.height+8)menu.setAttribute('data-up','true')}
+},true);
+document.addEventListener('pointerdown',event=>{
+ if(event.target.closest('.device-dialog,.device-dialog-overlay,.compact-menu'))return;
+ for(const menu of document.querySelectorAll('details.compact-menu[open]'))menu.open=false;
+},{passive:true});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape'||document.querySelector('.device-dialog'))return;
+ const menu=document.querySelector('details.compact-menu[open]');if(menu){menu.open=false;menu.querySelector('summary')?.focus()}
+});
+const consoleViews=['devices','pair','clients','account'];
+function showConsoleView(view,focus=false){
+ if(focus)for(const menu of document.querySelectorAll('details.compact-menu[open]'))menu.open=false;
+ if(!consoleViews.includes(view)||view==='account'&&!accountCapabilities.identity)view='devices';
+ for(const section of document.querySelectorAll('[data-console-view]'))section.hidden=section.dataset.consoleView!==view;
+ for(const link of document.querySelectorAll('[data-console-nav]')){
+   if(link.dataset.consoleNav===view)link.setAttribute('aria-current','page');
+   else link.removeAttribute('aria-current');
+ }
+ if(focus){
+   window.scrollTo({top:0,behavior:'auto'});
+   const heading=document.querySelector('[data-console-view="'+view+'"] h1');
+   if(heading){heading.setAttribute('tabindex','-1');heading.focus({preventScroll:true})}
+ }
+}
+function currentConsoleView(){return location.hash.slice(1)||'devices'}
+window.addEventListener('hashchange',()=>{if(loggedIn())showConsoleView(currentConsoleView(),true)});
+document.querySelector('#app').addEventListener('click',event=>{
+ const link=event.target.closest('a[href^="#"]');
+ if(!link||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+ const view=link.getAttribute('href').slice(1);
+ if(!consoleViews.includes(view))return;
+ event.preventDefault();
+ if(location.hash!=='#'+view)history.pushState(null,'','#'+view);
+ showConsoleView(view,true);
+});
+window.addEventListener('popstate',()=>{if(loggedIn())showConsoleView(currentConsoleView(),true)});
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;sessionRenewAt=Infinity;renewInFlight=false;
  owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
  authorizedClientRows=[];authorizedClientNavigation={previous:null,next:null};++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
- $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
+ $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;document.body.removeAttribute('data-console');document.querySelector('[data-console-nav=account]').hidden=true;
  accountViews.setIdentity(null);deviceView.update([],locale,emptyGroups(),false,sessionEpoch);pairView.setLocalizedInstallers(false);pairView.reset();
  $('reload').disabled=false;$('reload').setAttribute('aria-busy','false');
 }
@@ -482,12 +557,12 @@ function syncSignIn(view=accountFlow.entry){
  $('oidc-auth').querySelector('.notice').hidden=enabled;
  accountViews.show(enabled,accountCapabilities.registration,accountFlow.entry);
 }
-function resetSession(){invalidateSession();syncSignIn();$('signin').hidden=false}
+function resetSession(){invalidateSession();if(consoleViews.includes(location.hash.slice(1)))history.replaceState(null,'',location.pathname+location.search);syncSignIn();$('signin').hidden=false}
 async function enterDashboard(signal,epoch=sessionEpoch){
  await refresh(signal,epoch);ensureSession(epoch);
  $('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;
  const identity=accountCapabilities.identity;
- accountViews.setIdentity(identity);$('account-root').hidden=!identity;
+ accountViews.setIdentity(identity);$('account-root').hidden=!identity;document.querySelector('[data-console-nav=account]').hidden=!identity;document.body.dataset.console='ready';showConsoleView(currentConsoleView());
  $('authorized-clients').hidden=!accountCapabilities.authorizedClients;
  if(accountCapabilities.authorizedClients)void refreshAuthorizedClients(epoch);
  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);
@@ -642,6 +717,7 @@ const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  ()=>{});
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
 const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient,pageAuthorizedClients,pageAuthorizedFamilies);
+$('reload-clients').onclick=()=>void refreshAuthorizedClients().catch(e=>showError(e));
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);

@@ -107,6 +107,8 @@ def check(page,locale,width,engine):
     def act(target):return target.tap() if width<400 else target.click()
     def calls():return [row for row in state['calls'] if row[0]=='/account/clients/revoke']
     def ready(names):
+        if not card.is_visible():
+            expect(app).to_be_visible();act(page.locator('[data-console-nav=clients]'))
         expect(card).to_be_visible()
         expect(card.locator('.client-name')).to_have_text(names)
     def layout():
@@ -126,10 +128,12 @@ def check(page,locale,width,engine):
     assert rows.locator('img,script').count()==0
     assert rows.locator('a').count()==0
     for i,row in enumerate((A,A2)):
-        expect(rows.nth(i).locator('.client-id').first).to_be_hidden()
+        expect(rows.nth(i).locator('.client-id')).to_have_count(0)
         act(rows.nth(i).locator('summary'))
-        expect(rows.nth(i).locator('.client-id').first).to_have_text(row['client_id'])
-        expect(rows.nth(i).locator('.client-id').nth(1)).to_have_text(row['active_redirect_uris'][0])
+        expect(rows.nth(i).locator('.client-id')).to_have_count(0)
+        assert row['client_id'] not in rows.nth(i).inner_text()
+        act(rows.nth(i).locator('summary'))
+    act(rows.nth(0).locator('summary'))
     layout()
     assert rows.nth(0).locator('.client-expiry').is_visible()
     extend=rows.nth(0).locator('.client-extend')
@@ -170,7 +174,7 @@ def check(page,locale,width,engine):
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
     assert state['rows']['B']==[B]
     # Distinguish load failures from a true empty list; malformed list fails closed.
-    state['list_error']=True;act(page.locator('#reload'))
+    state['list_error']=True;act(page.locator('#reload-clients'))
     expect(card.locator('.client-state')).to_contain_text('无法加载已授权客户端' if zh else 'Could not load authorized clients')
     assert rows.count()==0
     state['list_error']=False;state['malformed']=True;act(card.get_by_role('button',name='重试' if zh else 'Try again'))
@@ -184,7 +188,7 @@ def check(page,locale,width,engine):
         assert state['account']==current
         state['hold']=True;state['held']=None;page.evaluate('window.__clientProbe.drop=true')
         with page.expect_request(ORIGIN+'/account/clients'):
-            act(page.locator('#reload'))
+            act(page.locator('#reload-clients'))
         expect(card.locator('.client-state')).to_contain_text('正在加载' if zh else 'Loading authorized clients')
         assert state['held'] is not None
         held=state['held'];state['held']=None
@@ -215,6 +219,7 @@ def paged(page,locale,width,engine):
     page.goto(ORIGIN+'/')
     card=page.locator('#authorized-clients');rows=card.locator('.client-row')
     def act(target):return target.tap() if width<400 else target.click()
+    expect(page.locator('#app')).to_be_visible();act(page.locator('[data-console-nav=clients]'))
     expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
     next_label='下一页' if zh else 'Next page';prev_label='上一页' if zh else 'Previous page'
     act(rows.locator('summary'))

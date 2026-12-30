@@ -53,6 +53,8 @@ jobs:
           python-version: "3.12"
       - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
       - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Scalable device console and asynchronous update
+        run: python3 -u tests/dashboard_control_console.py ${{ matrix.engine }}
       - name: Slow session, early theme and accessible theme controls
         run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
       - name: App-owned field validation and actual pairing code format

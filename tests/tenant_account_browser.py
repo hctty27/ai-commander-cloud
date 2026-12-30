@@ -162,6 +162,7 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
                 if os.environ.get('AIC_TENANT_CLIENT_BROWSER_MATRIX')=='1':
                     from tenant_authorized_clients_browser import execute as client_execute
                     client_execute(req,issuer,resource,pa,pb,locale_a,locale_b,check)
+                pa.locator('[data-console-nav=account]').click()
                 link=pa.get_by_role('button',name=text(locale_a,'Link Google account','绑定 Google 账户'))
                 link.tap();pa.locator('#account-link-email').fill(a);pa.locator('#account-link-password').fill('wrong-password')
                 with pa.expect_response(lambda r:r.url==issuer+'/account/link/google' and r.request.method=='POST') as refused:

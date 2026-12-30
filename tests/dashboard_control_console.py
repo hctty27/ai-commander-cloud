@@ -1,0 +1,105 @@
+"""Real browser console routing, large device list, filters and asynchronous update."""
+from pathlib import Path
+import json,sys
+from playwright.sync_api import sync_playwright,expect
+ROOT=Path(__file__).resolve().parents[1]
+ORIGIN='https://dashboard.test'
+TARGET='11111111-2222-4333-8444-555555555555'
+GROUP='22222222-3333-4444-8555-666666666666'
+OFFER='11111111-1222-4333-8444-555555555555'
+OUT=Path('apple-dashboard-preview');OUT.mkdir(exist_ok=True)
+
+def exercise(browser,locale,width):
+    ctx=browser.new_context(locale=locale,viewport={'width':width,'height':850},is_mobile=width<400,has_touch=width<400)
+    page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+    rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
+        {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,126)]
+    state={'update':None,'posts':[]}
+    def route(r):
+        path=r.request.url.removeprefix(ORIGIN)
+        if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
+        if path.startswith('/assets/'):
+            name=path.split('/')[-1];file=ROOT/'web'/name
+            if name=='commander-icon.svg':file=ROOT/'assets/ai-commander.svg'
+            if file.exists():return r.fulfill(path=str(file))
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','google_link_available':True,'authorized_clients':True}
+        elif path=='/account/clients':body={'clients':[]}
+        elif path=='/devices':body=rows
+        elif path=='/device-groups':body={'groups':[{'id':GROUP,'name':'Engineering'}],'memberships':[{'device_id':row['id'],'group_id':GROUP} for row in rows[:60]]}
+        elif path=='/device/update':
+            state['posts'].append(r.request.post_data_json)
+            state['update']=r;return
+        elif path=='/device/rename':
+            data=r.request.post_data_json
+            for d in rows:
+                if d['id']==data['device_id']:d['device_name']=data['alias']
+            body={'renamed':True,'device_id':data['device_id']}
+        else:return r.fulfill(status=404,content_type='application/json',body='{}')
+        return r.fulfill(content_type='application/json',body=json.dumps(body))
+    page.route('**/*',route);page.goto(ORIGIN+'/')
+    expect(page.locator('#app')).to_be_visible()
+    expect(page.locator('#summary-total')).to_have_text('126')
+    expect(page.locator('.device-card')).to_have_count(50)
+    prefix=f'control-console-{browser.browser_type.name}-{width}-{locale}'
+    page.screenshot(path=OUT/(prefix+'-devices.png'),animations='disabled')
+    expect(page.locator('#pair-panel')).to_be_hidden()
+    expect(page.locator('#connector-panel')).to_be_hidden()
+    page.locator('.device-pagination button').last.click()
+    expect(page.locator('.device-card')).to_have_count(50)
+    page.locator('.device-pagination button').last.click()
+    expect(page.locator('.device-card')).to_have_count(26)
+    page.locator('#device-group-filter').select_option(GROUP)
+    expect(page.locator('.device-card')).to_have_count(50)
+    expect(page.locator('.group-toggle')).to_contain_text('Engineering')
+    page.locator('#device-group-filter').select_option('all')
+    page.locator('#device-search').fill('Node 125')
+    expect(page.locator('.device-card')).to_have_count(1)
+    expect(page.locator('.row-name')).to_have_text('Node 125')
+    page.locator('#device-status-filter').select_option('offline')
+    expect(page.locator('.device-card')).to_have_count(0)
+    expect(page.locator('.filter-empty')).to_be_visible()
+    page.locator('#device-status-filter').select_option('all')
+    page.locator('#device-search').fill('')
+    page.locator('[data-console-nav=pair]').click();expect(page.locator('#pair-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-pair.png'),animations='disabled')
+    expect(page.locator('.device-card').first).to_be_hidden()
+    page.locator('[data-console-nav=clients]').click();expect(page.locator('#connector-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-clients.png'),animations='disabled')
+    page.locator('[data-console-nav=account]').click();expect(page.locator('.account-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-account.png'),animations='disabled')
+    page.go_back();expect(page.locator('#connector-panel')).to_be_visible()
+    page.go_back();expect(page.locator('#pair-panel')).to_be_visible()
+    page.locator('[data-console-nav=devices]').click()
+    first=page.locator('.device-card').filter(has_text='Update workstation')
+    first.locator('.device-update').click()
+    with page.expect_request(ORIGIN+'/device/update'):
+        page.locator('#device-action-confirm').click()
+    expect(page.locator('.device-dialog')).to_be_hidden()
+    expect(first.locator('.row-spinner')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-updating.png'),animations='disabled')
+    assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER}]
+    # While the update HTTP request is still held, another device can open/cancel actions.
+    second=page.locator('.device-card').filter(has_text='Node 001')
+    second.locator('.device-menu summary').click()
+    second.locator('.device-rename').click()
+    expect(page.locator('#device-alias-input')).to_be_visible()
+    page.locator('#device-action-cancel').click()
+    expect(page.locator('.device-dialog')).to_be_hidden()
+    assert state['update'] is not None
+    rows[0].pop('update')
+    state['update'].fulfill(content_type='application/json',body=json.dumps({'status':'requested','version':'v0.4.3'}))
+    expect(first.locator('.row-spinner')).to_be_visible()
+    rows[0]['release_version']='v0.4.3'
+    expect(first.locator('.update-indicator')).to_have_attribute('data-phase','success',timeout=15000)
+    assert len(state['posts'])==1
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+    assert not errors,errors
+    print('PASS scalable console, async update and independent device action',locale,width,flush=True)
+    ctx.close()
+
+if __name__=='__main__':
+    with sync_playwright() as p:
+        browser=getattr(p,sys.argv[1]).launch()
+        for locale,width in [('en',1440),('zh-CN',390),('zh-CN',320)]:
+            exercise(browser,locale,width)
+        browser.close()

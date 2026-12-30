@@ -59,7 +59,7 @@ def test_pair(browser,engine,width,locale,scheme):
     touch=width<400;zh=locale=="zh-CN"
     context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":width,"height":844},is_mobile=touch,has_touch=touch)
     page=context.new_page();calls,errors=fixture(page,False)
-    page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
+    page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible();page.locator('[data-console-nav="pair"]').click()
     (page.locator("#pair-open").tap() if touch else page.locator("#pair-open").click())
     field=page.locator("#pair-code");button=page.locator("#pair-form button")
     assert page.locator("#pair-form").evaluate("e=>e.noValidate")

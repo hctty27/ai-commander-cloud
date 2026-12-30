@@ -41,3 +41,6 @@
 .client-page-nav { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; padding:10px var(--pad); }
 .client-page-nav button { min-height:44px; }
 .compact-menu-content .client-page-nav { padding-inline:0; }
+.client-row .compact-menu[open] { display:block;position:relative; }
+.client-row:has(.compact-menu[open]) { align-items:center; }
+.client-row .compact-menu-content { position:absolute;right:0;top:calc(100% + 4px);z-index:30;background:var(--paper);border:1px solid var(--rule); }

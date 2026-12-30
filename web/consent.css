@@ -1,22 +1,22 @@
 :root {
   color-scheme: light dark;
-  --bg: #f2f4f8;
+  --bg: #f5f6f8;
   --paper: white;
-  --ink: #191a30;
-  --muted: #61657b;
-  --rule: #dfe1eb;
-  --accent: #5b43d6;
-  --tint: #efedff;
+  --ink: #18212d;
+  --muted: #657181;
+  --rule: #e4e7eb;
+  --accent: #2463eb;
+  --tint: #edf3ff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #11141d;
-    --paper: #1b1e2c;
-    --ink: #f1f1fd;
-    --muted: #b1b6cd;
-    --rule: #414659;
-    --accent: #b6aaff;
-    --tint: #322e56;
+    --bg: #101317;
+    --paper: #181c21;
+    --ink: #e9edf2;
+    --muted: #a7b1bf;
+    --rule: #414b58;
+    --accent: #83adff;
+    --tint: #20334e;
   }
 }
 * { box-sizing: border-box; min-width: 0; }
@@ -31,7 +31,7 @@ body {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-main { width: min(100%, 570px); padding: clamp(20px, 5vw, 38px); background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 14px 52px #1a17400c; border-radius: 20px; }
+main { width: min(100%, 570px); padding: clamp(20px, 5vw, 38px); background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 14px 52px #14203309; border-radius: 20px; }
 header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 19px; font-weight: 700; letter-spacing: -.035em; }
 header span { color: var(--accent); background: var(--tint); font-size: 12px; font-weight: 600; letter-spacing: 0; padding: 4px 10px; border-radius: 16px; margin-left: auto; }
 h1 { margin: 32px 0 8px; font-size: clamp(24px, 5vw, 32px); line-height: 1.2; letter-spacing: -.035em; }
@@ -45,8 +45,8 @@ input[type=password], input[type=number] { width: 100%; padding: 12px; font: inh
 .actions { display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap; }
 button, .sign-in { display: block; border-radius: 9px; min-height: 44px; font: inherit; font-weight: 600; text-decoration: none; border: 1px solid var(--rule); color: inherit; text-align: center; background: transparent; padding: 10px 20px; cursor: pointer; flex: 1; }
 button:hover { background: var(--bg); }
-.primary { background: #5b43d6; color: white; border-color: transparent; }
-.primary:hover { background: #4931bf; }
+.primary { background: #2463eb; color: white; border-color: transparent; }
+.primary:hover { background: #1c50c8; }
 form + form button { margin: 10px auto 0; border: 0; font-size: 14px; color: var(--muted); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .foot { font-size: 13px; padding-top: 20px; }

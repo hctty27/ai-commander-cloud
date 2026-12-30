@@ -126,6 +126,7 @@ def check(page,locale,width,engine):
     expect(message).to_have_text('邮箱或密码不正确。' if zh else 'Email or password is incorrect.')
     expect(password).to_have_value('')
     login('a')
+    act(page.locator('[data-console-nav=account]'))
     link=page.locator('.account-panel').get_by_role('button',name='绑定 Google 账户' if zh else 'Link Google account');act(link)
     link_email=page.locator('#account-link-email');link_password=page.locator('#account-link-password')
     expect(link_email).to_be_focused()
@@ -134,8 +135,9 @@ def check(page,locale,width,engine):
     expect(message).to_have_text('邮箱或密码不正确。' if zh else 'Email or password is incorrect.')
     link_email.fill('a@example.invalid');link_password.fill(PASSWORD);act(send)
     expect(message).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
-    assert page.url==ORIGIN+'/' and page.locator('.account-linked').count()==0
+    assert page.url==ORIGIN+'/#account' and page.locator('.account-linked').count()==0
     act(page.locator('.account-link-form button[type=button]'))
+    act(page.locator('[data-console-nav=devices]'))
     # Deliver two old-account responses after confirmed logout and the next account login.
     for old,new,status,rows in [('a','b',200,[A]),('b','a',401,{'error':'old-account-request'})]:
         state['hold']=True;state['held']=None
@@ -216,6 +218,7 @@ def other_flows(browser,engine):
     ctx.close()
     ctx=browser.new_context(locale='en');page=ctx.new_page();state=fixture(page,initial='A');state['link']='safe'
     page.goto(ORIGIN+'/');expect(page.locator('#app')).to_be_visible()
+    page.locator('[data-console-nav=account]').click()
     page.get_by_role('button',name='Link Google account').click()
     page.locator('#account-link-email').fill('a@example.invalid');page.locator('#account-link-password').fill(PASSWORD)
     page.get_by_role('button',name='Continue to Google').click()

@@ -92,7 +92,7 @@ def assert_layout(page, label, touch=True):
     assert not metrics["bad"], (label,metrics)
     if touch:
         assert not metrics["small"], (label,metrics)
-    if page.locator("#app").is_visible():
+    if page.locator("#reload").is_visible():
         lines=page.evaluate("""() => {
           const result={};
           for (const selector of ['#reload [data-i18n="Refresh"]','#device-count']){
@@ -149,6 +149,7 @@ def mobile_matrix(browser, engine, device):
                 if engine=="chromium":
                     assert capabilities["coarse"] and capabilities["maxTouchPoints"]>0,(engine,w,h,capabilities)
                 assert_layout(page,(engine,w,h,expected))
+                page.locator('[data-console-nav="pair"]').tap()
                 for platform in ("windows","linux"):
                     page.locator("#install-"+platform).tap()
                     assert page.locator("#install-"+platform).get_attribute("aria-pressed")=="true"
@@ -166,6 +167,7 @@ def mobile_matrix(browser, engine, device):
                 assert page.locator("#pair-code").get_attribute("autocapitalize")=="characters"
                 assert page.locator("#pair-code").get_attribute("spellcheck")=="false"
                 page.locator(".pair-dialog button:visible").filter(has_text="取消" if expected=="zh-CN" else "Cancel").tap()
+                page.locator('[data-console-nav="clients"]').tap()
                 assert page.locator("#endpoint").evaluate("e=>e.readOnly && e.value")==ORIGIN+"/mcp"
                 # Real touch tap on language control followed by reload persistence.
                 alternate="en" if expected=="zh-CN" else "zh-CN"
@@ -227,6 +229,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#app").wait_for(state="visible")
     # Touch tap, input focus, and a shrunk viewport approximate the geometry of a keyboard;
     # an actual virtual keyboard cannot be launched by desktop Playwright emulation.
+    page.locator('[data-console-nav="pair"]').tap()
     page.locator("#pair-open").tap()
     pair=page.locator("#pair-code")
     pair.tap()
@@ -256,6 +259,7 @@ def interaction(browser, engine, device, lang):
     # The app's accessible confirmation is not a browser-native dialog.
     native_dialogs=[]
     page.on("dialog",lambda d:(native_dialogs.append(d.message),d.dismiss()))
+    page.locator('[data-console-nav="devices"]').tap()
     page.locator(".row").filter(has=page.locator(".badge.online")).locator(".device-menu summary").tap()
     disconnect=page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True)
     disconnect.tap()
@@ -270,6 +274,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#device-action-confirm").tap()
     expect(page.get_by_role("alertdialog")).to_be_hidden()
     disconnect.wait_for(state="hidden")
+    expect(page.locator(".row").nth(0).locator(".device-menu[open]")).to_have_count(0)
     page.locator(".row").nth(1).locator(".device-menu summary").tap()
     revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
     revoke.tap()
