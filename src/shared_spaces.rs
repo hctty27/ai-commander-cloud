@@ -500,8 +500,8 @@ impl<'a> SharedSpaces<'a> {
              JOIN shared_space_device_requests r ON r.space_id=s.id
                AND r.owner_account_id=s.owner_account_id AND r.revoked IS NULL
              JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
-             WHERE m.account_id=?1 AND (?2 IS NULL OR r.device_id=?2)
-               AND (?3 IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id",
+             WHERE m.account_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR r.device_id=?2)
+               AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id",
         )?.query_map(params![actor.db(), device.map(|v| v.to_string()), space.map(|v| v.to_string())], |r| {
             let owner = AccountId::from_db(&r.get::<_, String>(2)?)?;
             let space = SharedSpaceLabel {
