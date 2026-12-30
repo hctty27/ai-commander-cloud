@@ -601,13 +601,12 @@ impl Session {
     // previously issued acknowledgements first; do not renew idle contexts
     // during a prepared update, whose native aggregate busy gate protects
     // all active owner work.
+    pub(super) fn has_pending_controls(&self) -> bool {
+        self.leases.values().any(|entry| entry.pending_renew.is_some() || entry.withdraw_sent.is_some())
+    }
     pub(super) async fn quiesce(&mut self, socket: &mut WebSocket) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self
-            .leases
-            .values()
-            .any(|entry| entry.pending_renew.is_some() || entry.withdraw_sent.is_some())
-        {
+        while self.has_pending_controls() {
             let frame = tokio::time::timeout_at(deadline, receive_frame(socket)).await??;
             ensure!(
                 self.acknowledge(frame)?.is_none(),

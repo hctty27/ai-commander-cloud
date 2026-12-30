@@ -4840,6 +4840,7 @@ async fn full_runtime_conn(
                     last_heard = Instant::now();
                     if socket.send(Message::Pong(p)).await.is_err() { recoverable=true; break; }
                 }
+                Some(Ok(Message::Text(text))) if share_runtime && shared_session.control_text(text.as_bytes()).ok()==Some(true) => last_heard=Instant::now(),
                 Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
                 None | Some(Err(_)) => { recoverable=true; break; }
                 Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
@@ -4856,7 +4857,7 @@ async fn full_runtime_conn(
                 }
                 if share_runtime {
                     let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
-                    if session.quiesce(&mut socket).await.is_err() {break;}
+                    if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() {break;}
                     if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
                     if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
                 }
@@ -4864,7 +4865,7 @@ async fn full_runtime_conn(
             },
             _ = share_maintenance.tick(), if share_runtime && shared_session.has_entries() => {
                 let Some(session)=families.as_mut() else{break;};
-                if session.quiesce(&mut socket).await.is_err(){break;}
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){break;}
                 if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
@@ -4874,7 +4875,11 @@ async fn full_runtime_conn(
                 }
             },
             Some(update) = update_rx.recv() => {
-                if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
+                if let Some(session)=families.as_mut() {
+                    let ready=if share_runtime {shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await}
+                        else {session.quiesce(&mut socket).await};
+                    if ready.is_err(){break;}
+                }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => None,
@@ -4886,7 +4891,7 @@ async fn full_runtime_conn(
             }
             Some(call)=shared_rx.recv(), if share_runtime=>{
                 let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
-                if session.quiesce(&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
                 let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
                 if shared_runtime::execute(&s,&mut socket,&stamp,&mut shared_session,call,sequence).await.is_err(){break;}
                 last_heard=Instant::now();
@@ -4903,6 +4908,7 @@ async fn full_runtime_conn(
                     continue;
                 }
                 let family_lease = if let Some(session)=families.as_mut() {
+                    if share_runtime && shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() { break; }
                     match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
                         Ok(Some(lease))=>Some(lease),
                         Ok(None)=>{ let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family unavailable or capacity exhausted; nothing ran"))); continue; }
