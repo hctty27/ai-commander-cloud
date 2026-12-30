@@ -145,6 +145,102 @@ os.execv(str(exe),[str(exe),*args])
 '''
 
 
+# Never echo raw subprocess output. Even an isolated failed executable may
+# include an argument, absolute path, pairing credential, or generated secret.
+def install_failure(returncode, captured):
+    raw = (captured or b'').decode('utf-8', 'replace') if isinstance(captured, bytes) else (captured or '')
+    classes = (
+        ('ancestor', 'unsafe root installation path ancestor'),
+        ('root_identity', 'Linux-root installation requires the actual root account'),
+        ('root_identity', 'Linux-root consent requires real and effective UID/GID 0'),
+        ('root_launch', 'root receipt requires Linux-root launch'),
+        ('root_path', 'root installation path must be canonical'),
+        ('root_path', 'root installation path must be absolute'),
+        ('root_path', 'prefix parent must exist'),
+        ('root_path', 'authorized root must exist'),
+        ('checksum', 'artifact checksum mismatch'),
+        ('checksum', 'artifact changed before copy'),
+        ('checksum', 'invalid stored checksum'),
+        ('checksum', 'invalid SHA256'),
+        ('private_metadata', 'installation paths must be private regular files/directories owned by this user'),
+        ('private_metadata', 'dormant installation prefix must be owner-only mode 0700'),
+        ('identity_changed', 'dormant installation prefix identity changed'),
+        ('identity_changed', 'dormant installation file identity changed'),
+        ('identity_changed', 'OS-user working directory changed'),
+        ('prefix_exists', 'installation prefix must not already exist'),
+        ('relay_origin', 'relay must use canonical URL'),
+        ('relay_origin', 'invalid relay origin'),
+        ('relay_origin', 'HTTPS relay'),
+        ('bounded_config', 'launch configuration too large'),
+        ('proc_exe', 'Linux /proc/self/exe is required'),
+        ('permission_denied', 'PermissionError:'),
+        ('permission_denied', 'Permission denied'),
+        ('no_space', 'No space left on device'),
+        ('not_found', 'FileNotFoundError:'),
+        ('not_found', 'No such file or directory'),
+        ('exec_format', 'Exec format error'),
+        ('loader', 'error while loading shared libraries'),
+        ('sudo_refused', 'sudo:'),
+        ('panic', 'panicked at'),
+    )
+    kind = next((label for label, phrase in classes if phrase.lower() in raw.lower()), 'unknown')
+    # For Python -c helper assertion only, report fixed interpreter line index.
+    # This index is in ROOT_LAUNCH above; no path, source text or args.
+    if kind == 'unknown' and 'AssertionError' in raw:
+        lines = re.findall(r'File "<string>", line ([0-9]+)', raw)
+        kind = 'launcher_assertion_line_' + lines[-1] if lines and int(lines[-1]) <= len(ROOT_LAUNCH.splitlines()) else 'launcher_assertion'
+    return f'actual UID0 installation refused (code={returncode}, class={kind})'
+
+
+def diagnostic_preflight():
+    # Run the identical native root installation command and helper on a
+    # disposable hosted CI runner, without requiring a real Cloud connection.
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    assert os.environ.get('AIC_TEST_ROOT_SHARED') == '1'
+    assert os.environ.get('AIC_TEST_SHARED_SPACE') == '1'
+    assert os.geteuid() != 0
+    runner = pathlib.Path(os.environ['RUNNER_TEMP']).resolve()
+    workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve()
+    binary = pathlib.Path(os.environ['AIC_SHARED_AGENT_BIN']).resolve()
+    assert binary.is_relative_to(workspace) or binary.is_relative_to(runner)
+    assert binary.is_file()
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    def trusted(name):
+        path = pathlib.Path(name).resolve()
+        assert path.is_relative_to('/usr/bin') and stat.S_ISREG(path.stat().st_mode)
+        for part in (path, *path.parents):
+            metadata = part.lstat()
+            assert metadata.st_uid == 0 and metadata.st_mode & 0o022 == 0 and not stat.S_ISLNK(metadata.st_mode)
+        return str(path)
+    sudo = trusted('/usr/bin/sudo')
+    python = trusted('/usr/bin/python3')
+    trusted('/usr/bin/env')
+    trusted('/usr/bin/id')
+    assert subprocess.check_output([sudo, '-n', '--', '/usr/bin/id', '-u'], text=True, timeout=10).strip() == '0'
+    with tempfile.TemporaryDirectory(prefix='aic-root-shared-fixture-', dir=runner) as td:
+        parent = pathlib.Path(td).resolve()
+        root = pathlib.Path('/run') / parent.name
+        artifact = root / 'artifact-agent'
+        prefix = root / 'installed'
+        base = [sudo, '-n', '--', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin']
+        helper = [*base, python, '-I', '-c', ROOT_HELPER, str(parent), str(os.getuid()), str(binary)]
+        try:
+            init = subprocess.run([*helper, 'init', digest], capture_output=True, timeout=30)
+            assert init.returncode == 0, install_failure(init.returncode, init.stdout + init.stderr)
+            cmd = [*base, 'HOME=' + str(root), 'LC_ALL=C', 'LANG=C', 'AIC_TEST_SHARED_SPACE=1',
+                   python, '-I', '-c', ROOT_LAUNCH, str(parent), str(os.getuid()), str(binary), digest,
+                   'install', str(artifact), 'install', '--prefix', str(prefix), '--sha256', digest,
+                   '--relay', 'https://localhost:1', '--root', str(root), '--name', 'synthetic-root-uid0',
+                   '--access-mode', 'linux-root', '--confirm-linux-root-access', '--allow-remote-https']
+            p = subprocess.run(cmd, capture_output=True, timeout=45)
+            assert p.returncode == 0, install_failure(p.returncode, p.stdout + p.stderr)
+            assert b'Verified dormant OS-user installation.' in p.stdout
+            print('PASS actual release-profile UID0 dormant native installation (no network)', flush=True)
+        finally:
+            cleanup = subprocess.run([*helper, 'cleanup'], capture_output=True, timeout=30)
+            assert cleanup.returncode == 0, 'exact root diagnostic cleanup failed'
+
+
 def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
             member, member_other_family, client, share_email, owner_account_id, check):
     assert os.environ.get('AIC_TEST_ROOT_SHARED') == '1'
@@ -351,8 +447,8 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
                  '--name', 'synthetic-root-uid0', '--access-mode', 'linux-root',
                  '--confirm-linux-root-access', '--allow-remote-https'],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            p.communicate(timeout=45)
-            assert p.returncode == 0, 'actual UID0 installation refused'
+            output, _ = p.communicate(timeout=45)
+            assert p.returncode == 0, install_failure(p.returncode, output)
             pair = launch_root('pair', exe, ['remote', '--pair-os-user', '--prefix', prefix],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
             approve(pair, root_mode=True)
