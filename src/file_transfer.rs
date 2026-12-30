@@ -50,10 +50,35 @@ struct Endpoint {
     extended: bool,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
+// A transfer's reservation survives between prepare, upload/download requests
+// and the native worker. Separate continuations hold the drain open even
+// when an expiry/cancel removes its reservation while a handler is running.
+enum ClusterTransferWork {
+    Standalone,
+    Active(crate::storage::ClusterGuard),
+    Finished,
+}
+impl ClusterTransferWork {
+    fn hold(&self) -> Result<Option<crate::storage::ClusterGuard>> {
+        match self {
+            Self::Standalone => Ok(None),
+            Self::Active(parent) => parent.continue_with(crate::storage::ClusterWork::Transfer)
+                .map(Some).context("cluster transfer continuation unavailable"),
+            Self::Finished => anyhow::bail!("cluster transfer finished"),
+        }
+    }
+
+    fn release(&mut self) {
+        if matches!(self, Self::Active(_)) {
+            *self = Self::Finished;
+        }
+    }
+}
 struct Entry {
     id: Uuid,
     grant: TransferGrant,
     endpoints: Vec<Endpoint>,
+    cluster_work: Mutex<ClusterTransferWork>,
     lease: Mutex<Lease>,
     capability: Mutex<Capability>,
     native_started: AtomicBool,
@@ -182,6 +207,8 @@ fn expire_entry(store: &TransferStore, entry: &Arc<Entry>) {
     state.clear_download();
     state.upload_spool = None;
     state.upload_target = None;
+    drop(state);
+    entry.release_cluster();
 }
 pub(super) struct TransferDispatch {
     entry: Arc<Entry>,
@@ -455,6 +482,26 @@ fn all_current(i: &Inner, e: &Entry) -> bool {
     })
 }
 impl Entry {
+    fn hold_cluster(&self) -> Result<Option<crate::storage::ClusterGuard>> {
+        self.cluster_work.lock()
+            .map_err(|_| anyhow::anyhow!("cluster transfer guard unavailable"))?
+            .hold()
+    }
+
+    fn release_cluster(&self) {
+        self.cluster_work.lock().unwrap_or_else(|p| p.into_inner()).release();
+    }
+
+    fn release_cluster_if_terminal(&self) {
+        let terminal = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !state.active() && state.phase != "ready"
+        };
+        if terminal {
+            self.release_cluster();
+        }
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
@@ -631,6 +678,13 @@ impl Relay {
                 || endpoints[0].stamp.device_id() != endpoints[1].stamp.device_id(),
             "source and destination must be different devices"
         );
+        let cluster_work = match self.cluster.as_ref() {
+            Some(cluster) => ClusterTransferWork::Active(
+                cluster.admit(crate::storage::ClusterWork::Transfer)
+                    .context("cluster draining; new transfer not admitted")?
+            ),
+            None => ClusterTransferWork::Standalone,
+        };
         let mut entries = self
             .file_transfers
             .entries
@@ -644,6 +698,7 @@ impl Relay {
             id: Uuid::new_v4(),
             grant,
             endpoints,
+            cluster_work: Mutex::new(cluster_work),
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&key)),
             native_started: AtomicBool::new(false),
@@ -1238,6 +1293,13 @@ fn reserve_error(error: anyhow::Error) -> Value {
     }
 }
 async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output = Result<()>>) {
+    let Ok(_cluster_work) = e.hold_cluster() else {
+        e.cancel();
+        e.phase("cancelled");
+        settle_transfer_usage(&relay, &e, false);
+        e.release_cluster();
+        return;
+    };
     e.usage_started.store(true, Ordering::Release);
     audit_transfer(&relay, &e, "started");
     let prior = e.state.lock().unwrap().phase;
@@ -1291,6 +1353,7 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
     }
     drop(working);
     drop(guards);
+    e.release_cluster_if_terminal();
 }
 // The direct listener descriptor comes only from the already-authenticated
 // source. Both native peers independently check the LAN interface, exact
@@ -1799,6 +1862,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 }
             }
         }
+        e.release_cluster_if_terminal();
         let mut status = e.status();
         if matches!(
             status["phase"].as_str(),
@@ -2077,6 +2141,9 @@ async fn http_upload(
     else {
         return http_error(StatusCode::NOT_FOUND);
     };
+    let Ok(_cluster_work) = e.hold_cluster() else {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
     if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
     {
         return http_error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -2171,6 +2238,8 @@ async fn http_upload(
                 });
             }
         }
+        drop(state);
+        e.release_cluster_if_terminal();
         return http_error(if no_space {
             StatusCode::INSUFFICIENT_STORAGE
         } else {
@@ -2251,16 +2320,19 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
     let Ok(working) = relay.file_transfers.memory.reserve(WORKING_BYTES) else {
         return http_error(StatusCode::SERVICE_UNAVAILABLE);
     };
+    let Ok(cluster_work) = e.hold_cluster() else {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let stream = futures_util::stream::unfold(
-        (relay, e, spool, start, working),
-        move |(r, e, p, offset, working)| async move {
+        (relay, e, spool, start, working, cluster_work),
+        move |(r, e, p, offset, working, cluster_work)| async move {
             if offset >= end {
                 return None;
             }
             if !e.live(&r) {
                 return Some((
                     Err::<bytes::Bytes, _>(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, cluster_work),
                 ));
             }
             let count = (end - offset).min(CHUNK as u64) as usize;
@@ -2280,17 +2352,17 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
             if !e.live(&r) {
                 return Some((
                     Err(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, cluster_work),
                 ));
             }
             match read {
                 Ok(Ok(bytes)) => {
                     e.advance();
-                    Some((Ok(bytes), (r, e, p, offset + count as u64, working)))
+                    Some((Ok(bytes), (r, e, p, offset + count as u64, working, cluster_work)))
                 }
                 _ => Some((
                     Err(std::io::Error::other("download interrupted")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, cluster_work),
                 )),
             }
         },
@@ -2332,6 +2404,27 @@ pub(super) fn routes() -> Router<Relay> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_reservation_and_independent_stream_hold_drain() {
+        use crate::storage::{ClusterGate, ClusterWork};
+        let gate = ClusterGate::new();
+        assert!(gate.activate());
+        let mut reservation = ClusterTransferWork::Active(gate.admit(ClusterWork::Transfer).unwrap());
+        let worker = reservation.hold().unwrap().unwrap();
+        assert!(gate.begin_drain());
+        assert!(gate.admit(ClusterWork::Transfer).is_none());
+        let stream = reservation.hold().unwrap().unwrap();
+        reservation.release();
+        assert!(reservation.hold().is_err());
+        assert!(!gate.try_seal());
+        drop(worker);
+        assert!(!gate.try_seal());
+        drop(stream);
+        assert!(gate.try_seal());
+        assert!(ClusterTransferWork::Standalone.hold().unwrap().is_none());
+    }
+
     #[test]
     fn binary_negotiation_and_native_attachment_schema() {
         let mut h = HeaderMap::new();
@@ -2486,6 +2579,7 @@ mod tests {
                 family: Uuid::new_v4(),
             },
             endpoints: Vec::new(),
+            cluster_work: Mutex::new(ClusterTransferWork::Standalone),
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&secret())),
             native_started: AtomicBool::new(false),

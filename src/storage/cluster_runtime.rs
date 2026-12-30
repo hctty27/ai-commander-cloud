@@ -644,7 +644,11 @@ mod tests {
         assert!(b.hold_flow(consent).await.is_none());
         assert!(!b.register_flow(consent, Some(account), ttl).await?);
         let handler = a.hold_flow(consent).await.unwrap();
+        let transfer = a.admit(Work::Transfer).unwrap();
         assert!(a.begin_drain(b.node()).await?);
+        assert!(a.admit(Work::Transfer).is_none());
+        let stream = transfer.continue_with(Work::Transfer).unwrap();
+        drop(transfer);
         // A real authenticated NATS request carries the same validated flow
         // through an already-draining recipient; cookies remain separate.
         let mut http_sub = a.subscribe_http().await?;
@@ -705,6 +709,10 @@ mod tests {
         // Route retirement alone must not allow shutdown of a running handler.
         assert!(!a.finish_drain(b.node()).await?);
         drop(handler);
+        // An independently held binary response is sufficient to keep
+        // the node draining after device and OAuth routes are retired.
+        assert!(!a.finish_drain(b.node()).await?);
+        drop(stream);
         assert!(a.finish_drain(b.node()).await?);
         let next = b
             .claim_device(account, device, Uuid::new_v4())
