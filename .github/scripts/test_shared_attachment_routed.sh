@@ -18,6 +18,7 @@ made=()
 hosts=()
 made_links=()
 host_children=()
+created_netns_parent=false
 cleanup() {
   for child in "${host_children[@]}"; do kill "$child" 2>/dev/null || true; done
   for child in "${host_children[@]}"; do wait "$child" 2>/dev/null || true; done
@@ -30,6 +31,7 @@ cleanup() {
     sudo -n rm -f "/etc/netns/$n/hosts"
     sudo -n rmdir "/etc/netns/$n" || true
   done
+  if "$created_netns_parent"; then sudo -n rmdir /etc/netns || true; fi
   for link in "${made_links[@]}"; do
     if sudo -n ip link show "$link" >/dev/null 2>&1; then sudo -n ip link del "$link" || true; fi
   done
@@ -37,6 +39,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+test ! -L /etc/netns
+if [[ ! -d /etc/netns ]]; then
+  sudo -n mkdir /etc/netns
+  created_netns_parent=true
+fi
 for n in "${names[@]}"; do
   ! sudo -n ip netns list | awk '{print $1}' | grep -Fxq "$n"
   test ! -e "/etc/netns/$n"

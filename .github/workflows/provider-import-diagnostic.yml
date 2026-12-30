@@ -19,6 +19,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Preflight exact isolated DNS, TLS and loopback-only bridge
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'kill "${echo_pid:-}" 2>/dev/null || true; rm -rf "$d"' EXIT
+          python3 - "$d/port" <<'PY' &
+          import socket,sys,pathlib
+          with socket.socket() as s:
+              s.bind(("127.0.0.1",0));s.listen(8)
+              pathlib.Path(sys.argv[1]).write_text(str(s.getsockname()[1]))
+              while True:
+                  c,_=s.accept()
+                  with c:
+                      data=c.recv(128)
+                      if data:c.sendall(data)
+          PY
+          echo_pid=$!
+          for n in $(seq 1 100); do test ! -s "$d/port" || break; sleep .05; done
+          test -s "$d/port"
+          cat > "$d/preflight.py" <<'PY'
+          import hashlib,os,secrets,socket,ssl,urllib.parse,urllib.request
+          host="attachment-one.fixture.aic.example.net"
+          url=f"https://{host}/{secrets.token_hex(16)}/payload?ticket=synthetic-capability-only"
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+          with opener.open(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=8) as r:
+              assert hashlib.sha256(r.read()).hexdigest()==hashlib.sha256(bytes(range(256))*4096+b"\x00\xffsynthetic-attachment").hexdigest()
+          port=urllib.parse.urlsplit(os.environ["AIC_TEST_NATS_ENDPOINT"]).port
+          with socket.create_connection(("127.0.0.1",port),timeout=5) as s:
+              s.sendall(b"synthetic-bridge");assert s.recv(128)==b"synthetic-bridge"
+          print("PASS exact isolated public-shaped TLS source and private loopback bridge")
+          PY
+          AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$(cat "$d/port")" bash .github/scripts/test_shared_attachment_routed.sh python3 "$d/preflight.py"
       - uses: dtolnay/rust-toolchain@1.91.1
         with:
           components: rustfmt

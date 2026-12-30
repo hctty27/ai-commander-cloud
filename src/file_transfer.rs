@@ -2806,7 +2806,11 @@ pub(super) fn tools() -> Vec<Tool> {
     }
     let mut upload = tool(
         "upload_attachment",
-        "Transfer a user-selected attachment from an authorized public HTTPS file reference to your own or explicitly shared device. Supports the ChatGPT file input contract and other clients supplying the same file reference, without forwarding caller credentials. Existing destination is never overwritten.",
+        if shared_http_enabled() {
+            "Transfer a user-selected attachment from an authorized public HTTPS file reference to your own or explicitly shared device. Supports the ChatGPT file input contract and other clients supplying the same file reference, without forwarding caller credentials. Existing destination is never overwritten."
+        } else {
+            "Transfer a user-selected attachment from a public HTTPS file reference to your authorized personal device. Supports the ChatGPT file input contract and other clients supplying the same reference. Existing destination is never overwritten."
+        },
         upload_props,
         vec!["deviceId", "path", "file"],
     );
@@ -3401,16 +3405,22 @@ pub(super) async fn call_identified(
                     .ok()
                     .flatten()
                 {
-                    Some(status) => status,
+                    Some(status) => Some(status),
                     None => {
                         e.cancel();
                         e.phase("authorization_lost");
                         settle_transfer_usage(relay, &e, false);
+                        // No transfer ID was emitted and no worker exists
+                        // to clean up a reservation defeated by this race.
+                        expire_entry(&relay.file_transfers, &e);
+                        if let Some(cluster) = relay.cluster.as_ref() {
+                            let _ = cluster.retire_transfer(e.id).await;
+                        }
                         return fail("transfer unavailable");
                     }
                 }
             } else {
-                e.status()
+                None
             };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
@@ -3437,7 +3447,7 @@ pub(super) async fn call_identified(
                 })
                 .await
             });
-            result(status)
+            result(status.unwrap_or_else(|| e.status()))
         }
         "prepare_file_upload" => {
             if !fields(&a, &["deviceId", "path", "overwrite", "spaceId"]) {
