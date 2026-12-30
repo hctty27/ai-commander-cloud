@@ -131,11 +131,16 @@ async fn request(
             *peer == Some(target) && runtime.enable_idle_handoff(target).await.unwrap_or(false)
         }
         Command::Cancel { peer: target } => {
-            if *peer != Some(target) || *finished || runtime.snapshot().phase != ClusterPhase::Draining {
+            if *peer != Some(target)
+                || *finished
+                || runtime.snapshot().phase != ClusterPhase::Draining
+            {
                 false
             } else {
                 runtime.disable_idle_handoff().await;
-                if relay.cluster_handoff_activity().0 == 0 && runtime.cancel_drain().await.unwrap_or(false) {
+                if relay.cluster_handoff_activity().0 == 0
+                    && runtime.cancel_drain().await.unwrap_or(false)
+                {
                     *peer = None;
                     true
                 } else {

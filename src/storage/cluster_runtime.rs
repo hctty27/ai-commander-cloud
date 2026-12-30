@@ -240,7 +240,9 @@ impl Runtime {
             )
     }
 
-    pub(crate) async fn idle_handoff_permit(&self) -> Option<tokio::sync::MutexGuard<'_, Option<Uuid>>> {
+    pub(crate) async fn idle_handoff_permit(
+        &self,
+    ) -> Option<tokio::sync::MutexGuard<'_, Option<Uuid>>> {
         let state = self.snapshot();
         if state.phase != Phase::Draining || state.active[1..4].iter().any(|n| *n != 0) {
             return None;
@@ -253,8 +255,10 @@ impl Runtime {
         // the exact device connection. Abort cannot miss an in-flight probe.
         let selected = self.handoff_peer.lock().await;
         let state = self.snapshot();
-        (*selected == Some(peer) && state.phase == Phase::Draining
-            && state.active[1..4].iter().all(|n| *n == 0)).then_some(selected)
+        (*selected == Some(peer)
+            && state.phase == Phase::Draining
+            && state.active[1..4].iter().all(|n| *n == 0))
+        .then_some(selected)
     }
 
     pub(crate) async fn disable_idle_handoff(&self) {
