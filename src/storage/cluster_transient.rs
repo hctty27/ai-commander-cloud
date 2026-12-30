@@ -5,7 +5,7 @@
 use super::*;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum FlowKind {
     OidcState,
     Consent,
@@ -30,7 +30,7 @@ impl FlowKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FlowKey {
     pub(crate) kind: FlowKind,
     pub(crate) hash: [u8; 32],

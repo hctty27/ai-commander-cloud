@@ -9,11 +9,20 @@ use super::{
     controller::Controller,
     forward::ForwardRequest,
     lifecycle::{Guard, Phase, Work},
+    transient::FlowKey,
 };
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::{sync::watch, task::JoinHandle};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 pub(crate) struct BrokerConfig {
@@ -23,12 +32,22 @@ pub(crate) struct BrokerConfig {
     pub(crate) ca: PathBuf,
 }
 
+// The durable route and the local drain guard are distinct. The latter
+// protects running handlers even when the route's original TTL expires.
+struct LocalFlow {
+    deadline: Instant,
+    guard: Guard,
+}
+
+type LocalFlows = Arc<Mutex<HashMap<FlowKey, LocalFlow>>>;
+
 pub(crate) struct Runtime {
     controller: Arc<Controller>,
     broker: Broker,
     responder: JoinHandle<()>,
     heartbeat: JoinHandle<()>,
     activated: watch::Sender<bool>,
+    flows: LocalFlows,
 }
 
 impl Runtime {
@@ -68,6 +87,8 @@ impl Runtime {
             responder_controller.fault();
         });
         let heartbeat_controller = controller.clone();
+        let flows: LocalFlows = Arc::new(Mutex::new(HashMap::new()));
+        let heartbeat_flows = flows.clone();
         let (activated, mut activation) = watch::channel(false);
         let heartbeat = tokio::spawn(async move {
             if activation.wait_for(|ready| *ready).await.is_err() {
@@ -80,6 +101,11 @@ impl Runtime {
                 if heartbeat_controller.heartbeat().await.is_err() {
                     break;
                 }
+                heartbeat_flows
+                    .lock()
+                    .await
+                    .retain(|_, flow| Instant::now() < flow.deadline);
+                let _ = heartbeat_controller.actor().call(|r| r.prune_flows()).await;
             }
         });
         Ok(Self {
@@ -88,6 +114,7 @@ impl Runtime {
             responder,
             heartbeat,
             activated,
+            flows,
         })
     }
 
@@ -125,11 +152,126 @@ impl Runtime {
         if !self.broker.connected() || self.broker.probe(peer).await.is_err() {
             return Ok(false);
         }
+        self.flows
+            .lock()
+            .await
+            .retain(|_, flow| Instant::now() < flow.deadline);
         self.controller.finish_drain(peer).await
     }
 
     pub(crate) fn admit(&self, work: Work) -> Option<Guard> {
         self.ready().then(|| self.controller.admit(work)).flatten()
+    }
+
+    // Reserve the exact local guard before registering the hashed route.
+    // Never expose the new identifier if either reservation was refused.
+    pub(crate) async fn register_flow(
+        &self,
+        key: FlowKey,
+        account: Option<crate::account_auth::AccountId>,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let Some(deadline) = Instant::now().checked_add(ttl) else {
+            return Ok(false);
+        };
+        let Some(guard) = self.admit(Work::Flow) else {
+            return Ok(false);
+        };
+        let mut flows = self.flows.lock().await;
+        flows.retain(|_, flow| Instant::now() < flow.deadline);
+        if flows.contains_key(&key)
+            || !self
+                .controller
+                .actor()
+                .call(move |r| r.register_flow(key, account, ttl))
+                .await?
+        {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            let _ = self.controller.actor().call(move |r| r.retire_flow(key)).await;
+            return Ok(false);
+        }
+        flows.insert(key, LocalFlow { deadline, guard });
+        Ok(true)
+    }
+
+    // Existing flows may produce a child during drain. The database validates
+    // the exact owner and account; the local guard proves a live predecessor.
+    pub(crate) async fn continue_flow(
+        &self,
+        parent: FlowKey,
+        child: FlowKey,
+        account: Option<crate::account_auth::AccountId>,
+        ttl: Duration,
+    ) -> Result<bool> {
+        if !self.transport_ready() {
+            return Ok(false);
+        }
+        let Some(deadline) = Instant::now().checked_add(ttl) else {
+            return Ok(false);
+        };
+        let mut flows = self.flows.lock().await;
+        flows.retain(|_, flow| Instant::now() < flow.deadline);
+        let Some(predecessor) = flows.get(&parent) else {
+            return Ok(false);
+        };
+        let Some(guard) = self.controller.continue_work(&predecessor.guard, Work::Flow) else {
+            return Ok(false);
+        };
+        if flows.contains_key(&child)
+            || !self
+                .controller
+                .actor()
+                .call(move |r| r.continue_flow(parent, child, account, ttl))
+                .await?
+        {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            let _ = self.controller.actor().call(move |r| r.retire_flow(child)).await;
+            return Ok(false);
+        }
+        flows.insert(child, LocalFlow { deadline, guard });
+        Ok(true)
+    }
+
+    // A handler gets its own counted guard, independent of route expiry.
+    // This is lifecycle admission only; the caller must validate all original
+    // OAuth/cookie/PKCE/authorization credentials before acting.
+    pub(crate) async fn hold_flow(&self, key: FlowKey) -> Option<Guard> {
+        if !self.transport_ready() {
+            return None;
+        }
+        let flows = self.flows.lock().await;
+        let flow = flows.get(&key)?;
+        if Instant::now() >= flow.deadline {
+            return None;
+        }
+        self.controller.continue_work(&flow.guard, Work::Flow)
+    }
+
+    pub(crate) async fn flow_owner(&self, key: FlowKey) -> Result<Option<Uuid>> {
+        self.controller
+            .actor()
+            .call(move |r| r.flow_owner(key))
+            .await
+    }
+
+    pub(crate) async fn retire_flow(&self, key: FlowKey) -> Result<bool> {
+        let mut flows = self.flows.lock().await;
+        if !flows.contains_key(&key) {
+            return Ok(false);
+        }
+        let retired = self
+            .controller
+            .actor()
+            .call(move |r| r.retire_flow(key))
+            .await?;
+        if retired || flows.get(&key).is_some_and(|f| Instant::now() >= f.deadline) {
+            flows.remove(&key);
+        }
+        Ok(retired)
     }
 
     pub(crate) async fn lookup(
@@ -424,12 +566,42 @@ mod tests {
         });
         receipt?;
         assert_eq!(response?, serde_json::json!({"fixture":"forwarded"}));
+        use super::super::transient::FlowKind;
+        let consent = FlowKey {
+            kind: FlowKind::Consent,
+            hash: crate::wire::digest(&crate::wire::secret()),
+        };
+        let code = FlowKey {
+            kind: FlowKind::AuthorizationCode,
+            hash: crate::wire::digest(&crate::wire::secret()),
+        };
+        let alien = FlowKey {
+            kind: FlowKind::OidcState,
+            hash: crate::wire::digest(&crate::wire::secret()),
+        };
+        let ttl = Duration::from_secs(300);
+        assert!(a.register_flow(consent, Some(account), ttl).await?);
+        assert_eq!(b.flow_owner(consent).await?, Some(a.node()));
+        assert!(b.hold_flow(consent).await.is_none());
+        assert!(!b.register_flow(consent, Some(account), ttl).await?);
+        let handler = a.hold_flow(consent).await.unwrap();
         assert!(a.begin_drain(b.node()).await?);
+        assert!(!a.register_flow(alien, Some(account), ttl).await?);
+        assert!(!b.continue_flow(consent, code, Some(account), ttl).await?);
+        assert!(a.continue_flow(consent, code, Some(account), ttl).await?);
+        assert_eq!(b.flow_owner(code).await?, Some(a.node()));
+        assert!(a.retire_flow(consent).await?);
+        assert!(!a.retire_flow(consent).await?);
+        assert!(a.hold_flow(consent).await.is_none());
+        assert!(a.retire_flow(code).await?);
         assert!(!a.ready());
         assert!(a.admit(Work::Call).is_none());
         assert!(!a.finish_drain(b.node()).await?);
         let old = lease.route();
         lease.release().await?;
+        // Route retirement alone must not allow shutdown of a running handler.
+        assert!(!a.finish_drain(b.node()).await?);
+        drop(handler);
         assert!(a.finish_drain(b.node()).await?);
         let next = b
             .claim_device(account, device, Uuid::new_v4())

@@ -32,7 +32,7 @@ mod controller;
 pub(crate) mod lifecycle;
 
 #[path = "cluster_transient.rs"]
-mod transient;
+pub(crate) mod transient;
 
 const MIGRATION_LOCK: i64 = 0x4149435f434c5354;
 const LEASE_SECONDS: i64 = 30;
