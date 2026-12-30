@@ -1,0 +1,95 @@
+"""Actual two named HTTPS servers, one native Agent, PostgreSQL and TLS NATS.
+All credentials and files are disposable; only the synthetic fixture calls this.
+"""
+import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
+
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check):
+    assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
+    binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
+    env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
+    ah={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
+    bh={'Cookie':B,'Origin':issuer,'X-AIC-CSRF':Bcsrf}
+    def rpc(request,token,name,args):
+        st,b,_=request('/mcp',obj={'jsonrpc':'2.0','id':980,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        if st==200 and 'raw' in b:
+            b=next(v for v in (json.loads(x[6:]) for x in b['raw'].splitlines() if x.startswith('data: ')) if v.get('id')==980)
+        assert st==200 and 'result' in b, f'cluster MCP request failed: {st}'
+        return b['result']
+    def ready(request,device):
+        until=time.monotonic()+20
+        while time.monotonic()<until:
+            st,rows,_=request('/devices',headers=ah)
+            if st==200 and any(r['id']==device and r['status']=='online' for r in rows):return
+            time.sleep(.1)
+        raise AssertionError('cluster native device never advertised ready')
+    peer=None;pair=None;agent=None
+    with tempfile.TemporaryDirectory(prefix='aic-cluster-native-') as td:
+        root=pathlib.Path(td);root.chmod(0o700)
+        prefix=root/'installed'
+        marker='cluster-forward-'+secrets.token_hex(12)
+        path=root/'fixture.txt';path.write_text(marker+'\n')
+        try:
+            sha=hashlib.sha256(binary.read_bytes()).hexdigest()
+            installed=subprocess.run([str(binary),'install','--prefix',str(prefix),'--sha256',sha,'--relay',issuer,'--root',str(root),'--name','cluster-native-fixture','--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],env=env,capture_output=True,timeout=30)
+            assert installed.returncode==0,'native fixture install refused'
+            exe=prefix/'agent'
+            pair=subprocess.Popen([str(exe),'remote','--pair-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+            buf=b'';until=time.monotonic()+20
+            while time.monotonic()<until:
+                readable,_,_=select.select([pair.stdout],[],[],max(0,until-time.monotonic()))
+                assert readable and pair.poll() is None,'native fixture pairing ended early'
+                buf+=os.read(pair.stdout.fileno(),4096)
+                codes=re.findall(rb'^Pairing code: ([A-F0-9]{12})\r?$',buf,re.MULTILINE)
+                if codes:break
+            assert len(codes)==1
+            code=codes[0].decode()
+            assert req('/device/verify',obj={'user_code':code},headers=ah)[0]==200
+            assert req('/device/approve',obj={'user_code':code},headers=bh)[0]==404
+            assert req('/device/approve',obj={'user_code':code},headers=ah)[0]==200
+            pair.communicate(timeout=20);assert pair.returncode==0
+            device=json.loads((prefix/'os-user-pair.json').read_text())['device_id'];uuid.UUID(device)
+            agent=subprocess.Popen([str(exe),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            ready(req,device)
+            peer=launch_peer()
+            ready(peer_req,device)
+            result=rpc(peer_req,owner,'list_devices',{})
+            rows=json.loads(result['content'][0]['text'])
+            check('peer lists exact remote device online',any(r['id']==device and r['status']=='online' for r in rows))
+            rows=json.loads(rpc(peer_req,foreign,'list_devices',{})['content'][0]['text'])
+            check('peer list excludes foreign tenant device',not any(r['id']==device for r in rows))
+            # Native agent is connected only to node A. All requests below
+            # enter node B via the exact TLS host with a different backend socket.
+            result=rpc(peer_req,owner,'read_file',{'deviceId':'cluster-native-fixture','path':str(path)})
+            assert not result.get('isError',False),result['content'][0]['text']
+            deadline=time.monotonic()+20
+            while result.get('structuredContent',{}).get('status') in ('pending','executing') and time.monotonic()<deadline:
+                result=rpc(peer_req,owner,'get_tool_result',{'call_id':result['structuredContent']['call_id']})
+                time.sleep(.05)
+            check('peer routes actual native file read by name',marker in result['content'][0]['text'])
+            result=rpc(peer_req,owner,'start_process',{'deviceId':device,'command':'sleep 1; printf %s '+marker,'timeout_ms':2000})
+            assert not result.get('isError',False),result['content'][0]['text']
+            cid=result.get('structuredContent',{}).get('call_id')
+            assert cid,'slow native routed result did not return a stable deferred id'
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                result=rpc(peer_req,owner,'get_tool_result',{'call_id':cid})
+                if result.get('structuredContent',{}).get('status')=='completed':break
+                assert not result.get('isError',False),result['content'][0]['text']
+                time.sleep(.1)
+            check('actual peer deferred native process returns complete output',result['structuredContent']['status']=='completed' and marker in result['content'][0]['text'])
+            direct=rpc(req,owner,'get_tool_result',{'call_id':cid})
+            check('original node returns same exact result',marker in direct['content'][0]['text'])
+            for token in (sibling,foreign):
+                denied=rpc(peer_req,token,'get_tool_result',{'call_id':cid})
+                check('foreign family or tenant cannot retrieve remote result',denied.get('isError',False) and marker not in json.dumps(denied))
+            denied=rpc(peer_req,foreign,'read_file',{'deviceId':device,'path':str(path)})
+            check('foreign tenant cannot dispatch remote device',denied.get('isError',False) and marker not in json.dumps(denied))
+            # Revoke through the non-owning HTTPS peer; the origin node must
+            # no longer authorize the original family from its live shared DB.
+            assert peer_req('/revoke',form={'token':owner,'client_id':client})[0]==200
+            st,_,_=req('/mcp',obj={'jsonrpc':'2.0','id':981,'method':'tools/call','params':{'name':'get_tool_result','arguments':{'call_id':cid}}},headers={'Authorization':'Bearer '+owner,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+            check('exact revoke from peer denies original token on owner node',st==401)
+            check('sibling family remains usable',not rpc(peer_req,sibling,'list_devices',{}).get('isError',False))
+        finally:
+            for process in (agent,pair,peer):
+                if process is not None and process.poll() is None:stop(process)

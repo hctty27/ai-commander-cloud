@@ -233,7 +233,7 @@ fn current_route(
         .query_opt(
             "SELECT device_id FROM aic_cluster.device_routes
          WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4
-            AND fence=$5 AND expires_at>clock_timestamp() FOR UPDATE",
+            AND fence=$5 AND ready AND expires_at>clock_timestamp() FOR UPDATE",
             &[&device, &account, &node, &generation, &fence],
         )
         .map_err(|e| redact_error(e.into()))?

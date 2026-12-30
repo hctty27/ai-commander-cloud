@@ -28,10 +28,17 @@ pub(crate) struct Runtime {
     broker: Broker,
     responder: JoinHandle<()>,
     heartbeat: JoinHandle<()>,
+    activated: watch::Sender<bool>,
 }
 
 impl Runtime {
     pub(crate) async fn open(config: PostgresConfig, broker: BrokerConfig) -> Result<Self> {
+        let runtime = Self::prepare(config, broker).await?;
+        runtime.activate().await?;
+        Ok(runtime)
+    }
+
+    pub(crate) async fn prepare(config: PostgresConfig, broker: BrokerConfig) -> Result<Self> {
         let controller = Arc::new(Controller::open(config).await?);
         let broker = Broker::connect(
             controller.node(),
@@ -42,8 +49,8 @@ impl Runtime {
         )
         .await?;
         let mut subscriber = broker.subscribe().await?;
-        // Subscribe and flush before activating the durable node.
-        controller.activate().await?;
+        // Subscribe and flush, but do not advertise readiness before the
+        // relay has attached its authenticated forwarder.
         let responder_controller = controller.clone();
         let responder_broker = broker.clone();
         let responder = tokio::spawn(async move {
@@ -61,7 +68,11 @@ impl Runtime {
             responder_controller.fault();
         });
         let heartbeat_controller = controller.clone();
+        let (activated, mut activation) = watch::channel(false);
         let heartbeat = tokio::spawn(async move {
+            if activation.wait_for(|ready| *ready).await.is_err() {
+                return;
+            }
             let mut timer = tokio::time::interval(Duration::from_secs(LEASE_SECONDS as u64 / 3));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -76,7 +87,23 @@ impl Runtime {
             broker,
             responder,
             heartbeat,
+            activated,
         })
+    }
+
+    pub(crate) fn transport_ready(&self) -> bool {
+        self.broker.connected() && !self.responder.is_finished() && !self.heartbeat.is_finished()
+    }
+
+    pub(crate) async fn activate(&self) -> Result<()> {
+        ensure!(self.transport_ready(), "cluster transport unavailable");
+        self.controller.activate().await?;
+        self.activated.send_replace(true);
+        Ok(())
+    }
+
+    pub(crate) fn fault(&self) {
+        self.controller.fault();
     }
 
     pub(crate) fn node(&self) -> Uuid {
@@ -84,10 +111,7 @@ impl Runtime {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.controller.ready()
-            && self.broker.connected()
-            && !self.responder.is_finished()
-            && !self.heartbeat.is_finished()
+        self.controller.ready() && self.transport_ready()
     }
 
     pub(crate) async fn begin_drain(&self, peer: Uuid) -> Result<bool> {
@@ -181,7 +205,7 @@ impl Runtime {
         };
         let registry = self.controller.actor();
         let Some(route) = registry
-            .call(move |r| r.claim(account, device, generation))
+            .call(move |r| r.claim_pending(account, device, generation))
             .await?
         else {
             return Ok(None);
@@ -247,6 +271,13 @@ impl DeviceLease {
 
     pub(crate) fn loss_receiver(&self) -> watch::Receiver<bool> {
         self.wait.clone()
+    }
+
+    pub(crate) async fn publish(&self) -> Result<bool> {
+        let account = self.account;
+        let device = self.device;
+        let route = self.route;
+        self.registry.call(move |r| r.publish(account, device, route)).await
     }
 
     pub(crate) async fn release(mut self) -> Result<()> {
@@ -351,6 +382,8 @@ mod tests {
             .claim_device(account, device, Uuid::new_v4())
             .await?
             .unwrap();
+        assert_eq!(b.lookup(account, device).await?, None);
+        assert!(lease.publish().await?);
         assert_eq!(b.lookup(account, device).await?, Some(lease.route()));
         assert!(
             b.claim_device(account, device, Uuid::new_v4())
@@ -401,6 +434,8 @@ mod tests {
             .await?
             .unwrap();
         assert!(next.route().fence > old.fence);
+        assert_eq!(a.lookup(account, device).await?, None);
+        assert!(next.publish().await?);
         assert_eq!(a.lookup(account, device).await?, Some(next.route()));
         next.release().await?;
         Ok(())

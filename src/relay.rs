@@ -590,7 +590,7 @@ impl Relay {
             self.inner.lock().unwrap().cluster_enabled,
             "cluster restore required"
         );
-        ensure!(runtime.ready(), "cluster runtime not ready");
+        ensure!(runtime.transport_ready(), "cluster transport not ready");
         self.inner.lock().unwrap().cluster_enabled = true;
         self.cluster = Some(runtime);
         Ok(self)
@@ -1142,6 +1142,99 @@ impl Relay {
         let device = matching.next()?;
         matching.next().is_none().then_some(device.id)
     }
+    async fn list_cluster_scoped(&self, scope: Scope, access: Option<&Access>) -> Value {
+        let Some(cluster) = self.cluster.as_ref() else {
+            return match access {
+                Some(access) => self.list_mcp_scoped(access),
+                None => self.list_scoped(scope),
+            };
+        };
+        let Scope::Tenant(account) = scope else {
+            return fail("authenticated tenant required");
+        };
+        let (snapshots, events, local_routes) = {
+            let i = self.inner.lock().unwrap();
+            let Ok(snapshots) = i.tenant_db().and_then(|db| db.tenant_account_devices(account)) else {
+                return fail("persistent device state unavailable");
+            };
+            let Ok(events) = audit_rows(&i, scope) else {
+                return fail("persistent audit unavailable");
+            };
+            let routes: HashMap<_, _> = i.devices.iter().filter_map(|(id, device)| {
+                if device.scope == scope && device.wire_ready() {
+                    device.conn.as_ref()?.cluster_route.map(|route| (*id, route))
+                } else {
+                    None
+                }
+            }).collect();
+            (snapshots, events, routes)
+        };
+        let Ok(routes) = cluster.account_routes(account).await else {
+            return fail("cluster device routes unavailable");
+        };
+        let routes: HashMap<_, _> = routes.into_iter().collect();
+        let mut latest = HashMap::new();
+        for entry in events.iter().rev() {
+            if entry.event == "agent_connection"
+                && matches!(entry.outcome.as_str(), "online" | "offline")
+                && let Some(id) = entry.device
+            {
+                latest.entry(id).or_insert(entry);
+            }
+        }
+        let local = match access {
+            Some(access) => self.list_mcp_scoped(access),
+            None => self.list_scoped(scope),
+        };
+        let local: HashMap<Uuid, _> = local.as_array().into_iter().flatten().filter_map(|row| {
+            Some((row["id"].as_str()?.parse().ok()?, row.clone()))
+        }).collect();
+        let mut rows = Vec::new();
+        for device in snapshots {
+            if device.revoked || access.is_some_and(|access| {
+                device.binding.as_ref().is_some_and(|binding| !binding.allows(access.client_id()))
+            }) {
+                continue;
+            }
+            let route = routes.get(&device.id);
+            let local_exact = route.is_some_and(|route| {
+                route.node == cluster.node() && local_routes.get(&device.id) == Some(route)
+            });
+            let online = route.is_some_and(|route| route.node != cluster.node() || local_exact);
+            let event = latest.get(&device.id);
+            // Only the durable owner/account and authenticated ready route
+            // establish identity and online status. Never invent remote
+            // version, task, transfer or update details from a stale cache.
+            let mut row = if local_exact {
+                local.get(&device.id).cloned().unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            row["id"] = json!(device.id);
+            row["device_name"] = json!(device.alias.as_deref().unwrap_or(&device.name));
+            row["status"] = json!(if online { "online" } else { "offline" });
+            if let Some(alias) = device.alias.as_ref() {
+                row["device_alias"] = json!(alias);
+                row["original_device_name"] = json!(device.name);
+            } else if let Some(row) = row.as_object_mut() {
+                row.remove("device_alias");
+                row.remove("original_device_name");
+            }
+            if let Some(platform) = device.platform {
+                row["platform"] = json!(platform.as_str());
+            }
+            if access.is_some() {
+                row["app_version"] = Value::Null;
+                row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
+                row["last_connection_event"] = json!(event.map(|entry| entry.outcome.as_str()));
+            } else if !online {
+                row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
+            }
+            rows.push(row);
+        }
+        json!(rows)
+    }
+
     fn list_scoped(&self, scope: Scope) -> Value {
         let mut i = self.inner.lock().unwrap();
         // Retained connection audit information, not a heartbeat. Show it only
@@ -1638,10 +1731,22 @@ impl Relay {
         };
         match cluster.dispatch_owner(account, id).await {
             Ok(Some((device, route))) if device == call.device && route.node != cluster.node() => {
-                if !matches!(cluster.peer_live(route.node).await, Ok(true)) {
-                    // Durable terminal status may be available even if its original
-                    // result owner is gone. Never rerun an uncertain operation.
-                    return self.call_result_scoped(id, access);
+                match cluster.peer_live(route.node).await {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        // Reconcile only a confirmed lost exact lease. No
+                        // command is replayed and no other node is interrupted.
+                        if !call.terminal() {
+                            let i = self.inner.lock().unwrap();
+                            if i.tenant_db().and_then(|db| {
+                                db.tenant_recover_cluster_call(account, device, id, route)
+                            }).is_err() {
+                                return fail("call recovery unavailable; do not retry the operation");
+                            }
+                        }
+                        return self.call_result_scoped(id, access);
+                    }
+                    Err(_) => return fail("call owner unavailable; do not retry the operation"),
                 }
                 let Some(digest) = access.forward_digest else {
                     return fail("unknown or expired call_id");
@@ -2166,8 +2271,21 @@ impl Relay {
     // NamedServer must keep this handle for the entire serving lifetime.
     // The Runtime does not own this task (which owns a Relay clone), avoiding
     // a reference cycle. Cluster activation remains gated until it is wired.
-    #[allow(dead_code)]
-    pub(crate) async fn start_cluster_forwarder(&self) -> Result<tokio::task::JoinHandle<()>> {
+    pub(crate) async fn activate_cluster_forwarder(
+        &self,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>> {
+        let Some(cluster) = self.cluster.as_ref() else {
+            return Ok(None);
+        };
+        let forwarder = self.start_cluster_forwarder().await?;
+        if let Err(error) = cluster.activate().await {
+            forwarder.abort();
+            return Err(error);
+        }
+        Ok(Some(forwarder))
+    }
+
+    async fn start_cluster_forwarder(&self) -> Result<tokio::task::JoinHandle<()>> {
         let cluster = self
             .cluster
             .as_ref()
@@ -2176,8 +2294,33 @@ impl Relay {
         let mut subscriber = cluster.subscribe_forward().await?;
         let relay = self.clone();
         let permits = Arc::new(tokio::sync::Semaphore::new(64));
+        let recovery = Arc::new(tokio::sync::Semaphore::new(1));
         Ok(tokio::spawn(async move {
-            while let Some(message) = subscriber.next().await {
+            let mut recovery_timer = tokio::time::interval(Duration::from_secs(10));
+            recovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let message = tokio::select! {
+                    message = subscriber.next() => {
+                        let Some(message) = message else { break; };
+                        message
+                    }
+                    _ = recovery_timer.tick() => {
+                        if cluster.ready() && let Ok(permit) = recovery.clone().try_acquire_owned() {
+                            let relay = relay.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                // Recover a bounded batch. Skip a busy relay
+                                // mutex and never slow the broker receiver.
+                                if let Ok(i) = relay.inner.try_lock()
+                                    && i.tenant_db().and_then(|db| db.tenant_recover_cluster_orphans()).is_err()
+                                {
+                                    eprintln!("cluster orphan reconciliation unavailable");
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                };
                 let Some(inbound) = cluster.decode_forward(message) else {
                     continue;
                 };
@@ -2195,6 +2338,7 @@ impl Relay {
                     let _ = cluster.answer_forward(inbound, result).await;
                 });
             }
+            cluster.fault();
         }))
     }
 
@@ -4313,7 +4457,11 @@ async fn devices(State(s): State<Relay>, h: HeaderMap) -> Response {
     let Some(scope) = s.admin_get(&h) else {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     };
-    private_json(s.list_scoped(scope))
+    let rows = s.list_cluster_scoped(scope, None).await;
+    if rows["isError"] == true {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "device state unavailable");
+    }
+    private_json(rows)
 }
 async fn audit_list(State(s): State<Relay>, h: HeaderMap) -> Response {
     let Some(scope) = s.admin_get(&h) else {
@@ -4897,6 +5045,13 @@ async fn full_runtime_handshake(
             "full runtime authorization changed before connection",
         )
         .await;
+        return;
+    }
+    if let Some(lease) = &cluster_lease
+        && !matches!(lease.publish().await, Ok(true))
+    {
+        disconnect(&s, id, scope, generation);
+        send_agent_close(&mut socket, 1013, "device route publication unavailable").await;
         return;
     }
     drop(slot);
@@ -6326,7 +6481,7 @@ impl ServerHandler for Mcp {
                 Scope::Fixture => fail("monthly usage requires an authenticated Cloud account"),
             },
             "list_devices" => {
-                let rows = self.0.list_mcp_scoped(&access);
+                let rows = self.0.list_cluster_scoped(access.scope, Some(&access)).await;
                 if rows["isError"] == true {
                     rows
                 } else {

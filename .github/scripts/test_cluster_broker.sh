@@ -51,3 +51,8 @@ if ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_dr
   docker logs "$cid" 2>&1
   exit 1
 fi
+
+# Exercise the complete named HTTPS ingress on two disposable Cloud
+# processes, shared PostgreSQL, authenticated TLS NATS and a real native Agent.
+AIC_TEST_CLUSTER_ROUTE=1 AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" \
+  python3 tests/tenant_account_http.py

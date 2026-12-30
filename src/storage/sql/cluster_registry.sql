@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS aic_cluster.device_routes (
     fence BIGINT NOT NULL CHECK (fence > 0),
     expires_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS cluster_device_routes_node
     ON aic_cluster.device_routes(node_id);
 -- Existing pending OAuth, pairing and stream state stays on its owning

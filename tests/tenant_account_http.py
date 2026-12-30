@@ -86,12 +86,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         handler=BackendHTTPS(context=context)
     else:handler=urllib.request.HTTPSHandler(context=context)
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),handler,NoRedirect())
-    def req(path,*,obj=None,form=None,headers=None):
+    def req(path,*,obj=None,form=None,headers=None,requester=None):
         h=dict(headers or {})
         if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
         elif obj is not None:h['Content-Type']='application/json';data=json.dumps(obj).encode()
         else:data=None
-        try:r=opener.open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
+        try:r=(requester or opener).open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
         except urllib.error.HTTPError as e:r=e
         with r:
             raw=r.read().decode()
@@ -107,8 +107,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert root.is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
         tenant['AIC_COMPONENT_RELEASE_ROOT']=str(root)
     proc=None
-    def launch(env):
-        p=subprocess.Popen([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    def launch(env,bind=addr):
+        p=subprocess.Popen([str(BIN/'server'),bind,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
         expected='named HTTPS private-proxy candidate' if routed_fixture else 'named HTTPS loopback candidate'
         assert expected in marker,'named tenant startup failed'
@@ -281,6 +281,47 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         csrf=session(cs)['csrf']
         return req('/signin/logout',form={'consent_id':'','csrf':csrf},headers={'Origin':issuer,'Cookie':cs})
     try:
+        if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
+            assert not routed_fixture and not family_proxy
+            cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
+            parsed=urllib.parse.urlsplit(cluster_pg)
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path=='/aic_cluster_http'
+            cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
+                         'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
+                         'AIC_TEST_CLUSTER_MODE':'1'}
+            for key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
+                cluster_env[key]=os.environ[key]
+            proc=launch(cluster_env)
+            st,_,h=google(old_subject);assert st==303
+            A=cookie(h,'__Host-aic_oidc_session')
+            csrf=session(A)['csrf']
+            st,b,_=req('/register',obj={'client_name':'Cluster synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+            assert st==201
+            client=b['client_id']
+            owner,owner_refresh=exchange(A,client)
+            sibling,sibling_refresh=exchange(A,client)
+            known=set()
+            assert account('/account/register',{'email':email,'locale':'en'})[0]==202
+            assert account('/account/verify',{'token':wait_mail('signup',known),'password':password})[0]==200
+            B,bcsrf=login(password)
+            foreign,foreign_refresh=exchange(B,client)
+            peer_port=port()
+            class ClusterPeerConnection(http.client.HTTPSConnection):
+                def __init__(self,*args,**kwargs):
+                    super().__init__(*args,**kwargs)
+                    def connect_peer(address,*args,**kwargs):
+                        assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                        return socket.create_connection(('127.0.0.1',peer_port),*args,**kwargs)
+                    self._create_connection=connect_peer
+            class ClusterPeerHTTPS(urllib.request.HTTPSHandler):
+                def https_open(self,request):
+                    return self.do_open(ClusterPeerConnection,request,context=self._context)
+            peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
+            def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
+            from cluster_route_matrix import execute as cluster_execute
+            cluster_execute(req,peer_req,lambda:launch(cluster_env,f'127.0.0.1:{peer_port}'),stop,
+                            issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check)
+            raise SystemExit(0)
         proc=launch(base)
         st,_,h=google(old_subject);check('legacy signed Google owner creates existing browser session',st==303)
         A=cookie(h,'__Host-aic_oidc_session')

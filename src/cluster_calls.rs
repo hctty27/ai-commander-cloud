@@ -232,7 +232,7 @@ impl Db {
                WHERE n.id=d.node_id AND n.phase IN ('starting','ready','draining')
                AND n.expires_at>clock_timestamp()) ORDER BY d.id LIMIT ?1",
             )?
-            .query_map([CALL_PAGE], |row| {
+            .query_map([32i64], |row| {
                 Ok((
                     AccountId::from_db(&row.get::<_, String>(0)?)?,
                     row.get::<_, String>(1)?.parse()?,
@@ -379,7 +379,7 @@ fn route_live(
     }
     Ok(conn.query_row(
         "SELECT device_id FROM aic_cluster.device_routes WHERE device_id=?1 AND account_id=?2
-          AND node_id=?3 AND generation=?4 AND fence=?5 AND expires_at>clock_timestamp() FOR UPDATE",
+          AND node_id=?3 AND generation=?4 AND fence=?5 AND ready AND expires_at>clock_timestamp() FOR UPDATE",
         params![device, account, node, route.generation.to_string(), route.fence],
         |row| row.get::<_, String>(0),
     ).optional()?.is_some())

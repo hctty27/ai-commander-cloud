@@ -1364,12 +1364,12 @@ impl AuthorizationServer {
         self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer, db).await?;
         Ok(self)
     }
-    pub(crate) fn combined_named_router(
+    pub(crate) async fn combined_named_router(
         self,
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
         fixture: bool,
-    ) -> Result<Router> {
+    ) -> Result<(Router, Option<tokio::task::JoinHandle<()>>)> {
         ensure!(
             self.owner_hash.is_none()
                 && self
@@ -1378,7 +1378,9 @@ impl AuthorizationServer {
                     .is_some_and(|login| login.is_mock() == fixture),
             "named HTTPS requires verified matching OIDC mode without legacy owner bearer"
         );
-        self.combined_router(relay, oauth)
+        let (issuer, relay) = self.prepare_combined(relay, oauth)?;
+        let forwarder = relay.activate_cluster_forwarder().await?;
+        Ok((issuer.finish_combined(relay), forwarder))
     }
     fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
         tenant_client_record(
@@ -1846,10 +1848,18 @@ impl AuthorizationServer {
             .map(f))
     }
     pub fn combined_router(
-        mut self,
+        self,
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
     ) -> Result<Router> {
+        let (issuer, relay) = self.prepare_combined(relay, oauth)?;
+        Ok(issuer.finish_combined(relay))
+    }
+    fn prepare_combined(
+        mut self,
+        relay: crate::relay::Relay,
+        oauth: crate::oauth_resource::OAuthResource,
+    ) -> Result<(Self, crate::relay::Relay)> {
         let login = self
             .oidc
             .clone()
@@ -1873,8 +1883,11 @@ impl AuthorizationServer {
             .with_oauth_resource(Some(oauth))
             .with_admin_session(self.issuer.clone(), login)
             .with_pairing_issuer(self.clone());
+        Ok((self, relay))
+    }
+    fn finish_combined(self, relay: crate::relay::Relay) -> Router {
         let merged = relay.router().merge(self.clone().router());
-        Ok(merged.layer(middleware::from_fn_with_state(self, issuer_host_gate)))
+        merged.layer(middleware::from_fn_with_state(self, issuer_host_gate))
     }
     pub fn router(self) -> Router {
         let account_routes = self.tenant_mode;

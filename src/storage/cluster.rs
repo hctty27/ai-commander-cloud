@@ -187,7 +187,21 @@ impl Registry {
     // A new device claim is admitted only on a live, ready node. Serialize
     // against node drain/expiry and device revocation via row locks. An
     // existing live lease is never replaced merely because another node asks.
+    #[cfg(test)]
     pub(crate) fn claim(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        generation: Uuid,
+    ) -> Result<Option<Route>> {
+        let route = self.claim_pending(account, device, generation)?;
+        if let Some(route) = route {
+            ensure!(self.publish(account, device, route)?, "fixture route publication refused");
+        }
+        Ok(route)
+    }
+
+    pub(crate) fn claim_pending(
         &mut self,
         account: AccountId,
         device: Uuid,
@@ -212,7 +226,7 @@ impl Registry {
             "INSERT INTO aic_cluster.device_routes AS r(device_id,account_id,node_id,generation,fence,expires_at)
             VALUES($1,$2,$3,$4,1,clock_timestamp()+($5::bigint * INTERVAL '1 second'))
             ON CONFLICT(device_id) DO UPDATE SET node_id=EXCLUDED.node_id,generation=EXCLUDED.generation,
-                fence=r.fence+1,expires_at=EXCLUDED.expires_at
+                fence=r.fence+1,expires_at=EXCLUDED.expires_at,ready=FALSE
             WHERE r.account_id=EXCLUDED.account_id AND r.expires_at<=clock_timestamp()
             RETURNING fence",
             &[&device, &account, &node, &generation_text, &LEASE_SECONDS],
@@ -223,6 +237,34 @@ impl Registry {
             generation,
             fence: row.get(0),
         }))
+    }
+
+    // A claim is only a lease reservation. Publish it after the native
+    // ReadyAck and exact local connection state have been installed.
+    pub(crate) fn publish(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        if route.node != self.node {
+            return Ok(false);
+        }
+        let node = self.node.to_string();
+        let account = account.db();
+        let device = device.to_string();
+        let mut tx = self.client.transaction().map_err(|e| redact_error(e.into()))?;
+        if !node_current(&mut tx, &node, true)? || !device_current(&mut tx, &account, &device)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE aic_cluster.device_routes SET ready=TRUE
+             WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4
+               AND fence=$5 AND NOT ready AND expires_at>clock_timestamp()",
+            &[&device, &account, &node, &route.generation.to_string(), &route.fence],
+        ).map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
     }
 
     // A draining node may renew existing work, but cannot claim new devices.
@@ -263,7 +305,7 @@ impl Registry {
             JOIN aic_cluster.nodes n ON n.id=r.node_id
             JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
             WHERE r.account_id=$1 AND r.device_id=$2 AND d.revoked=0
-                AND r.expires_at>clock_timestamp() AND n.expires_at>clock_timestamp()
+                AND r.ready AND r.expires_at>clock_timestamp() AND n.expires_at>clock_timestamp()
                 AND n.phase IN ('ready','draining')",
                 &[&account.db(), &device.to_string()],
             )
@@ -287,7 +329,7 @@ impl Registry {
                 "SELECT r.device_id,r.node_id,r.generation,r.fence FROM aic_cluster.device_routes r
              JOIN aic_cluster.nodes n ON n.id=r.node_id
              JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
-             WHERE r.account_id=$1 AND d.revoked=0 AND r.expires_at>clock_timestamp()
+             WHERE r.account_id=$1 AND d.revoked=0 AND r.ready AND r.expires_at>clock_timestamp()
                AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')",
                 &[&account.db()],
             )
@@ -348,7 +390,7 @@ impl Registry {
             return Ok(false);
         }
         let changed = self.client.execute(
-            "UPDATE aic_cluster.device_routes SET expires_at=clock_timestamp()
+            "UPDATE aic_cluster.device_routes SET ready=FALSE,expires_at=clock_timestamp()
             WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4 AND fence=$5 AND expires_at>clock_timestamp()",
             &[&device.to_string(), &account.db(), &self.node.to_string(), &route.generation.to_string(), &route.fence],
         ).map_err(|e| redact_error(e.into()))?;
