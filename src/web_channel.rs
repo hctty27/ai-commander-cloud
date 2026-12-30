@@ -413,6 +413,9 @@ pub(super) fn index() -> Option<Response> {
         dashboard.index.clone(),
     ))
 }
+#[derive(Clone)]
+pub(crate) struct VerifiedImmutableWebAsset;
+
 pub(super) async fn asset(
     axum::extract::Path(file): axum::extract::Path<String>,
     headers: HeaderMap,
@@ -452,7 +455,7 @@ pub(super) async fn asset(
         .header(header::CONTENT_SECURITY_POLICY, super::CSP)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ETAG, asset.etag.as_str());
-    if not_modified {
+    let mut result = if not_modified {
         response
             .status(StatusCode::NOT_MODIFIED)
             .body(Body::empty())
@@ -463,5 +466,7 @@ pub(super) async fn asset(
             .header(header::CONTENT_LENGTH, asset.body.len().to_string())
             .body(Body::from(asset.body.clone()))
             .unwrap()
-    }
+    };
+    result.extensions_mut().insert(VerifiedImmutableWebAsset);
+    result
 }

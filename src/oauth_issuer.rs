@@ -2001,8 +2001,16 @@ fn response(status: StatusCode, value: Value) -> Response {
     secure((status, Json(value)).into_response())
 }
 fn secure(mut r: Response) -> Response {
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Only the signed, hash-addressed public Web asset handler can set
+    // this internal response extension. Authenticated/API/HTML responses
+    // retain the existing no-store policy.
+    if r.extensions()
+        .get::<crate::relay::web_channel::VerifiedImmutableWebAsset>()
+        .is_none()
+    {
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     r.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     r.headers_mut()
