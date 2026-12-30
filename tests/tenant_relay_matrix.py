@@ -2,7 +2,7 @@
 Uses two independently authorized accounts on the same actual DCR client,
 real installed ordinary-UID native runtime, and synthetic private files.
 No production endpoints or credentials."""
-import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,threading,ssl,urllib.request
+import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,threading,ssl,urllib.request,urllib.parse,http.client
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
@@ -536,7 +536,6 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 # Real shared HTTPS bytes are delivered only with both the
                 # same exact OAuth family and one-file capability. Browser
                 # login and separate family (even on the same account) fail.
-                import http.client,urllib.parse
                 class SharedNoRedirect(urllib.request.HTTPRedirectHandler):
                     def redirect_request(self,*args,**kwargs):return None
                 tls=ssl.create_default_context(cafile=ca_cert)
@@ -591,7 +590,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('shared member HTTP download range contains exactly selected bytes',
                     st==206 and body==data[100:300] and rh['Content-Range']==f'bytes 100-299/{len(data)}')
                 check('shared HTTP download denies capability-only, bearer-only, owner cookies and foreign families without bytes',
-                    all(status==404 and body!=data[100:300] for status,body,_ in (transfer_http(du,h|{'Range':'bytes=100-299'}) for h in [
+                    all(status==404 and body in (b'',b'Not Found') for status,body,_ in (transfer_http(du,h|{'Range':'bytes=100-299'}) for h in [
                         {'Authorization':'AICTransfer '+dl['transfer_capability']},{'Authorization':'Bearer '+Btoken},
                         {'Cookie':B,'X-AIC-Transfer-Capability':dl['transfer_capability']},http_headers(dl,A2),
                         *([http_headers(dl,other_member_token)] if other_member_token else [])])))
@@ -622,7 +621,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('shared membership revocation cancels stalled HTTP upload and prevents native commit',
                     not pending_path.exists() and transfer_http(pending['upload_url'],http_headers(pending)|{'Content-Type':'application/octet-stream'},data)[0]==404)
                 check('revoked space cannot retrieve previously ready shared bytes or status',
-                    transfer_http(ready_dl['download_url'],http_headers(ready_dl)|{'Range':'bytes=0-255'})[0]==404 and
+                    transfer_http(ready_dl['download_url'],http_headers(ready_dl)|{'Range':'bytes=0-255'})[:2] in ((404,b''),(404,b'Not Found')) and
                     tool(Btoken,'file_transfer_status',{'transferId':ready_dl['transfer_id']}).get('isError',False))
                 check('sibling shared space download and primary owner scope survive exact revoke',
                     transfer_http(du,dh|{'Range':'bytes=0-511'})[:2]==(206,data[:512]) and a in listing(A2) and b in listing(Btoken))
@@ -639,7 +638,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 assert req(device_http[2]+'/cancel',obj={'device_id':a,'share_epoch':device_http[3]},headers=Aheaders)[0]==200
                 check('device share withdrawal prevents HTTP range continuation and native commit',
                     transfer_http(pending_device['upload_url'],device_headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])[0]==404 and not pending_device_path.exists() and
-                    transfer_http(device_dl['download_url'],http_headers(device_dl)|{'Range':'bytes=0-255'})[0]==404)
+                    transfer_http(device_dl['download_url'],http_headers(device_dl)|{'Range':'bytes=0-255'})[:2] in ((404,b''),(404,b'Not Found')))
                 check('independent sibling range stays readable after device share withdrawal',
                     transfer_http(du,dh|{'Range':'bytes=512-1023'})[:2]==(206,data[512:1024]) and a in listing(A2))
                 # Keep the provider's public-only security policy; fixture
