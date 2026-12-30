@@ -509,8 +509,10 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     assert not result.get('isError',False),'delegated copy refused'
                     transfer=json.loads(message(result));tid=transfer['transfer_id']
                     assert tool(A2,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                    assert tool(A2,'cancel_file_transfer',{'transferId':tid}).get('isError',False)
                     if other_member_token:
                         assert tool(other_member_token,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                        assert tool(other_member_token,'cancel_file_transfer',{'transferId':tid}).get('isError',False)
                     deadline=time.monotonic()+40
                     while time.monotonic()<deadline:
                         status=tool(Btoken,'file_transfer_status',{'transferId':tid})
@@ -537,6 +539,17 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 copy_double=cr/'shared-double.bin'
                 shared_copy(copy_args(a,source_a,c,copy_double,first[0],second[0]),source_a,copy_double)
                 check('actual two independently shared devices relay copy verified SHA',copy_double.exists())
+                def transfer_audit_complete(space,device,operation):
+                    st,audit,_=req(space[1]+'/audit',headers=Aheaders)
+                    return st==200 and any(row['actor_account_id']==space[4] and row['device_id']==device and
+                        row['tool']==operation and row['outcome']=='completed' and
+                        set(row)=={'id','actor_account_id','device_id','tool','outcome','created'} for row in audit['rows'])
+                await_condition(lambda:transfer_audit_complete(first,a,'copy_device_file.source') and
+                    transfer_audit_complete(second,c,'copy_device_file.destination'))
+                check('shared copy audit uses real member identity and distinct endpoint role without file bytes',
+                    transfer_audit_complete(first,a,'copy_device_file.source') and
+                    transfer_audit_complete(second,c,'copy_device_file.destination'))
+
                 assert req(second[2]+'/cancel',obj={'device_id':c,'share_epoch':additional['share_epoch']},headers=Aheaders)[0]==200
                 assert req('/device/revoke',obj={'device_id':c},headers=Aheaders)[0]==200
                 cp.terminate();cp.wait(timeout=10)
