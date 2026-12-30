@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -575,7 +575,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     transfer_http(url,{'Authorization':'Bearer '+Btoken,'Content-Type':'application/octet-stream'},b'x')[0]==404 and
                     transfer_http(url,{'Cookie':B,'X-AIC-Transfer-Capability':cap,'Content-Type':'application/octet-stream'},b'x')[0]==404 and
                     transfer_http(url,http_headers(up,A2)|{'Content-Type':'application/octet-stream'},b'x')[0]==404 and
-                    (not other_member_token or transfer_http(url,http_headers(up,other_member_token)|{'Content-Type':'application/octet-stream'},b'x')[0]==404))
+                    (not other_member_token or transfer_http(url,http_headers(up,other_member_token)|{'Content-Type':'application/octet-stream'},b'x')[0]==404) and
+                    (not same_member_family_token or transfer_http(url,http_headers(up,same_member_family_token)|{'Content-Type':'application/octet-stream'},b'x')[0]==404))
                 half=len(data)//2
                 st,body,_=transfer_http(url,headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'},data[:half])
                 assert st==202 and json.loads(body)['offset']==half and not upload_target.exists()
@@ -593,7 +594,21 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     all(status==404 and body in (b'',b'Not Found') for status,body,_ in (transfer_http(du,h|{'Range':'bytes=100-299'}) for h in [
                         {'Authorization':'AICTransfer '+dl['transfer_capability']},{'Authorization':'Bearer '+Btoken},
                         {'Cookie':B,'X-AIC-Transfer-Capability':dl['transfer_capability']},http_headers(dl,A2),
-                        *([http_headers(dl,other_member_token)] if other_member_token else [])])))
+                        *([http_headers(dl,other_member_token)] if other_member_token else []),
+                        *([http_headers(dl,same_member_family_token)] if same_member_family_token else [])])))
+                if same_member_family_token:
+                    assert a in listing(same_member_family_token)
+                    check('same account and exact same MCP client but independent OAuth family cannot access shared HTTP bytes or claim status',
+                        transfer_http(du,http_headers(dl,same_member_family_token)|{'Range':'bytes=100-299'})[:2] in ((404,b''),(404,b'Not Found')) and
+                        tool(same_member_family_token,'file_transfer_status',{'transferId':dl['transfer_id']}).get('isError',False))
+                def http_audit_complete(space,operation):
+                    st,audit,_=req(space[1]+'/audit',headers=Aheaders)
+                    return st==200 and any(row['actor_account_id']==space[4] and row['device_id']==a and
+                        row['tool']==operation and row['outcome']=='completed' and
+                        set(row)=={'id','actor_account_id','device_id','tool','outcome','created'} for row in audit['rows'])
+                await_condition(lambda:http_audit_complete(first,'file_transfer.http_upload') and http_audit_complete(second,'file_transfer.http_download'))
+                check('shared HTTPS transfer audit reports exact member and device with no file payload',
+                    http_audit_complete(first,'file_transfer.http_upload') and http_audit_complete(second,'file_transfer.http_download'))
                 # Ready download and stalled upload under a third sharing
                 # epoch. Revoke while the HTTP request is waiting for bytes.
                 http_space=create_share('Synthetic HTTP revoke')
