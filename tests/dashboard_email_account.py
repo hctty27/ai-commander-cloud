@@ -34,7 +34,7 @@ def fixture(page,initial=None,enabled=True,registration=True):
         if path=='/authorize/resume?consent_id='+CONSENT:
             assert state['account']
             state['calls'].append((path,q.method,None,None))
-            return r.fulfill(content_type='text/html',body='<p id="pending-consent">Synthetic pending consent, not approved</p>')
+            return r.fulfill(content_type='text/html',body='<!doctype html><html><head><meta charset="utf-8"></head><body><p id="pending-consent">Synthetic pending consent, not approved</p></body></html>')
         body=q.post_data_json if q.method=='POST' and q.headers.get('content-type','').startswith('application/json') else q.post_data
         csrf=q.headers.get('x-aic-csrf')
         state['calls'].append((path,q.method,body,csrf))
@@ -49,7 +49,7 @@ def fixture(page,initial=None,enabled=True,registration=True):
             return reply(data)
         if path=='/devices':
             assert q.method=='GET' and state['account']
-            assert 'authorization' not in q.headers and not csrf
+            assert 'authorization' not in q.headers and csrf=='fixture-csrf-'+state['account']
             if state['hold']:
                 state['hold']=False;state['held']=r;return
             return reply([A if state['account']=='A' else B])
@@ -106,10 +106,14 @@ def check(page,locale,width,engine):
         expect(form).to_be_visible();email.fill(name+'@example.invalid');password.fill(PASSWORD);act(button)
         expect(app).to_be_visible()
         expect(page.locator('.row-name')).to_have_text('Account '+name.upper()+' device')
+        act(page.locator('[data-console-nav=account]'))
         expect(page.locator('.account-provider')).to_have_text('邮箱账户' if zh else 'Email account')
         assert page.locator('#verified-account-email').count()==0 # backend intentionally doesn't expose email
+        act(page.locator('[data-console-nav=devices]'))
     def logout():
-        act(page.locator('#signout'));expect(form).to_be_visible();expect(app).to_be_hidden()
+        if page.locator('#signout').count():act(page.locator('#signout'))
+        else:act(page.locator('[data-console-nav=account]'));act(page.locator('button.signout'))
+        act(page.locator('#device-action-confirm'));expect(form).to_be_visible();expect(app).to_be_hidden()
         assert page.locator('.row').count()==0 and page.locator('.account-panel').count()==0
     expect(form).to_be_visible();expect(page.locator('#oidc-link')).to_be_visible()
     assert page.locator('#oidc-link').get_attribute('href')=='/signin/dashboard'
@@ -164,7 +168,7 @@ def check(page,locale,width,engine):
         assert 'old-account-request' not in page.locator('body').inner_text()
         assert message.text_content()==''
     logout()
-    assert page.evaluate("Object.keys(localStorage).every(k=>['ai-commander.dashboard.locale','ai-commander.dashboard.theme'].includes(k))&&sessionStorage.length===0")
+    assert page.evaluate("Object.keys(localStorage).every(k=>['ai-commander.dashboard.locale','ai-commander.dashboard.theme','aic-browser-session-changed'].includes(k))&&sessionStorage.length===0")
     assert not state['errors'],state['errors']
     assert [c[2] for c in state['calls'] if c[0]=='/account/register']==[{'email':'a@example.invalid','locale':locale}]
     assert [c[2] for c in state['calls'] if c[0]=='/account/reset/request']==[{'email':'unknown@example.invalid','locale':locale}]

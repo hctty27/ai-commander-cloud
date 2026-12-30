@@ -1,24 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{LANG}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Authorize · AI Commander</title>
+  <title>{{TITLE}} · AI Commander</title>
   <link rel="stylesheet" href="/assets/consent.css">
 </head>
 <body>
   <main>
-    <header>{{ICON}}<span>AI Commander</span><span class="authorization-badge">Authorization</span></header>
-    <h1>Connect AI assistant</h1>
-    <p>Review the requested access before authorizing the application.</p>
+    <header>{{ICON}}<span>AI Commander</span><span class="authorization-badge">{{BADGE}}</span></header>
+    <h1>{{HEADING}}</h1>
+    <p>{{LEAD}}</p>
     <dl>
-      <dt>Application</dt><dd>{{CLIENT}}</dd>
-      <dt>Resource</dt><dd>{{RESOURCE}}</dd>
-      <dt>Return to</dt><dd>{{REDIRECT}}</dd>
-      <dt>Permission</dt><dd>Use the remote MCP tools on your authorized devices ({{SCOPE}}).</dd>
+      <dt>{{APPLICATION}}</dt><dd>{{CLIENT}}</dd>
+      <dt>{{RESOURCE_LABEL}}</dt><dd>{{RESOURCE}}</dd>
+      <dt>{{REDIRECT_LABEL}}</dt><dd>{{REDIRECT}}</dd>
+      <dt>{{PERMISSION_LABEL}}</dt><dd>{{PERMISSION}}</dd>
     </dl>
     {{CONTROLS}}
-    <p class="foot">This one-time request expires in five minutes. Authorization is still subject to device permissions.</p>
+    <p class="foot">{{EXPIRY}}</p>
   </main>
 </body>
 </html>

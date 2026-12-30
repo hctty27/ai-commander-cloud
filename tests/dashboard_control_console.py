@@ -15,7 +15,7 @@ def exercise(browser,locale,width):
     ctx=browser.new_context(locale=locale,viewport={'width':width,'height':850},is_mobile=width<400,has_touch=width<400)
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
-        {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,126)]
+        {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,1000)]
     state={'spaces':[],'pending':[],'sharing_available':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
@@ -66,7 +66,7 @@ def exercise(browser,locale,width):
         return r.fulfill(content_type='application/json',body=json.dumps(body))
     page.route('**/*',route);page.goto(ORIGIN+'/')
     expect(page.locator('#app')).to_be_visible()
-    expect(page.locator('#summary-total')).to_have_text('126')
+    expect(page.locator('#summary-total')).to_have_text('1000')
     expect(page.locator('.device-card')).to_have_count(24)
     prefix=f'control-console-{browser.browser_type.name}-{width}-{locale}'
     page.screenshot(path=OUT/(prefix+'-devices.png'),animations='disabled')
@@ -173,10 +173,14 @@ def exercise(browser,locale,width):
 
     page.locator('[data-console-nav=devices]').click()
     first=page.locator('.device-card').filter(has_text='Update workstation')
+    # A stale completed same-version attempt must not replace the new offer's
+    # in-flight spinner while its HTTP request is held.
+    rows[0]['update_progress']={'id':'99999999-2222-4333-8444-555555555555','version':'v0.4.3','phase':'busy'}
     first.locator('.device-update').click()
     with page.expect_request(ORIGIN+'/device/update'):
         page.locator('#device-action-confirm').click()
     expect(page.locator('.device-dialog')).to_be_hidden()
+    page.locator('#reload').click()
     expect(first.locator('.row-spinner')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-updating.png'),animations='disabled')
     assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER,'background':True}]

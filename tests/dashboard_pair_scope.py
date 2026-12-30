@@ -113,7 +113,7 @@ def check(page,locale,w,engine):
         assert 'UNTRUSTED SERVER DETAIL' not in page.locator('body').inner_text()
         last_approve({'user_code':value})
     ensure_open();code.fill('00000000000a');activate(page.locator('#pair-form button'))
-    expect(page.locator('.pair-local-error')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
+    expect(page.locator('.pair-local-error')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
     expect(panel).to_be_hidden()
     prior_approvals=len([x for x in calls if x[0]=='/device/approve'])
     verify('00000000000B')
@@ -134,7 +134,7 @@ def check(page,locale,w,engine):
     last_approve({'user_code':'00000000000D','requested_access':ROOT_ACCESS})
     for malformed in ['00000000000E','00000000000F','000000000011']:
         code.fill(malformed);activate(page.locator('#pair-form button'))
-        expect(page.locator('.pair-local-error')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
+        expect(page.locator('.pair-local-error')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
         expect(panel).to_be_hidden()
         expect(page.locator('#pair-form button')).to_be_enabled()
     assert [x[2] for x in calls if x[0]=='/device/approve']==[

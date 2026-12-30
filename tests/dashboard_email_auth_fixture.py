@@ -14,11 +14,9 @@ def page_html(locale):
     google='使用 Google 账号登录' if zh else 'Sign in with Google'
     return f"""<!doctype html><html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <link rel="stylesheet" href="/fixture.css"><script defer src="/fixture.js"></script></head><body>
-    <header class="header"><div class="header-inner"><div class="brand">AI Commander</div></div></header>
-    <main><section class="signin"><div class="sky" aria-hidden="true"><svg viewBox="0 0 800 960" preserveAspectRatio="xMidYMid slice"><use href="#observatory"/></svg></div>
-    <div class="auth-body"><h1>{'登录' if zh else 'Sign in'}</h1><p class="lead">{lead}</p>
+    <main><section class="signin auth-page"><div class="auth-card"><div class="auth-brand">AI Commander</div><h1>{'登录' if zh else 'Sign in'}</h1><p class="lead">{lead}</p>
     <div id="email-fixture-root"></div><p class="subtle">Synthetic UI fixture only</p><button class="login-link" type="button">{google}</button></div></section>
-    <div id="account-fixture-root"></div><div id="message" role="status" aria-live="polite" aria-atomic="true" class="message"></div></main><div id="scene" aria-hidden="true"></div></body></html>"""
+    <div id="account-fixture-root"></div><div id="message" role="status" aria-live="polite" aria-atomic="true" class="message"></div></main></body></html>"""
 def check(page,locale,width,scheme,engine):
     zh=locale=='zh-CN';requests=[];errors=[];native=[]
     def route(r):
