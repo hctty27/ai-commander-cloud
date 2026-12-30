@@ -41,8 +41,11 @@ jobs:
           test "$(git -C baseline rev-parse HEAD)" = b476d5354258ab4f520374ffa7783c94413a93ed
           test "$(git -C baseline rev-parse 'HEAD^{tree}')" = d4cc03f6a6fc090bd346911f6e1922869a9835f4
           mkdir -p "$RUNNER_TEMP/baseline-bin" "$RUNNER_TEMP/candidate-bin"
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --release --manifest-path baseline/Cargo.toml -p ai-commander-cloud
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --release --manifest-path baseline/Cargo.toml --bin server
           cp target/release/server "$RUNNER_TEMP/baseline-bin/server"
+          # Same package metadata/path fingerprint can otherwise reuse baseline output.
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --release -p ai-commander-cloud
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --release --bin server
           cp target/release/server "$RUNNER_TEMP/candidate-bin/server"
           sha256sum "$RUNNER_TEMP"/{baseline-bin,candidate-bin}/server
