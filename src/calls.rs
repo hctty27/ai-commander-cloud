@@ -226,7 +226,11 @@ mod tests {
             unavailable["structuredContent"]["result_availability"],
             "expired_or_unavailable"
         );
-        assert!(!unavailable["content"].to_string().contains("fixture output"));
+        assert!(
+            !unavailable["content"]
+                .to_string()
+                .contains("fixture output")
+        );
     }
 
     #[test]
