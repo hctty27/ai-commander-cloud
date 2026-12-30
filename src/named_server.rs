@@ -541,9 +541,7 @@ mod tests {
             addr("172.19.250.42:8765")
         );
         assert!(select_private_proxy_addr(8765, [public, loopback]).is_err());
-        assert!(
-            select_private_proxy_addr(8765, [private, Ipv4Addr::new(10, 1, 0, 2)]).is_err()
-        );
+        assert!(select_private_proxy_addr(8765, [private, Ipv4Addr::new(10, 1, 0, 2)]).is_err());
         assert!(select_private_proxy_addr(0, [private]).is_err());
     }
 
