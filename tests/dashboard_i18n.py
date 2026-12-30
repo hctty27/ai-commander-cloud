@@ -45,7 +45,7 @@ with sync_playwright() as p:
  print('BOOT ROOT',page.locator('#language-root').count(), 'trigger',page.locator('#language-trigger').count(), 'ready',page.evaluate('document.readyState'),flush=True)
  page.locator('#oidc-auth').wait_for(state='visible')
  assert page.locator('html').get_attribute('lang')=='zh-CN'
- assert page.locator('#oidc-link').inner_text()=='使用 Google 账号登录'
+ expect(page.get_by_role('link',name='使用 Google 账号登录',exact=True)).to_be_visible()
  trigger=page.locator('#language-trigger')
  trigger.focus();trigger.press('Enter')
  page.get_by_role('menu').wait_for(state='visible')
@@ -56,29 +56,29 @@ with sync_playwright() as p:
  expect(trigger).to_be_focused(timeout=3000)
  assert page.evaluate('document.activeElement.id')=='language-trigger'
  page.locator('#language-trigger').click()
- page.locator('#lang-en').click();assert page.locator('#oidc-link').inner_text()=='Sign in with Google'
+ page.locator('#lang-en').click();expect(page.get_by_role('link',name='Sign in with Google',exact=True)).to_be_visible()
  page.screenshot(path='aic-dashboard-signin.png')
  state.update(authenticated=True,csrf='fixture-csrf')
  page.reload();page.locator('#app').wait_for(state='visible')
  assert page.locator('html').get_attribute('lang')=='en'
- assert page.locator('#device-count').inner_text()=='2 devices'
+ assert page.locator('#summary-total').inner_text()=='2';assert page.locator('#summary-online').inner_text()=='1'
  page.screenshot(path='aic-dashboard-en.png',full_page=True)
  page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
- assert page.locator('#device-count').inner_text()=='2 台设备'
- assert page.locator('.badge.online').inner_text()=='在线'
+ assert page.locator('#summary-total').inner_text()=='2'
+ assert page.locator('.badge-status.online').inner_text()=='在线'
  page.locator('[data-console-nav=clients]').click()
  page.locator('#copy-endpoint').click()
  expect(page.locator('#copy-endpoint')).to_have_text('已复制')
  assert page.locator('#message').text_content()==''
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
- page.locator('[data-console-nav=pair]').click()
+ page.locator('[data-console-nav=devices]').click();page.locator('#add-device').click()
  # Both short versioned commands copy in full, remain localized, and do not fetch scripts.
  for locale, width in [('zh-CN',320),('en',390),('en',768),('en',1280)]:
-  page.locator('#language-trigger').click()
-  page.locator('#lang-zh' if locale=='zh-CN' else '#lang-en').click()
+  page.locator('#pair-language').select_option(locale)
   page.set_viewport_size({'width':width,'height':900})
-  assert page.evaluate('Math.abs(document.querySelector("#language-trigger").getBoundingClientRect().height-document.querySelector("#signout").getBoundingClientRect().height)<=1')
+  expect(page.locator('.mobile-shell' if width<768 else '.desktop-shell')).to_have_count(1)
+  expect(page.locator('.desktop-shell' if width<768 else '.mobile-shell')).to_have_count(0)
   expect(page.locator('#copy-install')).to_have_text('复制命令' if locale=='zh-CN' else 'Copy command',timeout=3000)
   for platform, script, endpoint in [('linux','install-remote-linux.sh','linux.sh'),('windows','install-remote-windows.ps1','windows.ps1')]:
    page.locator('#install-'+platform).click()
@@ -99,15 +99,14 @@ with sync_playwright() as p:
    assert page.evaluate('navigator.clipboard.readText()')==command
    assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
  assert not any(path.startswith('/install/') for path,*_ in calls)
- page.locator('#language-trigger').click()
- page.locator('#lang-zh').click()
+ page.locator('#pair-language').select_option('zh-CN')
  page.locator('#pair-open').click()
  page.locator('#pair-code').fill('badbadbadbad');page.locator('#pair-form button').click()
  page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
  assert not page.get_by_text('SECRET NOT FOR DISPLAY',exact=True).count()
  page.locator('#pair-code').fill('abcdef123456');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
- assert page.locator('#pair-name').inner_text()=='Test computer · ABCDEF123456'
+ expect(page.locator('#pair-confirm')).to_contain_text('Test computer');expect(page.locator('#pair-confirm')).to_contain_text('ABCDEF123456')
  expect(page.locator('#pair-confirm')).to_be_focused()
  page.locator('#pair-cancel').click();assert page.locator('#pair-confirm').is_hidden()
  page.locator('#pair-form button').click();page.locator('#pair-confirm').wait_for(state='visible')
@@ -122,27 +121,28 @@ with sync_playwright() as p:
  page.locator('[data-console-nav=devices]').click()
  native_dialogs=[]
  page.on('dialog', lambda dialog:(native_dialogs.append(dialog.message),dialog.dismiss()))
- page.locator('.row').filter(has=page.locator('.badge.online')).locator('.device-menu summary').click()
- page.get_by_role('button',name='断开连接').click()
- expect(page.get_by_role('alertdialog',name='断开设备连接')).to_be_visible()
- page.locator('#device-action-confirm').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
+ page.locator('[data-device=fixture-1] [data-action=device-menu]').click()
+ page.locator('[data-action=disconnect]:visible').click()
+ expect(page.get_by_role('alertdialog',name='断开设备')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已请求断开',exact=True).wait_for()
  expect(page.get_by_role('alertdialog')).to_be_hidden()
- page.locator('.row').nth(1).locator('.device-menu summary').click()
- page.locator('.row').nth(1).get_by_role('button',name='撤销授权').click()
- expect(page.get_by_role('alertdialog',name='撤销设备授权')).to_be_visible()
- page.locator('#device-action-confirm').click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
+ page.locator('[data-device=fixture-2] [data-action=device-menu]').click()
+ page.locator('[data-action=revoke]:visible').click()
+ expect(page.get_by_role('alertdialog',name='取消配对')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已取消设备配对',exact=True).wait_for()
  expect(page.get_by_role('alertdialog')).to_be_hidden()
  assert not native_dialogs,native_dialogs
  page.locator('#reload').click()
  state['logout_fail']=True
- page.locator('#signout').click()
- expect(page.locator('#message')).to_have_text('退出登录失败')
+ page.locator('#signout').click();page.locator('#device-action-confirm').click()
+ expect(page.get_by_role('alertdialog').get_by_role('alert')).to_contain_text('退出登录失败')
  expect(page.locator('#app')).to_be_visible()
  assert state['authenticated']
  state.pop('logout_fail')
- page.locator('#signout').click();page.locator('#signin').wait_for(state='visible')
+ page.locator('#device-action-confirm').click();page.locator('#signin').wait_for(state='visible')
  assert page.locator('#app').is_hidden() and page.locator('#message').text_content()==''
  for path,method,body,headers,post in calls:
+  if path=='/devices' and 'authorization' not in headers:assert headers.get('x-aic-csrf')=='fixture-csrf'
   if path in ['/device/verify','/device/approve','/device/disconnect','/device/revoke']:
    assert method=='POST' and headers.get('x-aic-csrf')=='fixture-csrf' and 'authorization' not in headers,(path,headers)
  assert [x[2] for x in calls if x[0]=='/device/verify']==[{'user_code':'BADBADBADBAD'},{'user_code':'ABCDEF123456'},{'user_code':'ABCDEF123456'}]
@@ -161,13 +161,12 @@ with sync_playwright() as p:
  page.locator('#reveal').click()
  assert page.locator('#credential').get_attribute('type')=='text'
  page.locator('#signin-form button[type=submit]').click()
- assert page.locator('#credential').get_attribute('type')=='password'
  page.locator('#app').wait_for(state='visible')
- assert page.locator('#credential').input_value()==''
+ assert page.locator('#credential').count()==0
  assert page.evaluate('Object.keys(localStorage)')==['ai-commander.dashboard.locale']
  assert any(path=='/devices' and headers.get('authorization')=='Bearer fixture-owner' and 'x-aic-csrf' not in headers for path,method,body,headers,post in calls)
  page.screenshot(path='aic-dashboard-zh-desktop.png',full_page=True)
- page.locator('#signout').click();page.locator('#signin').wait_for(state='visible')
+ page.locator('#signout').click();page.locator('#device-action-confirm').click();page.locator('#signin').wait_for(state='visible')
  assert not errors,errors
  print('Synthetic Chromium PASS: language, reload persistence, status, endpoint copy, safe error, verify/approve/cancel, disconnect/revoke, refresh, OIDC signout, local sign-in, CSP, no overflow 390/320',len(calls),'requests')
  browser.close()
