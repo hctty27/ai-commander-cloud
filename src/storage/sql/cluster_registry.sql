@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transient_routes (
 );
 -- Upgrade only the exact earlier candidate constraint. The authenticated
 -- account store, not the device registry, is authoritative for this binding.
-DO $ BEGIN
+DO $aic_migration$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_constraint
         WHERE conrelid='aic_cluster.transient_routes'::regclass
           AND conname='transient_routes_account_id_fkey'
@@ -41,7 +41,7 @@ DO $ BEGIN
         ALTER TABLE aic_cluster.transient_routes ADD CONSTRAINT transient_routes_account_id_fkey
             FOREIGN KEY(account_id) REFERENCES aic_auth.local_accounts(id);
     END IF;
-END $;
+END $aic_migration$;
 CREATE INDEX IF NOT EXISTS cluster_transient_routes_node
     ON aic_cluster.transient_routes(node_id,expires_at);
 CREATE INDEX IF NOT EXISTS cluster_transient_routes_expiry
