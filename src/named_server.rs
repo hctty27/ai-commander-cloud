@@ -360,8 +360,12 @@ impl NamedServer {
             Err(std::env::VarError::NotPresent) => None,
             Err(error) => return Err(error.into()),
         };
-        let cluster_control = std::env::var_os("AIC_TEST_CLUSTER_CONTROL_SOCKET").map(PathBuf::from);
-        ensure!(cluster_control.is_none() || cluster.is_some(), "cluster control fixture requires cluster mode");
+        let cluster_control =
+            std::env::var_os("AIC_TEST_CLUSTER_CONTROL_SOCKET").map(PathBuf::from);
+        ensure!(
+            cluster_control.is_none() || cluster.is_some(),
+            "cluster control fixture requires cluster mode"
+        );
         let (db, auth_db) = if postgres.is_none() {
             let db = private_path(db)?;
             let auth_db = private_path(&required("AIC_AUTH_DB")?)?;
@@ -519,10 +523,17 @@ impl NamedServer {
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
         if let Some(path) = &self.cluster_control {
-            let runtime = control_relay.cluster_runtime().context("cluster control runtime unavailable")?;
+            let runtime = control_relay
+                .cluster_runtime()
+                .context("cluster control runtime unavailable")?;
             match crate::cluster_operator::start(path, control_relay, runtime) {
                 Ok(task) => forwarders.push(task),
-                Err(error) => { for task in forwarders { task.abort(); } return Err(error); }
+                Err(error) => {
+                    for task in forwarders {
+                        task.abort();
+                    }
+                    return Err(error);
+                }
             }
         }
         drop(cluster_startup);

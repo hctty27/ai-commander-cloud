@@ -600,7 +600,10 @@ impl Relay {
     }
 
     pub(crate) fn cluster_retained_payloads(&self) -> (Option<usize>, Option<usize>) {
-        (self.result_cache.live_count(), self.file_transfers.live_count())
+        (
+            self.result_cache.live_count(),
+            self.file_transfers.live_count(),
+        )
     }
 
     pub(crate) fn cluster_runtime(&self) -> Option<Arc<crate::storage::cluster_runtime::Runtime>> {

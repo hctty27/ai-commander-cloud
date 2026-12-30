@@ -173,7 +173,14 @@ impl TransferStore {
     // silently shorten its existing lifetime by stopping the coordinator.
     pub(super) fn live_count(&self) -> Option<usize> {
         let now = Instant::now();
-        Some(self.entries.lock().ok()?.values().filter(|e| e.deadline() > now).count())
+        Some(
+            self.entries
+                .lock()
+                .ok()?
+                .values()
+                .filter(|e| e.deadline() > now)
+                .count(),
+        )
     }
 
     // Admission and owner update share the existing registry -> issuer ->

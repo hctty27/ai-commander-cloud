@@ -93,8 +93,20 @@ pub(super) async fn route(
     };
     // The gateway gets only a ready/not-ready bit through canonical TLS.
     // No topology, operation control or device metadata is exposed.
-    if req.method() == axum::http::Method::GET && req.uri().path_and_query().is_some_and(|p| p.as_str() == "/health/ready") {
-        return Response::builder().status(if cluster.ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }).body(Body::empty()).expect("static readiness response");
+    if req.method() == axum::http::Method::GET
+        && req
+            .uri()
+            .path_and_query()
+            .is_some_and(|p| p.as_str() == "/health/ready")
+    {
+        return Response::builder()
+            .status(if cluster.ready() {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            })
+            .body(Body::empty())
+            .expect("static readiness response");
     }
     // Binary transfers bypass the bounded control envelope. The exact
     // coordinator is looked up in the registry, then stream bytes over

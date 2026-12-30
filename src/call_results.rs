@@ -122,7 +122,14 @@ impl ResultCache {
     // for the existing cache contract. Drain must not shorten that lease.
     pub(crate) fn live_count(&self) -> Option<usize> {
         let now = Instant::now();
-        Some(self.rows.lock().ok()?.values().filter(|r| r.expires > now).count())
+        Some(
+            self.rows
+                .lock()
+                .ok()?
+                .values()
+                .filter(|r| r.expires > now)
+                .count(),
+        )
     }
 
     pub(crate) fn insert(

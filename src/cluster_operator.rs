@@ -1,12 +1,24 @@
 //! Local-only planned drain control for the clustered HTTPS fixture.
 //! A successful finish permits a separate operator stop; it never exits a
 //! process, kills a device, drops a socket, or migrates a live native handle.
-use crate::{relay::Relay, storage::{ClusterPhase, cluster_runtime::Runtime}};
+use crate::{
+    relay::Relay,
+    storage::{ClusterPhase, cluster_runtime::Runtime},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt}, path::{Path, PathBuf}, sync::Arc, time::Duration};
-use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::{UnixListener, UnixStream}, task::JoinHandle};
+use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -24,9 +36,9 @@ struct SocketFile {
 }
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| {
-            m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino
-        }) {
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino)
+        {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -36,14 +48,28 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
     let owner = unsafe { libc::geteuid() };
     let parent = path.parent().context("missing cluster control parent")?;
     let m = std::fs::symlink_metadata(parent)?;
-    ensure!(path.is_absolute() && path.file_name().is_some() && parent.canonicalize()? == parent
-        && m.is_dir() && m.uid() == owner && m.permissions().mode() & 0o077 == 0,
-        "cluster control requires a canonical owner-private directory");
+    ensure!(
+        path.is_absolute()
+            && path.file_name().is_some()
+            && parent.canonicalize()? == parent
+            && m.is_dir()
+            && m.uid() == owner
+            && m.permissions().mode() & 0o077 == 0,
+        "cluster control requires a canonical owner-private directory"
+    );
     // Never unlink or replace an existing path, even a socket file.
-    let listener = UnixListener::bind(path).context("cluster control socket already exists or cannot bind")?;
+    let listener =
+        UnixListener::bind(path).context("cluster control socket already exists or cannot bind")?;
     let m = std::fs::symlink_metadata(path)?;
-    ensure!(m.file_type().is_socket() && m.uid() == owner, "invalid cluster control socket");
-    let file = SocketFile { path: path.into(), dev:m.dev(), ino:m.ino() };
+    ensure!(
+        m.file_type().is_socket() && m.uid() == owner,
+        "invalid cluster control socket"
+    );
+    let file = SocketFile {
+        path: path.into(),
+        dev: m.dev(),
+        ino: m.ino(),
+    };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok((listener, file))
 }
@@ -63,13 +89,25 @@ fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) -> Val
         "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses})
 }
 
-async fn request(socket: &mut UnixStream, runtime: &Runtime, relay: &Relay, peer: &mut Option<Uuid>, finished: &mut bool) -> Result<()> {
-    ensure!(socket.peer_cred()?.uid() == unsafe { libc::geteuid() }, "foreign cluster control peer");
+async fn request(
+    socket: &mut UnixStream,
+    runtime: &Runtime,
+    relay: &Relay,
+    peer: &mut Option<Uuid>,
+    finished: &mut bool,
+) -> Result<()> {
+    ensure!(
+        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "foreign cluster control peer"
+    );
     let mut line = Vec::new();
     let mut reader = BufReader::new((&mut *socket).take(513));
     tokio::time::timeout(Duration::from_secs(2), reader.read_until(b'\n', &mut line)).await??;
     drop(reader);
-    ensure!(line.len() <= 512 && line.last() == Some(&b'\n'), "invalid cluster control request");
+    ensure!(
+        line.len() <= 512 && line.last() == Some(&b'\n'),
+        "invalid cluster control request"
+    );
     let command: Command = serde_json::from_slice(&line)?;
     let ok = match command {
         Command::Status => true,
@@ -89,10 +127,15 @@ async fn request(socket: &mut UnixStream, runtime: &Runtime, relay: &Relay, peer
             // After draining begins, an empty gate cannot gain another
             // unrelated guard. DeviceLease is held until retained session
             // registration and exact durable route release complete.
-            if *peer != Some(target) { false } else if *finished { true } else {
+            if *peer != Some(target) {
+                false
+            } else if *finished {
+                true
+            } else {
                 let state = runtime.snapshot();
                 let complete = matches!(state.phase, ClusterPhase::Draining | ClusterPhase::Sealed)
-                    && state.active == [0; 5] && relay.cluster_retained_families() == 0
+                    && state.active == [0; 5]
+                    && relay.cluster_retained_families() == 0
                     && relay.cluster_retained_payloads() == (Some(0), Some(0))
                     && runtime.finish_drain(target).await.unwrap_or(false);
                 *finished = complete;
@@ -134,7 +177,14 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(&path).unwrap();
         let (_listener, file) = bind(&path).unwrap();
-        assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
         drop(file);
