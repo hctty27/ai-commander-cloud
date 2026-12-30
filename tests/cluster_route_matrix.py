@@ -3,7 +3,7 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -15,6 +15,15 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             b=next(v for v in (json.loads(x[6:]) for x in b['raw'].splitlines() if x.startswith('data: ')) if v.get('id')==980)
         assert st==200 and 'result' in b, f'cluster MCP request failed: {st}'
         return b['result']
+    def completed(request,token,result):
+        until=time.monotonic()+15
+        while result.get("structuredContent",{}).get("status") in ("pending","executing") and time.monotonic()<until:
+            result=rpc(request,token,"get_tool_result",{"call_id":result["structuredContent"]["call_id"]});time.sleep(.05)
+        meta=result.get("structuredContent",{})
+        if "call_id" in meta:
+            assert meta.get("status") in ("completed","failed") and isinstance(meta.get("result"),dict),result
+            return meta["result"]
+        return result
     def ready(request,device):
         until=time.monotonic()+20
         while time.monotonic()<until:
@@ -171,6 +180,12 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             # A drain is coordinated through an owner-only Unix socket, not
             # by a public MCP or browser request. Existing work must complete.
             a=control_a('status');b=control_b('status')
+            agent_pid=agent.pid;pair_before=(prefix/'os-user-pair.json').read_bytes()
+            if gateway:
+                background=rpc(peer_req,sibling,'start_process',{'deviceId':device,'command':'cat','timeout_ms':100})
+                background=completed(peer_req,sibling,background)
+                background_pid=background.get('structuredContent',{}).get('pid');assert background_pid,background
+                check('original gateway keeps native agent on A',control_a('status')['connections']==1 and control_b('status')['connections']==0)
             result=rpc(peer_req,sibling,'start_process',{'deviceId':device,'command':'sleep 1.7; printf %s '+marker,'timeout_ms':2000})
             cid=result.get('structuredContent',{}).get('call_id');assert cid
             check('native command is still pending before drain',result.get('structuredContent',{}).get('status') in ('pending','executing'))
@@ -188,6 +203,44 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             assert result.get('structuredContent',{}).get('status')=='completed' and marker in result['content'][0]['text'],json.dumps(result)[:1800]
             check('previous admitted native command completes during drain',True)
             check('draining node does not admit unrelated new native call',rpc(peer_req,sibling,'read_file',{'deviceId':device,'path':str(path)}).get('isError',False))
+            if gateway:
+                gateway.wait('a','DOWN');gateway.wait('b','UP')
+                check('HAProxy removes A while existing TLS socket remains',control_a('status')['connections']==1 and control_a('status')['pending_handoffs']==1)
+                check('operator permits idle handoff after gateway drain',control_a('handoff',b['node'])['ok'])
+                until=time.monotonic()+20
+                while time.monotonic()<until:
+                    current=control_a('status')
+                    if current['handoff_busy']>0 and current['handoff_pending']==0:break
+                    time.sleep(.1)
+                check('actual native busy proof retains running terminal',current['handoff_busy']>0 and current['connections']==1 and agent.pid==agent_pid and agent.poll() is None)
+                continued=rpc(gateway_req,sibling,'interact_with_process',{'deviceId':device,'pid':background_pid,'input':marker+'\n','timeout_ms':1000})
+                # A concurrent idle probe may explicitly decline an admission
+                # before any action. Only retry that exact no-effect refusal.
+                if continued.get('isError') and 'idle handoff checking; nothing ran' in json.dumps(continued):
+                    time.sleep(.5);continued=rpc(gateway_req,sibling,'interact_with_process',{'deviceId':device,'pid':background_pid,'input':marker+'\n','timeout_ms':1000})
+                continued=completed(gateway_req,sibling,continued)
+                assert not continued.get('isError',False),continued
+                if marker not in json.dumps(continued):
+                    continued=completed(gateway_req,sibling,rpc(gateway_req,sibling,'read_process_output',{'deviceId':device,'pid':background_pid,'timeout_ms':500}))
+                check('existing same-family terminal interaction works during drain',not continued.get('isError',False) and marker in json.dumps(continued))
+                terminated=rpc(gateway_req,sibling,'force_terminate',{'deviceId':device,'pid':background_pid})
+                if terminated.get('isError') and 'idle handoff checking; nothing ran' in json.dumps(terminated):
+                    time.sleep(.5);terminated=rpc(gateway_req,sibling,'force_terminate',{'deviceId':device,'pid':background_pid})
+                terminated=completed(gateway_req,sibling,terminated)
+                check('existing terminal can finish without restarting native agent',not terminated.get('isError',False))
+                started=time.monotonic();deadline=started+25
+                while time.monotonic()<deadline:
+                    aa=control_a('status');bb=control_b('status')
+                    if aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0:break
+                    time.sleep(.15)
+                check('actual Agent hands off A to B with same process and pairing',aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0 and agent.pid==agent_pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==pair_before)
+                print('MEASURE planned idle handoff seconds',round(time.monotonic()-started,3),flush=True)
+                read=rpc(gateway_req,sibling,'read_file',{'deviceId':device,'path':str(path)})
+                until=time.monotonic()+10
+                while read.get('structuredContent',{}).get('status') in ('pending','executing') and time.monotonic()<until:
+                    read=rpc(gateway_req,sibling,'get_tool_result',{'call_id':read['structuredContent']['call_id']})
+                check('new gateway request reaches B after actual handoff',not read.get('isError',False) and marker in read['content'][0]['text'])
+                check('old node retains still-live payload leases rather than forcing shutdown',not control_a('finish',b['node'])['ok'])
         finally:
             for process in (agent,pair,peer):
                 if process is not None and process.poll() is None:stop(process)

@@ -85,12 +85,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 45df93ac91bff21f0c008ff0a320345f75b15abd
+          ref: d920015434fd47f5cac63958bb8fb59188d59b12
           path: fixture-file-transfer-agent
           persist-credentials: false
       - name: Build exact native transfer fixture once for both database tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 45df93ac91bff21f0c008ff0a320345f75b15abd
+          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = d920015434fd47f5cac63958bb8fb59188d59b12
           # Preserve cached third-party dependencies, but never reuse a
           # previous checked-out native/protocol package fingerprint.
           CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-file-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol

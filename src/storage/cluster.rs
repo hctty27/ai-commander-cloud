@@ -137,6 +137,15 @@ impl Registry {
                AND expires_at>clock_timestamp() AND EXISTS(SELECT 1 FROM aic_cluster.nodes WHERE id=$2 AND phase='ready' AND expires_at>clock_timestamp())",
             &[&node, &peer],
         ).map_err(|e| redact_error(e.into()))?;
+        if changed == 1 {
+            // The node row lock serializes with claim/publish. Snapshot only
+            // currently online exact routes; an already expired or revoked
+            // device was not online when this planned drain began.
+            tx.execute(
+                "INSERT INTO aic_cluster.drain_devices(source_node,account_id,device_id,generation,fence) SELECT r.node_id,r.account_id,r.device_id,r.generation,r.fence FROM aic_cluster.device_routes r JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id WHERE r.node_id=$1 AND r.ready AND r.expires_at>clock_timestamp() AND d.revoked=0 ON CONFLICT(source_node,device_id) DO NOTHING",
+                &[&node],
+            ).map_err(|e| redact_error(e.into()))?;
+        }
         tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
     }
@@ -161,6 +170,10 @@ impl Registry {
         Ok(changed == 1)
     }
 
+    pub(crate) fn pending_handoffs(&mut self) -> Result<i64> {
+        pending_handoffs(&mut self.client, &self.node.to_string())
+    }
+
     // Final coordination gate; the caller must also atomically seal its
     // local execution/stream admission and verify that all local guards are
     // empty. Lock the node row against claims/renewals/flow continuation.
@@ -182,13 +195,16 @@ impl Registry {
                 OR EXISTS(SELECT 1 FROM aic_cluster.dispatches WHERE node_id=$1 AND phase='admitted')",
             &[&node],
         ).map_err(|e| redact_error(e.into()))?.get(0);
-        if busy {
+        if busy || pending_handoffs(&mut tx, &node)? != 0 {
             return Ok(false);
         }
         let changed = tx.execute(
             "UPDATE aic_cluster.nodes SET phase='stopped',expires_at=clock_timestamp() WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
             &[&node],
         ).map_err(|e| redact_error(e.into()))?;
+        if changed == 1 {
+            tx.execute("DELETE FROM aic_cluster.drain_devices WHERE source_node=$1", &[&node]).map_err(|e| redact_error(e.into()))?;
+        }
         tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
     }
@@ -421,6 +437,13 @@ impl Registry {
     }
 }
 
+fn pending_handoffs(client: &mut impl GenericClient, node: &str) -> Result<i64> {
+    Ok(client.query_one(
+        "SELECT COUNT(*) FROM aic_cluster.drain_devices p JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id AND d.revoked=0 WHERE p.source_node=$1 AND NOT EXISTS(SELECT 1 FROM aic_cluster.device_routes r JOIN aic_cluster.nodes n ON n.id=r.node_id WHERE r.device_id=p.device_id AND r.account_id=p.account_id AND r.node_id<>p.source_node AND r.fence>p.fence AND r.generation<>p.generation AND r.ready AND r.expires_at>clock_timestamp() AND n.phase='ready' AND n.expires_at>clock_timestamp())",
+        &[&node],
+    ).map_err(|e| redact_error(e.into()))?.get(0))
+}
+
 fn node_current(client: &mut impl GenericClient, node: &str, ready_only: bool) -> Result<bool> {
     Ok(client
         .query_opt(
@@ -632,11 +655,11 @@ pub(super) fn exercise_actual_db_calls(
     };
     let mut call = make_call();
     assert_eq!(
-        relay.tenant_insert_cluster_call(&grant, &call, route, Some(period))?,
+        relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false)?,
         ClusterAdmission::Admitted
     );
     assert_eq!(
-        relay.tenant_insert_cluster_call(&grant, &call, route, Some(period))?,
+        relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false)?,
         ClusterAdmission::Duplicate
     );
     assert_eq!(relay.usage(account, period)?.reserved, 1);
@@ -659,14 +682,14 @@ pub(super) fn exercise_actual_db_calls(
     assert!(relay.tenant_call(other, call.id)?.is_none());
     let mut lost = make_call();
     assert_eq!(
-        relay.tenant_insert_cluster_call(&grant, &lost, route, Some(period))?,
+        relay.tenant_insert_cluster_call(&grant, &lost, route, Some(period), false)?,
         ClusterAdmission::Admitted
     );
     lost.status = "executing".into();
     assert!(relay.tenant_save_cluster_call(&grant, &lost, route, None)?);
     assert!(auth.revoke_token_sql(&access.token.hash, &grant.client_id, now + 1, false)?);
     assert_eq!(
-        relay.tenant_insert_cluster_call(&grant, &make_call(), route, Some(period))?,
+        relay.tenant_insert_cluster_call(&grant, &make_call(), route, Some(period), false)?,
         ClusterAdmission::Unavailable
     );
     assert!(!relay.tenant_save_cluster_call(&grant, &lost, route, None)?);

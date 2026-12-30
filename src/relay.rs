@@ -133,6 +133,7 @@ struct CallResources {
     _memory: MemoryReservation,
     _disk: Option<crate::resources::DiskReservation>,
     _cluster: Option<crate::storage::ClusterGuard>,
+    drain_continuation: bool,
     started: Instant,
 }
 struct Inner {
@@ -345,6 +346,9 @@ struct Connection {
     scope: Scope,
     generation: Uuid,
     cluster_route: Option<crate::storage::ClusterRoute>,
+    cluster_parent: Option<Arc<crate::storage::ClusterGuard>>,
+    handoff_pending: bool,
+    handoff_busy: u64,
     runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
     release_version: Option<String>,
@@ -379,10 +383,23 @@ impl From<Value> for DispatchReply {
     }
 }
 struct Dispatch {
+    drain_continuation: bool,
     access: Access,
     job: Job,
     reply: oneshot::Sender<DispatchReply>,
 }
+// Permit only operations on already-owned live handles while the node
+// drains; the exact native family and kernel still enforce handle ownership.
+fn drain_continuation_tool(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read_process_output" | "interact_with_process" | "force_terminate" => args["pid"].as_u64().is_some_and(|id| id > 0),
+        "get_more_search_results" | "stop_search" => args["sessionId"].as_str().is_some_and(|id| !id.is_empty()),
+        "read_file" | "list_directory" => args["cursor"].as_str().is_some_and(|id| !id.is_empty()),
+        "list_sessions" | "list_searches" => true,
+        _ => false,
+    }
+}
+
 // Only the independently tested native file, owned terminal and guarded
 // search kernel contract is routable. URL/document worker/config/history/system process
 // APIs remain unavailable; the native kernel rechecks operation semantics.
@@ -597,6 +614,12 @@ impl Relay {
 
     pub(crate) fn cluster_retained_families(&self) -> usize {
         self.runtime_families.retained_live()
+    }
+
+    pub(crate) fn cluster_handoff_activity(&self) -> (usize, u64) {
+        let i = self.inner.lock().unwrap();
+        let connections = i.devices.values().filter_map(|d| d.conn.as_ref());
+        connections.fold((0usize, 0u64), |(pending, busy), c| (pending + if c.handoff_pending { 1 } else { 0 }, busy.saturating_add(c.handoff_busy)))
     }
 
     pub(crate) fn cluster_retained_payloads(&self) -> (Option<usize>, Option<usize>) {
@@ -2640,6 +2663,7 @@ impl Relay {
             if c.runtime != snapshot {
                 return Err(fail("device connection changed; nothing ran"));
             }
+            if c.handoff_pending { return Err(fail("device idle handoff checking; nothing ran")); }
             if c.update
                 .as_ref()
                 .is_some_and(web_update::ConnectionUpdates::in_flight)
@@ -2684,23 +2708,25 @@ impl Relay {
                 let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
                     return Err(fail("database disk pressure; call was not dispatched"));
                 };
-                let (cluster_guard, cluster_call) = if let Some(cluster) = &self.cluster {
+                let (cluster_guard, cluster_call, drain_continuation) = if let Some(cluster) = &self.cluster {
                     let Some(route) = c.cluster_route else {
                         return Err(fail("cluster device route unavailable; nothing ran"));
                     };
                     let Some(grant) = access.grant.as_ref() else {
                         return Err(fail("cluster call requires authenticated OAuth family"));
                     };
-                    let Some(guard) = cluster.admit(crate::storage::ClusterWork::Call) else {
-                        return Err(fail("cluster node draining or unavailable; nothing ran"));
+                    let (guard, continuation) = if let Some(guard) = cluster.admit(crate::storage::ClusterWork::Call) { (guard, false) } else {
+                        if !c.family_runtime || !drain_continuation_tool(&tool, &job.args) { return Err(fail("cluster node draining or unavailable; nothing ran")); }
+                        let Some(guard) = c.cluster_parent.as_ref().and_then(|parent| cluster.continue_connected(parent, crate::storage::ClusterWork::Call)) else { return Err(fail("existing device session unavailable; nothing ran")); };
+                        (guard, true)
                     };
-                    (Some(guard), Some((route, grant.clone())))
+                    (Some(guard), Some((route, grant.clone())), continuation)
                 } else {
-                    (None, None)
+                    (None, None, false)
                 };
                 let admission = i.tenant_db().and_then(|db| {
                     if let Some((route, grant)) = &cluster_call {
-                        match db.tenant_insert_cluster_call(grant, &record, *route, quota_period)? {
+                        match db.tenant_insert_cluster_call(grant, &record, *route, quota_period, drain_continuation)? {
                             crate::db::ClusterAdmission::Admitted => Ok(Some(true)),
                             crate::db::ClusterAdmission::QuotaExhausted => Ok(None),
                             crate::db::ClusterAdmission::Duplicate => Ok(Some(false)),
@@ -2725,6 +2751,7 @@ impl Relay {
                                 _memory: reservation,
                                 _disk: disk,
                                 _cluster: cluster_guard,
+                                drain_continuation,
                                 started: Instant::now(),
                             }),
                         );
@@ -2911,7 +2938,9 @@ impl Relay {
             return Err(());
         }
         let (tx, mut rx) = oneshot::channel();
+        let drain_continuation = self.inner.lock().unwrap().call_resources.get(&job.id).ok_or(())?.drain_continuation;
         permit.send(Dispatch {
+            drain_continuation,
             access: access.clone(),
             job,
             reply: tx,
@@ -2970,6 +2999,7 @@ impl Relay {
                 }
                 c.queue
                     .send(Dispatch {
+                        drain_continuation: false,
                         access: access.clone(),
                         job,
                         reply: tx,
@@ -5045,6 +5075,7 @@ async fn full_runtime_handshake(
     extended: bool,
     resource_streaming: bool,
     family_runtime: bool,
+    idle_handoff: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -5292,6 +5323,9 @@ async fn full_runtime_handshake(
             scope,
             generation,
             cluster_route: cluster_lease.as_ref().map(|lease| lease.route()),
+            cluster_parent: cluster_lease.as_ref().and_then(|lease| lease.continuation_parent()),
+            handoff_pending: false,
+            handoff_busy: 0,
             runtime: Some(stamp.clone()),
             release_version,
             update,
@@ -5338,6 +5372,7 @@ async fn full_runtime_handshake(
         transfer_rx,
         families,
         cluster_lease,
+        idle_handoff,
     )
     .await;
 }
@@ -5457,6 +5492,7 @@ async fn agent(
         let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
+        let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
         let frame_max = if family_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
         } else {
@@ -5482,6 +5518,7 @@ async fn agent(
                     extended,
                     resource_streaming,
                     family_runtime,
+                    idle_handoff,
                     socket,
                 )
             });
@@ -5494,6 +5531,9 @@ async fn agent(
         );
         if family_runtime {
             runtime_family::advertise(&mut response);
+        }
+        if idle_handoff {
+            response.headers_mut().insert(ai_commander_protocol::idle_handoff::IDLE_HANDOFF_HEADER, axum::http::HeaderValue::from_static(ai_commander_protocol::idle_handoff::IDLE_HANDOFF_VERSION));
         }
         if update_busy {
             response.headers_mut().insert(
@@ -5531,6 +5571,11 @@ async fn agent(
     }
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| agent_conn(s, id, scope, sha, socket, release_version, platform))
+}
+fn exact_idle_handoff(h: &HeaderMap) -> bool {
+    use ai_commander_protocol::idle_handoff::{IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION};
+    let mut values = h.get_all(IDLE_HANDOFF_HEADER).iter();
+    values.next().and_then(|v| v.to_str().ok()) == Some(IDLE_HANDOFF_VERSION) && values.next().is_none()
 }
 fn exact_resource_streaming(h: &HeaderMap) -> bool {
     let mut values = h
@@ -5626,6 +5671,9 @@ async fn agent_conn(
                         scope,
                         generation,
                         cluster_route: None,
+                        cluster_parent: None,
+                        handoff_pending: false,
+                        handoff_busy: 0,
                         runtime: None,
                         release_version,
                         update: None,
@@ -5736,7 +5784,11 @@ async fn full_runtime_conn(
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
     mut families: Option<runtime_family::Session>,
     cluster_lease: Option<crate::storage::cluster_runtime::DeviceLease>,
+    idle_handoff: bool,
 ) {
+    use ai_commander_protocol::idle_handoff::{HandoffBinding, HandoffFrame, HandoffOutcome, is_handoff_frame, parse_handoff_frame};
+    let mut pending_handoff: Option<HandoffBinding> = None;
+    let mut handoff_sequence = 0u64;
     let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
     let id = stamp.device_id();
     let generation = stamp.session_generation();
@@ -5756,6 +5808,28 @@ async fn full_runtime_conn(
                     last_heard = Instant::now();
                     if socket.send(Message::Pong(p)).await.is_err() { recoverable=true; break; }
                 }
+                Some(Ok(Message::Text(text))) if idle_handoff && is_handoff_frame(text.as_bytes()) => {
+                    // A late/invalid acknowledgement never authorizes a stop
+                    // or discards native leases. Keep waiting for the exact
+                    // outstanding request or ordinary transport closure.
+                    if let Ok(HandoffFrame::Reply { binding, outcome }) = parse_handoff_frame(text.as_bytes()) {
+                        if pending_handoff.as_ref() == Some(&binding) && binding.matches(&stamp, handoff_sequence) {
+                            last_heard = Instant::now();
+                            pending_handoff = None;
+                            if outcome == HandoffOutcome::Busy {
+                                if s.with_current_runtime(&stamp, |i| { let conn=i.devices.get_mut(&id)?.conn.as_mut()?; conn.handoff_pending = false; conn.handoff_busy = conn.handoff_busy.saturating_add(1); Some(()) }).is_none() { authorization_lost = true; break; }
+                            }
+                            if outcome == HandoffOutcome::IdleClosed {
+                                // Native proves all owned live resources were idle
+                                // and cleaned. No old generation can be retained.
+                                families.take();
+                                s.runtime_families.forget(id);
+                                recoverable = false;
+                                break;
+                            }
+                        }
+                    }
+                },
                 Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
                 None | Some(Err(_)) => { recoverable=true; break; }
                 Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
@@ -5769,6 +5843,28 @@ async fn full_runtime_conn(
                 if last_heard.elapsed() > Duration::from_secs(20) { recoverable=true; break; }
                 if let Some(session)=families.as_mut() {
                     if let Err(error)=session.maintain(&s,&mut socket,&stamp).await { recoverable=runtime_family::transport_lost(&error); break; }
+                }
+                if idle_handoff && pending_handoff.is_none() && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
+                    if let Some(cluster) = &s.cluster {
+                        if cluster.idle_handoff_allowed().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
+                            let Some(next) = handoff_sequence.checked_add(1) else { continue; };
+                            // Serialize this admission gate with continuation calls.
+                            // A call admitted before we take the relay lock
+                            // prevents the idle probe, even if still queued.
+                            if s.with_current_runtime(&stamp, |i| {
+                                if i.calls.values().any(|call| call.device == id && call.scope == scope && !call.terminal()) { return None; }
+                                let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
+                                if conn.handoff_pending { return None; }
+                                conn.handoff_pending = true;
+                                Some(())
+                            }).is_none() { continue; }
+                            let binding = HandoffBinding::new(&stamp, next);
+                            let frame = HandoffFrame::Request { binding: binding.clone() };
+                            if socket.send(Message::Text(serde_json::to_string(&frame).expect("typed handoff frame").into())).await.is_err() { recoverable = true; break; }
+                            handoff_sequence = next;
+                            pending_handoff = Some(binding);
+                        }
+                    }
                 }
                 if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
@@ -5802,7 +5898,7 @@ async fn full_runtime_conn(
                     continue;
                 }
                 let family_lease = if let Some(session)=families.as_mut() {
-                    match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
+                    match session.open(&s,&mut socket,&stamp,&dispatch.access,dispatch.drain_continuation).await {
                         Ok(Some(lease))=>Some(lease),
                         Ok(None)=>{ let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family unavailable or capacity exhausted; nothing ran"))); continue; }
                         Err(error)=>{ recoverable=runtime_family::transport_lost(&error); let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family handshake interrupted; nothing ran"))); break; }
@@ -8259,6 +8355,9 @@ mod dormant_client_binding_tests {
                         scope: Scope::Fixture,
                         generation,
                         cluster_route: None,
+                        cluster_parent: None,
+                        handoff_pending: false,
+                        handoff_busy: 0,
                         runtime: Some(runtime.clone()),
                         release_version: None,
                         update: None,
@@ -8470,6 +8569,9 @@ mod stale_wire_pending_tests {
                             scope: Scope::Fixture,
                             generation,
                             cluster_route: None,
+                            cluster_parent: None,
+                            handoff_pending: false,
+                            handoff_busy: 0,
                             runtime: None,
                             release_version: None,
                             update: None,

@@ -26,6 +26,7 @@ use uuid::Uuid;
 enum Command {
     Status,
     Begin { peer: Uuid },
+    Handoff { peer: Uuid },
     Finish { peer: Uuid },
 }
 
@@ -74,7 +75,7 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
     Ok((listener, file))
 }
 
-fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) -> Value {
+async fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) -> Value {
     let state = runtime.snapshot();
     let phase = match state.phase {
         ClusterPhase::Starting => "starting",
@@ -84,9 +85,11 @@ fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) -> Val
         ClusterPhase::Faulted => "faulted",
     };
     let (results, transfer_statuses) = relay.cluster_retained_payloads();
+    let pending_handoffs = runtime.pending_handoffs().await.ok();
+    let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
     json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,
         "connections":state.active[0],"calls":state.active[1],"sessions":state.active[2],
-        "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses})
+        "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
 }
 
 async fn request(
@@ -123,6 +126,9 @@ async fn request(
                 false
             }
         }
+        Command::Handoff { peer: target } => {
+            *peer == Some(target) && runtime.enable_idle_handoff(target).await.unwrap_or(false)
+        }
         Command::Finish { peer: target } => {
             // After draining begins, an empty gate cannot gain another
             // unrelated guard. DeviceLease is held until retained session
@@ -143,7 +149,7 @@ async fn request(
             }
         }
     };
-    let mut reply = serde_json::to_vec(&status(runtime, relay, *peer, ok))?;
+    let mut reply = serde_json::to_vec(&status(runtime, relay, *peer, ok).await)?;
     reply.push(b'\n');
     tokio::time::timeout(Duration::from_secs(2), socket.write_all(&reply)).await??;
     Ok(())

@@ -50,6 +50,7 @@ pub(crate) struct Runtime {
     activated: watch::Sender<bool>,
     flows: LocalFlows,
     peer_data: OnceLock<super::data::PeerData>,
+    handoff_peer: Mutex<Option<Uuid>>,
 }
 
 impl Runtime {
@@ -122,6 +123,7 @@ impl Runtime {
             activated,
             flows,
             peer_data: OnceLock::new(),
+            handoff_peer: Mutex::new(None),
         })
     }
 
@@ -208,6 +210,35 @@ impl Runtime {
         self.controller.begin_drain(peer).await
     }
 
+    // The private operator enables this only after its gateway has removed
+    // this node from new-connection selection. Recheck a live ready target
+    // and the empty non-connection admission slots before every attempt.
+    pub(crate) async fn enable_idle_handoff(&self, peer: Uuid) -> Result<bool> {
+        if self.snapshot().phase != Phase::Draining || peer == self.node() || !self.ready_peer(peer).await { return Ok(false); }
+        let mut selected = self.handoff_peer.lock().await;
+        if selected.is_some_and(|existing| existing != peer) { return Ok(false); }
+        *selected = Some(peer);
+        Ok(true)
+    }
+
+    async fn ready_peer(&self, peer: Uuid) -> bool {
+        self.transport_ready() && self.broker.probe(peer).await.is_ok()
+            && matches!(self.controller.actor().call(move |r| r.peer_ready(peer)).await, Ok(true))
+    }
+
+    pub(crate) async fn idle_handoff_allowed(&self) -> bool {
+        let state = self.snapshot();
+        if state.phase != Phase::Draining || state.active[1..].iter().any(|n| *n != 0) { return false; }
+        let Some(peer) = *self.handoff_peer.lock().await else { return false; };
+        if !self.ready_peer(peer).await { return false; }
+        let state = self.snapshot();
+        state.phase == Phase::Draining && state.active[1..].iter().all(|n| *n == 0)
+    }
+
+    pub(crate) async fn pending_handoffs(&self) -> Result<i64> {
+        self.controller.actor().call(|r| r.pending_handoffs()).await
+    }
+
     pub(crate) async fn finish_drain(&self, peer: Uuid) -> Result<bool> {
         if !self.broker.connected() || self.broker.probe(peer).await.is_err() {
             return Ok(false);
@@ -217,6 +248,11 @@ impl Runtime {
             .await
             .retain(|_, flow| Instant::now() < flow.deadline);
         self.controller.finish_drain(peer).await
+    }
+
+    pub(crate) fn continue_connected(&self, parent: &Guard, work: Work) -> Option<Guard> {
+        if self.snapshot().phase != Phase::Draining || !self.transport_ready() { return None; }
+        self.controller.continue_work(parent, work)
     }
 
     pub(crate) fn admit(&self, work: Work) -> Option<Guard> {
@@ -521,7 +557,7 @@ impl Runtime {
             registry,
             renew,
             wait,
-            guard: Some(guard),
+            guard: Some(Arc::new(guard)),
         }))
     }
 }
@@ -540,10 +576,11 @@ pub(crate) struct DeviceLease {
     registry: Actor,
     renew: JoinHandle<()>,
     wait: watch::Receiver<bool>,
-    guard: Option<Guard>,
+    guard: Option<Arc<Guard>>,
 }
 
 impl DeviceLease {
+    pub(crate) fn continuation_parent(&self) -> Option<Arc<Guard>> { self.guard.clone() }
     pub(crate) fn route(&self) -> Route {
         self.route
     }
@@ -836,14 +873,19 @@ mod tests {
         // the node draining after device and OAuth routes are retired.
         assert!(!a.finish_drain(b.node()).await?);
         drop(stream);
-        assert!(a.finish_drain(b.node()).await?);
+        // Releasing the old route is not a proof of peer readiness.
+        assert_eq!(a.pending_handoffs().await?, 1);
+        assert!(!a.finish_drain(b.node()).await?);
         let next = b
             .claim_device(account, device, Uuid::new_v4())
             .await?
             .unwrap();
         assert!(next.route().fence > old.fence);
         assert_eq!(a.lookup(account, device).await?, None);
+        assert!(!a.finish_drain(b.node()).await?);
         assert!(next.publish().await?);
+        assert_eq!(a.pending_handoffs().await?, 0);
+        assert!(a.finish_drain(b.node()).await?);
         assert_eq!(a.lookup(account, device).await?, Some(next.route()));
         next.release().await?;
         Ok(())

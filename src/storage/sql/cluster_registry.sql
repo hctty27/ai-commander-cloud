@@ -19,6 +19,17 @@ ALTER TABLE aic_cluster.device_routes
     ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS cluster_device_routes_node
     ON aic_cluster.device_routes(node_id);
+-- Planned drain snapshots exact online devices, never credentials or runtime
+-- contents. A source cannot seal until all still-authorized devices have
+-- a newer published generation on a live ready peer.
+CREATE TABLE IF NOT EXISTS aic_cluster.drain_devices (
+    source_node TEXT NOT NULL REFERENCES aic_cluster.nodes(id),
+    account_id TEXT NOT NULL REFERENCES aic_relay.tenant_owners(account_id),
+    device_id TEXT NOT NULL REFERENCES aic_relay.devices(id),
+    generation TEXT NOT NULL,
+    fence BIGINT NOT NULL CHECK (fence > 0),
+    PRIMARY KEY(source_node,device_id)
+);
 -- Existing pending OAuth, pairing and stream state stays on its owning
 -- process. The registry stores only a digest and expiry for exact routing.
 CREATE TABLE IF NOT EXISTS aic_cluster.transient_routes (

@@ -636,6 +636,7 @@ impl Session {
         socket: &mut WebSocket,
         stamp: &FullRuntimeStamp,
         caller: &Access,
+        existing_only: bool,
     ) -> Result<Option<Uuid>> {
         let Some(grant) = caller.grant.clone() else {
             return Ok(None);
@@ -684,6 +685,7 @@ impl Session {
                 })
                 .map(|_| id));
         }
+        if existing_only { return Ok(None); }
         let Ok(memory) = global_memory_budget().reserve(METADATA_BYTES) else {
             return Ok(None);
         };

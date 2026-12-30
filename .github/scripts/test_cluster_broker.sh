@@ -54,5 +54,5 @@ fi
 
 # Exercise the complete named HTTPS ingress on two disposable Cloud
 # processes, shared PostgreSQL, authenticated TLS NATS and a real native Agent.
-AIC_TEST_CLUSTER_ROUTE=1 AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" \
+AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" \
   python3 tests/tenant_account_http.py

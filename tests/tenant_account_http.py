@@ -28,7 +28,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert not routed_fixture
         from runtime_family_matrix import WireProxy
         family_proxy=WireProxy(int(addr.split(':')[1]))
-    issuer=family_proxy.url if family_proxy else 'https://localhost:'+addr.split(':')[1]
+    gateway_port=port() if os.environ.get('AIC_TEST_CLUSTER_GATEWAY')=='1' else None
+    assert not gateway_port or (os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1' and not family_proxy and not routed_fixture)
+    issuer=family_proxy.url if family_proxy else 'https://localhost:'+str(gateway_port or int(addr.split(':')[1]))
     resource=issuer+'/mcp'
     redirect=f'http://127.0.0.1:{port()}/callback'
     anti_callbacks=['https://antigravity.google/oauth-callback','https://antigravity.google.com/oauth/callback']
@@ -69,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     httpd=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);provider=f'http://127.0.0.1:{httpd.server_port}'
     threading.Thread(target=httpd.serve_forever,daemon=True).start()
     context=ssl.create_default_context(cafile=str(ca_cert))
-    if family_proxy:
+    if family_proxy or gateway_port:
         # Keep the exact canonical HTTPS Host and TLS SNI/certificate while
         # connecting the synthetic owner/MCP test client directly to the
         # configured loopback backend. Only the native Agent's opaque TCP
@@ -356,7 +358,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
             peer=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
+            gateway=None
             try:
+                if gateway_port:
+                    from cluster_gateway import Gateway
+                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert)
+                gateway_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+                def gateway_req(path,**kwargs):return req(path,requester=gateway_opener,**kwargs)
                 a_status=control(a_socket,'status');b_status=control(b_socket,'status')
                 check('gateway readiness only reports live ready nodes',req('/health/ready')[0]==200 and peer_req('/health/ready')[0]==200 and a_status['ready'] and b_status['ready'])
                 c=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{port()}')
@@ -428,8 +436,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 from cluster_route_matrix import execute as cluster_execute
                 cluster_execute(req,peer_req,lambda:peer,stop,
                                 issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,
-                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer))
+                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req)
             finally:
+                if gateway:gateway.close()
                 if peer.poll() is None:stop(peer)
             raise SystemExit(0)
         proc=launch(base)
