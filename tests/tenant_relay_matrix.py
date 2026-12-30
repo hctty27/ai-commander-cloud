@@ -173,12 +173,18 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 before_agent=(ar/'installed'/'agent').read_bytes()
                 before_pair=(ar/'installed'/'os-user-pair.json').read_bytes()
                 results=[]
-                thread=threading.Thread(target=lambda:results.append(do_update(a,fresh,Aheaders)))
+                thread=threading.Thread(target=lambda:results.append(req('/device/update',obj={'device_id':a,'offer_id':fresh['id'],'background':True},headers=Aheaders)[:2]))
                 thread.start()
                 try:
                     deadline=time.monotonic()+12
                     while not package_started.exists():
                         assert time.monotonic()<deadline;time.sleep(.03)
+                    thread.join(timeout=5)
+                    check('background acceptance responds independently before package download resumes',
+                          results==[(202,{'status':'requested','version':'v0.3.11'})] and not marker.exists())
+                    check('new authenticated page sees accepted progress and other tenant does not',
+                          owner_rows(Aheaders)[a].get('update_progress')=={'id':fresh['id'],'version':'v0.3.11','phase':'updating'}
+                          and 'update_progress' not in owner_rows(Bheaders)[b])
                     blocked=tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
                     check('accepted signed update blocks new exact device calls and transfers rather than queueing them',
                           blocked.get('isError',False) and 'device update pending; call was not dispatched' in message(blocked)
@@ -190,7 +196,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     thread.join(timeout=25)
                 assert not thread.is_alive()
                 check('fresh explicit signed handoff request confirmed only as requested, not installed',
-                      results==[(200,{'status':'requested','version':'v0.3.11'})])
+                      results==[(202,{'status':'requested','version':'v0.3.11'})])
                 ap.wait(timeout=15)
                 check('exact inert signed handoff marker closes the generation without replacing installed agent or pairing',
                       ap.returncode==0 and marker.read_text()==fresh['id']

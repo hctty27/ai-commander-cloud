@@ -90,7 +90,7 @@ def exercise(browser,locale,width):
     expect(page.locator('.device-dialog')).to_be_hidden()
     expect(first.locator('.row-spinner')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-updating.png'),animations='disabled')
-    assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER}]
+    assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER,'background':True}]
     # While the update HTTP request is still held, another device can open/cancel actions.
     second=page.locator('.device-card').filter(has_text='Node 001')
     second.locator('.device-menu summary').click()

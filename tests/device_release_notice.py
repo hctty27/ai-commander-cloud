@@ -70,7 +70,10 @@ with tempfile.TemporaryDirectory(prefix="aic-release-notice-") as td:
         code=re.search(r"Pairing code: ([A-Z0-9]+)",out).group(1)
         check("pair locally approved",request("/device/approve",{"user_code":code})[0]==200)
         def online():
-            return next((d for d in request("/devices")[1] if d["status"]=="online"),None)
+            row=next((d for d in request("/devices")[1] if d["status"]=="online"),None)
+            # The actual Ready send precedes durable authenticated platform
+            # recording; don't mistake that short interval for missing data.
+            return row if row is not None and "platform" in row else None
         row=poll(online)
         expected_online={"id":row["id"],"device_name":"version-fixture","status":"online","platform":actual_platform,"release_version":expected}
         check("actual compiled build tag and platform reach owner REST, no fabricated metadata",row==expected_online)
