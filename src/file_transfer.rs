@@ -3808,7 +3808,31 @@ async fn http_upload(
     if !http.current(&relay, &e) {
         return http_error(StatusCode::NOT_FOUND);
     }
+    // The completed delegated operation may have already released its
+    // cluster work guard, but its authorized terminal status remains live.
+    // A replay/concurrent body is a conflict, not a transient outage. Never
+    // reserve or consume raw input merely to recognize a spent upload.
+    let upload_waiting = || {
+        e.state
+            .lock()
+            .is_ok_and(|state| state.phase == "waiting_upload" && state.upload_target.is_some())
+    };
+    let shared_conflict = || {
+        http_error(if http.current(&relay, &e) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        })
+    };
+    if e.shared_http && !upload_waiting() {
+        return shared_conflict();
+    }
     let Ok(_cluster_work) = e.hold_cluster() else {
+        // The final native worker can finish between the first state
+        // observation and guard acquisition. Preserve the exact denial.
+        if e.shared_http && !upload_waiting() {
+            return shared_conflict();
+        }
         return http_error(StatusCode::SERVICE_UNAVAILABLE);
     };
     if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
