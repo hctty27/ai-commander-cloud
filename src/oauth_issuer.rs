@@ -6,8 +6,8 @@ use crate::{
     account_auth::AccountId,
     cimd::{CimdPolicy, FetchError},
     oauth_db::{AuthDb, RegisteredClient, SavedToken, TenantSavedToken},
-    tenant_scope::BrowserPrincipal,
     storage::cluster_transient::{FlowKey, FlowKind},
+    tenant_scope::BrowserPrincipal,
     wire::{digest, secret},
 };
 use anyhow::{Context, Result, ensure};
@@ -1319,9 +1319,15 @@ impl AuthorizationServer {
             "linking password credential changed"
         );
         let account = proof.account();
-        let oidc = self.oidc.as_ref().context("Google identity provider unavailable")?;
+        let oidc = self
+            .oidc
+            .as_ref()
+            .context("Google identity provider unavailable")?;
         let (url, cookie, hash) = oidc.start_link(h, &auth.raw, proof)?;
-        let key = FlowKey { kind: FlowKind::OidcState, hash };
+        let key = FlowKey {
+            kind: FlowKind::OidcState,
+            hash,
+        };
         if !self.register_cluster_flow(None, key, Some(account)).await {
             oidc.discard_pending_flow(&hash);
             anyhow::bail!("identity link unavailable");
@@ -1405,14 +1411,20 @@ impl AuthorizationServer {
     }
 
     async fn register_cluster_flow(
-        &self, parent: Option<FlowKey>, key: FlowKey, account: Option<AccountId>,
+        &self,
+        parent: Option<FlowKey>,
+        key: FlowKey,
+        account: Option<AccountId>,
     ) -> bool {
-        let Some(cluster) = self.cluster.as_ref() else { return true; };
+        let Some(cluster) = self.cluster.as_ref() else {
+            return true;
+        };
         let ttl = StdDuration::from_secs(300);
         match parent {
             Some(parent) => cluster.continue_flow(parent, key, account, ttl).await,
             None => cluster.register_flow(key, account, ttl).await,
-        }.unwrap_or(false)
+        }
+        .unwrap_or(false)
     }
 
     pub async fn configure_oidc(mut self) -> Result<Self> {
@@ -1437,13 +1449,16 @@ impl AuthorizationServer {
         let (issuer, relay) = self.prepare_combined(relay, oauth)?;
         let mut forwarders = Vec::new();
         if issuer.cluster.is_some() {
-            forwarders.push(cluster_issuer_http::start(issuer.clone(), issuer.clone().router()).await?);
+            forwarders
+                .push(cluster_issuer_http::start(issuer.clone(), issuer.clone().router()).await?);
         }
         match relay.activate_cluster_forwarder().await {
             Ok(Some(forwarder)) => forwarders.push(forwarder),
-            Ok(None) => {},
+            Ok(None) => {}
             Err(e) => {
-                for forwarder in forwarders { forwarder.abort(); }
+                for forwarder in forwarders {
+                    forwarder.abort();
+                }
                 return Err(e);
             }
         }
@@ -1956,8 +1971,13 @@ impl AuthorizationServer {
     fn finish_combined(self, relay: crate::relay::Relay) -> Router {
         let issuer = self.clone().router();
         let issuer = if self.cluster.is_some() {
-            issuer.layer(middleware::from_fn_with_state(self.clone(), cluster_issuer_http::route))
-        } else { issuer };
+            issuer.layer(middleware::from_fn_with_state(
+                self.clone(),
+                cluster_issuer_http::route,
+            ))
+        } else {
+            issuer
+        };
         let merged = relay.router().merge(issuer);
         merged.layer(middleware::from_fn_with_state(self, issuer_host_gate))
     }
@@ -2560,7 +2580,8 @@ async fn prepare_consent(
                 );
             }
         };
-        let Some(client) = client.filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
+        let Some(client) =
+            client.filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
         else {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         };
@@ -2600,10 +2621,16 @@ async fn prepare_consent(
         );
         (id, client, redirect)
     };
-    let key = FlowKey { kind: FlowKind::Consent, hash: digest(&id) };
+    let key = FlowKey {
+        kind: FlowKind::Consent,
+        hash: digest(&id),
+    };
     if !s.register_cluster_flow(None, key, None).await {
         s.inner.lock().unwrap().pending.remove(&key.hash);
-        return error(StatusCode::SERVICE_UNAVAILABLE, "authorization_temporarily_unavailable");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_temporarily_unavailable",
+        );
     }
     if headers
         .get(header::ACCEPT)
@@ -2661,11 +2688,20 @@ async fn signin_start(
     }
     match oidc.start(id, &h) {
         Ok((url, cookie, hash)) => {
-            let key = FlowKey { kind: FlowKind::OidcState, hash };
-            let parent = FlowKey { kind: FlowKind::Consent, hash: digest(id) };
+            let key = FlowKey {
+                kind: FlowKind::OidcState,
+                hash,
+            };
+            let parent = FlowKey {
+                kind: FlowKind::Consent,
+                hash: digest(id),
+            };
             if !s.register_cluster_flow(Some(parent), key, None).await {
                 oidc.discard_pending_flow(&hash);
-                return error(StatusCode::SERVICE_UNAVAILABLE, "identity_login_unavailable");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_login_unavailable",
+                );
             }
             redirect_to(&url, &[cookie])
         }
@@ -2692,10 +2728,16 @@ async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) ->
     }
     match oidc.start("__dashboard__", &h) {
         Ok((url, cookie, hash)) => {
-            let key = FlowKey { kind: FlowKind::OidcState, hash };
+            let key = FlowKey {
+                kind: FlowKind::OidcState,
+                hash,
+            };
             if !s.register_cluster_flow(None, key, None).await {
                 oidc.discard_pending_flow(&hash);
-                return error(StatusCode::SERVICE_UNAVAILABLE, "identity_login_unavailable");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_login_unavailable",
+                );
             }
             redirect_to(&url, &[cookie])
         }
@@ -3078,7 +3120,10 @@ async fn decide_inner(
     let Ok(request) = OAuthRequest::from_request(req, &()).await else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let parent = FlowKey { kind: FlowKind::Consent, hash: digest(&p.consent_id) };
+    let parent = FlowKey {
+        kind: FlowKind::Consent,
+        hash: digest(&p.consent_id),
+    };
     let account = tenant.as_ref().map(|(binding, _)| binding.account);
     let (response, created) = {
         let mut i = s.inner.lock().unwrap();
@@ -3087,7 +3132,8 @@ async fn decide_inner(
                 return error(StatusCode::FORBIDDEN, "invalid_session");
             };
             if !i.pending.get(&digest(&p.consent_id)).is_some_and(|record| {
-                record.tenant_consent.as_ref() == Some(&expected) && record.deadline > Instant::now()
+                record.tenant_consent.as_ref() == Some(&expected)
+                    && record.deadline > Instant::now()
             }) {
                 return error(StatusCode::BAD_REQUEST, "invalid_consent");
             }
@@ -3155,7 +3201,8 @@ async fn decide_inner(
             },
             addons(),
         );
-        let outcome = AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
+        let outcome =
+            AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
         i.codes.next_days = None;
         let created = i.codes.next_created.take();
         let response = match outcome {
@@ -3180,12 +3227,18 @@ async fn decide_inner(
         (response, created)
     };
     if let Some(hash) = created {
-        let key = FlowKey { kind: FlowKind::AuthorizationCode, hash };
+        let key = FlowKey {
+            kind: FlowKind::AuthorizationCode,
+            hash,
+        };
         if !s.register_cluster_flow(Some(parent), key, account).await {
             let mut i = s.inner.lock().unwrap();
             i.codes.entries.remove(&hash);
             i.codes.prune_metadata();
-            return error(StatusCode::SERVICE_UNAVAILABLE, "authorization_temporarily_unavailable");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_temporarily_unavailable",
+            );
         }
     }
     response
@@ -3624,7 +3677,7 @@ pub(crate) fn test_pairing_issuer(client_ids: &[&str]) -> AuthorizationServer {
         shared_dashboard: false,
         tenant_mode: false,
         account_http: None,
-            cluster: None,
+        cluster: None,
     };
     let eligible = issuer.pairing_clients_fixture().unwrap();
     assert_eq!(eligible.len(), client_ids.len());

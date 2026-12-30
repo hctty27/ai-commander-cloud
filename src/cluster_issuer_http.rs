@@ -28,7 +28,10 @@ fn missing(key: FlowKey) -> Response {
 }
 
 fn unavailable() -> Response {
-    error(StatusCode::SERVICE_UNAVAILABLE, "authorization_temporarily_unavailable")
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "authorization_temporarily_unavailable",
+    )
 }
 
 async fn retire_if_consumed(issuer: &AuthorizationServer, cluster: &Runtime, key: FlowKey) {
@@ -36,8 +39,17 @@ async fn retire_if_consumed(issuer: &AuthorizationServer, cluster: &Runtime, key
     // token client or PKCE. Do not retire a still-live pending credential.
     let exists = match key.kind {
         FlowKind::Consent => issuer.inner.lock().unwrap().pending.contains_key(&key.hash),
-        FlowKind::AuthorizationCode => issuer.inner.lock().unwrap().codes.entries.contains_key(&key.hash),
-        FlowKind::OidcState => issuer.oidc.as_ref().is_some_and(|oidc| oidc.has_pending_flow(&key.hash)),
+        FlowKind::AuthorizationCode => issuer
+            .inner
+            .lock()
+            .unwrap()
+            .codes
+            .entries
+            .contains_key(&key.hash),
+        FlowKind::OidcState => issuer
+            .oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.has_pending_flow(&key.hash)),
         _ => return,
     };
     if !exists {
@@ -50,11 +62,20 @@ pub(super) async fn route(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let Some(cluster) = issuer.cluster.as_ref() else { return next.run(req).await; };
+    let Some(cluster) = issuer.cluster.as_ref() else {
+        return next.run(req).await;
+    };
     // Only these exact issuer routes participate; never buffer uploads,
     // WebSockets, relay RPCs or other arbitrary requests.
-    if !matches!(req.uri().path(), "/signin/callback" | "/signin/start" |
-        "/authorize/resume" | "/authorize/browser-decision" | "/signin/logout" | "/token") {
+    if !matches!(
+        req.uri().path(),
+        "/signin/callback"
+            | "/signin/start"
+            | "/authorize/resume"
+            | "/authorize/browser-decision"
+            | "/signin/logout"
+            | "/token"
+    ) {
         return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
@@ -71,24 +92,39 @@ pub(super) async fn route(
         Err(_) => return unavailable(),
     };
     if owner == cluster.node() {
-        let Some(_guard) = cluster.hold_flow(key).await else { return unavailable(); };
+        let Some(_guard) = cluster.hold_flow(key).await else {
+            return unavailable();
+        };
         let response = next.run(Request::from_parts(parts, Body::from(body))).await;
         retire_if_consumed(&issuer, cluster, key).await;
         return response;
     }
     // The enclosing canonical host gate already checked HTTP/2 authority and
     // Host consistency. Reconstruct HTTP/1 origin form at the destination.
-    let Some(path) = parts.uri.path_and_query() else { return unavailable(); };
-    let Ok(uri) = path.as_str().parse() else { return unavailable(); };
-    let mut headers = parts.headers;
-    let Some((_, expected)) = issuer.issuer.split_once("://") else { return unavailable(); };
-    let Ok(host) = HeaderValue::from_str(expected) else { return unavailable(); };
-    headers.insert(header::HOST, host);
-    let Ok(request) = HttpForward::new(cluster.node(), owner, &parts.method, &uri, &headers, body) else {
+    let Some(path) = parts.uri.path_and_query() else {
         return unavailable();
     };
-    let Ok(reply) = cluster.forward_http(&request).await else { return unavailable(); };
-    let Ok((status, headers, body)) = reply.validate(&request) else { return unavailable(); };
+    let Ok(uri) = path.as_str().parse() else {
+        return unavailable();
+    };
+    let mut headers = parts.headers;
+    let Some((_, expected)) = issuer.issuer.split_once("://") else {
+        return unavailable();
+    };
+    let Ok(host) = HeaderValue::from_str(expected) else {
+        return unavailable();
+    };
+    headers.insert(header::HOST, host);
+    let Ok(request) = HttpForward::new(cluster.node(), owner, &parts.method, &uri, &headers, body)
+    else {
+        return unavailable();
+    };
+    let Ok(reply) = cluster.forward_http(&request).await else {
+        return unavailable();
+    };
+    let Ok((status, headers, body)) = reply.validate(&request) else {
+        return unavailable();
+    };
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
@@ -99,12 +135,18 @@ pub(super) async fn start(
     issuer: AuthorizationServer,
     local: Router,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let cluster = issuer.cluster.as_ref().context("issuer cluster unavailable")?.clone();
+    let cluster = issuer
+        .cluster
+        .as_ref()
+        .context("issuer cluster unavailable")?
+        .clone();
     let mut subscriber = cluster.subscribe_http().await?;
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
     Ok(tokio::spawn(async move {
         while let Some(message) = subscriber.next().await {
-            let Some(inbound) = cluster.decode_http(message) else { continue; };
+            let Some(inbound) = cluster.decode_http(message) else {
+                continue;
+            };
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 // Under overload drop this internal request; the caller sees
                 // an uncertain timeout without retrying or unbounded tasks.
@@ -115,13 +157,27 @@ pub(super) async fn start(
             let issuer = issuer.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let response = if let Some(_guard) = cluster.hold_forwarded_http(&inbound.request).await {
-                    let Ok((method, uri, headers, body)) = inbound.request.validate(cluster.node()) else { return; };
-                    let Ok(mut request) = Request::builder().method(method).uri(uri).body(Body::from(body)) else { return; };
+                let response = if let Some(_guard) =
+                    cluster.hold_forwarded_http(&inbound.request).await
+                {
+                    let Ok((method, uri, headers, body)) = inbound.request.validate(cluster.node())
+                    else {
+                        return;
+                    };
+                    let Ok(mut request) = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::from(body))
+                    else {
+                        return;
+                    };
                     *request.headers_mut() = headers;
                     // This router is deliberately the ordinary local
                     // issuer router, not the public forwarding router.
-                    let response = local.oneshot(request).await.unwrap_or_else(|never| match never {});
+                    let response = local
+                        .oneshot(request)
+                        .await
+                        .unwrap_or_else(|never| match never {});
                     retire_if_consumed(&issuer, &cluster, inbound.request.key).await;
                     // Hold through serialization and publish, not just
                     // until the handler returns its status.
@@ -130,14 +186,20 @@ pub(super) async fn start(
                         Ok(body) => body,
                         Err(_) => return,
                     };
-                    if let Ok(reply) = HttpReply::new(&inbound.request, parts.status, &parts.headers, body) {
+                    if let Ok(reply) =
+                        HttpReply::new(&inbound.request, parts.status, &parts.headers, body)
+                    {
                         let _ = cluster.answer_http(inbound, reply).await;
                     }
                     return;
-                } else { unavailable() };
+                } else {
+                    unavailable()
+                };
                 let (parts, body) = response.into_parts();
                 if let Ok(body) = to_bytes(body, 128 * 1024).await {
-                    if let Ok(reply) = HttpReply::new(&inbound.request, parts.status, &parts.headers, body) {
+                    if let Ok(reply) =
+                        HttpReply::new(&inbound.request, parts.status, &parts.headers, body)
+                    {
                         let _ = cluster.answer_http(inbound, reply).await;
                     }
                 }
