@@ -50,6 +50,9 @@ if mode == "host":
     path.chmod(0o600)
     def target():
         peer = socket.create_connection(("127.0.0.1", port), timeout=15)
+        # Preserve the original PG/NATS tiny-message latency across the
+        # test-only Unix bridge; do not introduce Nagle/delayed ACK stalls.
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         peer.setblocking(True)
         return peer
 elif mode == "guest":
@@ -65,4 +68,8 @@ else:
 server.listen(32)
 while True:
     accepted, _ = server.accept()
+    if mode == "guest":
+        # The host listener is AF_UNIX; only the guest accepted TCP socket
+        # needs the matching no-delay setting in this direction.
+        accepted.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     threading.Thread(target=pair, args=(accepted, target), daemon=True).start()
