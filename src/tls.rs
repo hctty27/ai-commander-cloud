@@ -67,7 +67,7 @@ pub(crate) async fn serve_named_private_proxy(
 ) -> Result<()> {
     ensure!(
         crate::named_server::private_proxy_listener(addr),
-        "named private proxy requires a fixed RFC1918 IPv4 listener"
+        "named private proxy requires a resolved RFC1918 IPv4 listener (never wildcard)"
     );
     serve_inner(router, addr, headline, true).await
 }

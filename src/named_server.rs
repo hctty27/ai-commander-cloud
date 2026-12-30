@@ -1,10 +1,11 @@
 //! Named HTTPS combined-server candidate. The default and fixture listen
-//! only on literal loopback. Production may explicitly select a fixed
-//! private IPv4 proxy listener with TLS; it cannot use test credentials or
+//! only on literal loopback. Production may explicitly select a private
+//! IPv4 proxy listener with TLS, automatically discovering an assigned address;
+//! it cannot use test credentials or
 //! mock OIDC.
 use anyhow::{Context, Result, ensure};
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 use url::{Host, Url};
@@ -70,7 +71,65 @@ fn private_path(raw: &str) -> Result<PathBuf> {
 // The network address is supplied by the local operator, never by MCP
 // arguments. Ipv4Addr::is_private is exactly the RFC1918 address ranges.
 pub(crate) fn private_proxy_listener(addr: SocketAddr) -> bool {
-    addr.port() != 0 && matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+    addr.port() != 0 && matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private())
+}
+
+// 0.0.0.0 is an automatic-selection request in the explicit private-proxy
+// mode, never a wildcard socket bind. Select just one assigned RFC1918 IPv4.
+// Ambiguous deployments can continue supplying the exact private address.
+fn auto_private_proxy(addr: SocketAddr) -> bool {
+    addr.port() != 0 && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+}
+
+fn select_private_proxy_addr(
+    port: u16,
+    addresses: impl IntoIterator<Item = Ipv4Addr>,
+) -> Result<SocketAddr> {
+    ensure!(port != 0, "private proxy requires a nonzero port");
+    let mut private: Vec<_> = addresses.into_iter().filter(Ipv4Addr::is_private).collect();
+    private.sort_unstable();
+    private.dedup();
+    ensure!(
+        private.len() == 1,
+        "automatic private proxy requires exactly one active RFC1918 IPv4 address; found {} (specify a private listener address if multiple interfaces are configured)",
+        private.len()
+    );
+    Ok(SocketAddr::from((private[0], port)))
+}
+
+fn active_ipv4_addresses() -> Result<Vec<Ipv4Addr>> {
+    // getifaddrs owns a linked list of local kernel-supplied interfaces.
+    // The guard frees the original head even if a traversal returns early.
+    struct Interfaces(*mut libc::ifaddrs);
+    impl Drop for Interfaces {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+    let mut head = std::ptr::null_mut();
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("enumerate local interfaces");
+    }
+    let interfaces = Interfaces(head);
+    let mut current = interfaces.0;
+    let mut addresses = Vec::new();
+    while !current.is_null() {
+        // getifaddrs guarantees the address points to a sockaddr of sa_family.
+        let entry = unsafe { &*current };
+        if (entry.ifa_flags & libc::IFF_UP as libc::c_uint) != 0
+            && (entry.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint) == 0
+            && !entry.ifa_addr.is_null()
+            && unsafe { (*entry.ifa_addr).sa_family as libc::c_int } == libc::AF_INET
+        {
+            let socket = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
+            addresses.push(Ipv4Addr::from(socket.sin_addr.s_addr.to_ne_bytes()));
+        }
+        current = entry.ifa_next;
+    }
+    Ok(addresses)
 }
 
 fn validate_listener(
@@ -86,8 +145,8 @@ fn validate_listener(
     if private_proxy {
         ensure!(!fixture, "named private proxy is production-candidate only");
         ensure!(
-            private_proxy_listener(addr),
-            "named private proxy requires a fixed RFC1918 IPv4 listener"
+            private_proxy_listener(addr) || auto_private_proxy(addr),
+            "named private proxy requires a nonzero RFC1918 IPv4 listener or automatic 0.0.0.0 selection"
         );
     } else {
         ensure!(
@@ -152,6 +211,11 @@ impl NamedServer {
         if !routed_fixture {
             validate_listener(fixture, addr, loopback_proxy, private_proxy)?;
         }
+        let addr = if private_proxy && auto_private_proxy(addr) {
+            select_private_proxy_addr(addr.port(), active_ipv4_addresses()?)?
+        } else {
+            addr
+        };
         ensure!(
             crate::tls::configured()?,
             "named HTTPS server requires TLS certificate and private key"
@@ -421,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn named_private_listener_is_exactly_fixed_rfc1918_ipv4() {
+    fn named_private_listener_is_exactly_rfc1918_ipv4() {
         for value in [
             "10.0.0.1:8765",
             "10.255.255.254:8765",
@@ -438,7 +502,7 @@ mod tests {
             assert!(validate_listener(false, addr(value), true, true).is_err());
         }
         for value in [
-            "0.0.0.0:8765",
+            "0.0.0.0:0",
             "127.0.0.1:8765",
             "169.254.1.2:8765",
             "100.64.0.1:8765",
@@ -459,6 +523,28 @@ mod tests {
             assert!(!private_proxy_listener(addr(value)), "{value}");
             assert!(validate_listener(false, addr(value), false, true).is_err());
         }
+    }
+
+    #[test]
+    fn automatic_private_proxy_is_selection_not_wildcard_bind() {
+        let request = addr("0.0.0.0:8765");
+        assert!(!private_proxy_listener(request));
+        assert!(validate_listener(false, request, false, true).is_ok());
+        assert!(validate_listener(true, request, false, true).is_err());
+        assert!(validate_listener(false, request, false, false).is_err());
+        assert!(validate_listener(false, request, true, true).is_err());
+        let private = Ipv4Addr::new(172, 19, 250, 42);
+        let public = Ipv4Addr::new(8, 8, 8, 8);
+        let loopback = Ipv4Addr::LOCALHOST;
+        assert_eq!(
+            select_private_proxy_addr(8765, [public, loopback, private, private]).unwrap(),
+            addr("172.19.250.42:8765")
+        );
+        assert!(select_private_proxy_addr(8765, [public, loopback]).is_err());
+        assert!(
+            select_private_proxy_addr(8765, [private, Ipv4Addr::new(10, 1, 0, 2)]).is_err()
+        );
+        assert!(select_private_proxy_addr(0, [private]).is_err());
     }
 
     #[test]

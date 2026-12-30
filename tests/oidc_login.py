@@ -327,11 +327,39 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         without_private={k:v for k,v in private_named.items() if k!='AIC_NAMED_PRIVATE_PROXY'}
         check('production private listener refused without opt-in',rejected(without_private,addr=private_addr,part=b'loopback listener'))
         check('legacy loopback proxy opt-in cannot enable private listener',rejected({**without_private,'AIC_NAMED_LOOPBACK_PROXY':'1'},addr=private_addr,part=b'loopback listener'))
-        for bad in ['0.0.0.0:8765','127.0.0.1:8765','8.8.8.8:8765','172.15.1.2:8765','172.32.1.2:8765',
+        for bad in ['0.0.0.0:0','127.0.0.1:8765','8.8.8.8:8765','172.15.1.2:8765','172.32.1.2:8765',
                     '169.254.1.2:8765','100.64.1.2:8765','[::]:8765','[::1]:8765','[fd00::1]:8765',
                     '[::ffff:172.19.77.7]:8765','172.19.77.7:0']:
-            check('private proxy rejects non-RFC1918 or non-fixed listener '+bad,rejected(private_named,addr=bad,part=b'fixed RFC1918 IPv4 listener'))
+            check('private proxy rejects non-RFC1918 or non-fixed listener '+bad,rejected(private_named,addr=bad,part=b'RFC1918 IPv4 listener'))
         check('private proxy requires TLS',rejected({k:v for k,v in private_named.items() if k not in ['AIC_TLS_CERT','AIC_TLS_KEY']},addr=private_addr,part=b'requires TLS'))
+        # Exercise actual getifaddrs in a private network namespace on the
+        # Linux CI runner (no external provider or production credentials).
+        # A missing TLS pair intentionally stops before opening the listener.
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            namespace='aic-auto-'+uuid.uuid4().hex[:8]
+            def ip(*args):
+                subprocess.run(['sudo','-n','ip',*args],check=True,capture_output=True)
+            no_tls={k:v for k,v in private_named.items() if k not in ['AIC_TLS_CERT','AIC_TLS_KEY']}
+            def auto_rejected(part):
+                r=subprocess.run(['sudo','-n','ip','netns','exec',namespace,
+                    'sudo','-n','-u','#'+str(os.geteuid()),'--','env','-i',
+                    'PATH='+os.environ['PATH'],*(k+'='+v for k,v in no_tls.items()),
+                    str(BIN/'server'),'0.0.0.0:8765',str(named_db)],
+                    capture_output=True,timeout=10)
+                return r.returncode!=0 and part in r.stderr
+            ip('netns','add',namespace)
+            try:
+                ip('-n',namespace,'link','set','lo','up')
+                ip('-n',namespace,'link','add','aic-auto0','type','veth','peer','name','aic-auto1')
+                ip('-n',namespace,'link','set','aic-auto0','up')
+                ip('-n',namespace,'link','set','aic-auto1','up')
+                check('automatic listener rejects no assigned private IPv4',auto_rejected(b'found 0'))
+                ip('-n',namespace,'addr','add','172.19.77.42/24','dev','aic-auto0')
+                check('automatic listener selects assigned private IPv4 then requires TLS',auto_rejected(b'requires TLS'))
+                ip('-n',namespace,'addr','add','10.19.77.42/24','dev','aic-auto1')
+                check('automatic listener rejects ambiguous assigned private IPv4',auto_rejected(b'found 2'))
+            finally:
+                ip('netns','del',namespace)
         check('private proxy refuses test credential',rejected({**private_named,'AIC_TEST_OWNER_TOKEN':'x'},addr=private_addr,part=b'AIC_TEST_OWNER_TOKEN'))
         check('private proxy refuses mock provider',rejected({**private_named,'AIC_OIDC_MOCK_LOOPBACK':'1'},addr=private_addr,part=b'AIC_OIDC_MOCK_LOOPBACK'))
         check('private proxy refuses non-Google provider',rejected({**private_named,'AIC_OIDC_ISSUER':'https://other.example'},addr=private_addr,part=b'Google OIDC'))
