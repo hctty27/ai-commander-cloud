@@ -663,10 +663,14 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
             prior_transfer_audit['A'].update(run_runtime_family('PostgreSQL'))
             if os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
-                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,120)
-                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,120)
-                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,120)
-                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,120)
+                # The shared relay fixture adds real staged 256MiB transfer
+                # cancellation and Finish verification. Freshen ordinary
+                # short access tokens through OAuth before that longer run.
+                minimum=180 if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' else 120
+                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,minimum)
+                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,minimum)
+                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,minimum)
+                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,minimum)
 
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
