@@ -33,3 +33,13 @@ the static package. CI builds reproducible candidate artifacts and exercises
 the actual package in Chromium/WebKit. Formal signed Web tag publication and
 deployment/rollback orchestration are separate release gates; a candidate
 artifact is not a published or deployed Web release.
+
+### Independent signed release
+
+A `web-vMAJOR.MINOR.PATCH` tag on main must match `frontend/web.version`.
+The existing release workflow builds only Web, verifies the exact artifact
+in Chromium and WebKit, and publishes the reproducible static archive and
+domain-separated Ed25519 manifest signed with the Cloud publisher key.
+It does not build Cloud binaries, restart the Cloud service, or release
+an Agent. Deployment is separate and should retain the previous immutable
+assets until the new index has been validated and rollback is confirmed.

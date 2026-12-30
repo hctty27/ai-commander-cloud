@@ -1,5 +1,6 @@
 """Actual independently packaged Web files, with a same-origin synthetic API."""
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -66,9 +67,11 @@ def main():
     # The pinned Playwright Python image includes its driver Node runtime.
     node = shutil.which('node') or str(pathlib.Path(playwright.__file__).parent/'driver'/'node')
     with tempfile.TemporaryDirectory(prefix='aic-web-artifact-') as temp:
-        output = pathlib.Path(temp)/'web'
-        subprocess.run([node, str(ROOT/'frontend/scripts/package-static.mjs'), str(output)],
-            check=True, cwd=ROOT)
+        exact = os.environ.get('AIC_WEB_ARTIFACT_DIR')
+        output = pathlib.Path(exact) if exact else pathlib.Path(temp)/'web'
+        if not exact:
+            subprocess.run([node, str(ROOT/'frontend/scripts/package-static.mjs'), str(output)],
+                check=True, cwd=ROOT)
         manifest = json.loads((output/'manifest.json').read_text())
         with sync_playwright() as p:
             for engine in ['chromium','webkit']:
