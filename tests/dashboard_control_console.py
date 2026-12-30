@@ -1,6 +1,6 @@
 """Real browser console routing, large device list, filters and asynchronous update."""
 from pathlib import Path
-import json,sys
+import json,sys,os
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
@@ -67,19 +67,21 @@ def exercise(browser,locale,width):
     page.route('**/*',route);page.goto(ORIGIN+'/')
     expect(page.locator('#app')).to_be_visible()
     expect(page.locator('#summary-total')).to_have_text('126')
-    expect(page.locator('.device-card')).to_have_count(50)
+    expect(page.locator('.device-card')).to_have_count(24)
     prefix=f'control-console-{browser.browser_type.name}-{width}-{locale}'
     page.screenshot(path=OUT/(prefix+'-devices.png'),animations='disabled')
     expect(page.locator('#pair-panel')).to_be_hidden()
     expect(page.locator('#connector-panel')).to_be_hidden()
     page.locator('.device-pagination button').last.click()
-    expect(page.locator('.device-card')).to_have_count(50)
+    expect(page.locator('.device-card')).to_have_count(24)
     page.locator('.device-pagination button').last.click()
-    expect(page.locator('.device-card')).to_have_count(26)
-    page.locator('#device-group-filter').select_option(GROUP)
-    expect(page.locator('.device-card')).to_have_count(50)
-    expect(page.locator('.group-toggle')).to_contain_text('Engineering')
-    page.locator('#device-group-filter').select_option('all')
+    expect(page.locator('.device-card')).to_have_count(24)
+    def select_group(group):
+        if width<768:page.locator('#device-group-filter').click()
+        page.locator('[data-group="'+group+'"]').click()
+    select_group(GROUP)
+    expect(page.locator('.device-card')).to_have_count(24)
+    select_group('all')
     page.locator('#device-search').fill('Node 125')
     expect(page.locator('.device-card')).to_have_count(1)
     expect(page.locator('.row-name')).to_have_text('Node 125')
@@ -98,29 +100,32 @@ def exercise(browser,locale,width):
     page.screenshot(path=OUT/(prefix+'-usage.png'),animations='disabled')
     state['usage']={'used':0,'reserved':0,'limit':10000,'remaining':10000,'period_start':1790378400,'resets_at':1792970400}
     expect(page.locator('#usage-used')).to_have_text('0',timeout=10000)
-    expect(page.locator('#usage-warning')).to_be_hidden()
+    expect(page.locator('#usage-warning')).to_have_count(0)
     page.locator('[data-console-nav=devices]').click()
-    page.locator('[data-console-nav=pair]').click();expect(page.locator('#pair-panel')).to_be_visible()
+    page.locator('#add-device').click();expect(page.locator('#pair-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-pair.png'),animations='disabled')
-    expect(page.locator('.device-card').first).to_be_hidden()
-    page.locator('[data-console-nav=clients]').click();expect(page.locator('#connector-panel')).to_be_visible()
+    assert page.locator('dialog[open]').count()==1
+    page.keyboard.press('Escape');expect(page.locator('dialog[open]')).to_have_count(0)
+    page.locator('[data-console-nav=clients]').click();page.locator('[data-client-tab=connect]').click();expect(page.locator('#connector-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-clients.png'),animations='disabled')
     page.locator('[data-console-nav=account]').click();expect(page.locator('.account-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-account.png'),animations='disabled')
-    page.go_back();expect(page.locator('#connector-panel')).to_be_visible()
-    page.go_back();expect(page.locator('#pair-panel')).to_be_visible()
+    page.go_back();expect(page.locator('[data-console-view=clients]')).to_be_visible()
+    page.go_back();expect(page.locator('[data-console-view=devices]')).to_be_visible()
+    page.goto(ORIGIN+'/#pair');expect(page.locator('#pair-panel')).to_be_visible();page.keyboard.press('Escape')
     page.locator('[data-console-nav=spaces]').click()
     expect(page.locator('#shared-spaces-root')).to_be_visible()
-    page.locator('#space-name').fill('Synthetic shared space')
-    page.locator('.shared-space-form').first.locator('button').click()
-    expect(page.locator('.shared-space-row')).to_have_count(1)
+    page.locator('#create-space').click();page.locator('#space-name').fill('Synthetic shared space')
+    page.locator('#device-action-confirm').click()
+    expect(page.locator('#space-select option' if width<768 else '.shared-space-row')).to_have_count(1)
     expect(page.locator('.shared-space-detail h2')).to_have_text('Synthetic shared space')
-    page.locator('#space-email').fill('fixture@example.invalid')
-    page.locator('form').filter(has=page.locator('#space-email')).locator('button').click()
+    page.locator('#invite-member').click();page.locator('#space-email').fill('fixture@example.invalid')
+    page.locator('#device-action-confirm').click()
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
-    expect(page.locator('.shared-space-form [role=status]')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
-    page.locator('#share-device').select_option(TARGET)
-    page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
+    expect(page.locator('.invite-result small')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
+    page.locator('#device-action-cancel').click()
+    page.locator('#request-share').click();page.locator('#share-device').select_option(TARGET)
+    page.locator('#device-action-confirm').click()
     expect(page.locator('.pending-label')).to_have_count(1)
     shared_row=page.locator('.device-row').filter(has_text='Update workstation')
     expect(shared_row).to_be_visible()
@@ -129,13 +134,13 @@ def exercise(browser,locale,width):
     expect(shared_row.locator('.device-state')).to_contain_text('共享已确认' if locale.startswith('zh') else 'Sharing confirmed',timeout=10000)
     expect(shared_row.locator('button')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')
     shared_row.locator('button').click()
-    expect(page.locator('.shared-confirm p')).to_have_text('确认撤销该设备共享？' if locale.startswith('zh') else 'Confirm revoke sharing?')
-    page.locator('.shared-confirm button').first.click()
+    expect(page.locator('dialog[open] .confirm-copy')).to_contain_text('成员将失去' if locale.startswith('zh') else 'Members will lose access')
+    page.locator('#device-action-confirm').click()
     expect(shared_row).to_have_count(0)
-    page.locator('#share-device').select_option(TARGET)
-    page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
+    page.locator('#request-share').click();page.locator('#share-device').select_option(TARGET)
+    page.locator('#device-action-confirm').click()
     expect(shared_row.locator('button')).to_have_text('取消申请' if locale.startswith('zh') else 'Cancel request')
-    shared_row.locator('button').click();page.locator('.shared-confirm button').first.click()
+    shared_row.locator('button').click();page.locator('#device-action-confirm').click()
     expect(shared_row).to_have_count(0)
     state['sharing_available']=False
     page.locator('.refresh-button').click()
@@ -158,7 +163,8 @@ def exercise(browser,locale,width):
     expect(page.locator('.device-row')).to_contain_text('连接状态待确认' if locale.startswith('zh') else 'Connection unknown')
     state['member_devices'][MEMBER_A]=[]
     expect(page.locator('.device-row')).to_have_count(0,timeout=10000)
-    page.locator('.shared-space-row').filter(has_text='Member space B').click()
+    if width<768:page.locator('#space-select').select_option(MEMBER_B)
+    else:page.locator('.shared-space-row').filter(has_text='Member space B').click()
     expect(page.locator('.device-row')).to_have_count(1)
     expect(page.locator('.device-row')).to_contain_text('Shared Windows alias')
     expect(page.locator('.device-row')).to_contain_text('连接已确认' if locale.startswith('zh') else 'Connection confirmed')
@@ -176,8 +182,8 @@ def exercise(browser,locale,width):
     assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER,'background':True}]
     # While the update HTTP request is still held, another device can open/cancel actions.
     second=page.locator('.device-card').filter(has_text='Node 001')
-    second.locator('.device-menu summary').click()
-    second.locator('.device-rename').click()
+    second.locator('[data-action=device-menu]').click()
+    page.locator('[data-action=rename]').click()
     expect(page.locator('#device-alias-input')).to_be_visible()
     page.locator('#device-action-cancel').click()
     expect(page.locator('.device-dialog')).to_be_hidden()
@@ -186,6 +192,7 @@ def exercise(browser,locale,width):
     state['update'].fulfill(content_type='application/json',body=json.dumps({'status':'requested','version':'v0.4.3'}))
     expect(first.locator('.row-spinner')).to_be_visible()
     rows[0]['release_version']='v0.4.3'
+    rows[0]['update_progress']={'id':OFFER,'version':'v0.4.3','phase':'success'}
     expect(first.locator('.update-indicator')).to_have_attribute('data-phase','success',timeout=15000)
     assert len(state['posts'])==1
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
@@ -195,7 +202,7 @@ def exercise(browser,locale,width):
 
 if __name__=='__main__':
     with sync_playwright() as p:
-        browser=getattr(p,sys.argv[1]).launch()
+        browser=getattr(p,sys.argv[1]).launch(**({'executable_path':os.environ['AIC_TEST_CHROMIUM_BIN'],'args':['--no-sandbox']} if sys.argv[1]=='chromium' and os.environ.get('AIC_TEST_CHROMIUM_BIN') else {}))
         for locale,width in [('en',1440),('zh-CN',390),('zh-CN',320)]:
             exercise(browser,locale,width)
         browser.close()

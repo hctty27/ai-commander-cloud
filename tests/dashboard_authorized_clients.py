@@ -1,6 +1,7 @@
 """Actual generated dashboard, exact synthetic account-scoped authorized client HTTP."""
 import json,sys,time,copy,urllib.parse
 from pathlib import Path
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
@@ -240,7 +241,7 @@ def paged(page,locale,width,engine):
 engine=sys.argv[1]
 assert engine in ('chromium','webkit')
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,h in [(320,720),(390,844),(1440,960)]:
         for locale in ('en','zh-CN'):
             ctx=browser.new_context(locale=locale,color_scheme='dark' if locale=='zh-CN' else 'light',viewport={'width':w,'height':h},is_mobile=w<400,has_touch=w<400)

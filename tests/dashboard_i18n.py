@@ -1,3 +1,4 @@
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 import json, os, hashlib
 from pathlib import Path
@@ -32,7 +33,7 @@ def handle(route):
  else: route.fulfill(status=404,body='');return
  route.fulfill(content_type='application/json',body=json.dumps(data))
 with sync_playwright() as p:
- browser=p.chromium.launch(args=['--no-sandbox'])
+ browser=launch(p.chromium,args=['--no-sandbox'])
  context=browser.new_context(locale='zh-CN',viewport={'width':1280,'height':900},permissions=['clipboard-read','clipboard-write'])
  page=context.new_page()
  state={'mode':'oidc','authenticated':False,'mock':False}

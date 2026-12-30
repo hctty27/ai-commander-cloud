@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -307,7 +308,7 @@ if __name__=="__main__":
     engine=sys.argv[1]
     assert engine in ("webkit","chromium")
     with sync_playwright() as p:
-        browser = getattr(p,engine).launch()
+        browser = launch(getattr(p,engine))
         # Both are mobile emulations of native rendering engines, not physical phones.
         device = p.devices["iPhone 13" if engine=="webkit" else "Pixel 7"].copy()
         device.pop("default_browser_type",None)

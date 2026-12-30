@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -189,7 +190,7 @@ def blocked_storage(browser,engine):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for width in (320,390,1440):
         for locale in ("en","zh-CN"):active(browser,engine,width,locale)
     unauth_and_errors(browser,engine)

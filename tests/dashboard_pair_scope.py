@@ -1,6 +1,7 @@
 """Actual generated dashboard; synthetic full-account owner API only, no real devices."""
 import json, sys
 from pathlib import Path
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
@@ -56,7 +57,7 @@ def check(page,locale,w,engine):
     zh=locale=='zh-CN'
     calls,errors=fixture(page)
     page.goto(ORIGIN+'/')
-    page.locator('#app').wait_for(state='visible');page.locator('[data-console-nav=pair]').click()
+    page.locator('#app').wait_for(state='visible')
     code=page.locator('#pair-code')
     panel=page.locator('#pair-confirm')
     approve=page.locator('#pair-approve')
@@ -64,19 +65,21 @@ def check(page,locale,w,engine):
     def activate(locator):
         return locator.tap() if w<400 else locator.click()
     def ensure_open():
-        if code.count()==0: activate(page.locator('#pair-open'))
+        if code.count()==0:
+            if not page.locator('dialog[open]').count():activate(page.locator('#add-device'))
+            activate(page.locator('#pair-open'))
     def verify(value):
         ensure_open()
         code.fill(value.lower())
         activate(page.locator('#pair-form button'))
         panel.wait_for(state='visible')
-        expect(page.locator('#pair-name')).to_have_text('Synthetic device · '+value)
+        expect(page.locator('#pair-name')).to_have_text('Synthetic device')
     def cancel():
         activate(page.locator('#pair-cancel'));expect(panel).to_be_hidden()
     def accept():
         expect(approve).to_be_enabled()
         activate(approve);expect(panel).to_be_hidden()
-        expect(page.locator('.pair-dialog')).to_be_hidden()
+        expect(page.locator('dialog[open]')).to_have_count(0)
     def layout():
         assert page.evaluate("""() => {
           let width=document.documentElement.clientWidth;
@@ -85,12 +88,12 @@ def check(page,locale,w,engine):
         }"""),(engine,locale,w)
     def last_approve(expected):
         assert [entry[2] for entry in calls if entry[0]=='/device/approve'][-1]==expected
-    activate(page.locator('#pair-open'))
+    activate(page.locator('#add-device'));activate(page.locator('#pair-open'))
     expect(page.get_by_role('dialog')).to_be_visible()
     expect(code).to_be_focused()
     page.keyboard.press('Escape')
     expect(page.get_by_role('dialog')).to_be_hidden()
-    expect(page.locator('#pair-open')).to_be_focused()
+    expect(page.locator('#add-device')).to_be_focused()
     assert not calls
     verify('000000000001')
     assert full.count()==0
@@ -98,7 +101,7 @@ def check(page,locale,w,engine):
     verify('000000000002')
     expect(full).to_be_visible()
     expect(approve).to_be_enabled()
-    assert ('当前操作系统账户访问范围' if zh else 'Current OS account access') in full.inner_text()
+    assert ('安装时系统账户的权限' if zh else 'current installed system account') in full.inner_text()
     assert full.locator('input[type=radio]').count()==0
     layout()
     accept();last_approve({'user_code':'000000000002'})
@@ -115,8 +118,8 @@ def check(page,locale,w,engine):
     prior_approvals=len([x for x in calls if x[0]=='/device/approve'])
     verify('00000000000B')
     expect(full).to_be_visible()
-    expect(full.locator('.scope-note strong')).to_have_text('Linux 整机 root 权限' if zh else 'Machine-wide Linux root access')
-    assert ('整机 root 权限' if zh else 'machine-wide root access') in full.inner_text()
+    assert ('ROOT 账户（UID 0）' if zh else 'ROOT account (UID 0)') in full.inner_text()
+    assert ('整机权限' if zh else 'machine-wide privileges') in full.inner_text()
     assert len([x for x in calls if x[0]=='/device/approve'])==prior_approvals
     layout();cancel()
     assert len([x for x in calls if x[0]=='/device/approve'])==prior_approvals
@@ -145,7 +148,7 @@ def check(page,locale,w,engine):
 engine=sys.argv[1]
 assert engine in ('chromium','webkit')
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,h in [(320,700),(390,844),(1440,900)]:
         for locale in ('en','zh-CN'):
             ctx=browser.new_context(locale=locale,viewport={'width':w,'height':h},is_mobile=w<400,has_touch=w<400)

@@ -1,5 +1,5 @@
 export type Page='devices'|'spaces'|'clients'|'usage'|'account'
-export type Device={id:string;name:string;platform:'windows'|'linux'|'unknown';group:string|null;status:'online'|'offline';version:string;update?:string;offerId?:string;manualVersion?:string;alias?:string;versionLabel?:string;progress?:'updating'|'success'|'busy'|'unknown'|'rejected';updatedAt?:number}
+export type Device={id:string;name:string;platform:'windows'|'linux'|'unknown';group:string|null;status:'online'|'offline';reconnecting?:boolean;version:string;update?:string;offerId?:string;manualVersion?:string;manualHref?:string;alias?:string;versionLabel?:string;progress?:'updating'|'success'|'busy'|'unknown'|'rejected';updatedAt?:number}
 export type Group={id:string;name:string}
 export type Space={id:string;name:string;role:'owner'|'member';members:{id:string;email:string}[];devices:{id:string;name:string;platform:'windows'|'linux'|'unknown';state:'pending'|'approved';epoch?:string;connection?:'confirmed'|'unknown'}[];available:boolean}
 export type Client={id:string;name:string;families:{id:string;expires:string;expiresAt:number}[];familyCount:number;previous:string|null;next:string|null}

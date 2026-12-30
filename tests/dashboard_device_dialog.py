@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -274,7 +275,7 @@ def check_grouping(browser,engine,w,locale,scheme):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,locale,scheme in [(320,"en","light"),(320,"zh-CN","dark"),(390,"en","dark"),(390,"zh-CN","light"),(1440,"en","light"),(1440,"zh-CN","dark")]:
         check(browser,engine,w,locale,scheme)
         check_rename(browser,engine,w,locale,scheme)

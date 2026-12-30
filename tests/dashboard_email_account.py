@@ -1,6 +1,7 @@
 """Actual generated dashboard against exact synthetic tenant HTTP contract; no real mail or provider."""
 import json,sys
 from pathlib import Path
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
@@ -229,7 +230,7 @@ def other_flows(browser,engine):
 engine=sys.argv[1]
 assert engine in ('chromium','webkit')
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,h in [(320,720),(390,844),(1440,960)]:
         for locale in ('en','zh-CN'):
             for fn in (check,lambda page,loc,width,eng:token_flow(page,'verify',loc,width,eng),lambda page,loc,width,eng:token_flow(page,'reset',loc,width,eng)):

@@ -1,6 +1,7 @@
 """Dashboard contract. No external site or actual device is contacted."""
 from dashboard_installer_locale import ASSETS, CANON, CSP, HTML
 import json
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -47,14 +48,14 @@ def scenario(browser, language, width):
     button = page.locator('.device-update')
     confirm = page.locator('#device-action-confirm')
     expect(button).to_have_count(1)
-    reconnect_badge=page.locator('.row').filter(has_text='Other').locator('.badge')
+    reconnect_badge=page.locator('.device-card').filter(has_text='Other').locator('.badge-status')
     expect(reconnect_badge).to_have_text('离线 · 重连中' if language=='zh-CN' else 'Offline · Reconnecting')
     assert not reconnect_badge.evaluate("el=>el.classList.contains('online')")
-    expect(page.locator('.row').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
-    expect(button).to_have_text('更新至 v0.3.1' if language == 'zh-CN' else 'Update to v0.3.1')
+    expect(page.locator('.device-card').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
+    expect(button).to_have_attribute('aria-label','更新至 v0.3.1' if language=='zh-CN' else 'Update to v0.3.1')
     assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
     button.click()
-    expect(page.locator('.device-dialog')).to_contain_text('Demo')
+    expect(page.locator('dialog[open]')).to_contain_text('Demo')
     page.locator('#device-action-cancel').click()
     expect(confirm).to_have_count(0)
     button.click()
@@ -80,13 +81,13 @@ def scenario(browser, language, width):
     expect(confirm).to_be_visible()
     confirm.evaluate('(b)=>{b.click(); b.click()}')
     expect(button).to_have_count(0)
-    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
+    expect(page.locator('.device-card').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
     page.reload()
-    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
+    expect(page.locator('.device-card').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
     assert len(posts)==2
     device['release_version']=offer['version']
     device['update_progress']['phase']='success'
-    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('更新成功' if language=='zh-CN' else 'Updated successfully',timeout=10000)
+    expect(page.locator('.device-card').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('更新成功' if language=='zh-CN' else 'Updated successfully',timeout=10000)
     assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired,'background':True}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id'],'background':True})]
     assert not errors, errors
     context.close()
@@ -95,8 +96,8 @@ def scenario(browser, language, width):
 
 if __name__ == '__main__':
     with sync_playwright() as pw:
-        for engine in (pw.chromium, pw.webkit):
-            browser = engine.launch()
+        for engine in [getattr(pw,name) for name in test_engines(['chromium','webkit'])]:
+            browser = launch(engine)
             try:
                 scenario(browser, 'zh-CN', 320)
                 scenario(browser, 'zh-CN', 390)
