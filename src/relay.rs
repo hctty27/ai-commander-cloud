@@ -5890,7 +5890,33 @@ impl ServerHandler for Mcp {
                 || matches!(name, "ping" | "shutdown") =>
             {
                 let id = self.0.select_device_scoped(a.get("deviceId"), &access);
-                if let Some(id) = id {
+                // The ordinary selection returns any syntactically valid UUID
+                // so the legacy owner dispatch can issue a uniform denial.
+                // Before that denial, check an exact delegated grant, but only
+                // for a UUID outside the caller's ordinary device authority.
+                let shared_by_id = shared_runtime::enabled()
+                    && a.get("deviceId")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .is_some_and(|id| {
+                            !self
+                                .0
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .devices
+                                .get(&id)
+                                .is_some_and(|d| !d.revoked && d.allows(&access))
+                        });
+                let delegated = if shared_by_id {
+                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
+                        .await
+                } else {
+                    None
+                };
+                if let Some(value) = delegated {
+                    value
+                } else if let Some(id) = id {
                     if shared_runtime::conflicts_owned_selection(
                         &self.0,
                         &access,

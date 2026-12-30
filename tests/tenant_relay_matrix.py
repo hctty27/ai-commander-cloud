@@ -430,6 +430,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     'group_id' not in visible and 'group_name' not in visible)
                 result=tool(Btoken,'read_file',{'deviceId':'tenant-A','path':str(ar/'proof.txt')})
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
+                exact=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                check('real member exact device UUID uses same delegated authorization',not exact.get('isError',False) and sa in message(exact))
                 st,audit,_=req(first[1]+'/audit',headers=Aheaders);assert st==200
                 check('shared runtime audit records real member/device and outcome without command or output',
                     any(row['actor_account_id']==first[4] and row['device_id']==a and row['tool']=='read_file' and row['outcome']=='completed'
