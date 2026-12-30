@@ -27,7 +27,8 @@ def main(dest):
         root = pathlib.Path(tmp)
         for name, limit in (('release-manifest.json', 1024 * 1024), ('cloud-release.sig', 128), (PACKAGE, 128 * 1024 * 1024)):
             subprocess.run(['curl','--fail','--silent','--show-error','--location','--proto','=https','--proto-redir','=https',
-                            '--connect-timeout','15','--max-time','180','--max-filesize',str(limit),
+                            '--retry','3','--retry-delay','1','--retry-max-time','240',
+                            '--connect-timeout','30','--max-time','180','--max-filesize',str(limit),
                             '--output',str(root/name),BASE+name],check=True)
             assert 0 < (root/name).stat().st_size <= limit
         raw = (root/'release-manifest.json').read_bytes()

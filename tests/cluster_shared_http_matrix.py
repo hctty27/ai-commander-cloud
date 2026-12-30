@@ -389,7 +389,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         digest = hashlib.sha256(payload).hexdigest()
         check(f'cluster shared HTTP upload to node {coordinator} cross-ingress contiguous ranges exact SHA',
               target.read_bytes() == payload and completed['sha256'] == digest and completed['size'] == len(payload))
-        assert http(ingress, up, True, h, b'x')[0] in (404, 409) and target.read_bytes() == payload
+        replay_code = http(ingress, up, True, h, b'x')[0]
+        unchanged = target.read_bytes() == payload
+        assert replay_code in (404, 409) and unchanged, ('completed shared upload replay', replay_code, unchanged)
 
         dl = grant(ingress, device, target, 'download_device_file', main[0])
         phase(dl, 'ready', coordinator)
