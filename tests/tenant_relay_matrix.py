@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -432,6 +432,36 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
                 exact=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
                 check('real member exact device UUID uses same delegated authorization',not exact.get('isError',False) and sa in message(exact))
+                def scoped(space,name,args=None,token=Btoken):
+                    return tool(token,name,{'deviceId':a,'space_id':space,**(args or {})})
+                def good(space,name,args=None,token=Btoken):
+                    result=scoped(space,name,args,token)
+                    assert not result.get('isError',False),name
+                    return result
+                def owned_pids(space,token=Btoken):
+                    return {row['pid'] for row in good(space,'list_sessions',token=token)['structuredContent']['sessions']}
+                def alive(pid):
+                    try:
+                        # A reaped or zombie synthetic child is no longer running.
+                        return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].strip().split()[0]!='Z'
+                    except (FileNotFoundError,ProcessLookupError):
+                        return False
+                destination=ar/'shared-native-write.txt'
+                good(first[0],'write_file',{'path':str(destination),'content':'synthetic delegated write'})
+                check('real shared member file write executes in exact owner OS scope',destination.read_text()=='synthetic delegated write')
+                check('real shared member directory operation returns actual file',destination.name in message(good(first[0],'list_directory',{'path':str(ar)})))
+                search_id=good(first[0],'start_search',{'path':str(ar),'pattern':'shared-native-write','searchType':'files'})['structuredContent']['sessionId']
+                check('shared search handle persists in exact member family',not scoped(first[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
+                first_pid=good(first[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
+                check('shared member background process persists across exact MCP calls',
+                    first_pid in owned_pids(first[0]) and alive(first_pid))
+                check('ordinary owner OAuth and member own device cannot see delegated MCP handles',
+                    first_pid not in {row['pid'] for row in complete(A2,tool(A2,'list_sessions',{'deviceId':a}))['structuredContent']['sessions']} and
+                    first_pid not in {row['pid'] for row in complete(Btoken,tool(Btoken,'list_sessions',{'deviceId':b}))['structuredContent']['sessions']})
+                if other_member_token:
+                    check('another OAuth client of same member cannot address delegated handle',
+                        first_pid not in owned_pids(first[0],other_member_token) and
+                        scoped(first[0],'read_process_output',{'pid':first_pid,'timeout_ms':100},other_member_token).get('isError',False))
                 st,audit,_=req(first[1]+'/audit',headers=Aheaders);assert st==200
                 check('shared runtime audit records real member/device and outcome without command or output',
                     any(row['actor_account_id']==first[4] and row['device_id']==a and row['tool']=='read_file' and row['outcome']=='completed'
@@ -448,8 +478,31 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 filtered_name=json.loads(message(tool(Btoken,'list_devices',{'space_name':'Synthetic native share 2'})))
                 check('shared MCP filters by space name',len(filtered_name)==1 and filtered_name[0]['id']==a and
                     [x['id'] for x in filtered_name[0]['shared_spaces']]==[second[0]])
-                # Removing one membership does not invalidate sibling space.
-                assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
+                check('ambiguous multiple-space handle request requires exact space selector',
+                    tool(Btoken,'list_sessions',{'deviceId':a}).get('isError',False))
+                second_pid=good(second[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
+                check('same actor can retain independent native handle namespaces for two spaces',
+                    first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
+                    first_pid not in owned_pids(second[0]) and second_pid not in owned_pids(first[0]) and first_pid!=second_pid)
+                check('cross-space delegated process and search handles are denied',
+                    scoped(second[0],'read_process_output',{'pid':first_pid,'timeout_ms':100}).get('isError',False) and
+                    scoped(second[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
+                # Remove first membership during a real foreground invocation.
+                # This path is synthetic and only writes a disposable marker.
+                from concurrent.futures import ThreadPoolExecutor
+                import shlex
+                entry=ar/'shared-revoke-running'
+                command='printf ready > '+shlex.quote(str(entry))+'; sleep 30'
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    running=pool.submit(scoped,first[0],'start_process',{'command':command,'timeout_ms':6000})
+                    await_condition(entry.exists,seconds=6)
+                    assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
+                    withdrawn=running.result(timeout=12)
+                    check('exact in-flight shared revocation withholds foreground reply',withdrawn.get('isError',False))
+                await_condition(lambda:not alive(first_pid),seconds=10)
+                check('member removal stops first space background process without sibling impact',
+                    not alive(first_pid) and alive(second_pid) and second_pid in owned_pids(second[0]))
+
                 remaining=listing(Btoken).get(a,{})
                 check('exact membership removal preserves independent shared space listing',
                     [x['id'] for x in remaining.get('shared_spaces',[])]==[second[0]])
@@ -476,6 +529,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     except (FileNotFoundError,ValueError):return False
                 await_condition(revoked_local)
                 check('exact browser withdrawal reaches protected native receipt store',revoked_local())
+                await_condition(lambda:not alive(second_pid),seconds=10)
+                check('space withdrawal cancels exact remaining background handle',not alive(second_pid))
                 # Old native receipt cannot approve a newly requested epoch.
                 st,new,_=req(second[2],obj={'device_id':a},headers=Aheaders);assert st==200 and new['share_epoch']!=second[3]
                 check('new share epoch requires new local approval',a not in listing(Btoken))

@@ -8,8 +8,8 @@ use crate::{
 };
 use ai_commander_protocol::{
     runtime_family::{
-        FamilyLeaseBinding, FamilyOperation, FamilyStamp, RuntimeFamilyAuthority,
-        RuntimeFamilyFrame as Frame,
+        FAMILY_LEASE_SECS, FAMILY_RENEW_INTERVAL_SECS, FamilyLeaseBinding, FamilyOperation,
+        FamilyStamp, RuntimeFamilyAuthority, RuntimeFamilyFrame as Frame,
     },
     shared_space::{
         SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedDeviceConsent,
@@ -308,6 +308,15 @@ pub(super) fn conflicts_owned_selection(
     }
 }
 
+pub(super) fn add_selector_properties(tool: &str, props: &mut Value) {
+    if enabled() && ai_commander_protocol::shared_tools::shared_runtime_tool(tool, &json!({})) {
+        if let Some(props) = props.as_object_mut() {
+            props.insert("space_id".into(), json!({"type":"string","description":"Exact shared-space UUID; required when the same device is accessible through multiple spaces"}));
+            props.insert("space_name".into(), json!({"type":"string","description":"Exact shared-space display name; use space_id if ambiguous"}));
+        }
+    }
+}
+
 pub(super) async fn maybe_call(
     s: &Relay,
     access: &Access,
@@ -321,7 +330,21 @@ pub(super) async fn maybe_call(
     let actor = access.grant.as_ref()?;
     let raw = device?.as_str()?;
     let by_id = Uuid::parse_str(raw).ok();
-    let mut rows = match candidates(s, actor, by_id, None) {
+    let space = match args.get("space_id").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_str().and_then(|v| Uuid::parse_str(v).ok()) {
+            Some(id) => Some(id),
+            None => return Some(fail("invalid space_id")),
+        },
+        None => None,
+    };
+    let space_name = match args.get("space_name").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_str().filter(|v| !v.trim().is_empty()) {
+            Some(name) => Some(name.trim().to_owned()),
+            None => return Some(fail("invalid space_name")),
+        },
+        None => None,
+    };
+    let mut rows = match candidates(s, actor, by_id, space) {
         Ok(v) => v,
         Err(_) => return Some(fail("shared authorization unavailable")),
     };
@@ -335,9 +358,12 @@ pub(super) async fn maybe_call(
             .devices
             .values()
             .any(|d| !d.revoked && d.allows(access) && d.matches_name(&name));
-        if own && !rows.is_empty() {
+        if own && !rows.is_empty() && space.is_none() && space_name.is_none() {
             return Some(fail("device name ambiguous; use exact device ID"));
         }
+    }
+    if let Some(name) = space_name.as_deref() {
+        rows.retain(|row| row.access.space.name == name);
     }
     let row = rows.first()?;
     if rows
@@ -346,17 +372,19 @@ pub(super) async fn maybe_call(
     {
         return Some(fail("shared device name ambiguous; use exact device ID"));
     }
-    let row = rows.remove(0);
-    if !matches!(tool, "ping" | "read_file")
-        || !full_runtime_tool(tool, &args)
-        || args.get("streaming").and_then(Value::as_bool) == Some(true)
-        || args.get("isUrl").and_then(Value::as_bool) == Some(true)
-    {
-        return Some(fail(
-            "shared runtime synthetic proof supports ordinary local ping/read_file only",
-        ));
+    if rows.len() != 1 {
+        return Some(fail("device belongs to multiple shared spaces; provide exact space_id"));
     }
-    args.as_object_mut()?.remove("deviceId");
+    let row = rows.remove(0);
+    let native_args = args.as_object_mut()?;
+    native_args.remove("deviceId");
+    native_args.remove("space_id");
+    native_args.remove("space_name");
+    if !ai_commander_protocol::shared_tools::shared_runtime_tool(tool, &args)
+        || !full_runtime_tool(tool, &args)
+    {
+        return Some(fail("tool unavailable through shared-device authorization"));
+    }
     let bytes = serde_json::to_vec(&args).ok()?.len() as u64;
     let memory = match global_memory_budget()
         .reserve(bytes.saturating_mul(2).saturating_add(METADATA_BYTES))
@@ -692,6 +720,182 @@ async fn send_shared(
     ensure!(env.valid(), "invalid delegated outbound frame");
     send_json(socket, &env).await
 }
+
+const SHARED_LEASE: Duration = Duration::from_secs(FAMILY_LEASE_SECS);
+const SHARED_RENEW: Duration = Duration::from_secs(FAMILY_RENEW_INTERVAL_SECS);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct LeaseKey {
+    actor: Uuid,
+    client_digest: [u8; 32],
+    oauth_family: Uuid,
+    space: Uuid,
+    share_epoch: Uuid,
+    local_consent: Uuid,
+    member_epoch: Uuid,
+}
+impl LeaseKey {
+    fn from_call(call: &SharedCall) -> Self {
+        Self {
+            actor: call.actor.account.as_uuid(),
+            client_digest: RuntimeFamilyAuthority::client_digest(&call.actor.client_id),
+            oauth_family: call.actor.family,
+            space: call.access.space.id,
+            share_epoch: call.access.consent.share_epoch,
+            local_consent: call.access.consent.local_consent_id,
+            member_epoch: call.access.member_epoch,
+        }
+    }
+    fn authority(&self) -> RuntimeFamilyAuthority {
+        RuntimeFamilyAuthority {
+            account_id: self.actor,
+            client_id_digest: self.client_digest,
+            oauth_family_id: self.oauth_family,
+        }
+    }
+}
+struct SharedLease {
+    binding: SharedFamilyBinding,
+    lease: FamilyLeaseBinding,
+    actor: TransferGrant,
+    access: MemberDeviceAccess,
+    expires: Instant,
+    renew_due: Instant,
+    job_sequence: u64,
+    renew_sequence: u64,
+    _memory: MemoryReservation,
+}
+impl SharedLease {
+    fn current(&self, s: &Relay, stamp: &FullRuntimeStamp) -> bool {
+        self.expires > Instant::now()
+            && self.binding.stamp.matches(stamp)
+            && current(s, &self.actor, &self.access, stamp)
+    }
+}
+
+/// Shared family contexts live only on this authenticated device connection.
+/// Unlike ordinary owner families, they are never offered for resume.
+#[derive(Default)]
+pub(super) struct Session {
+    entries: HashMap<LeaseKey, SharedLease>,
+}
+impl Session {
+    pub(super) fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    /// No outstanding shared control responses escape this exchange. We
+    /// drain exact revocations/renewals before unrelated socket operations.
+    pub(super) async fn maintain(
+        &mut self,
+        s: &Relay,
+        socket: &mut WebSocket,
+        stamp: &FullRuntimeStamp,
+    ) -> Result<()> {
+        let keys: Vec<_> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let Some(entry) = self.entries.remove(&key) else {
+                continue;
+            };
+            if let Some(entry) = refresh_entry(s, socket, stamp, entry, false).await? {
+                self.entries.insert(key, entry);
+            }
+        }
+        Ok(())
+    }
+
+    async fn open(
+        &mut self,
+        s: &Relay,
+        socket: &mut WebSocket,
+        stamp: &FullRuntimeStamp,
+        call: &SharedCall,
+        key: &LeaseKey,
+        open_sequence: u64,
+    ) -> Result<Option<SharedLease>> {
+        if let Some(entry) = self.entries.remove(key) {
+            return refresh_entry(s, socket, stamp, entry, true).await;
+        }
+        let Ok(memory) = global_memory_budget().reserve(METADATA_BYTES) else {
+            return Ok(None);
+        };
+        let binding = SharedFamilyBinding {
+            stamp: FamilyStamp::from_stamp(stamp),
+            consent: call.access.consent.clone(),
+            actor: key.authority(),
+            member_epoch: key.member_epoch,
+            lease_id: Uuid::new_v4(),
+        };
+        let opened_at = Instant::now();
+        if !send_fenced(
+            s, socket, stamp, call, &binding,
+            Frame::Open {
+                stamp: binding.stamp.clone(),
+                authority: binding.actor.clone(),
+                lease_id: binding.lease_id,
+                open_sequence,
+            },
+            false,
+        ).await? {
+            return Ok(None);
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(3), recv_shared(socket, &binding)).await??;
+        let lease = match frame {
+            Frame::Opened { lease, open_sequence: echoed }
+                if echoed == open_sequence
+                    && lease.matches(stamp)
+                    && lease.authority == binding.actor
+                    && lease.lease_id == binding.lease_id => lease,
+            Frame::OpenRejected {
+                stamp: echoed_stamp, authority, lease_id, open_sequence: echoed, ..
+            } if echoed == open_sequence && echoed_stamp == binding.stamp
+                && authority == binding.actor && lease_id == binding.lease_id => return Ok(None),
+            _ => anyhow::bail!("unexpected delegated open reply"),
+        };
+        let entry = SharedLease {
+            binding,
+            lease,
+            actor: call.actor.clone(),
+            access: call.access.clone(),
+            expires: opened_at + SHARED_LEASE,
+            renew_due: opened_at + SHARED_RENEW,
+            job_sequence: 0,
+            renew_sequence: 0,
+            _memory: memory,
+        };
+        refresh_entry(s, socket, stamp, entry, true).await
+    }
+}
+
+/// A synchronous authorization fence at the exact socket admission point.
+/// The current user's grant and receipt are checked again after readiness.
+async fn send_authorized(
+    s: &Relay,
+    socket: &mut WebSocket,
+    stamp: &FullRuntimeStamp,
+    actor: &TransferGrant,
+    access: &MemberDeviceAccess,
+    binding: &SharedFamilyBinding,
+    frame: Frame,
+    before_send: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<()>,
+) -> Result<bool> {
+    let env = SharedRuntimeEnvelope { shared: binding.clone(), frame };
+    ensure!(env.valid(), "invalid delegated outbound frame");
+    let raw = serde_json::to_string(&env)?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
+    ).await??;
+    let admitted = with_current_shared(s, actor, access, stamp, |store| {
+        before_send(store)?;
+        Pin::new(&mut *socket).start_send(Message::Text(raw.into()))?;
+        Ok(())
+    })?.is_some();
+    if admitted {
+        tokio::time::timeout(Duration::from_secs(3), socket.flush()).await??;
+    }
+    Ok(admitted)
+}
 async fn send_fenced(
     s: &Relay,
     socket: &mut WebSocket,
@@ -704,33 +908,13 @@ async fn send_fenced(
     if call.reply.as_ref().is_none_or(|reply| reply.is_closed()) {
         return Ok(false);
     }
-    let env = SharedRuntimeEnvelope {
-        shared: binding.clone(),
-        frame,
-    };
-    ensure!(env.valid(), "invalid delegated outbound frame");
-    let raw = serde_json::to_string(&env)?;
-    // Await readiness before taking the issuer/store/relay locks. start_send
-    // is synchronous, so revocation cannot interleave before admission.
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
-    )
-    .await??;
-    let admitted = with_current_shared(s, &call.actor, &call.access, stamp, |store| {
+    send_authorized(s, socket, stamp, &call.actor, &call.access, binding, frame, |store| {
         if audit_start {
             audit_record(store, call, binding.lease_id, "started")?;
         }
-        Pin::new(&mut *socket).start_send(Message::Text(raw.into()))?;
         Ok(())
-    })?
-    .is_some();
-    if admitted {
-        tokio::time::timeout(Duration::from_secs(3), socket.flush()).await??;
-    }
-    Ok(admitted)
+    }).await
 }
-
 async fn recv_shared(socket: &mut WebSocket, binding: &SharedFamilyBinding) -> Result<Frame> {
     let raw = receive_text(socket).await?;
     let env = parse_shared_runtime(raw.as_bytes()).map_err(anyhow::Error::msg)?;
@@ -738,82 +922,133 @@ async fn recv_shared(socket: &mut WebSocket, binding: &SharedFamilyBinding) -> R
     Ok(env.frame)
 }
 
+async fn refresh_entry(
+    s: &Relay,
+    socket: &mut WebSocket,
+    stamp: &FullRuntimeStamp,
+    mut entry: SharedLease,
+    for_call: bool,
+) -> Result<Option<SharedLease>> {
+    if !entry.current(s, stamp) {
+        close_lease(socket, &entry.binding, entry.lease, None).await?;
+        return Ok(None);
+    }
+    let now = Instant::now();
+    if now < entry.renew_due && (!for_call || entry.expires > now + Duration::from_secs(10)) {
+        return Ok(Some(entry));
+    }
+    let seq = entry.renew_sequence.checked_add(1).context("shared renewal sequence exhausted")?;
+    let sent = Instant::now();
+    let admitted = send_authorized(
+        s, socket, stamp, &entry.actor, &entry.access, &entry.binding,
+        Frame::Renew { lease: entry.lease.clone(), renewal_sequence: seq },
+        |_| Ok(()),
+    ).await?;
+    if admitted {
+        match tokio::time::timeout(Duration::from_secs(3), recv_shared(socket, &entry.binding)).await?? {
+            Frame::Renewed { lease, renewal_sequence } if lease == entry.lease && renewal_sequence == seq => {
+                entry.renew_sequence = seq;
+                entry.expires = sent + SHARED_LEASE;
+                entry.renew_due = sent + SHARED_RENEW;
+                if entry.current(s, stamp) {
+                    return Ok(Some(entry));
+                }
+            }
+            Frame::Unavailable { lease, operation: FamilyOperation::Renew, sequence: Some(echoed) }
+                if lease == entry.lease && echoed == seq => {}
+            _ => anyhow::bail!("shared renewal acknowledgement mismatch"),
+        }
+    }
+    close_lease(socket, &entry.binding, entry.lease, None).await?;
+    Ok(None)
+}
+
 pub(super) async fn execute(
     s: &Relay,
     socket: &mut WebSocket,
     stamp: &FullRuntimeStamp,
+    session: &mut Session,
     mut call: SharedCall,
     open_sequence: u64,
 ) -> Result<()> {
     let actor = call.actor.account;
     let id = call.id;
-    let lease_id = Uuid::new_v4();
     if call.reply.as_ref().is_none_or(|r| r.is_closed())
         || !current(s, &call.actor, &call.access, stamp)
     {
         reject_queued(s, call);
         return Ok(());
     }
-    let binding = SharedFamilyBinding {
-        stamp: FamilyStamp::from_stamp(stamp),
-        consent: call.access.consent.clone(),
-        actor: RuntimeFamilyAuthority {
-            account_id: actor.as_uuid(),
-            client_id_digest: RuntimeFamilyAuthority::client_digest(&call.actor.client_id),
-            oauth_family_id: call.actor.family,
-        },
-        member_epoch: call.access.member_epoch,
-        lease_id,
+    let key = LeaseKey::from_call(&call);
+    let mut entry = match session.open(s, socket, stamp, &call, &key, open_sequence).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
+            if call.metered { settle(s, actor, id, false); }
+            if let Some(reply) = call.reply.take() {
+                let _ = reply.send(fail("shared local consent or capacity unavailable"));
+            }
+            return Ok(());
+        }
+        Err(error) => {
+            reject_queued(s, call);
+            return Err(error);
+        }
     };
+    let lease_id = entry.binding.lease_id;
     let mut consumed = false;
     let mut outcome = "denied";
-    let result:Result<Value>=async{
-        if !send_fenced(s,socket,stamp,&call,&binding,Frame::Open{stamp:binding.stamp.clone(),
-            authority:binding.actor.clone(),lease_id,open_sequence},false).await?{
-            return Ok(fail("shared authorization revoked; nothing ran"));
-        }
-        let opened=tokio::time::timeout(Duration::from_secs(3),recv_shared(socket,&binding)).await??;
-        let lease=match opened{
-            Frame::Opened{lease,open_sequence:echoed} if echoed==open_sequence=>lease,
-            Frame::OpenRejected{open_sequence:echoed,..} if echoed==open_sequence=>return Ok(fail("shared local consent or capacity unavailable")),
-            _=>anyhow::bail!("unexpected delegated open reply"),
+    let mut retain = false;
+    let sequence = entry.job_sequence.checked_add(1).context("shared job sequence exhausted")?;
+    let result: Result<Value> = async {
+        let job = FullRuntimeJob {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            id,
+            tool: call.tool.clone(),
+            args: call.args.clone(),
         };
-        let job=FullRuntimeJob{device_id:stamp.device_id(),access_grant:stamp.access_grant().clone(),
-            session_generation:stamp.session_generation(),id,tool:call.tool.clone(),args:call.args.clone()};
-        outcome="interrupted";
-        if !send_fenced(s,socket,stamp,&call,&binding,Frame::Job{lease:lease.clone(),job_sequence:1,job},true).await?{
-            close_lease(socket,&binding,lease,false).await?;
-            outcome="revoked";
+        outcome = "interrupted";
+        if !send_fenced(
+            s, socket, stamp, &call, &entry.binding,
+            Frame::Job { lease: entry.lease.clone(), job_sequence: sequence, job },
+            true,
+        ).await? {
+            close_lease(socket, &entry.binding, entry.lease.clone(), None).await?;
+            outcome = "revoked";
             return Ok(fail("shared authorization revoked; nothing ran"));
         }
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(8);
-        let mut check=tokio::time::interval(Duration::from_millis(250));
+        entry.job_sequence = sequence;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut check = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
-                _=check.tick()=>{
-                    if !current(s,&call.actor,&call.access,stamp){
-                        close_lease(socket,&binding,lease,true).await?;
-                        outcome="revoked";
-                        return Ok(fail("shared authorization revoked; outcome uncertain"));
+                _ = check.tick() => {
+                    if !entry.current(s, stamp) || call.reply.as_ref().is_none_or(|r| r.is_closed()) {
+                        close_lease(socket, &entry.binding, entry.lease.clone(), Some(sequence)).await?;
+                        outcome = "revoked";
+                        return Ok(fail("shared authorization revoked or caller disconnected; outcome uncertain"));
                     }
                 }
-                _=tokio::time::sleep_until(deadline)=>{
-                    close_lease(socket,&binding,lease,true).await?;
+                _ = tokio::time::sleep_until(deadline) => {
+                    close_lease(socket, &entry.binding, entry.lease.clone(), Some(sequence)).await?;
                     return Ok(fail("shared invocation interrupted; outcome uncertain"));
                 }
-                frame=recv_shared(socket,&binding)=>{
+                frame = recv_shared(socket, &entry.binding) => {
                     match frame? {
-                        Frame::Reply{lease:echoed,job_sequence:1,reply} if echoed==lease&&stamp.matches_reply(id,&reply)=>{
-                            consumed=true;
-                            close_lease(socket,&binding,lease,false).await?;
-                            outcome=if reply.result["isError"]==true{"failed"}else{"completed"};
+                        Frame::Reply { lease: echoed, job_sequence, reply }
+                            if echoed == entry.lease && job_sequence == sequence && stamp.matches_reply(id, &reply) => {
+                            consumed = true;
+                            retain = true;
+                            outcome = if reply.result["isError"] == true { "failed" } else { "completed" };
                             return Ok(reply.result);
                         }
-                        Frame::Unavailable{lease:echoed,operation:FamilyOperation::Job,sequence:Some(1)} if echoed==lease=>{
-                            close_lease(socket,&binding,lease,false).await?;
+                        Frame::Unavailable { lease: echoed, operation: FamilyOperation::Job, sequence: Some(seq) }
+                            if echoed == entry.lease && seq == sequence => {
+                            close_lease(socket, &entry.binding, entry.lease.clone(), None).await?;
                             return Ok(fail("shared native invocation unavailable"));
                         }
-                        _=>anyhow::bail!("unexpected delegated invocation response"),
+                        _ => anyhow::bail!("unexpected delegated invocation response"),
                     }
                 }
             }
@@ -825,41 +1060,34 @@ pub(super) async fn execute(
     let mut reply = call.reply.take();
     match result {
         Ok(value) if consumed && matches!(outcome, "completed" | "failed") => {
-            // The actual device result must not cross the revocation fence.
-            // Audit and oneshot publication share the same synchronous lock
-            // scope as the current exact member/OAuth check.
             let published = with_current_shared(s, &call.actor, &call.access, stamp, |store| {
                 audit_record(store, &call, lease_id, outcome)?;
-                if let Some(tx) = reply.take() {
-                    let _ = tx.send(value);
-                }
-                Ok(())
+                Ok(reply.take().is_some_and(|tx| tx.send(value).is_ok()))
             });
-            if !matches!(&published, Ok(Some(()))) {
+            if matches!(&published, Ok(Some(true))) && retain {
+                session.entries.insert(key, entry);
+            } else {
+                // Do not keep inaccessible process/search handles when the
+                // result cannot be published or its exact authority is revoked.
+                close_lease(socket, &entry.binding, entry.lease, None).await?;
                 let message = if matches!(&published, Ok(None)) {
                     let _ = audit_shared(s, &call, lease_id, "revoked");
                     "shared authorization revoked; output discarded"
                 } else {
-                    "shared audit unavailable; output withheld"
+                    "shared audit unavailable or caller disconnected; output withheld"
                 };
-                if let Some(tx) = reply.take() {
-                    let _ = tx.send(fail(message));
-                }
+                if let Some(tx) = reply.take() { let _ = tx.send(fail(message)); }
             }
             Ok(())
         }
         Ok(value) => {
             let _ = audit_shared(s, &call, lease_id, outcome);
-            if let Some(tx) = reply.take() {
-                let _ = tx.send(value);
-            }
+            if let Some(tx) = reply.take() { let _ = tx.send(value); }
             Ok(())
         }
         Err(error) => {
             let _ = audit_shared(s, &call, lease_id, "interrupted");
-            if let Some(tx) = reply.take() {
-                let _ = tx.send(fail("shared transport interrupted; outcome uncertain"));
-            }
+            if let Some(tx) = reply.take() { let _ = tx.send(fail("shared transport interrupted; outcome uncertain")); }
             Err(error)
         }
     }
@@ -869,38 +1097,20 @@ async fn close_lease(
     socket: &mut WebSocket,
     binding: &SharedFamilyBinding,
     lease: FamilyLeaseBinding,
-    mut pending_job: bool,
+    mut pending_job: Option<u64>,
 ) -> Result<()> {
-    send_shared(
-        socket,
-        binding,
-        Frame::Withdraw {
-            lease: lease.clone(),
-        },
-    )
-    .await?;
+    send_shared(socket, binding, Frame::Withdraw { lease: lease.clone() }).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut withdrawn = false;
-    while pending_job || !withdrawn {
+    while pending_job.is_some() || !withdrawn {
         match tokio::time::timeout_at(deadline, recv_shared(socket, binding)).await?? {
             Frame::Withdrawn { lease: echoed } if echoed == lease => withdrawn = true,
-            Frame::Unavailable {
-                lease: echoed,
-                operation: FamilyOperation::Withdraw,
-                ..
-            } if echoed == lease => withdrawn = true,
-            // Exact late reply/unavailable from revoked foreground work is
-            // discarded, never disclosed or replayed to the caller.
-            Frame::Reply {
-                lease: echoed,
-                job_sequence: 1,
-                ..
-            } if echoed == lease && pending_job => pending_job = false,
-            Frame::Unavailable {
-                lease: echoed,
-                operation: FamilyOperation::Job,
-                sequence: Some(1),
-            } if echoed == lease && pending_job => pending_job = false,
+            Frame::Unavailable { lease: echoed, operation: FamilyOperation::Withdraw, sequence: None }
+                if echoed == lease => withdrawn = true,
+            Frame::Reply { lease: echoed, job_sequence, .. }
+                if echoed == lease && pending_job == Some(job_sequence) => pending_job = None,
+            Frame::Unavailable { lease: echoed, operation: FamilyOperation::Job, sequence: Some(seq) }
+                if echoed == lease && pending_job == Some(seq) => pending_job = None,
             _ => anyhow::bail!("shared lease cleanup mismatch"),
         }
     }

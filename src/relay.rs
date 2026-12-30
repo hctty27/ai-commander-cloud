@@ -4824,6 +4824,9 @@ async fn full_runtime_conn(
     let mut prefer_transfer = true;
     let mut share_cursor = 0usize;
     let mut share_pending = None;
+    let mut shared_session = shared_runtime::Session::default();
+    let mut share_maintenance = tokio::time::interval(Duration::from_secs(1));
+    share_maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recoverable = false;
     loop {
         tokio::select! {
@@ -4852,9 +4855,15 @@ async fn full_runtime_conn(
                 if share_runtime {
                     let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
                     if session.quiesce(&mut socket).await.is_err() {break;}
+                    if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
                     if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
                 }
                 if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
+            },
+            _ = share_maintenance.tick(), if share_runtime && shared_session.has_entries() => {
+                let Some(session)=families.as_mut() else{break;};
+                if session.quiesce(&mut socket).await.is_err(){break;}
+                if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
                 prefer_transfer=false;
@@ -4877,7 +4886,7 @@ async fn full_runtime_conn(
                 let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
                 if session.quiesce(&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
                 let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
-                if shared_runtime::execute(&s,&mut socket,&stamp,call,sequence).await.is_err(){break;}
+                if shared_runtime::execute(&s,&mut socket,&stamp,&mut shared_session,call,sequence).await.is_err(){break;}
                 last_heard=Instant::now();
             },
             msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
@@ -5043,7 +5052,8 @@ fn disconnect(s: &Relay, id: Uuid, scope: Scope, generation: Uuid) {
 
 #[derive(Clone)]
 struct Mcp(Relay);
-fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
+fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
+    shared_runtime::add_selector_properties(name, &mut props);
     // Client annotations describe behavior, not authority: the relay and
     // agent continue to enforce the same local permissions independently.
     let (read_only, destructive, open_world) = match name {
@@ -5125,6 +5135,7 @@ fn list_tools() -> Vec<Tool> {
             .expect("verified shared tool catalog");
         let mut schema =
             json!({"type":"object","properties":spec.remote_properties(),"required":spec.required});
+        shared_runtime::add_selector_properties(name, &mut schema["properties"]);
         if name == "read_multiple_files" {
             schema["allOf"] = json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}]);
         }
@@ -5908,7 +5919,10 @@ impl ServerHandler for Mcp {
                                 .get(&id)
                                 .is_some_and(|d| !d.revoked && d.allows(&access))
                         });
-                let delegated = if shared_by_id {
+                let shared_selector = shared_runtime::enabled()
+                    && (a.get("space_id").is_some_and(|v| !v.is_null())
+                        || a.get("space_name").is_some_and(|v| !v.is_null()));
+                let delegated = if shared_by_id || shared_selector {
                     shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
                         .await
                 } else {
@@ -5916,6 +5930,8 @@ impl ServerHandler for Mcp {
                 };
                 if let Some(value) = delegated {
                     value
+                } else if shared_selector {
+                    fail("shared device unavailable in the specified space")
                 } else if let Some(id) = id {
                     if shared_runtime::conflicts_owned_selection(
                         &self.0,

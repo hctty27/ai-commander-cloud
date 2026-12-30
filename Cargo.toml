@@ -42,7 +42,7 @@ openidconnect = { version = "=4.0.1" }
 axum-server = { version = "=0.7.3", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 url = { version = "2" }
-ai-commander-protocol = { git = "https://github.com/hctty27/ai-commander.git", rev = "dc8b9a17639af386f1a7279d08bf1353aacf0e3b", features = ["tls-client", "official-update"] }
+ai-commander-protocol = { git = "https://github.com/hctty27/ai-commander.git", rev = "92283f702a36d0320e24e7480af4aed7dadaa2d5", features = ["tls-client", "official-update"] }
 postgres = { version = "0.19", default-features = false }
 bytes = { version = "1", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false }
