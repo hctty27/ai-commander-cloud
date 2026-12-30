@@ -7,11 +7,38 @@ on:
   workflow_call:
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 concurrency:
   group: cloud-ci-${{ github.ref }}-${{ github.event_name == 'push' && github.run_id || 'branch' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      cloud: ${{ steps.scope.outputs.cloud }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      browser: ${{ steps.scope.outputs.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify CI plan regression cases
+        run: python3 .github/scripts/test_ci_plan.py
+      - id: scope
+        name: Resolve changed scope and exact successful PR evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_plan.py
+      - name: Source tree ${{ steps.scope.outputs.tree }}
+        env:
+          EXPECTED_TREE: ${{ steps.scope.outputs.tree }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
   cloud-linux:
+    needs: plan
+    if: needs.plan.outputs.cloud == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -127,6 +154,8 @@ jobs:
 
 
   frontend:
+    needs: plan
+    if: needs.plan.outputs.frontend == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
