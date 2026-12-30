@@ -431,6 +431,15 @@ fn next_native_uuid(counter: &AtomicU64) -> Result<Uuid> {
         .map_err(|_| anyhow::anyhow!("native transfer sequence exhausted"))?;
     Ok(Uuid::from_u128((prior + 1) as u128))
 }
+// Keep HTTP attachments independently fixture-only even if the shared
+// commands or device-copy gate changes. Production/client interoperability
+// has not yet been proved for the two-authentication-header HTTP path.
+fn shared_http_enabled() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("AIC_NAMED_HTTPS_MODE").ok().as_deref() == Some("fixture")
+        && shared_runtime::enabled()
+}
+
 fn context(e: &Entry, ep: &Endpoint) -> Result<FileTransferContext> {
     let transfer_id = *e.native_id.get().context("native transfer not scheduled")?;
     let request_id = if ep.extended {
@@ -823,7 +832,7 @@ impl Relay {
                 return Some(ep);
             }
         }
-        if !shared_runtime::enabled() {
+        if !shared_http_enabled() {
             return None;
         }
         self.pairing_issuer
@@ -2285,8 +2294,9 @@ fn props_path() -> Value {
 pub(super) fn tools() -> Vec<Tool> {
     let mut upload_props = json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false},"file":{"type":"object","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"],"additionalProperties":false}});
     let mut prepare_props = json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false}});
-    let mut download_props = json!({"deviceId":{"type":"string"},"path":props_path(),"filename":{"type":"string"}});
-    if shared_runtime::enabled() {
+    let mut download_props =
+        json!({"deviceId":{"type":"string"},"path":props_path(),"filename":{"type":"string"}});
+    if shared_http_enabled() {
         let selector = json!({"type":"string","description":"Exact UUID from shared_spaces; required when multiple shared spaces grant access"});
         upload_props["spaceId"] = selector.clone();
         prepare_props["spaceId"] = selector.clone();
@@ -2399,7 +2409,8 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                         status["authorization_scheme"] = json!("Bearer");
                         if let Some(key) = e.renew_ready() {
                             status["transfer_capability"] = json!(key);
-                            status["transfer_capability_header"] = json!("X-AIC-Transfer-Capability");
+                            status["transfer_capability_header"] =
+                                json!("X-AIC-Transfer-Capability");
                             status["expires_in_seconds"] = json!(IDLE_LEASE.as_secs());
                         }
                     }
@@ -2570,7 +2581,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         return result(status);
     }
     let space = match a.get("spaceId") {
-        Some(_) if shared_runtime::enabled() => match exact_id(&a, "spaceId") {
+        Some(_) if shared_http_enabled() => match exact_id(&a, "spaceId") {
             Some(id) => Some(id),
             None => return fail("invalid shared space selector"),
         },
@@ -2720,9 +2731,9 @@ impl HttpAuthority {
         if !e.delegated() {
             return ((download && relay.admin_get(h) == Some(Scope::Tenant(e.grant.account)))
                 || entry_capability(e, h))
-                .then_some(Self { bearer: None });
+            .then_some(Self { bearer: None });
         }
-        if !shared_runtime::enabled() || e.endpoints.len() != 1 {
+        if !shared_http_enabled() || e.endpoints.len() != 1 {
             return None;
         }
         let role_matches = match &e.endpoints[0].authority {
