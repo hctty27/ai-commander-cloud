@@ -63,3 +63,18 @@ CREATE TABLE IF NOT EXISTS aic_cluster.dispatches (
 );
 CREATE INDEX IF NOT EXISTS cluster_dispatches_active
     ON aic_cluster.dispatches(node_id) WHERE phase='admitted';
+
+-- Transfer metadata only; the live native coordinator remains on its exact
+-- Cloud node. No file contents, capability secret, path or command is stored.
+CREATE TABLE IF NOT EXISTS aic_cluster.transfer_routes (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES aic_auth.local_accounts(id),
+    client_id TEXT NOT NULL,
+    family_id TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES aic_relay.devices(id),
+    node_id TEXT NOT NULL REFERENCES aic_cluster.nodes(id),
+    generation TEXT NOT NULL,
+    fence BIGINT NOT NULL CHECK (fence>0),
+    retired_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS cluster_transfer_routes_node ON aic_cluster.transfer_routes(node_id);

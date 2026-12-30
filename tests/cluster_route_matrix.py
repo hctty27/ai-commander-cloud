@@ -85,6 +85,32 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             assert req('/device-groups/assign',obj={'device_id':device,'group_id':None},headers=ah)[0]==200
             rows=json.loads(rpc(peer_req,owner,'list_devices',{})['content'][0]['text'])
             check('MCP ungrouped device reports null metadata',any(r['id']==device and r['group_id'] is None and r['group_name'] is None for r in rows))
+            # MCP transfer control reaches the exact owning Cloud node. Binary
+            # HTTP still goes to that owner, not through the control broker.
+            started=rpc(peer_req,owner,'download_device_file',{'deviceId':device,'path':str(path)})
+            assert not started.get('isError',False),started['content'][0]['text']
+            dl=json.loads(started['content'][0]['text'])
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                info=rpc(peer_req,owner,'file_transfer_status',{'transferId':dl['transfer_id']})
+                assert not info.get('isError',False),info['content'][0]['text']
+                state=json.loads(info['content'][0]['text'])
+                if state['phase']=='ready':break
+                time.sleep(.1)
+            check('cluster transfer creation and status routed to same coordinator',state['phase']=='ready' and state['sha256']==hashlib.sha256(path.read_bytes()).hexdigest())
+            for token in (sibling,foreign):
+                check('cluster transfer status denied for foreign family or tenant',
+                      rpc(peer_req,token,'file_transfer_status',{'transferId':dl['transfer_id']}).get('isError',False))
+            h={'Authorization':dl['authorization_header']}
+            st,b,_=req('/file-transfer/download/'+dl['transfer_id'],headers=h)
+            check('transfer bytes remain on coordinator HTTP path',st==200 and b.get('raw')==path.read_text())
+            stopped=rpc(peer_req,owner,'cancel_file_transfer',{'transferId':dl['transfer_id']})
+            check('cluster transfer cancel on peer routes to exact coordinator',json.loads(stopped['content'][0]['text'])['phase']=='cancelled')
+            pending=rpc(peer_req,owner,'prepare_file_upload',{'deviceId':device,'path':str(root/'pending-upload.bin')})
+            assert not pending.get('isError',False),pending['content'][0]['text']
+            upload=json.loads(pending['content'][0]['text'])
+            stopped=rpc(peer_req,owner,'cancel_file_transfer',{'transferId':upload['transfer_id']})
+            check('cluster prepared upload cancelled on peer without file effects',json.loads(stopped['content'][0]['text'])['phase']=='cancelled' and not (root/'pending-upload.bin').exists())
             # Native agent is connected only to node A. All requests below
             # enter node B via the exact TLS host with a different backend socket.
             result=rpc(peer_req,owner,'read_file',{'deviceId':'cluster-native-fixture','path':str(path)})

@@ -2292,6 +2292,50 @@ impl Relay {
         self.dispatch_inner_scoped(device, tool, args, None, access.clone(), false)
             .await
     }
+    async fn file_transfer_mcp(
+        &self, access: &Access, grant: crate::oauth_issuer::TransferGrant, name: &str, args: Value,
+    ) -> Value {
+        let Some(cluster) = self.cluster.as_ref() else {
+            return file_transfer::call(self, grant, name, args, None).await;
+        };
+        if access.scope != Scope::Tenant(grant.account) || access.grant.as_ref() != Some(&grant) {
+            return fail("authenticated file transfer family required");
+        }
+        let status = matches!(name, "file_transfer_status" | "cancel_file_transfer");
+        let (device, route) = if status {
+            let Some(id) = file_transfer::transfer_id(name, &args) else {
+                return fail("invalid transfer ID");
+            };
+            let Ok(Some(owner)) = cluster.transfer_owner(id, grant.clone()).await else {
+                return fail("transfer unavailable");
+            };
+            owner
+        } else {
+            let Some(device) = file_transfer::target_device(name, &args) else {
+                return fail("invalid transfer device");
+            };
+            let Ok(Some(route)) = cluster.lookup(grant.account, device).await else {
+                return fail("device not paired, revoked or offline");
+            };
+            (device, route)
+        };
+        if route.node == cluster.node() {
+            let identity = (!status).then(|| (Uuid::new_v4(), route));
+            return file_transfer::call(self, grant, name, args, identity).await;
+        }
+        let Some(credential) = access.forward_digest else {
+            return fail("cluster file transfer authorization unavailable");
+        };
+        let Ok(request) = crate::storage::cluster_forward::ForwardRequest::new(
+            cluster.node(), route, grant.account, device, &grant, credential, name.into(), args,
+        ) else {
+            return fail("cluster file transfer unavailable");
+        };
+        cluster.forward(&request).await.unwrap_or_else(|_| {
+            fail("cluster file transfer outcome uncertain; do not retry automatically")
+        })
+    }
+
     async fn execute_forwarded(
         &self,
         request: &crate::storage::cluster_forward::ForwardRequest,
@@ -2320,6 +2364,25 @@ impl Relay {
             grant: Some(grant),
             forward_digest: None,
         };
+        if file_transfer::is_tool(&request.tool) {
+            let grant = access.grant.as_ref().expect("authenticated forwarded family").clone();
+            if matches!(request.tool.as_str(), "file_transfer_status" | "cancel_file_transfer") {
+                let Some(id) = file_transfer::transfer_id(&request.tool, &request.args) else {
+                    return fail("invalid transfer ID");
+                };
+                if !matches!(cluster.transfer_owner(id, grant.clone()).await,
+                    Ok(Some((device, route))) if device == request.device && route == request.route) {
+                    return fail("transfer unavailable");
+                }
+                return file_transfer::call(self, grant, &request.tool, request.args.clone(), None).await;
+            }
+            if file_transfer::target_device(&request.tool, &request.args) != Some(request.device)
+                || !matches!(cluster.lookup(account, request.device).await, Ok(Some(route)) if route == request.route) {
+                return fail("cluster transfer route changed; nothing ran");
+            }
+            return file_transfer::call(self, grant, &request.tool, request.args.clone(),
+                Some((request.id, request.route))).await;
+        }
         if request.tool == "get_tool_result" {
             let Some(id) = request.args["call_id"]
                 .as_str()
@@ -6724,7 +6787,7 @@ impl ServerHandler for Mcp {
                     .get::<axum::http::request::Parts>()
                     .and_then(|p| p.extensions.get::<file_transfer::TransferCaller>())
                 {
-                    file_transfer::call(&self.0, caller.0.clone(), name, a).await
+                    self.0.file_transfer_mcp(&access, caller.0.clone(), name, a).await
                 } else {
                     fail("authenticated file transfer grant required")
                 }

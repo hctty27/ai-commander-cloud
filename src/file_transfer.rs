@@ -45,6 +45,7 @@ pub(super) struct TransferCaller(pub TransferGrant);
 #[derive(Clone)]
 struct Endpoint {
     stamp: FullRuntimeStamp,
+    cluster_route: Option<crate::storage::ClusterRoute>,
     direct: bool,
     public_ip: Option<IpAddr>,
     extended: bool,
@@ -469,6 +470,7 @@ fn scoped_endpoint(
     Some((
         Endpoint {
             stamp,
+            cluster_route: c.cluster_route,
             direct: c.transfer_direct,
             public_ip: c.transfer_public_ip,
             extended: c.transfer_extended,
@@ -480,7 +482,7 @@ fn scoped_endpoint(
 fn all_current(i: &Inner, e: &Entry) -> bool {
     e.endpoints.iter().all(|ep| {
         scoped_endpoint(i, &e.grant, ep.stamp.device_id())
-            .is_some_and(|(now, _)| now.stamp == ep.stamp)
+            .is_some_and(|(now, _)| now.stamp == ep.stamp && now.cluster_route == ep.cluster_route)
     })
 }
 impl Entry {
@@ -633,7 +635,7 @@ impl Entry {
         let check = || {
             let i = relay.inner.lock().ok()?;
             let (current, q) = scoped_endpoint(&i, &self.grant, ep.stamp.device_id())?;
-            if current.stamp != ep.stamp {
+            if current.stamp != ep.stamp || current.cluster_route != ep.cluster_route {
                 return None;
             }
             if !cleanup && !all_current(&i, self) {
@@ -668,12 +670,51 @@ impl Relay {
             .flatten()
             .flatten()
     }
-    fn reserve_transfer(
+    async fn reserve_transfer(
         &self,
         grant: TransferGrant,
         endpoints: Vec<Endpoint>,
         phase: &'static str,
         filename: String,
+        forwarded: Option<(Uuid, crate::storage::ClusterRoute)>,
+    ) -> Result<(Arc<Entry>, String)> {
+        let id = forwarded.map_or_else(Uuid::new_v4, |(id, _)| id);
+        let cluster_work = if let Some(cluster) = self.cluster.as_ref() {
+            let guard = cluster.admit(crate::storage::ClusterWork::Transfer)
+                .context("cluster draining; new transfer not admitted")?;
+            let primary = endpoints.first().context("missing transfer endpoint")?;
+            let route = primary.cluster_route.context("missing cluster device route")?;
+            ensure!(forwarded.is_none_or(|(_, expected)| expected == route),
+                "forwarded transfer route changed");
+            for endpoint in &endpoints {
+                ensure!(endpoint.cluster_route.is_some_and(|r| r.node == cluster.node())
+                    && cluster.lookup(grant.account, endpoint.stamp.device_id()).await? == endpoint.cluster_route,
+                    "transfer device route changed or belongs to a different coordinator");
+            }
+            ensure!(cluster.register_transfer(id, grant.clone(), primary.stamp.device_id(), route).await?,
+                "transfer route unavailable or duplicate");
+            ClusterTransferWork::Active(guard)
+        } else {
+            ensure!(forwarded.is_none(), "forwarded transfer requires cluster");
+            ClusterTransferWork::Standalone
+        };
+        let result = self.reserve_transfer_local(id, grant, endpoints, phase, filename, cluster_work);
+        if result.is_err() {
+            if let Some(cluster) = self.cluster.as_ref() {
+                let _ = cluster.retire_transfer(id).await;
+            }
+        }
+        result
+    }
+
+    fn reserve_transfer_local(
+        &self,
+        id: Uuid,
+        grant: TransferGrant,
+        endpoints: Vec<Endpoint>,
+        phase: &'static str,
+        filename: String,
+        cluster_work: ClusterTransferWork,
     ) -> Result<(Arc<Entry>, String)> {
         ensure!(
             !endpoints.is_empty() && endpoints.len() <= 2,
@@ -684,25 +725,18 @@ impl Relay {
                 || endpoints[0].stamp.device_id() != endpoints[1].stamp.device_id(),
             "source and destination must be different devices"
         );
-        let cluster_work = match self.cluster.as_ref() {
-            Some(cluster) => ClusterTransferWork::Active(
-                cluster
-                    .admit(crate::storage::ClusterWork::Transfer)
-                    .context("cluster draining; new transfer not admitted")?,
-            ),
-            None => ClusterTransferWork::Standalone,
-        };
         let mut entries = self
             .file_transfers
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("transfer store unavailable"))?;
+        ensure!(!entries.contains_key(&id), "duplicate transfer identity");
         // Reserve bounded metadata, not an arbitrary file/account count.
         // Working buffers are separately reserved when a queued job runs.
         let metadata = self.file_transfers.memory.reserve(METADATA_BYTES)?;
         let key = secret();
         let entry = Arc::new(Entry {
-            id: Uuid::new_v4(),
+            id,
             grant,
             endpoints,
             cluster_work: Mutex::new(cluster_work),
@@ -764,6 +798,9 @@ impl Relay {
                 }
             }
             expire_entry(&store, &expiring);
+            if let Some(cluster) = meter.cluster.as_ref() {
+                let _ = cluster.retire_transfer(expiring.id).await;
+            }
             if !expiring.usage_started.load(Ordering::Acquire) {
                 settle_transfer_usage(&meter, &expiring, false);
             }
@@ -1822,7 +1859,23 @@ pub(super) fn tools() -> Vec<Tool> {
         ),
     ]
 }
-pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Value) -> Value {
+pub(super) fn target_device(name: &str, args: &Value) -> Option<Uuid> {
+    match name {
+        "copy_device_file" => exact_id(args, "sourceDeviceId"),
+        "upload_attachment" | "prepare_file_upload" | "download_device_file" => exact_id(args, "deviceId"),
+        _ => None,
+    }
+}
+pub(super) fn transfer_id(name: &str, args: &Value) -> Option<Uuid> {
+    if matches!(name, "file_transfer_status" | "cancel_file_transfer") && fields(args, &["transferId"]) {
+        exact_id(args, "transferId")
+    } else { None }
+}
+
+pub(super) async fn call(
+    relay: &Relay, grant: TransferGrant, name: &str, a: Value,
+    forwarded: Option<(Uuid, crate::storage::ClusterRoute)>,
+) -> Value {
     let Some(origin) = https_origin(relay).map(str::to_owned) else {
         return fail("file transfer requires named HTTPS Cloud");
     };
@@ -1939,7 +1992,8 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             vec![source, dest],
             "preparing",
             "download.bin".into(),
-        ) {
+            forwarded,
+        ).await {
             Ok(v) => v,
             Err(error) => return reserve_error(error),
         };
@@ -1997,7 +2051,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 return fail(&attachment::provider_rejection(raw_url));
             };
             let (e, _) =
-                match relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into()) {
+                match relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into(), forwarded).await {
                     Ok(v) => v,
                     Err(error) => return reserve_error(error),
                 };
@@ -2026,7 +2080,8 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 vec![ep],
                 "waiting_upload",
                 "download.bin".into(),
-            ) {
+                forwarded,
+            ).await {
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };
@@ -2048,7 +2103,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or("download.bin")),
             );
-            let (e, key) = match relay.reserve_transfer(grant, vec![ep], "preparing", filename) {
+            let (e, key) = match relay.reserve_transfer(grant, vec![ep], "preparing", filename, forwarded).await {
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };
