@@ -5892,7 +5892,7 @@ async fn full_runtime_conn(
                 }
                 if idle_handoff && pending_handoff.is_none() && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
                     if let Some(cluster) = &s.cluster {
-                        if cluster.idle_handoff_allowed().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
+                        if let Some(handoff_permit) = cluster.idle_handoff_permit().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
                             let Some(next) = handoff_sequence.checked_add(1) else { continue; };
                             // Serialize this admission gate with continuation calls.
                             // A call admitted before we take the relay lock
@@ -5904,6 +5904,7 @@ async fn full_runtime_conn(
                                 conn.handoff_pending = true;
                                 Some(())
                             }).is_none() { continue; }
+                            drop(handoff_permit);
                             let binding = HandoffBinding::new(&stamp, next);
                             let frame = HandoffFrame::Request { binding: binding.clone() };
                             if socket.send(Message::Text(serde_json::to_string(&frame).expect("typed handoff frame").into())).await.is_err() { recoverable = true; break; }

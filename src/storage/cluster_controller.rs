@@ -167,6 +167,29 @@ impl Controller {
         }
     }
 
+    // Explicit planned-drain abort. The runtime must first stop all new
+    // handoff probes and prove there is no ambiguous acknowledgement.
+    pub(crate) async fn cancel_drain(&self) -> Result<bool> {
+        let _transition = self.transitions.lock().await;
+        if !self.lease_live() || self.gate.snapshot().phase != Phase::Draining {
+            return Ok(false);
+        }
+        match self.registry.call(|r| r.cancel_drain()).await {
+            Ok(true) => {
+                if !self.lease_live() || !self.gate.cancel_drain() {
+                    self.fault();
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                self.fault();
+                Err(error)
+            }
+        }
+    }
+
     // A false return means retain the old process, not force an upgrade.
     pub(crate) async fn finish_drain(&self, peer: Uuid) -> Result<bool> {
         let _transition = self.transitions.lock().await;

@@ -163,10 +163,16 @@ impl Registry {
     // Explicit abort of a planned drain after the orchestrator re-verifies
     // health and version compatibility. Expired/stopped nodes cannot rejoin.
     pub(crate) fn cancel_drain(&mut self) -> Result<bool> {
-        let changed = self.client.execute(
+        let node = self.node.to_string();
+        let mut tx = self.client.transaction().map_err(|e| redact_error(e.into()))?;
+        let changed = tx.execute(
             "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
-            &[&self.node.to_string()],
+            &[&node],
         ).map_err(|e| redact_error(e.into()))?;
+        if changed == 1 {
+            tx.execute("DELETE FROM aic_cluster.drain_devices WHERE source_node=$1", &[&node]).map_err(|e| redact_error(e.into()))?;
+        }
+        tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
     }
 

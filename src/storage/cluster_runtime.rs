@@ -240,19 +240,32 @@ impl Runtime {
             )
     }
 
-    pub(crate) async fn idle_handoff_allowed(&self) -> bool {
+    pub(crate) async fn idle_handoff_permit(&self) -> Option<tokio::sync::MutexGuard<'_, Option<Uuid>>> {
         let state = self.snapshot();
         if state.phase != Phase::Draining || state.active[1..4].iter().any(|n| *n != 0) {
-            return false;
+            return None;
         }
-        let Some(peer) = *self.handoff_peer.lock().await else {
-            return false;
-        };
+        let peer = (*self.handoff_peer.lock().await)?;
         if !self.ready_peer(peer).await {
-            return false;
+            return None;
         }
+        // Keep this lock only until the relay records a pending probe under
+        // the exact device connection. Abort cannot miss an in-flight probe.
+        let selected = self.handoff_peer.lock().await;
         let state = self.snapshot();
-        state.phase == Phase::Draining && state.active[1..4].iter().all(|n| *n == 0)
+        (*selected == Some(peer) && state.phase == Phase::Draining
+            && state.active[1..4].iter().all(|n| *n == 0)).then_some(selected)
+    }
+
+    pub(crate) async fn disable_idle_handoff(&self) {
+        *self.handoff_peer.lock().await = None;
+    }
+
+    pub(crate) async fn cancel_drain(&self) -> Result<bool> {
+        if !self.transport_ready() || self.handoff_peer.lock().await.is_some() {
+            return Ok(false);
+        }
+        self.controller.cancel_drain().await
     }
 
     pub(crate) async fn pending_handoffs(&self) -> Result<i64> {

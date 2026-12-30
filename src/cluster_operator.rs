@@ -27,6 +27,7 @@ enum Command {
     Status,
     Begin { peer: Uuid },
     Handoff { peer: Uuid },
+    Cancel { peer: Uuid },
     Finish { peer: Uuid },
 }
 
@@ -128,6 +129,21 @@ async fn request(
         }
         Command::Handoff { peer: target } => {
             *peer == Some(target) && runtime.enable_idle_handoff(target).await.unwrap_or(false)
+        }
+        Command::Cancel { peer: target } => {
+            if *peer != Some(target) || *finished || runtime.snapshot().phase != ClusterPhase::Draining {
+                false
+            } else {
+                runtime.disable_idle_handoff().await;
+                if relay.cluster_handoff_activity().0 == 0 && runtime.cancel_drain().await.unwrap_or(false) {
+                    *peer = None;
+                    true
+                } else {
+                    // Do not reopen admission while an exact native idle
+                    // request is unresolved. A later retry may safely abort.
+                    false
+                }
+            }
         }
         Command::Finish { peer: target } => {
             // After draining begins, an empty gate cannot gain another

@@ -370,6 +370,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 c=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{port()}')
                 try:
                     check('idle third fixture node drains independently',control(c_socket,'begin',a_status['node'])['ok'])
+                    cancelled=control(c_socket,'cancel',a_status['node'])
+                    check('explicit abort reopens exact draining node',cancelled['ok'] and cancelled['phase']=='ready' and cancelled['ready'] and cancelled['peer'] is None)
+                    check('drain can be safely retried after abort',control(c_socket,'begin',a_status['node'])['ok'])
                     c_done=control(c_socket,'finish',a_status['node'])
                     check('empty drained node seals without stopping the process',c_done['ok'] and c_done['phase']=='sealed' and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
                 finally:stop(c)
