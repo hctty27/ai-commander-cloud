@@ -174,6 +174,13 @@ jobs:
         run: |
           node --test frontend/scripts/package-static.test.mjs
           node frontend/scripts/package-static.mjs "$RUNNER_TEMP/aic-web"
+          key="$(mktemp)"; trap 'rm -f "$key"' EXIT
+          openssl genpkey -algorithm ED25519 -out "$key"
+          public="$(openssl pkey -in "$key" -pubout -outform DER | python3 -c 'import sys;print(sys.stdin.buffer.read()[-32:].hex())')"
+          python3 .github/scripts/web_release.py assemble --static "$RUNNER_TEMP/aic-web" --dist "$RUNNER_TEMP/web-candidate-signed" --key "$key" --public-key "$public" --run "$GITHUB_RUN_ID"
+          python3 .github/scripts/web_release.py verify --dist "$RUNNER_TEMP/web-candidate-signed" --public-key "$public"
+          printf 'tamper' >> "$RUNNER_TEMP/web-candidate-signed/ai-commander-web-$(cat frontend/web.version).tar.gz"
+          ! python3 .github/scripts/web_release.py verify --dist "$RUNNER_TEMP/web-candidate-signed" --public-key "$public"
       - uses: actions/upload-artifact@v4
         with:
           name: independent-web-candidate
