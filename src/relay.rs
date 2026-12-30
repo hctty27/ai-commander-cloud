@@ -2,6 +2,8 @@
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
 mod device_group_http;
+#[path = "shared_device_http.rs"]
+mod shared_device_http;
 #[path = "release_channel.rs"]
 mod release_channel;
 #[path = "runtime_family.rs"]
@@ -860,6 +862,7 @@ impl Relay {
             .route("/device/disconnect", post(disconnect_device))
             .route("/device/rename", post(rename_device))
             .merge(device_group_http::routes())
+            .merge(shared_device_http::routes())
             .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))

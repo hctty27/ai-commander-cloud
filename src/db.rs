@@ -341,6 +341,17 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    // Only for dormant share requests; callers must revalidate before any
+    // future activation. Does not read device credentials or grant access.
+    pub(crate) fn tenant_owns_live_device(&self, account: AccountId, id: Uuid) -> Result<bool> {
+        self.checked_tenant()?;
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND account_id=?2 AND revoked=0)",
+            params![id.to_string(), account.db()],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn tenant_device_revoked(
         &self,
         account: AccountId,

@@ -317,6 +317,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=req(space_path+'/'+space+'/members',headers={'Cookie':A});assert st==200
         member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
         check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
+        device_requests='/shared-spaces/'+space+'/device-requests'
+        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':False}))
+        check('member cannot inspect pending device requests',req(device_requests,headers={'Cookie':B})[0]==404)
+        check('foreign or unknown device cannot be requested for sharing',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf=currentA['csrf'])[0]==404)
+        check('pending device requests require CSRF',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf='wrong')[0]==401)
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
         pending=b['token']
         check('owner removes member and revokes outstanding invitation',account(space_path+'/'+space+'/remove',{'account_id':member_id},cs=A,csrf=currentA['csrf'])[0]==200 and req(space_path,headers={'Cookie':B})[1]['spaces']==[] and account(space_path+'/accept',{'token':pending},cs=B,csrf=bcsrf)[0]==404)

@@ -35,3 +35,24 @@ CREATE TABLE IF NOT EXISTS shared_space_audit(
     created BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shared_space_audit_space ON shared_space_audit(space_id,created,id);
+-- Pending share intentions never constitute runtime authorization.
+CREATE TABLE IF NOT EXISTS shared_space_device_requests(
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    share_epoch TEXT NOT NULL UNIQUE,
+    created BIGINT NOT NULL,
+    revoked BIGINT,
+    PRIMARY KEY(space_id,device_id)
+);
+CREATE INDEX IF NOT EXISTS shared_space_device_request_owner ON shared_space_device_requests(owner_account_id,space_id);
+CREATE TABLE IF NOT EXISTS shared_space_device_audit(
+    id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    share_epoch TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('request','cancel_request')),
+    created BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_space_device_audit_space ON shared_space_device_audit(space_id,created,id);

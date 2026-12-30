@@ -31,6 +31,13 @@ pub(crate) struct MemberSummary {
     joined: i64,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct DeviceShareRequest {
+    device_id: Uuid,
+    share_epoch: Uuid,
+    created: i64,
+}
+
 pub(crate) struct SharedSpaces<'a> {
     conn: &'a Connection,
 }
@@ -209,7 +216,7 @@ impl<'a> SharedSpaces<'a> {
             .query_row(
                 "SELECT i.space_id FROM shared_space_invites i
              JOIN local_account_mail m ON m.email=i.email
-             WHERE i.token_hash=?1 AND m.account_id=?2 AND i.created<=?3 AND i.expires>?3
+             WHERE i.token_hash=?1 AND m.account_id=?2 AND m.verified>0 AND i.created<=?3 AND i.expires>?3
                AND i.consumed IS NULL AND i.revoked IS NULL",
                 params![&hashed, actor.db(), now],
                 |r| r.get(0),
@@ -244,6 +251,117 @@ impl<'a> SharedSpaces<'a> {
         Self::audit(&tx, space, actor, Some(actor), "accept", now)?;
         tx.commit()?;
         Ok(Some(space))
+    }
+
+    // This records only a request. The caller verifies exact durable device
+    // ownership separately against the relay registry; execution cannot consult
+    // this table until explicit native activation exists. A revoked device or
+    // stale grant must be rejected again at activation.
+    pub(crate) fn request_device(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        device: Uuid,
+        now: i64,
+    ) -> Result<Option<Uuid>> {
+        if device.is_nil() {
+            return Ok(None);
+        }
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !Self::owner(&tx, space, actor)? {
+            return Ok(None);
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT share_epoch FROM shared_space_device_requests
+                 WHERE space_id=?1 AND device_id=?2 AND owner_account_id=?3 AND revoked IS NULL",
+                params![space.to_string(), device.to_string(), actor.db()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(Some(Uuid::parse_str(&existing)?));
+        }
+        let epoch = Uuid::new_v4();
+        let changed = tx.execute(
+            "INSERT INTO shared_space_device_requests(space_id,device_id,owner_account_id,share_epoch,created)
+             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(space_id,device_id) DO UPDATE
+             SET share_epoch=excluded.share_epoch,created=excluded.created,revoked=NULL
+             WHERE shared_space_device_requests.owner_account_id=excluded.owner_account_id
+               AND shared_space_device_requests.revoked IS NOT NULL",
+            params![space.to_string(), device.to_string(), actor.db(), epoch.to_string(), now],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        Self::device_audit(&tx, space, device, actor, epoch, "request", now)?;
+        tx.commit()?;
+        Ok(Some(epoch))
+    }
+
+    pub(crate) fn requested_devices(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+    ) -> Result<Option<Vec<DeviceShareRequest>>> {
+        // Pending identities are visible to owners only.
+        if !Self::owner(self.conn, space, actor)? {
+            return Ok(None);
+        }
+        let rows = self.conn.prepare(
+            "SELECT device_id,share_epoch,created FROM shared_space_device_requests
+             WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL ORDER BY created,device_id",
+        )?.query_map(params![space.to_string(), actor.db()], |r| {
+            Ok(DeviceShareRequest {
+                device_id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                share_epoch: Uuid::parse_str(&r.get::<_, String>(1)?)?,
+                created: r.get(2)?,
+            })
+        })?.collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
+    pub(crate) fn cancel_device(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        device: Uuid,
+        epoch: Uuid,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !Self::owner(&tx, space, actor)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE shared_space_device_requests SET revoked=?1
+             WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
+               AND share_epoch=?5 AND revoked IS NULL",
+            params![now, space.to_string(), device.to_string(), actor.db(), epoch.to_string()],
+        )? == 1;
+        if changed {
+            Self::device_audit(&tx, space, device, actor, epoch, "cancel_request", now)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn device_audit(
+        conn: &Connection,
+        space: Uuid,
+        device: Uuid,
+        actor: AccountId,
+        epoch: Uuid,
+        action: &str,
+        now: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO shared_space_device_audit(id,space_id,device_id,actor_account_id,share_epoch,action,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![Uuid::new_v4().to_string(), space.to_string(), device.to_string(), actor.db(),
+                epoch.to_string(), action, now],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn leave(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
@@ -327,6 +445,21 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert_eq!(store.list(member)?.len(), 1);
     let token2 = store.invite(two, owner, &mail, 10)?.unwrap();
     assert_eq!(store.accept(member, &token2, 12)?, Some(two));
+    let device = Uuid::new_v4();
+    assert!(store.request_device(space, member, device, 13)?.is_none());
+    let request = store.request_device(space, owner, device, 13)?.unwrap();
+    assert_eq!(store.request_device(space, owner, device, 13)?, Some(request));
+    let second = store.request_device(two, owner, device, 13)?.unwrap();
+    assert_ne!(request, second);
+    assert!(store.requested_devices(space, member)?.is_none());
+    assert!(!store.cancel_device(space, member, device, request, 14)?);
+    assert!(store.cancel_device(space, owner, device, request, 14)?);
+    assert!(store.requested_devices(space, owner)?.unwrap().is_empty());
+    assert_eq!(store.requested_devices(two, owner)?.unwrap().len(), 1);
+    let newer = store.request_device(space, owner, device, 15)?.unwrap();
+    assert_ne!(request, newer);
+    assert!(!store.cancel_device(space, owner, device, request, 15)?);
+    assert_eq!(store.requested_devices(space, owner)?.unwrap().len(), 1);
     let pending = store.invite(space, owner, &mail, 13)?.unwrap();
     assert!(!store.remove(space, member, owner, 14)?);
     assert!(store.remove(space, owner, member, 15)?);
