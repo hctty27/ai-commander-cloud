@@ -1,7 +1,8 @@
-//! Dedicated browser endpoints for dormant owner-verified device share requests.
-//! These never grant shared execution, never alter pairing, and never expose
-//! another owner's devices or private group metadata to members.
+//! Dedicated browser endpoints for owner-verified device share requests
+//! and membership-scoped, public device metadata. These never grant shared
+//! execution, alter pairing or expose private owner metadata.
 use super::*;
+use crate::shared_spaces::Role;
 use axum::extract::Path;
 
 pub(super) fn routes() -> Router<Relay> {
@@ -14,6 +15,7 @@ pub(super) fn routes() -> Router<Relay> {
             "/shared-spaces/{space}/device-requests/cancel",
             post(cancel),
         )
+        .route("/shared-spaces/{space}/devices", get(member_devices))
 }
 
 fn unavailable() -> Response {
@@ -36,9 +38,80 @@ async fn list(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> 
     match issuer.shared_spaces_action(&h, false, |store, actor| {
         store.requested_devices(space, actor)
     }) {
-        Ok(Some(Some(rows))) => {
-            private_json(json!({"requests":rows,"device_sharing_available":false}))
+        Ok(Some(Some(rows))) => private_json(
+            json!({"requests":rows,"device_sharing_available":shared_device_sharing_available()}),
+        ),
+        Ok(Some(None)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+
+/// Only exact members of this space see its approved durable public device
+/// labels. Neither pending requests nor other spaces' data are projected.
+async fn member_devices(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> Response {
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    let available = shared_device_sharing_available();
+    match issuer.shared_spaces_action(&h, false, |store, actor| {
+        if store.role(space, actor)? != Some(Role::Member) {
+            return Ok(None);
         }
+        let mut devices = Vec::new();
+        if available {
+            let access = store.member_device_access(actor, None, Some(space))?;
+            let i = s.inner.lock().map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+            ensure!(i.healthy, "relay unavailable");
+            let db = i.tenant_db()?;
+            for row in access {
+                let consent = &row.consent;
+                let Some((name, platform)) = db.tenant_shared_public_device(
+                    row.owner,
+                    consent.device_id,
+                    &consent.access_grant,
+                )? else {
+                    continue;
+                };
+                // This is a local observation only. Never infer a live
+                // receipt from a durable approval or a remote node's cache.
+                let connected = i.devices.get(&consent.device_id).is_some_and(|d| {
+                    d.scope == Scope::Tenant(row.owner)
+                        && !d.revoked
+                        && d.wire_ready()
+                        && d.binding.as_ref().is_some_and(|binding| {
+                            binding.is_account_wide()
+                                && binding.runtime_activated()
+                                && binding.access_grant().as_ref() == Some(&consent.access_grant)
+                        })
+                        && d.conn.as_ref().is_some_and(|c| {
+                            c.scope == d.scope
+                                && c.family_runtime
+                                && *c.stop.borrow() == ConnectionStop::Running
+                                && c.runtime.as_ref().is_some_and(|stamp| {
+                                    stamp.session_generation() == c.generation
+                                        && consent.matches_device(
+                                            &ai_commander_protocol::runtime_family::FamilyStamp::from_stamp(stamp),
+                                        )
+                                })
+                                && c.shared.as_ref().is_some_and(|shared| shared.current(consent))
+                        })
+                });
+                devices.push(json!({
+                    "device_id":consent.device_id,
+                    "device_name":name,
+                    "platform":platform.map(DevicePlatform::as_str),
+                    "state":"approved",
+                    "connection":if connected {"confirmed"} else {"unknown"}
+                }));
+            }
+        }
+        Ok(Some(devices))
+    }) {
+        Ok(Some(Some(devices))) => private_json(json!({
+            "devices":devices,
+            "device_sharing_available":available
+        })),
         Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),
@@ -86,7 +159,7 @@ async fn request(
     }) {
         Ok(Some(Some(epoch))) => private_json(json!({
             "device_id":p.device_id,"share_epoch":epoch,"state":"pending_local_consent",
-            "device_sharing_available":false
+            "device_sharing_available":shared_device_sharing_available()
         })),
         Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),

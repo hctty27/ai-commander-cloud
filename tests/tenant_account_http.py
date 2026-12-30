@@ -374,7 +374,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
         check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
         device_requests='/shared-spaces/'+space+'/device-requests'
-        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':False}))
+        sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
+        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled}))
+        member_devices='/shared-spaces/'+space+'/devices'
+        check('shared member metadata requires exact browser membership and never lists pending requests',
+              req(member_devices,headers={'Cookie':B})[:2]==(200,{'devices':[],'device_sharing_available':sharing_enabled})
+              and req(member_devices)[0]==401 and req(member_devices,headers={'Cookie':A})[0]==404
+              and req('/shared-spaces/00000000-0000-0000-0000-000000000001/devices',headers={'Cookie':B})[0]==404)
         check('member cannot inspect pending device requests',req(device_requests,headers={'Cookie':B})[0]==404)
         check('foreign or unknown device cannot be requested for sharing',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf=currentA['csrf'])[0]==404)
         check('pending device requests require CSRF',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf='wrong')[0]==401)

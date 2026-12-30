@@ -358,7 +358,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             st,space,_=req('/account/shared-spaces',obj={'name':'Native fixture share'},headers=Aheaders);assert st==200
             shares='/shared-spaces/'+space['id']+'/device-requests'
             st,pending,_=req(shares,obj={'device_id':a},headers=Aheaders);assert st==200
-            epoch=pending['share_epoch'];assert pending['state']=='pending_local_consent' and not pending['device_sharing_available']
+            epoch=pending['share_epoch'];assert pending['state']=='pending_local_consent' and pending['device_sharing_available']==shared_fixture
             check('actual owner can request exact paired device; duplicate is idempotent',
                   req(shares,obj={'device_id':a},headers=Aheaders)[1]['share_epoch']==epoch)
             check('foreign device cannot be requested nor other-account pending requests inspected',
@@ -420,11 +420,26 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     st,pending,_=req(sharepath,obj={'device_id':a},headers=Aheaders);assert st==200
                     return sid,path,sharepath,pending['share_epoch'],member_id
                 first=create_share('Synthetic native share 1')
+                def browser_share_devices(sid,headers=Bheaders):
+                    status,body,_=req('/shared-spaces/'+sid+'/devices',headers=headers)
+                    assert status==200 and body['device_sharing_available'] is True
+                    return body['devices']
+                check('browser member excludes pending native shares and cannot query foreign space',
+                    browser_share_devices(first[0])==[] and req('/shared-spaces/'+first[0]+'/devices',headers=Aheaders)[0]==404
+                    and req('/shared-spaces/'+str(uuid.uuid4())+'/devices',headers=Bheaders)[0]==404)
                 check('sharing still denied before actual local approval',
                     a not in listing(Btoken) and tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False))
                 confirm_local(ar)
                 await_condition(lambda: a in listing(Btoken))
                 visible=listing(Btoken)[a]
+                assert req('/device/rename',obj={'device_id':a,'alias':'Shared public fixture alias'},headers=Aheaders)[0]==200
+                projection=browser_share_devices(first[0])
+                check('browser member sees only exact approved public device alias/platform and no private receipt or groups',
+                    len(projection)==1 and projection[0]['device_id']==a and projection[0]['device_name']=='Shared public fixture alias'
+                    and projection[0]['platform']=='linux' and projection[0]['state']=='approved'
+                    and projection[0]['connection'] in ('confirmed','unknown')
+                    and set(projection[0])=={'device_id','device_name','platform','state','connection'})
+                assert req('/device/rename',obj={'device_id':a,'alias':None},headers=Aheaders)[0]==200
                 check('actual local consent exposes one shared device with exact space and no private owner groups',
                     visible['ownership']=='shared' and [x['id'] for x in visible['shared_spaces']]==[first[0]] and
                     'group_id' not in visible and 'group_name' not in visible)
@@ -487,6 +502,10 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 visible=listing(Btoken)
                 check('same device shared through two spaces is listed once',a in visible and
                     {x['id'] for x in visible[a]['shared_spaces']}=={first[0],second[0]})
+                check('browser projections of two spaces remain individually scoped without other-space IDs',
+                    [x['device_id'] for x in browser_share_devices(first[0])]==[a]
+                    and [x['device_id'] for x in browser_share_devices(second[0])]==[a]
+                    and all(set(x)=={'device_id','device_name','platform','state','connection'} for x in browser_share_devices(first[0])+browser_share_devices(second[0])))
                 filtered=json.loads(message(tool(Btoken,'list_devices',{'space_id':first[0]})))
                 check('shared MCP filters by exact space ID without private groups',len(filtered)==1 and filtered[0]['id']==a and
                     [x['id'] for x in filtered[0]['shared_spaces']]==[first[0]])
@@ -735,8 +754,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('exact membership removal preserves independent shared space invocation',
                     not sibling_result.get('isError',False) and sa in message(sibling_result))
                 assert req(first[1]+'/audit',headers=Bheaders)[0]==404
+                check('browser removed member immediately loses first space while sibling remains visible',
+                    req('/shared-spaces/'+first[0]+'/devices',headers=Bheaders)[0]==404
+                    and [x['device_id'] for x in browser_share_devices(second[0])]==[a])
                 # Owner retracts the remaining share; new access denied immediately.
                 assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':second[3]},headers=Aheaders)[0]==200
+                check('browser device withdrawal immediately removes member metadata',browser_share_devices(second[0])==[])
                 check('shared device withdrawal removes access without affecting owner or member own device',
                     a not in listing(Btoken) and b in listing(Btoken) and a in listing(A2) and
                     tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False) and
@@ -804,6 +827,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 await_condition(lambda:a in listing(Btoken))
                 ap.terminate();ap.wait(timeout=10)
                 await_condition(lambda:a not in listing(Btoken))
+                offline=browser_share_devices(fourth[0])
+                check('durable approved browser row after disconnect explicitly reports unconfirmed connection',
+                    len(offline)==1 and offline[0]['device_id']==a and offline[0]['state']=='approved' and offline[0]['connection']=='unknown')
                 local_revoke(fourth[0])
                 check('offline exact native withdrawal is durable and pending Cloud sync',local_pending(fourth[3]) is True)
                 # The local authorization tombstone is restored before shared
@@ -813,6 +839,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 processes.append(ap)
                 wait_ready(Aheaders,a)
                 await_condition(lambda:local_pending(fourth[3]) is False)
+                check('browser metadata removed after offline local withdrawal acknowledgement',browser_share_devices(fourth[0])==[])
                 check('same device reconnect acknowledges offline shared withdrawal without restoring member access',
                     a in listing(A2) and a not in listing(Btoken) and local_pending(fourth[3]) is False)
                 assert req('/device-groups/delete',obj={'group_id':private_group['id']},headers=Aheaders)[0]==200
