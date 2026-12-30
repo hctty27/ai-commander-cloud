@@ -1,0 +1,37 @@
+-- Shared-space metadata in the authoritative auth store. No device grants,
+-- API routes, or executable authorization are enabled by this migration.
+CREATE TABLE IF NOT EXISTS shared_spaces(
+    id TEXT PRIMARY KEY,
+    owner_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
+    created BIGINT NOT NULL,
+    epoch TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_spaces_owner ON shared_spaces(owner_account_id,id);
+CREATE TABLE IF NOT EXISTS shared_space_members(
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    joined BIGINT NOT NULL,
+    epoch TEXT NOT NULL,
+    PRIMARY KEY(space_id,account_id)
+);
+CREATE INDEX IF NOT EXISTS shared_space_member_account ON shared_space_members(account_id,space_id);
+CREATE TABLE IF NOT EXISTS shared_space_invites(
+    token_hash TEXT PRIMARY KEY CHECK(length(token_hash)=64),
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    email TEXT NOT NULL,
+    created BIGINT NOT NULL,
+    expires BIGINT NOT NULL CHECK(expires>created),
+    consumed BIGINT,
+    revoked BIGINT
+);
+CREATE INDEX IF NOT EXISTS shared_space_invite_expiry ON shared_space_invites(space_id,expires);
+CREATE TABLE IF NOT EXISTS shared_space_audit(
+    id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    target_account_id TEXT REFERENCES local_accounts(id),
+    action TEXT NOT NULL CHECK(action IN ('create','invite','accept','remove','revoke_invite')),
+    created BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_space_audit_space ON shared_space_audit(space_id,created,id);

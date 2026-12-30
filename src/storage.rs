@@ -312,6 +312,7 @@ mod postgres_tests {
             ready.legacy_account(),
             legacy.oauth_subject,
         )?;
+        auth.exercise_shared_spaces()?;
         let owner = ready.legacy_account();
         let period = crate::usage::Period {
             start: 1000,

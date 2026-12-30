@@ -53,6 +53,11 @@ pub(crate) struct AuthDb {
     tenant: Option<TenantReady>,
 }
 impl AuthDb {
+    #[cfg(test)]
+    pub(crate) fn exercise_shared_spaces(&self) -> Result<()> {
+        crate::shared_spaces::exercise(&self.conn)
+    }
+
     pub fn open(path: &Path, identity: &[u8; 32]) -> Result<Self> {
         Self::open_inner(path, identity, false, None)
     }
