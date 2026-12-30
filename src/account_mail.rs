@@ -119,7 +119,12 @@ impl MailRequest {
         let link = Url::parse(origin)?;
         ensure!(
             link.scheme() == "https"
-                && link.host_str().is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+                && link.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })
                 && link.path() == "/"
                 && link.username().is_empty()
                 && link.password().is_none()
@@ -183,7 +188,12 @@ impl MailRequest {
         })
     }
 
-    pub(crate) fn fixture_shared_invite(&self, token: &str, expires: i64, locale: Locale) -> serde_json::Value {
+    pub(crate) fn fixture_shared_invite(
+        &self,
+        token: &str,
+        expires: i64,
+        locale: Locale,
+    ) -> serde_json::Value {
         serde_json::json!({
             "purpose": "shared_invite",
             "email": self.to.as_str(),
@@ -199,7 +209,6 @@ impl MailRequest {
     pub(crate) fn invitation_idempotency(&self) -> &str {
         &self.idempotency
     }
-
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendFailure {
@@ -394,21 +403,41 @@ mod tests {
     async fn shared_invite_bilingual_fixed_origin_and_idempotent_mock_retry() {
         let email = EmailAddress::parse("synthetic@example.invalid").unwrap();
         let token = crate::wire::secret();
-        let en = MailRequest::render_shared_invite(
-            "https://example.test", &email, &token, Locale::En,
-        ).unwrap();
-        let zh = MailRequest::render_shared_invite(
-            "https://example.test", &email, &token, Locale::ZhCn,
-        ).unwrap();
+        let en =
+            MailRequest::render_shared_invite("https://example.test", &email, &token, Locale::En)
+                .unwrap();
+        let zh =
+            MailRequest::render_shared_invite("https://example.test", &email, &token, Locale::ZhCn)
+                .unwrap();
         assert!(en.subject.contains("shared-space") && zh.subject.contains("共享空间"));
         assert!(en.text.contains("https://example.test/#spaces") && zh.html.contains(&token));
         assert!(!en.text.contains(&format!("#token={token}")) && !en.idempotency.contains(&token));
         assert_eq!(en.idempotency, zh.idempotency);
-        for bad in ["http://example.test", "https://evil.test/path", "https://localhost:1234"] {
+        for bad in [
+            "http://example.test",
+            "https://evil.test/path",
+            "https://localhost:1234",
+        ] {
             assert!(MailRequest::render_shared_invite(bad, &email, &token, Locale::En).is_err());
         }
-        assert!(MailRequest::render_fixture_shared_invite("https://localhost:1234", &email, &token, Locale::En).is_ok());
-        assert!(MailRequest::render_fixture_shared_invite("https://evil.test:1234", &email, &token, Locale::En).is_err());
+        assert!(
+            MailRequest::render_fixture_shared_invite(
+                "https://localhost:1234",
+                &email,
+                &token,
+                Locale::En
+            )
+            .is_ok()
+        );
+        assert!(
+            MailRequest::render_fixture_shared_invite(
+                "https://evil.test:1234",
+                &email,
+                &token,
+                Locale::En
+            )
+            .is_err()
+        );
         let mock = Mock {
             seen: Mutex::new(Vec::new()),
             fail_once: true,

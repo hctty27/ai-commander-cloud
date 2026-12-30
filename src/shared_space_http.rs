@@ -100,14 +100,21 @@ async fn invite(
     let http = s.account_http().filter(|http| http.registration_enabled());
     let request_delivery = p.send_email && http.is_some();
     match s.shared_spaces_action(&h, true, |store, actor| {
-        store.invite_with_delivery(space, actor, &email, Utc::now().timestamp(), request_delivery)
+        store.invite_with_delivery(
+            space,
+            actor,
+            &email,
+            Utc::now().timestamp(),
+            request_delivery,
+        )
     }) {
         Ok(Some(Some((token, expires, delivery_allowed)))) => {
             // Commit before sending. Never hold issuer/database locks across
             // provider I/O, and always return the exact code for manual copy.
             let sent = match http {
                 Some(http) if delivery_allowed => {
-                    http.deliver_shared_invite(s.origin(), &email, &token, expires, locale).await
+                    http.deliver_shared_invite(s.origin(), &email, &token, expires, locale)
+                        .await
                 }
                 _ => false,
             };
@@ -115,7 +122,7 @@ async fn invite(
                 StatusCode::OK,
                 json!({"token":token,"expires_in":expires.saturating_sub(Utc::now().timestamp()).max(0),"sent":sent}),
             )
-        },
+        }
         Ok(Some(None)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
         Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
         Err(_) => reply(

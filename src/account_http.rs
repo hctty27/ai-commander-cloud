@@ -115,13 +115,18 @@ impl AccountHttp {
         }
         match self.delivery.as_ref() {
             Some(MailDelivery::Resend(mailer)) => {
-                let Ok(mail) = MailRequest::render_shared_invite(origin, email, token, locale) else {
+                let Ok(mail) = MailRequest::render_shared_invite(origin, email, token, locale)
+                else {
                     return false;
                 };
-                account_mail::send_bounded(mailer, &mail, remaining).await.is_ok()
+                account_mail::send_bounded(mailer, &mail, remaining)
+                    .await
+                    .is_ok()
             }
             Some(MailDelivery::Fixture(path)) => {
-                let Ok(mail) = MailRequest::render_fixture_shared_invite(origin, email, token, locale) else {
+                let Ok(mail) =
+                    MailRequest::render_fixture_shared_invite(origin, email, token, locale)
+                else {
                     return false;
                 };
                 use std::io::Write;
@@ -131,10 +136,9 @@ impl AccountHttp {
                     .create_new(true)
                     .mode(0o600)
                     .custom_flags(libc::O_NOFOLLOW);
-                let Ok(mut file) = opts.open(path.join(format!(
-                    "{}.json",
-                    mail.invitation_idempotency()
-                ))) else {
+                let Ok(mut file) =
+                    opts.open(path.join(format!("{}.json", mail.invitation_idempotency())))
+                else {
                     return false;
                 };
                 let value = mail.fixture_shared_invite(token, expires, locale);
