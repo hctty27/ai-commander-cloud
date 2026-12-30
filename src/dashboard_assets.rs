@@ -8,6 +8,29 @@ use axum::{
 
 include!("../web/dashboard_etags.rs");
 
+// Independent static dashboard releases still obtain installation/repository
+// settings and the regional presentation hint from the same backend origin.
+// The endpoint carries no account, session, OAuth or device information and
+// is deliberately not cached. The embedded dashboard keeps its existing HTML
+// injection so self-hosted installations need no frontend service.
+pub(super) async fn config(headers: HeaderMap) -> Response {
+    let mut values = serde_json::json!({
+        "releaseOrigin": ai_commander_protocol::official_update::OFFICIAL_ORIGIN,
+        "releaseRepository": crate::support::project_repository(),
+        "cloudRepository": crate::support::cloud_repository(),
+    });
+    if let Some(language) = super::regional_language(&headers) {
+        values["regionalLanguage"] = serde_json::json!(language);
+    }
+    super::web_asset(
+        "text/javascript; charset=utf-8",
+        format!(
+            "Object.assign(document.documentElement.dataset,{});",
+            values
+        ),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
     Identity,
@@ -230,6 +253,31 @@ fn compare_tag(token: &str, expected: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn independent_web_config_is_public_no_store_and_region_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-ipcountry", "CN".parse().unwrap());
+        let response = config(headers).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let script = std::str::from_utf8(&bytes).unwrap();
+        let body = script
+            .strip_prefix("Object.assign(document.documentElement.dataset,")
+            .unwrap()
+            .strip_suffix(");")
+            .unwrap();
+        let values: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(values["regionalLanguage"], "zh-CN");
+        assert_eq!(values.as_object().unwrap().len(), 4);
+        assert_eq!(
+            values["releaseOrigin"],
+            ai_commander_protocol::official_update::OFFICIAL_ORIGIN
+        );
+    }
+
     use crate::{relay::Relay, wire::secret};
     use sha2::{Digest, Sha256};
 

@@ -54,6 +54,7 @@ jobs:
           python -m pip install playwright==1.62.0
           python tests/dashboard_update.py
           python tests/dashboard_installer_locale.py
+          python tests/dashboard_static_artifact.py
 
   dashboard-browser:
     needs: plan

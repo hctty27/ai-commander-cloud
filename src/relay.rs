@@ -756,6 +756,7 @@ impl Relay {
             .route("/assets/dashboard.js", get(dashboard_js))
             .route("/assets/commander-icon.svg", get(dashboard_icon))
             .route("/assets/theme-init.js", get(dashboard_theme_init))
+            .route("/assets/dashboard-config.js", get(dashboard_assets::config))
             .route(
                 "/install/linux.sh",
                 get(release_channel::linux).head(reject_install_head),
