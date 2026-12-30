@@ -134,8 +134,10 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, member,
                 assert not (prefix / 'shared-space-receipts.json').exists()
                 time.sleep(.5)
             st, requests, _ = req(request_path, headers=ah)
-            assert st == 200 and any(row['share_epoch'] == epoch and row['state'] == 'pending_local_consent' and
-                not row['device_sharing_available'] for row in requests['requests'])
+            # The list schema exposes durable state/epoch; the initial
+            # request response separately reports capability unavailable.
+            assert st == 200 and any(row['share_epoch'] == epoch and row['state'] == 'pending_local_consent'
+                for row in requests['requests'])
             st, rows, _ = req('/devices', headers=bh)
             check('old Agent stays invisible in member browser and MCP lists after real polling',
                   st == 200 and all(row['id'] != device for row in rows) and
