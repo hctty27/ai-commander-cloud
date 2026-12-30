@@ -340,6 +340,33 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert st==200 and english['sent']
         capture_invitation(mail_before,synthetic_recipient,english['token'],'en')
         check('actual English invitation body delivered only to synthetic outbox',True)
+        # The fixture capture location is synthetic and private. Temporarily
+        # make that exact path absent to exercise delivery failure without a
+        # real provider or a real recipient.
+        held_maildir=maildir.with_name('synthetic-mail-held')
+        maildir.rename(held_maildir)
+        try:
+            st,failed,_=account(invite_path,{'email':'invite-failure@example.invalid','send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+            check('provider capture failure preserves exact manual invitation code',
+                  st==200 and not failed['sent'] and len(failed['token'])==43)
+        finally:
+            held_maildir.rename(maildir)
+        from concurrent.futures import ThreadPoolExecutor
+        send_barrier=threading.Barrier(2)
+        concurrent_recipient='invite-concurrent@example.invalid'
+        mail_before=set(maildir.glob('*.json'))
+        def concurrent_invite():
+            send_barrier.wait(timeout=10)
+            return account(invite_path,{'email':concurrent_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first=pool.submit(concurrent_invite);second=pool.submit(concurrent_invite)
+            concurrent=[first.result(timeout=20),second.result(timeout=20)]
+        assert all(item[0]==200 for item in concurrent)
+        assert sum(item[1]['sent'] for item in concurrent)==1
+        assert concurrent[0][1]['token']!=concurrent[1][1]['token']
+        captured=next(item[1]['token'] for item in concurrent if item[1]['sent'])
+        capture_invitation(mail_before,concurrent_recipient,captured,'en')
+        check('concurrent duplicate owner requests produce exactly one synthetic email',True)
         check('mail invitation cannot be used by other browser account',account(space_path+'/accept',{'token':invitation},cs=A,csrf=currentA['csrf'])[0]==404)
         check('exact verified email can consume single-use shared invitation',account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==404)
         check('member can see shared space but cannot invite',req(space_path,headers={'Cookie':B})[1]['spaces'][0]['role']=='member' and account(space_path+'/'+space+'/invite',{'email':email},cs=B,csrf=bcsrf)[0]==404)
