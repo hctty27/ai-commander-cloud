@@ -6,6 +6,7 @@ use crate::{
     account_auth::AccountId,
     cimd::{CimdPolicy, FetchError},
     oauth_db::{AuthDb, RegisteredClient, SavedToken, TenantSavedToken},
+    storage::cluster_transient::{FlowKey, FlowKind},
     tenant_scope::BrowserPrincipal,
     wire::{digest, secret},
 };
@@ -47,6 +48,9 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "cluster_issuer_http.rs"]
+mod cluster_issuer_http;
+
 #[path = "file_transfer_auth.rs"]
 mod file_transfer_auth;
 pub(crate) use file_transfer_auth::TransferGrant;
@@ -81,6 +85,7 @@ struct CodeStore {
     entries: HashMap<Hash, Grant>,
     days: HashMap<Hash, u32>,
     next_days: Option<u32>,
+    next_created: Option<Hash>,
     tenant: bool,
     resources: HashMap<Hash, crate::resources::MemoryReservation>,
 }
@@ -118,6 +123,7 @@ impl Authorizer for CodeStore {
             .unwrap_or(DEFAULT_FAMILY_DAYS)
             .clamp(MIN_FAMILY_DAYS, MAX_FAMILY_DAYS);
         self.entries.insert(h, grant);
+        self.next_created = Some(h);
         self.days.insert(h, days);
         Ok(code)
     }
@@ -737,6 +743,7 @@ pub struct AuthorizationServer {
     shared_dashboard: bool,
     tenant_mode: bool,
     account_http: Option<std::sync::Arc<crate::account_http::AccountHttp>>,
+    cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
 }
 fn local_url(raw: &str, path: Option<&str>, scheme: &str) -> Result<Url> {
     let url = Url::parse(raw)?;
@@ -785,7 +792,7 @@ fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String])
                 })
         });
     }
-    if application_type != "web" || !https_redirects.iter().any(|v| v == raw) {
+    if application_type != "web" {
         return false;
     }
     Url::parse(raw).is_ok_and(|u| {
@@ -796,7 +803,39 @@ fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String])
             && u.fragment().is_none()
             && u.query().is_none()
             && u.as_str() == raw
+            && (https_redirects.iter().any(|v| v == raw) || gemini_callback(&u))
     })
+}
+
+// Google's Connected Apps Platform documents these exact redirect hosts and
+// /r/ and /a/ paths. Dynamic user-bound identifiers vary per registration.
+// This admits only the registration URI, never a wildcard redirect at
+// authorization or token exchange; the registrar still stores ExactUrl.
+fn gemini_callback(url: &Url) -> bool {
+    if url.port().is_some()
+        || !matches!(
+            url.host_str(),
+            Some(
+                "oauth-redirect.googleusercontent.com"
+                    | "oauth-redirect-sandbox.googleusercontent.com"
+                    | "oauth-redirect-test.googleusercontent.com"
+            )
+        )
+    {
+        return false;
+    }
+    let path = url.path();
+    let Some(id) = path
+        .strip_prefix("/r/")
+        .or_else(|| path.strip_prefix("/a/"))
+    else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 fn registered(
     c: &RegisteredClient,
@@ -1093,6 +1132,7 @@ impl AuthorizationServer {
             shared_dashboard: false,
             tenant_mode,
             account_http: None,
+            cluster: None,
         })
     }
     pub(crate) fn tenant_enabled(&self) -> bool {
@@ -1132,6 +1172,47 @@ impl AuthorizationServer {
     pub(crate) fn browser_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         self.browser_auth(h).map(|auth| auth.principal)
     }
+    pub(crate) fn shared_spaces_action<R>(
+        &self,
+        h: &HeaderMap,
+        mutation: bool,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>, AccountId) -> Result<R>,
+    ) -> Result<Option<R>> {
+        // Reauthenticate under the same issuer lock as account mutations.
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        if mutation {
+            let mut values = h.get_all("x-aic-csrf").iter();
+            let valid = values
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+                && values.next().is_none();
+            if !same_origin(self, h) || !valid {
+                return Ok(None);
+            }
+        }
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let actor = auth.principal.account_id();
+        if mutation {
+            db.with_shared_spaces(|s| f(s, actor)).map(Some)
+        } else {
+            db.with_shared_spaces_read_fenced(actor, |s| f(s, actor))
+                .map(Some)
+        }
+    }
+
     pub(crate) fn browser_post_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         if !same_origin(self, h) {
             return None;
@@ -1257,7 +1338,7 @@ impl AuthorizationServer {
         true
     }
 
-    pub(crate) fn start_google_link(
+    pub(crate) async fn start_google_link(
         &self,
         h: &HeaderMap,
         proof: crate::account_auth::LoginProof,
@@ -1278,10 +1359,21 @@ impl AuthorizationServer {
                 .with_accounts(|store| store.verify_login_proof(&proof))?,
             "linking password credential changed"
         );
-        self.oidc
+        let account = proof.account();
+        let oidc = self
+            .oidc
             .as_ref()
-            .context("Google identity provider unavailable")?
-            .start_link(h, &auth.raw, proof)
+            .context("Google identity provider unavailable")?;
+        let (url, cookie, hash) = oidc.start_link(h, &auth.raw, proof)?;
+        let key = FlowKey {
+            kind: FlowKind::OidcState,
+            hash,
+        };
+        if !self.register_cluster_flow(None, key, Some(account)).await {
+            oidc.discard_pending_flow(&hash);
+            anyhow::bail!("identity link unavailable");
+        }
+        Ok((url, cookie))
     }
 
     // Password reset commits session and durable grant revocation atomically
@@ -1359,17 +1451,34 @@ impl AuthorizationServer {
         Ok(true)
     }
 
+    async fn register_cluster_flow(
+        &self,
+        parent: Option<FlowKey>,
+        key: FlowKey,
+        account: Option<AccountId>,
+    ) -> bool {
+        let Some(cluster) = self.cluster.as_ref() else {
+            return true;
+        };
+        let ttl = StdDuration::from_secs(300);
+        match parent {
+            Some(parent) => cluster.continue_flow(parent, key, account, ttl).await,
+            None => cluster.register_flow(key, account, ttl).await,
+        }
+        .unwrap_or(false)
+    }
+
     pub async fn configure_oidc(mut self) -> Result<Self> {
         let db = self.inner.lock().unwrap().tokens.db.clone();
         self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer, db).await?;
         Ok(self)
     }
-    pub(crate) fn combined_named_router(
+    pub(crate) async fn combined_named_router(
         self,
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
         fixture: bool,
-    ) -> Result<Router> {
+    ) -> Result<(Router, Vec<tokio::task::JoinHandle<()>>)> {
         ensure!(
             self.owner_hash.is_none()
                 && self
@@ -1378,7 +1487,38 @@ impl AuthorizationServer {
                     .is_some_and(|login| login.is_mock() == fixture),
             "named HTTPS requires verified matching OIDC mode without legacy owner bearer"
         );
-        self.combined_router(relay, oauth)
+        let (issuer, relay) = self.prepare_combined(relay, oauth)?;
+        let local = issuer.clone().finish_combined(relay.clone());
+        let mut forwarders = Vec::new();
+        let public = if issuer.cluster.is_some() {
+            let context = cluster_issuer_http::RouteContext {
+                issuer: issuer.clone(),
+                relay: relay.clone(),
+            };
+            forwarders.push(cluster_issuer_http::start(context.clone(), local.clone()).await?);
+            local
+                .layer(middleware::from_fn_with_state(
+                    context,
+                    cluster_issuer_http::route,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    issuer.clone(),
+                    issuer_host_gate,
+                ))
+        } else {
+            local
+        };
+        match relay.activate_cluster_forwarder().await {
+            Ok(Some(forwarder)) => forwarders.push(forwarder),
+            Ok(None) => {}
+            Err(e) => {
+                for forwarder in forwarders {
+                    forwarder.abort();
+                }
+                return Err(e);
+            }
+        }
+        Ok((public, forwarders))
     }
     fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
         tenant_client_record(
@@ -1846,10 +1986,18 @@ impl AuthorizationServer {
             .map(f))
     }
     pub fn combined_router(
-        mut self,
+        self,
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
     ) -> Result<Router> {
+        let (issuer, relay) = self.prepare_combined(relay, oauth)?;
+        Ok(issuer.finish_combined(relay))
+    }
+    fn prepare_combined(
+        mut self,
+        relay: crate::relay::Relay,
+        oauth: crate::oauth_resource::OAuthResource,
+    ) -> Result<(Self, crate::relay::Relay)> {
         let login = self
             .oidc
             .clone()
@@ -1869,12 +2017,16 @@ impl AuthorizationServer {
             "issuer/resource tenant mode mismatch"
         );
         self.shared_dashboard = true;
+        self.cluster = relay.cluster_runtime();
         let relay = relay
             .with_oauth_resource(Some(oauth))
             .with_admin_session(self.issuer.clone(), login)
             .with_pairing_issuer(self.clone());
+        Ok((self, relay))
+    }
+    fn finish_combined(self, relay: crate::relay::Relay) -> Router {
         let merged = relay.router().merge(self.clone().router());
-        Ok(merged.layer(middleware::from_fn_with_state(self, issuer_host_gate)))
+        merged.layer(middleware::from_fn_with_state(self, issuer_host_gate))
     }
     pub fn router(self) -> Router {
         let account_routes = self.tenant_mode;
@@ -1959,8 +2111,16 @@ fn response(status: StatusCode, value: Value) -> Response {
     secure((status, Json(value)).into_response())
 }
 fn secure(mut r: Response) -> Response {
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Only the signed, hash-addressed public Web asset handler can set
+    // this internal response extension. Authenticated/API/HTML responses
+    // retain the existing no-store policy.
+    if r.extensions()
+        .get::<crate::relay::web_channel::VerifiedImmutableWebAsset>()
+        .is_none()
+    {
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     r.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     r.headers_mut()
@@ -2009,6 +2169,141 @@ fn form(h: &HeaderMap, body: &Bytes) -> Option<HashMap<String, String>> {
     }
     parameters(body)
 }
+// The dispatch and receiving nodes must derive the same hashed routing key
+// from the original request using the issuer's own duplicate-aware parser.
+// A route lookup is not authorization; only the original handler may approve.
+pub(crate) fn cluster_route_key(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<crate::storage::cluster_transient::FlowKey> {
+    use crate::storage::cluster_transient::{FlowKey, FlowKind};
+
+    if method.as_str() == "POST"
+        && matches!(
+            uri.path(),
+            "/device/verify" | "/device/approve" | "/device/poll"
+        )
+    {
+        return crate::relay::pair_route_key(uri.path(), headers, body);
+    }
+    let (kind, key) = match (method.as_str(), uri.path()) {
+        ("GET", "/signin/callback") if body.is_empty() => {
+            let p = parameters(uri.query()?.as_bytes())?;
+            (FlowKind::OidcState, p.get("state")?.clone())
+        }
+        ("GET", "/signin/start" | "/authorize/resume") if body.is_empty() => {
+            let p = parameters(uri.query()?.as_bytes())?;
+            if !exactly(&p, &["consent_id"]) {
+                return None;
+            }
+            (FlowKind::Consent, p.get("consent_id")?.clone())
+        }
+        ("POST", "/authorize/browser-decision" | "/signin/logout") => {
+            let p = form(headers, body)?;
+            (FlowKind::Consent, p.get("consent_id")?.clone())
+        }
+        ("POST", "/token") => {
+            let p = form(headers, body)?;
+            if getp(&p, "grant_type") != "authorization_code" {
+                return None;
+            }
+            (FlowKind::AuthorizationCode, p.get("code")?.clone())
+        }
+        _ => return None,
+    };
+    // All current issuer-generated keys are URL-safe. Do not accept arbitrary
+    // strings or turn malformed inputs into routable request identities.
+    if key.is_empty() || key.len() > 4096 || !urlsafe(&key) {
+        return None;
+    }
+    Some(FlowKey {
+        kind,
+        hash: digest(&key),
+    })
+}
+
+#[cfg(test)]
+mod cluster_route_tests {
+    use super::*;
+    use crate::storage::cluster_transient::FlowKind;
+    use axum::http::{Method, Uri};
+
+    #[test]
+    fn recognized_routes_use_original_parser_and_exact_kind() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let key = |method: Method, uri: &str, body: &'static str| {
+            cluster_route_key(
+                &method,
+                &uri.parse::<Uri>().unwrap(),
+                &headers,
+                &Bytes::from_static(body.as_bytes()),
+            )
+        };
+        let consent = key(Method::GET, "/signin/start?consent_id=abc", "").unwrap();
+        assert_eq!(consent.kind, FlowKind::Consent);
+        assert_eq!(consent.hash, digest("abc"));
+        assert_eq!(
+            Some(consent),
+            key(Method::GET, "/authorize/resume?consent_id=abc", "")
+        );
+        assert_eq!(
+            Some(consent),
+            key(
+                Method::POST,
+                "/authorize/browser-decision",
+                "consent_id=abc&csrf=proof&decision=allow",
+            )
+        );
+        assert_eq!(
+            key(Method::GET, "/signin/callback?state=abc&code=external", "")
+                .unwrap()
+                .kind,
+            FlowKind::OidcState
+        );
+        assert_eq!(
+            key(
+                Method::POST,
+                "/token",
+                "grant_type=authorization_code&code=abc",
+            )
+            .unwrap()
+            .kind,
+            FlowKind::AuthorizationCode
+        );
+        for (method, uri, body) in [
+            (
+                Method::GET,
+                "/signin/start?consent_id=abc&consent_id=other",
+                "",
+            ),
+            (Method::GET, "/signin/start?consent_id=abc&extra=1", ""),
+            (Method::GET, "/signin/callback?state=abc&state=other", ""),
+            (Method::GET, "/signin/callback?state=abc%2Fdef", ""),
+            (Method::GET, "/authorize/resume/extra?consent_id=abc", ""),
+            (Method::POST, "/token", "grant_type=refresh_token&code=abc"),
+            (
+                Method::GET,
+                "/token?grant_type=authorization_code&code=abc",
+                "",
+            ),
+            (
+                Method::POST,
+                "/token",
+                "grant_type=authorization_code&code=abc&code=other",
+            ),
+            (Method::POST, "/account/login", "consent_id=abc"),
+        ] {
+            assert!(key(method, uri, body).is_none(), "unexpected routable path");
+        }
+    }
+}
+
 fn pkce_verifier(v: &str) -> bool {
     (43..=128).contains(&v.len()) && urlsafe(v)
 }
@@ -2052,7 +2347,7 @@ async fn register_client(
     let application_type = p.application_type.unwrap_or_else(|| {
         // OAuth web clients may omit the optional application_type field.
         // Only infer web when all supplied redirects are HTTPS and still
-        // require the explicit exact allowlist before creating a client.
+        // require a configured exact redirect or a supported platform pattern.
         if !p.redirect_uris.is_empty() && p.redirect_uris.iter().all(|r| r.starts_with("https://"))
         {
             "web".into()
@@ -2329,55 +2624,69 @@ async fn prepare_consent(
     if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
         return r;
     }
-    let mut i = s.inner.lock().unwrap();
-    let client = match s.client_locked(&i, getp(&p, "client_id")) {
-        Ok(v) => v,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authorization_storage_unavailable",
-            );
-        }
-    };
-    let Some(client) = client.filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
-    else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
-    };
-    let redirect = getp(&p, "redirect_uri").to_owned();
-    i.pending.retain(|_, p| p.deadline > Instant::now());
-    if !s.tenant_mode && i.pending.len() >= MAX {
-        return error(StatusCode::TOO_MANY_REQUESTS, "capacity");
-    }
-    let resources = if s.tenant_mode {
-        let estimate = crate::resources::METADATA_BYTES.saturating_add(
-            (query.len() + client.id.len() + client.name.len() + redirect.len()) as u64 * 2,
-        );
-        match crate::resources::global_memory_budget().reserve(estimate) {
-            Ok(v) => Some(Arc::new(v)),
+    let (id, client, redirect) = {
+        let mut i = s.inner.lock().unwrap();
+        let client = match s.client_locked(&i, getp(&p, "client_id")) {
+            Ok(v) => v,
             Err(_) => {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "authorization_temporarily_unavailable",
+                    "authorization_storage_unavailable",
                 );
             }
+        };
+        let Some(client) =
+            client.filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
+        else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        };
+        let redirect = getp(&p, "redirect_uri").to_owned();
+        i.pending.retain(|_, p| p.deadline > Instant::now());
+        if !s.tenant_mode && i.pending.len() >= MAX {
+            return error(StatusCode::TOO_MANY_REQUESTS, "capacity");
         }
-    } else {
-        None
+        let resources = if s.tenant_mode {
+            let estimate = crate::resources::METADATA_BYTES.saturating_add(
+                (query.len() + client.id.len() + client.name.len() + redirect.len()) as u64 * 2,
+            );
+            match crate::resources::global_memory_budget().reserve(estimate) {
+                Ok(v) => Some(Arc::new(v)),
+                Err(_) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_temporarily_unavailable",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let id = secret();
+        i.pending.insert(
+            digest(&id),
+            Pending {
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                redirect: redirect.clone(),
+                query,
+                deadline: Instant::now() + StdDuration::from_secs(300),
+                tenant_consent: None,
+                _resources: resources,
+            },
+        );
+        (id, client, redirect)
     };
-    let id = secret();
-    i.pending.insert(
-        digest(&id),
-        Pending {
-            client_id: client.id.clone(),
-            client_name: client.name.clone(),
-            redirect: redirect.clone(),
-            query,
-            deadline: Instant::now() + StdDuration::from_secs(300),
-            tenant_consent: None,
-            _resources: resources,
-        },
-    );
-    drop(i);
+    let key = FlowKey {
+        kind: FlowKind::Consent,
+        hash: digest(&id),
+    };
+    if !s.register_cluster_flow(None, key, None).await {
+        s.inner.lock().unwrap().pending.remove(&key.hash);
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_temporarily_unavailable",
+        );
+    }
     if headers
         .get(header::ACCEPT)
         .and_then(|h| h.to_str().ok())
@@ -2433,7 +2742,24 @@ async fn signin_start(
         return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
     }
     match oidc.start(id, &h) {
-        Ok((url, cookie)) => redirect_to(&url, &[cookie]),
+        Ok((url, cookie, hash)) => {
+            let key = FlowKey {
+                kind: FlowKind::OidcState,
+                hash,
+            };
+            let parent = FlowKey {
+                kind: FlowKind::Consent,
+                hash: digest(id),
+            };
+            if !s.register_cluster_flow(Some(parent), key, None).await {
+                oidc.discard_pending_flow(&hash);
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_login_unavailable",
+                );
+            }
+            redirect_to(&url, &[cookie])
+        }
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "identity_login_unavailable",
@@ -2456,7 +2782,20 @@ async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) ->
         return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
     }
     match oidc.start("__dashboard__", &h) {
-        Ok((url, cookie)) => redirect_to(&url, &[cookie]),
+        Ok((url, cookie, hash)) => {
+            let key = FlowKey {
+                kind: FlowKind::OidcState,
+                hash,
+            };
+            if !s.register_cluster_flow(None, key, None).await {
+                oidc.discard_pending_flow(&hash);
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_login_unavailable",
+                );
+            }
+            redirect_to(&url, &[cookie])
+        }
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "identity_login_unavailable",
@@ -2658,6 +2997,7 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         )
     };
     html = html.replace("{{CONTROLS}}", &controls);
+    html = html.replace("{{ICON}}", include_str!("../assets/ai-commander.svg"));
     let destination = Url::parse(&redirect)
         .expect("validated URL")
         .origin()
@@ -2835,100 +3175,128 @@ async fn decide_inner(
     let Ok(request) = OAuthRequest::from_request(req, &()).await else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let mut i = s.inner.lock().unwrap();
-    let owner = if let Some((expected, headers)) = tenant {
-        let Some(current) = s.browser_auth_locked_for_decision(&i, &headers, &expected) else {
-            return error(StatusCode::FORBIDDEN, "invalid_session");
-        };
-        if !i.pending.get(&digest(&p.consent_id)).is_some_and(|record| {
-            record.tenant_consent.as_ref() == Some(&expected) && record.deadline > Instant::now()
-        }) {
-            return error(StatusCode::BAD_REQUEST, "invalid_consent");
-        }
-        i.pending.remove(&digest(&p.consent_id));
-        let Some(db) = i.tokens.db.as_ref() else {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authorization_storage_unavailable",
-            );
-        };
-        let mut db = match db.lock() {
-            Ok(db) => db,
-            Err(_) => {
+    let parent = FlowKey {
+        kind: FlowKind::Consent,
+        hash: digest(&p.consent_id),
+    };
+    let account = tenant.as_ref().map(|(binding, _)| binding.account);
+    let (response, created) = {
+        let mut i = s.inner.lock().unwrap();
+        let owner = if let Some((expected, headers)) = tenant {
+            let Some(current) = s.browser_auth_locked_for_decision(&i, &headers, &expected) else {
+                return error(StatusCode::FORBIDDEN, "invalid_session");
+            };
+            if !i.pending.get(&digest(&p.consent_id)).is_some_and(|record| {
+                record.tenant_consent.as_ref() == Some(&expected)
+                    && record.deadline > Instant::now()
+            }) {
+                return error(StatusCode::BAD_REQUEST, "invalid_consent");
+            }
+            i.pending.remove(&digest(&p.consent_id));
+            let Some(db) = i.tokens.db.as_ref() else {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "authorization_storage_unavailable",
                 );
-            }
-        };
-        match db.ensure_oauth_subject(current) {
-            Ok(subject) => subject,
-            Err(_) => {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authorization_storage_unavailable",
-                );
-            }
-        }
-    } else {
-        if s.tenant_mode {
-            return error(StatusCode::FORBIDDEN, "invalid_session");
-        }
-        s.owner_subject.clone()
-    };
-    let local_registrar = match s.request_registrar(&i, &pending.client_id) {
-        Ok(v) => v,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authorization_storage_unavailable",
-            );
-        }
-    };
-    let Inner {
-        registrar, codes, ..
-    } = &mut *i;
-    let registrar = local_registrar.as_ref().unwrap_or(&*registrar);
-    codes.next_days = Some(grant_days);
-    let solicitor = FnSolicitor(move |_: &mut OAuthRequest, _: Solicitation<'_>| {
-        if p.allow {
-            OwnerConsent::Authorized(owner.clone())
-        } else {
-            OwnerConsent::Denied
-        }
-    });
-    let endpoint = Extended::extend_with(
-        Generic {
-            registrar: &*registrar,
-            authorizer: codes,
-            issuer: Vacant,
-            solicitor,
-            scopes: Vacant,
-            response: Vacant,
-        },
-        addons(),
-    );
-    let outcome = AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
-    i.codes.next_days = None;
-    match outcome {
-        Ok(r) => {
-            let mut response = r.into_response();
-            if let Some(location) = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| Url::parse(v).ok())
-            {
-                let mut location = location;
-                location.query_pairs_mut().append_pair("iss", &s.issuer);
-                if let Ok(value) = HeaderValue::from_str(location.as_str()) {
-                    response.headers_mut().insert(header::LOCATION, value);
+            };
+            let mut db = match db.lock() {
+                Ok(db) => db,
+                Err(_) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
+                }
+            };
+            match db.ensure_oauth_subject(current) {
+                Ok(subject) => subject,
+                Err(_) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
                 }
             }
-            secure(response)
+        } else {
+            if s.tenant_mode {
+                return error(StatusCode::FORBIDDEN, "invalid_session");
+            }
+            s.owner_subject.clone()
+        };
+        let local_registrar = match s.request_registrar(&i, &pending.client_id) {
+            Ok(v) => v,
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                );
+            }
+        };
+        let Inner {
+            registrar, codes, ..
+        } = &mut *i;
+        let registrar = local_registrar.as_ref().unwrap_or(&*registrar);
+        codes.next_days = Some(grant_days);
+        codes.next_created = None;
+        let solicitor = FnSolicitor(move |_: &mut OAuthRequest, _: Solicitation<'_>| {
+            if p.allow {
+                OwnerConsent::Authorized(owner.clone())
+            } else {
+                OwnerConsent::Denied
+            }
+        });
+        let endpoint = Extended::extend_with(
+            Generic {
+                registrar: &*registrar,
+                authorizer: codes,
+                issuer: Vacant,
+                solicitor,
+                scopes: Vacant,
+                response: Vacant,
+            },
+            addons(),
+        );
+        let outcome =
+            AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
+        i.codes.next_days = None;
+        let created = i.codes.next_created.take();
+        let response = match outcome {
+            Ok(r) => {
+                let mut response = r.into_response();
+                if let Some(location) = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| Url::parse(v).ok())
+                {
+                    let mut location = location;
+                    location.query_pairs_mut().append_pair("iss", &s.issuer);
+                    if let Ok(value) = HeaderValue::from_str(location.as_str()) {
+                        response.headers_mut().insert(header::LOCATION, value);
+                    }
+                }
+                secure(response)
+            }
+            Err(_) => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        };
+        (response, created)
+    };
+    if let Some(hash) = created {
+        let key = FlowKey {
+            kind: FlowKind::AuthorizationCode,
+            hash,
+        };
+        if !s.register_cluster_flow(Some(parent), key, account).await {
+            let mut i = s.inner.lock().unwrap();
+            i.codes.entries.remove(&hash);
+            i.codes.prune_metadata();
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_temporarily_unavailable",
+            );
         }
-        Err(_) => error(StatusCode::BAD_REQUEST, "invalid_request"),
     }
+    response
 }
 // Compatibility for the observed Google Antigravity public OAuth refresh
 // request format. These are exact, explicitly configured DCR callbacks, not
@@ -3364,6 +3732,7 @@ pub(crate) fn test_pairing_issuer(client_ids: &[&str]) -> AuthorizationServer {
         shared_dashboard: false,
         tenant_mode: false,
         account_http: None,
+        cluster: None,
     };
     let eligible = issuer.pairing_clients_fixture().unwrap();
     assert_eq!(eligible.len(), client_ids.len());
@@ -3384,6 +3753,34 @@ mod tests {
             redirect_uri: "http://127.0.0.1:9999/cb".parse().unwrap(),
             until: Utc::now() + Duration::minutes(5),
             extensions: Default::default(),
+        }
+    }
+    #[test]
+    fn gemini_dynamic_redirects_remain_exact_and_platform_scoped() {
+        for host in [
+            "oauth-redirect.googleusercontent.com",
+            "oauth-redirect-sandbox.googleusercontent.com",
+            "oauth-redirect-test.googleusercontent.com",
+        ] {
+            for path in ["r", "a"] {
+                let raw = format!("https://{host}/{path}/synthetic-user_bound-123");
+                assert!(valid_redirect(&raw, "web", &[]));
+                assert!(!valid_redirect(&raw, "native", &[]));
+            }
+        }
+        for raw in [
+            "https://oauth-redirect.googleusercontent.com.evil.invalid/r/test",
+            "https://evil.invalid/r/test",
+            "http://oauth-redirect.googleusercontent.com/r/test",
+            "https://oauth-redirect.googleusercontent.com:8443/r/test",
+            "https://oauth-redirect.googleusercontent.com/r/",
+            "https://oauth-redirect.googleusercontent.com/r/x/y",
+            "https://oauth-redirect.googleusercontent.com/r/x%2Fy",
+            "https://oauth-redirect.googleusercontent.com/r/x?next=test",
+            "https://oauth-redirect.googleusercontent.com/r/x#fragment",
+            "https://oauth-redirect.googleusercontent.com/z/test",
+        ] {
+            assert!(!valid_redirect(raw, "web", &[]), "{raw}");
         }
     }
     #[test]

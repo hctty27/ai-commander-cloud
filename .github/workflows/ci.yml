@@ -12,6 +12,9 @@ permissions:
 concurrency:
   group: cloud-ci-${{ github.ref }}-${{ github.event_name == 'push' && github.run_id || 'branch' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # One exact native source pin for the debug and release profiles.
+  NATIVE_FIXTURE_REV: 84e14b94f62d4cd2d4e329b2c812c4eb61d90ad0
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -40,7 +43,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.cloud == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:19
@@ -82,22 +85,27 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
-
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 45df93ac91bff21f0c008ff0a320345f75b15abd
-          path: fixture-file-transfer-agent
+          ref: ${{ env.NATIVE_FIXTURE_REV }}
+          path: fixture-shared-space-agent
           persist-credentials: false
-      - name: Build exact native transfer fixture once for both database tests
+      - name: Build exact native debug fixture once for all shared and transfer tests
         run: |
-          test "$(git -C fixture-file-transfer-agent rev-parse HEAD)" = 45df93ac91bff21f0c008ff0a320345f75b15abd
-          # Preserve cached third-party dependencies, but never reuse a
-          # previous checked-out native/protocol package fingerprint.
-          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-file-transfer-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
-          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-file-transfer-agent/Cargo.toml --bin agent
+          set -euo pipefail
+          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = "$NATIVE_FIXTURE_REV"
+          # Preserve cached dependencies; never reuse checked-out package fingerprints.
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-shared-space-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-shared-space-agent/Cargo.toml --bin agent
+          cp target/debug/agent target/debug/shared-space-agent
           cp target/debug/agent target/debug/file-transfer-agent
-          sha256sum target/debug/file-transfer-agent
+          cmp target/debug/shared-space-agent target/debug/file-transfer-agent
+          sha256sum target/debug/shared-space-agent
+      - name: Actual shared-space delegated native WSS and local interactive consent (isolated SQLite fixture)
+        run: |
+          python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
+          AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
@@ -112,7 +120,7 @@ jobs:
           cp target/debug/agent target/debug/file-transfer-v1-agent
           sha256sum target/debug/file-transfer-v1-agent
           test "$(sha256sum target/debug/file-transfer-v1-agent | cut -d' ' -f1)" != "$(sha256sum target/debug/file-transfer-agent | cut -d' ' -f1)"
-      - name: Test fresh PostgreSQL and offline SQLite migration
+      - name: Test fresh PostgreSQL tenancy and cluster authority
         env:
           AIC_POSTGRES_TLS: disable
           AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
@@ -122,10 +130,28 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+      - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_http
+          bash .github/scripts/test_cluster_broker.sh
+      - name: Actual independent signed Web activation and rollback
+        run: AIC_TEST_WEB_ACTIVATION=1 python3 tests/tenant_account_http.py
+      - name: Test PostgreSQL and offline SQLite migration plus native matrices
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
+        run: |
+          set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
-          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP
@@ -142,6 +168,7 @@ jobs:
           python3 tests/historical_installer_pins.py
           python3 .github/scripts/test_cloud_release.py
           python3 .github/scripts/test_cloud_r2_layout.py
+          python3 .github/scripts/test_web_r2_layout.py
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           curl -fsSL --retry 3 --max-time 180 https://github.com/hctty27/ai-commander/releases/download/linux-agent-v0.3.10/component-channel.tar.gz -o "$d/channel.tar.gz"
@@ -152,6 +179,81 @@ jobs:
           ! python3 .github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test ! -e "$d/releases/windows"
 
+
+
+  cloud-release-native:
+    needs: plan
+    if: needs.plan.outputs.cloud == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: ${{ env.NATIVE_FIXTURE_REV }}
+          path: fixture-shared-space-agent
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: release-native
+      - name: Build actual production-profile Cloud and exact native Agent once
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = "$NATIVE_FIXTURE_REV"
+          cargo build --locked --release --bins
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --release --locked --manifest-path fixture-shared-space-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --release --manifest-path fixture-shared-space-agent/Cargo.toml --bin agent
+          sha256sum target/release/server target/release/agent
+          # The compatibility/old Agent fixture consumes this immutable staged binary.
+          python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
+          echo "AIC_TEST_CLOUD_BIN_DIR=$PWD/target/release" >> "$GITHUB_ENV"
+          echo "AIC_SHARED_AGENT_BIN=$PWD/target/release/agent" >> "$GITHUB_ENV"
+          echo "AIC_SHARED_OLD_AGENT_BIN=$PWD/target/debug/agent" >> "$GITHUB_ENV"
+      - name: Prepare independent disposable PostgreSQL databases
+        env:
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_http
+          echo "AIC_TEST_PG_CONTAINER=$AIC_TEST_PG_CONTAINER" >> "$GITHUB_ENV"
+      - name: Release-profile standalone shared native SQLite and migrated PostgreSQL19
+        env:
+          AIC_TEST_SHARED_SPACE: "1"
+          AIC_TEST_SHARED_HTTP: "1"
+          AIC_TENANT_RELAY_MATRIX: "1"
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
+        # One invocation exercises fresh SQLite, actual offline migration,
+        # then the separately restored PostgreSQL native matrix. Ordinary
+        # transfers and slow hash regressions remain in cloud-linux.
+        run: python3 tests/tenant_account_http.py
+      - name: Release-profile HAProxy, TLS NATS and cross-node shared PostgreSQL19
+        env:
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
+        run: AIC_FILE_TRANSFER_AGENT="$PWD/target/release/agent" bash .github/scripts/test_cluster_broker.sh --release-native-fixture
+      - name: Release-profile actual isolated Linux UID0 shared native WSS
+        run: AIC_TEST_SHARED_SPACE=1 AIC_TEST_ROOT_SHARED=1 python3 tests/tenant_account_http.py
+      - name: Release-profile old Agent without shared capability (actual denial)
+        run: AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_OLD_AGENT=1 python3 tests/tenant_account_http.py
 
   frontend:
     needs: plan

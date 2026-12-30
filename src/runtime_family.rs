@@ -60,6 +60,7 @@ fn access(grant: &TransferGrant) -> Access {
         scope: Scope::Tenant(grant.account),
         client: Some(grant.client_id.clone()),
         grant: Some(grant.clone()),
+        forward_digest: None,
     }
 }
 
@@ -128,6 +129,15 @@ pub(super) struct Registry {
     retained: Mutex<HashMap<Uuid, Retained>>,
 }
 impl Registry {
+    pub(super) fn retained_live(&self) -> usize {
+        let now = Instant::now();
+        self.retained
+            .lock()
+            .unwrap()
+            .values()
+            .map(|r| r.leases.values().filter(|l| l.expires > now).count())
+            .sum()
+    }
     fn take(&self, device: Uuid) -> HashMap<Uuid, Lease> {
         self.retained
             .lock()
@@ -601,13 +611,14 @@ impl Session {
     // previously issued acknowledgements first; do not renew idle contexts
     // during a prepared update, whose native aggregate busy gate protects
     // all active owner work.
-    pub(super) async fn quiesce(&mut self, socket: &mut WebSocket) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self
-            .leases
+    pub(super) fn has_pending_controls(&self) -> bool {
+        self.leases
             .values()
             .any(|entry| entry.pending_renew.is_some() || entry.withdraw_sent.is_some())
-        {
+    }
+    pub(super) async fn quiesce(&mut self, socket: &mut WebSocket) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.has_pending_controls() {
             let frame = tokio::time::timeout_at(deadline, receive_frame(socket)).await??;
             ensure!(
                 self.acknowledge(frame)?.is_none(),
@@ -620,12 +631,22 @@ impl Session {
     // Before sending a new tool request, verify that actual captured MCP
     // family and device authority still exist. Capacity refusal never sends
     // an unscoped fallback. The caller has not yet marked the tool executing.
+    pub(super) fn allocate_open_sequence(&mut self) -> Result<u64> {
+        let sequence = self
+            .open_sequence
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("family open sequence exhausted"))?;
+        self.open_sequence = sequence;
+        Ok(sequence)
+    }
+
     pub(super) async fn open(
         &mut self,
         s: &Relay,
         socket: &mut WebSocket,
         stamp: &FullRuntimeStamp,
         caller: &Access,
+        existing_only: bool,
     ) -> Result<Option<Uuid>> {
         let Some(grant) = caller.grant.clone() else {
             return Ok(None);
@@ -674,14 +695,13 @@ impl Session {
                 })
                 .map(|_| id));
         }
+        if existing_only {
+            return Ok(None);
+        }
         let Ok(memory) = global_memory_budget().reserve(METADATA_BYTES) else {
             return Ok(None);
         };
-        let sequence = self
-            .open_sequence
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("family open sequence exhausted"))?;
-        self.open_sequence = sequence;
+        let sequence = self.allocate_open_sequence()?;
         let id = Uuid::new_v4();
         let current = FamilyStamp::from_stamp(stamp);
         let sent = Instant::now();

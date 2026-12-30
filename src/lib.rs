@@ -4,6 +4,7 @@ mod account_mail;
 mod call_results;
 pub mod calls;
 mod cimd;
+pub mod cluster_operator;
 pub mod db;
 mod device_binding;
 mod device_groups;
@@ -15,6 +16,9 @@ mod oidc_login;
 pub mod relay;
 #[path = "file_transfer_resources.rs"]
 mod resources;
+mod shared_space_http;
+#[allow(dead_code)]
+mod shared_spaces;
 mod storage;
 pub mod support;
 mod tenant_migration;

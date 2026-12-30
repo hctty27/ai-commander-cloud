@@ -6,6 +6,7 @@ import { mountPairPanel } from './pairing.ts';
 import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 import { mountAccountViews } from './account-view';
+import { mountSharedSpaces } from './shared-spaces';
 import { mountAuthorizedClients } from './authorized-clients';
 import { readAuthorizedClientPage } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
@@ -13,6 +14,7 @@ import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle 
 const zh={
   "Main navigation":"主导航",
   "Devices":"设备",
+  "Shared spaces":"共享空间",
   "Pairing":"配对",
   "AI assistants":"AI 助手",
   "Account":"账户",
@@ -152,6 +154,21 @@ const zh={
   "Cancel": "取消",
   "Connect an AI assistant": "连接 AI 助手",
   "Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.": "在 ChatGPT、Claude 或 Codex 中添加下方地址。",
+  "Select AI client": "选择 AI 客户端",
+  "Other": "其他",
+  "Connection guide": "接入指南",
+  "Set up with your AI": "让 AI 帮你接入",
+  "Copy the setup prompt into your AI client. Sign in yourself when asked.": "将接入提示词发送给 AI，浏览器授权时由你登录确认。",
+  "Copy setup prompt": "复制接入提示词",
+  "Setup prompt": "接入提示词",
+  "Copy the setup prompt manually": "复制失败，请手动复制接入提示词",
+  "Manual setup": "手动接入",
+  "Copy command": "复制命令",
+  "AI-assisted setup": "AI 辅助接入",
+  "Open Gemini Apps": "打开 Gemini 应用",
+  "Open Claude Connectors": "打开 Claude 连接器",
+  "Open ChatGPT Plugins": "打开 ChatGPT 插件",
+  "Official client documentation": "官方接入文档",
   "MCP server URL": "MCP 服务器地址",
   "Copy": "复制",
   "This preview uses a loopback address. Public deployment is not enabled.": "当前预览使用本地回环地址，未启用公网部署。",
@@ -243,7 +260,7 @@ function applyLocale(){
  for(const n of document.querySelectorAll('[data-i18n]'))n.textContent=t(n.dataset.i18n);
  for(const n of document.querySelectorAll('[data-placeholder]'))n.placeholder=t(n.dataset.placeholder);
  for(const n of document.querySelectorAll('[data-aria]'))n.setAttribute('aria-label',t(n.dataset.aria));
- languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);accountViews.setLocale(locale);authorizedClientView.setLocale(locale);
+ languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);accountViews.setLocale(locale);authorizedClientView.setLocale(locale);sharedSpaceView.setLocale(locale);
  if(loggedIn()){renderDevices();renderUsage()}
  if(lastMessage)$('message').textContent=t(lastMessage.key,lastMessage.values);
 }
@@ -272,7 +289,7 @@ async function maybeRenewSession(){
 document.addEventListener('pointerdown',()=>void maybeRenewSession(),{passive:true});
 document.addEventListener('keydown',()=>void maybeRenewSession());
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void maybeRenewSession()});
-let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
+let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false,sharedSpaces:false};
 let authorizedClientRows=[],authorizedClientRevision=0,authorizedClientNavigation={previous:null,next:null};
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
 function ensureSession(epoch){if(epoch!==sessionEpoch)throw new StaleSession()}
@@ -564,16 +581,17 @@ async function refreshUsage(epoch=sessionEpoch){
   if(epoch===sessionEpoch&&revision===usageRevision){usageBusy=false;$('usage-loading').hidden=true;}
  }
 }
-const consoleViews=['devices','pair','clients','usage','account'];
+const consoleViews=['devices','pair','clients','usage','spaces','account'];
 function showConsoleView(view,focus=false){
  if(focus)for(const menu of document.querySelectorAll('details.compact-menu[open]'))menu.open=false;
- if(!consoleViews.includes(view)||view==='account'&&!accountCapabilities.identity||view==='usage'&&!monthlyUsageEnabled)view='devices';
+ if(!consoleViews.includes(view)||view==='account'&&!accountCapabilities.identity||view==='usage'&&!monthlyUsageEnabled||view==='spaces'&&!accountCapabilities.sharedSpaces)view='devices';
  for(const section of document.querySelectorAll('[data-console-view]'))section.hidden=section.dataset.consoleView!==view;
  for(const link of document.querySelectorAll('[data-console-nav]')){
    if(link.dataset.consoleNav===view)link.setAttribute('aria-current','page');
    else link.removeAttribute('aria-current');
  }
  if(view==='usage')void refreshUsage();
+ sharedSpaceView.show(view==='spaces');
  if(focus){
    window.scrollTo({top:0,behavior:'auto'});
    const heading=document.querySelector('[data-console-view="'+view+'"] h1');
@@ -599,6 +617,7 @@ function invalidateSession(){
  authorizedClientRows=[];authorizedClientNavigation={previous:null,next:null};++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;document.body.removeAttribute('data-console');document.querySelector('[data-console-nav=account]').hidden=true;
+ sharedSpaceView.enable(false);document.querySelector('[data-console-nav=spaces]').hidden=true;accountCapabilities.sharedSpaces=false;
  accountViews.setIdentity(null);deviceView.update([],locale,emptyGroups(),false,sessionEpoch);pairView.setLocalizedInstallers(false);pairView.reset();
  $('reload').disabled=false;$('reload').setAttribute('aria-busy','false');
 }
@@ -617,7 +636,7 @@ async function enterDashboard(signal,epoch=sessionEpoch){
  await refresh(signal,epoch);ensureSession(epoch);
  $('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;
  const identity=accountCapabilities.identity;
- accountViews.setIdentity(identity);$('account-root').hidden=!identity;document.querySelector('[data-console-nav=account]').hidden=!identity;document.body.dataset.console='ready';document.querySelector('[data-console-nav=usage]').hidden=!monthlyUsageEnabled;showConsoleView(currentConsoleView());
+ accountViews.setIdentity(identity);$('account-root').hidden=!identity;document.querySelector('[data-console-nav=account]').hidden=!identity;document.body.dataset.console='ready';document.querySelector('[data-console-nav=usage]').hidden=!monthlyUsageEnabled;sharedSpaceView.enable(accountCapabilities.sharedSpaces);document.querySelector('[data-console-nav=spaces]').hidden=!accountCapabilities.sharedSpaces;showConsoleView(currentConsoleView());
  $('authorized-clients').hidden=!accountCapabilities.authorizedClients;
  if(accountCapabilities.authorizedClients)void refreshAuthorizedClients(epoch);
  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);
@@ -671,7 +690,7 @@ async function initAuth(){
  invalidateSession();
  const epoch=sessionEpoch,controller=new AbortController();
  authInitController=controller;
- accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
+ accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false,sharedSpaces:false};
  mode='loading';
  $('signin').hidden=true;
  $('app').hidden=true;
@@ -771,10 +790,11 @@ const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
  error=>error instanceof StaleSession?'':t(error instanceof UiError?error.key:'Request failed. Please try again.',error instanceof UiError?error.values:{}),
  ()=>{});
-const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
+const connectorView=mountConnector(locale,t,async (value,kind)=>{const warning=kind==='prompt'?'Copy the setup prompt manually':kind==='command'?'Copy the command from the field':'Copy the URL from the field';try{await navigator.clipboard.writeText(value);clearMatchingMessage(warning);return true}catch{message(warning,true);return false}});
 const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient,pageAuthorizedClients,pageAuthorizedFamilies);
 $('reload-clients').onclick=()=>void refreshAuthorizedClients().catch(e=>showError(e));
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
+const sharedSpaceView=mountSharedSpaces(locale,request);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);
 const themeControl=mountTheme(locale,initialTheme,(value)=>{applyTheme(value,true);themeControl.setMode(value)});

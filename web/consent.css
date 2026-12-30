@@ -33,6 +33,7 @@ body {
 }
 main { width: min(100%, 570px); padding: clamp(20px, 5vw, 38px); background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 14px 52px #14203309; border-radius: 20px; }
 header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 19px; font-weight: 700; letter-spacing: -.035em; }
+header svg { width:36px; height:36px; flex:none; }
 header span { color: var(--accent); background: var(--tint); font-size: 12px; font-weight: 600; letter-spacing: 0; padding: 4px 10px; border-radius: 16px; margin-left: auto; }
 h1 { margin: 32px 0 8px; font-size: clamp(24px, 5vw, 32px); line-height: 1.2; letter-spacing: -.035em; }
 p { color: var(--muted); margin: 0; }
@@ -55,6 +56,6 @@ form + form button { margin: 10px auto 0; border: 0; font-size: 14px; color: var
   dl { grid-template-columns: 100%; gap: 3px; }
   dd + dt { margin-top: 10px; }
   header { font-size: 16px; }
-  header svg { width: 30px; }
+  header svg { width: 30px; height: 30px; }
   header span { padding-inline: 6px; font-size: 11px; }
 }

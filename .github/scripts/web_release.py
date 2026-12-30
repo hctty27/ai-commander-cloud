@@ -36,7 +36,7 @@ def verify_files(files):
     require(set(files) >= {"index.html", "manifest.json", "_headers"}, "missing static files")
     manifest = json.loads(files["manifest.json"])
     require(manifest["format"] == 1 and manifest["version"] == version()
-            and manifest["same_origin_config"] == "/assets/dashboard-config.js", "wrong Web identity")
+            and manifest["api_contract"] == 1 and manifest["same_origin_config"] == "/assets/dashboard-config.js", "wrong Web identity")
     require(len(manifest["assets"]) == 4, "invalid assets")
     expected = {"index.html", "manifest.json", "_headers"}
     for asset in manifest["assets"]:
@@ -111,6 +111,7 @@ def verify(dist, public, published):
     manifest = json.loads(raw)
     require(manifest["component"] == "web" and manifest["tag"] == "web-" + v
             and manifest["version"] == v and manifest["published"] is published
+            and manifest["api_contract"] == 1
             and manifest["publisher_public_key_id"] == digest(public), "wrong release identity")
     require(manifest["source_commit"] == git("rev-parse", "HEAD")
             and manifest["source_tree"] == git("rev-parse", "HEAD^{tree}"), "wrong source")
@@ -132,7 +133,7 @@ def assemble(static, dist, key, public, published, run):
     require(openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:] == public,
             "Web signing key mismatch")
     manifest = {"component": "web", "version": v, "tag": "web-" + v,
-                "published": published, "publisher_public_key_id": digest(public),
+                "published": published, "api_contract": 1, "publisher_public_key_id": digest(public),
                 "source_commit": git("rev-parse", "HEAD"), "source_tree": git("rev-parse", "HEAD^{tree}"),
                 "build_ci_run": int(run), "package": {"name": name, **pin(raw)},
                 "members": {name: pin(content) for name, content in sorted(files.items())}}

@@ -1,4 +1,4 @@
-//! Browser-only grouping. Device selection and MCP authorization never use group IDs.
+//! Browser-managed grouping. Device selection and MCP authorization never use group IDs.
 use super::*;
 use crate::device_groups::{Change, checked_name};
 pub(super) fn routes() -> Router<Relay> {

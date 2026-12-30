@@ -39,6 +39,7 @@ pub(crate) struct PostgresConfig {
     dsn: String,
     plain: bool,
     ca_file: Option<std::path::PathBuf>,
+    shared_cluster: bool,
 }
 impl PostgresConfig {
     pub(crate) fn from_env() -> Result<Self> {
@@ -58,6 +59,7 @@ impl PostgresConfig {
             dsn,
             plain,
             ca_file,
+            shared_cluster: false,
         })
     }
     pub(super) fn connect(&self) -> Result<Client> {
@@ -99,6 +101,87 @@ impl PostgresConfig {
             .map_err(|_| anyhow::anyhow!("PostgreSQL TLS connection failed"))
     }
 }
+// Serialize startup/migration across shared cluster processes. The per-schema
+// shared session locks remain held afterwards and exclude legacy standalone
+// processes using their original exclusive locks. Do not expose a cluster
+// configuration directly from environment until the full runtime is ready.
+const CLUSTER_STARTUP_LOCK: i64 = 0x4149435f53544152;
+
+pub(crate) struct ClusterStartup {
+    config: PostgresConfig,
+    close: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ClusterStartup {
+    pub(crate) fn open(config: &PostgresConfig) -> Result<Self> {
+        let mut config = config.clone();
+        config.shared_cluster = true;
+        let worker_config = config.clone();
+        let (close, closed) = mpsc::channel();
+        let (init, ready) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("postgres-cluster-startup".into())
+            .spawn(move || {
+                let result = (|| -> Result<Client> {
+                    let mut client = worker_config.connect()?;
+                    ensure!(
+                        client
+                            .query_one("SELECT pg_try_advisory_lock($1)", &[&CLUSTER_STARTUP_LOCK])?
+                            .get::<_, bool>(0),
+                        "another cluster startup is in progress"
+                    );
+                    // Prove standalone exclusion before schema work starts. The
+                    // normal runtime connections obtain their own shared locks.
+                    for schema in [Schema::Auth, Schema::Relay] {
+                        ensure!(
+                            client
+                                .query_one(
+                                    "SELECT pg_try_advisory_lock_shared($1)",
+                                    &[&schema.lock()]
+                                )?
+                                .get::<_, bool>(0),
+                            "standalone PostgreSQL server must stop before cluster startup"
+                        );
+                    }
+                    Ok(client)
+                })();
+                match result {
+                    Ok(client) => {
+                        if init.send(Ok(())).is_ok() {
+                            let _ = closed.recv();
+                        }
+                        drop(client);
+                    }
+                    Err(error) => {
+                        let _ = init.send(Err(redact_error(error)));
+                    }
+                }
+            })?;
+        ready
+            .recv()
+            .context("cluster startup guard unavailable")??;
+        Ok(Self {
+            config,
+            close: Some(close),
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn config(&self) -> &PostgresConfig {
+        &self.config
+    }
+}
+
+impl Drop for ClusterStartup {
+    fn drop(&mut self) {
+        self.close.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub(super) fn redact_error(e: anyhow::Error) -> anyhow::Error {
     if let Some(pg) = e.downcast_ref::<postgres::Error>() {
         let state = pg.code().map(|v| v.code()).unwrap_or("connection");
@@ -109,12 +192,14 @@ pub(super) fn redact_error(e: anyhow::Error) -> anyhow::Error {
 }
 type Job = Box<dyn FnOnce(&mut Client) + Send>;
 pub(crate) struct Connection {
+    shared_cluster: bool,
     tasks: Option<mpsc::Sender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Connection {
     pub(super) fn open(config: &PostgresConfig, schema: Schema) -> Result<Self> {
         let config = config.clone();
+        let shared_cluster = config.shared_cluster;
         let (tasks, rx) = mpsc::channel::<Job>();
         let (init, ready) = mpsc::sync_channel(1);
         let worker=thread::Builder::new().name(format!("postgres-{}",schema.name())).spawn(move||{
@@ -122,7 +207,8 @@ impl Connection {
                 let mut c=config.connect()?;
                 // Lock before inspecting or creating any schema; other
                 // instances trying this same logical database fail closed.
-                ensure!(c.query_one("SELECT pg_try_advisory_lock($1)", &[&schema.lock()])?.try_get::<_,bool>(0)?,"PostgreSQL store already in use");
+                let acquire = if config.shared_cluster { "SELECT pg_try_advisory_lock_shared($1)" } else { "SELECT pg_try_advisory_lock($1)" };
+                ensure!(c.query_one(acquire, &[&schema.lock()])?.try_get::<_,bool>(0)?,"PostgreSQL store already in use or incompatible deployment mode");
                 c.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {0}; SET search_path TO {0}, pg_catalog; SET statement_timeout='15s'; SET lock_timeout='5s'; SET idle_in_transaction_session_timeout='60s';",schema.name()))?;
                 Ok(c)
             })();
@@ -135,9 +221,13 @@ impl Connection {
             .recv()
             .context("PostgreSQL connector stopped before readiness")??;
         Ok(Self {
+            shared_cluster,
             tasks: Some(tasks),
             worker: Some(worker),
         })
+    }
+    pub(super) fn is_shared_cluster(&self) -> bool {
+        self.shared_cluster
     }
     fn call<T: Send + 'static>(
         &self,

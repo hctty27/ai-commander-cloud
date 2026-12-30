@@ -10,6 +10,10 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("cluster-control") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        return ai_commander_cloud::cluster_operator::cli(&args).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("migrate-sqlite-to-postgres") {
         let args: Vec<_> = std::env::args_os().collect();
         ensure!(

@@ -205,6 +205,27 @@ body[data-console="ready"] main { align-items:start; }
 #copy-endpoint { color:var(--accent); }
 #copy-endpoint:hover { background:var(--tint); }
 #endpoint-notice { margin-top:10px; }
+.client-groups { display:grid; gap:12px; margin-bottom:16px; }
+.client-group h3 { margin:0 0 7px; font-size:12px; font-weight:650; color:var(--muted); }
+.client-picker { display:flex; flex-wrap:wrap; gap:7px; }
+.client-choice { border:1px solid var(--rule); background:var(--paper); color:var(--muted); font-size:13px; font-weight:600; padding:7px 11px; border-radius:8px; min-height:44px; min-width:44px; white-space:nowrap; }
+.client-choice:hover { color:var(--ink); background:var(--soft); }
+.client-choice[aria-pressed=true] { color:var(--accent); background:var(--tint); border-color:var(--accent); }
+.client-guide-panel { display:grid;gap:13px; padding:16px; background:var(--soft); border:1px solid var(--rule); border-radius:10px; margin-bottom:20px; min-width:0; }
+.client-guide-top { display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap; }
+.client-guide-top strong { font-size:14px; font-weight:650; }
+.client-guide-top p { margin:3px 0 0;color:var(--muted);font-size:13px;line-height:1.45; }
+.client-guide-top .primary { flex:none; }
+.guide-command { display:grid;gap:5px;min-width:0; }
+.guide-command-label { font-size:12px;font-weight:600;color:var(--muted); }
+.guide-command-box { display:flex;align-items:flex-start;gap:10px;background:var(--paper);border:1px solid var(--rule);border-radius:8px;padding:10px;min-width:0; }
+.guide-command-box pre { flex:1;margin:0;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 var(--mono);color:var(--ink); }
+.guide-command-box button { flex:none;color:var(--accent);white-space:nowrap; }
+.guide-steps { margin:0;padding-inline-start:19px;display:grid;gap:5px;font-size:13px;color:var(--muted);line-height:1.5; }
+.client-guide-docs { font-size:12px;font-weight:600;justify-self:start;color:var(--accent); }
+#manual-client-prompt { width:100%; min-width:0; padding:10px; background:var(--paper); border:1px solid var(--rule); border-radius:8px; color:var(--ink); font:13px/1.5 var(--mono); resize:vertical; }
+@media (max-width:480px) { .client-guide-top .primary { width:100%;text-align:center;justify-content:center; } .guide-command-box { flex-wrap:wrap; } .guide-command-box pre { flex-basis:100%; } .guide-command-box button { margin-inline-start:auto; } }
+
 .message {
   position: fixed; z-index: 90;
   top: max(var(--message-top, 12px), calc(env(safe-area-inset-top) + 12px));

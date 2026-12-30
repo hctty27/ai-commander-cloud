@@ -60,6 +60,38 @@ def check(browser,engine,origin,local,width,locale):
     expect(copy.locator('span[aria-live="polite"]')).to_have_text("已复制" if zh else "Copied")
     assert page.locator("#message").text_content()==""
     assert page.evaluate("window.__connectorCopied")==origin+"/mcp"
+    assert page.locator('[data-client-guide]').count()==10
+    expect(page.locator('[data-client-guide=chatgpt]')).to_have_attribute('aria-pressed','true')
+    assert page.locator('#copy-client-prompt').count()==0
+    for manual,link in [('gemini','https://gemini.google.com/apps'),('claude-web','https://claude.ai/settings/connectors')]:
+        page.locator(f'[data-client-guide={manual}]').click()
+        assert page.locator('#copy-client-prompt').count()==0
+        expect(page.locator('.client-guide-top a')).to_have_attribute('href',link)
+    page.locator('[data-client-guide=chatgpt]').click()
+    assert page.locator('.client-group').count()==2
+    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('gemini-cli','gemini mcp add'),('workbuddy','streamableHttp')]:
+        selected=page.locator(f'[data-client-guide={client}]');selected.tap() if touch else selected.click()
+        expect(selected).to_have_attribute('aria-pressed','true')
+        prompt=page.locator('#copy-client-prompt');prompt.tap() if touch else prompt.click()
+        expect(prompt).to_have_text('已复制' if zh else 'Copied')
+        payload=page.evaluate('window.__connectorCopied')
+        assert origin+'/mcp' in payload and command in payload and 'list_devices' in payload and 'mcp:access' in payload
+        direct=page.locator('#copy-client-command');direct.tap() if touch else direct.click()
+        expect(direct).to_have_text('已复制' if zh else 'Copied')
+        assert command in page.evaluate('window.__connectorCopied')
+        assert page.evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1')
+    other=page.locator('[data-client-guide=other]');other.tap() if touch else other.click()
+    assert page.locator('#copy-client-command').count()==0
+    expect(page.locator('#copy-client-prompt')).to_have_text('复制接入提示词' if zh else 'Copy setup prompt')
+    page.evaluate("window.__clipboardFail=true")
+    prompt=page.locator('#copy-client-prompt');prompt.tap() if touch else prompt.click()
+    expect(page.locator('#manual-client-prompt')).to_be_visible()
+    assert origin+'/mcp' in page.locator('#manual-client-prompt').input_value()
+    page.evaluate("window.__clipboardFail=false")
+    prompt.tap() if touch else prompt.click()
+    expect(page.locator('#manual-client-prompt')).to_have_count(0)
+    assert page.locator('#message').text_content()==""
+    page.locator('[data-client-guide=chatgpt]').click()
     trigger=page.locator("#language-trigger")
     if touch:trigger.tap()
     else:trigger.click()

@@ -1,4 +1,4 @@
-//! Browser presentation metadata, never an authorization input.
+//! Device grouping presentation metadata, never an authorization input.
 use serde::Serialize;
 use uuid::Uuid;
 

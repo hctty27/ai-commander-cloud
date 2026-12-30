@@ -7,6 +7,8 @@ ORIGIN='https://dashboard.test'
 TARGET='11111111-2222-4333-8444-555555555555'
 GROUP='22222222-3333-4444-8555-666666666666'
 OFFER='11111111-1222-4333-8444-555555555555'
+MEMBER_A='33333333-4444-4555-8666-777777777777'
+MEMBER_B='44444444-5555-4666-8777-888888888888'
 OUT=Path('apple-dashboard-preview');OUT.mkdir(exist_ok=True)
 
 def exercise(browser,locale,width):
@@ -14,7 +16,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,126)]
-    state={'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    state={'spaces':[],'pending':[],'sharing_available':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -22,7 +24,32 @@ def exercise(browser,locale,width):
             name=path.split('/')[-1];file=ROOT/'web'/name
             if name=='commander-icon.svg':file=ROOT/'assets/ai-commander.svg'
             if file.exists():return r.fulfill(path=str(file))
-        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','monthly_usage':True,'google_link_available':True,'authorized_clients':True}
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','monthly_usage':True,'google_link_available':True,'authorized_clients':True,'shared_spaces':True}
+        elif path=='/account/shared-spaces':
+            if r.request.method=='POST':
+                assert r.request.headers.get('x-aic-csrf')=='fixture'
+                state['spaces'].append({'id':GROUP,'name':r.request.post_data_json['name'],'role':'owner'})
+                body={'id':GROUP}
+            else:body={'spaces':state['spaces'],'device_sharing_available':state['sharing_available']}
+        elif path=='/account/shared-spaces/'+GROUP+'/members':body={'members':[]}
+        elif path=='/account/shared-spaces/'+GROUP+'/invite':
+            assert r.request.headers.get('x-aic-csrf')=='fixture'
+            assert r.request.post_data_json=={'email':'fixture@example.invalid','send_email':True,'locale':'zh-CN' if locale.startswith('zh') else 'en'}
+            body={'token':'A'*43,'sent':False,'expires_in':900}
+        elif path=='/shared-spaces/'+GROUP+'/device-requests':
+            if r.request.method=='POST':
+                assert r.request.headers.get('x-aic-csrf')=='fixture'
+                assert r.request.post_data_json=={'device_id':TARGET}
+                state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000,'state':'pending_local_consent'}]
+                body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':state['sharing_available']}
+            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available']}
+        elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
+            assert r.request.headers.get('x-aic-csrf')=='fixture'
+            assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}
+            state['pending']=[];body={'cancelled':True}
+        elif path in ('/shared-spaces/'+MEMBER_A+'/devices','/shared-spaces/'+MEMBER_B+'/devices'):
+            assert r.request.method=='GET'
+            body={'devices':state['member_devices'].get(path.split('/')[2],[]),'device_sharing_available':state['sharing_available']}
         elif path=='/account/clients':body={'clients':[]}
         elif path=='/account/usage':body=state['usage']
         elif path=='/devices':body=rows
@@ -82,6 +109,62 @@ def exercise(browser,locale,width):
     page.screenshot(path=OUT/(prefix+'-account.png'),animations='disabled')
     page.go_back();expect(page.locator('#connector-panel')).to_be_visible()
     page.go_back();expect(page.locator('#pair-panel')).to_be_visible()
+    page.locator('[data-console-nav=spaces]').click()
+    expect(page.locator('#shared-spaces-root')).to_be_visible()
+    page.locator('#space-name').fill('Synthetic shared space')
+    page.locator('.shared-space-form').first.locator('button').click()
+    expect(page.locator('.shared-space-row')).to_have_count(1)
+    expect(page.locator('.shared-space-detail h2')).to_have_text('Synthetic shared space')
+    page.locator('#space-email').fill('fixture@example.invalid')
+    page.locator('form').filter(has=page.locator('#space-email')).locator('button').click()
+    expect(page.locator('#invite-receipt')).to_have_value('A'*43)
+    expect(page.locator('.shared-space-form [role=status]')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
+    page.locator('#share-device').select_option(TARGET)
+    page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
+    expect(page.locator('.pending-label')).to_have_count(1)
+    shared_row=page.locator('.device-row').filter(has_text='Update workstation')
+    expect(shared_row).to_be_visible()
+    expect(shared_row.locator('.device-state')).to_contain_text('等待本机确认' if locale.startswith('zh') else 'Pending local consent')
+    state['pending'][0]['state']='approved'
+    expect(shared_row.locator('.device-state')).to_contain_text('共享已确认' if locale.startswith('zh') else 'Sharing confirmed',timeout=10000)
+    expect(shared_row.locator('button')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')
+    shared_row.locator('button').click()
+    expect(page.locator('.shared-confirm p')).to_have_text('确认撤销该设备共享？' if locale.startswith('zh') else 'Confirm revoke sharing?')
+    page.locator('.shared-confirm button').first.click()
+    expect(shared_row).to_have_count(0)
+    page.locator('#share-device').select_option(TARGET)
+    page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
+    expect(shared_row.locator('button')).to_have_text('取消申请' if locale.startswith('zh') else 'Cancel request')
+    shared_row.locator('button').click();page.locator('.shared-confirm button').first.click()
+    expect(shared_row).to_have_count(0)
+    state['sharing_available']=False
+    page.locator('.refresh-button').click()
+    expect(page.locator('.availability-note')).to_be_visible()
+    expect(page.locator('#share-device')).to_have_count(0)
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+    page.screenshot(path=OUT/(prefix+'-spaces.png'),animations='disabled')
+    page.locator('[data-console-nav=devices]').click()
+    state['sharing_available']=True
+    state['spaces']=[{'id':MEMBER_A,'name':'Member space A','role':'member'},{'id':MEMBER_B,'name':'Member space B','role':'member'}]
+    state['member_devices']={
+        MEMBER_A:[{'device_id':TARGET,'device_name':'Shared Linux alias','platform':'linux','state':'approved','connection':'unknown'}],
+        MEMBER_B:[{'device_id':GROUP,'device_name':'Shared Windows alias','platform':'windows','state':'approved','connection':'confirmed'}],
+    }
+    page.locator('[data-console-nav=spaces]').click()
+    expect(page.locator('#invite-receipt')).to_have_count(0)
+    expect(page.locator('#share-device')).to_have_count(0)
+    expect(page.locator('.device-row')).to_have_count(1)
+    expect(page.locator('.device-row')).to_contain_text('Shared Linux alias')
+    expect(page.locator('.device-row')).to_contain_text('连接状态待确认' if locale.startswith('zh') else 'Connection unknown')
+    state['member_devices'][MEMBER_A]=[]
+    expect(page.locator('.device-row')).to_have_count(0,timeout=10000)
+    page.locator('.shared-space-row').filter(has_text='Member space B').click()
+    expect(page.locator('.device-row')).to_have_count(1)
+    expect(page.locator('.device-row')).to_contain_text('Shared Windows alias')
+    expect(page.locator('.device-row')).to_contain_text('连接已确认' if locale.startswith('zh') else 'Connection confirmed')
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+    page.screenshot(path=OUT/(prefix+'-member.png'),animations='disabled')
+
     page.locator('[data-console-nav=devices]').click()
     first=page.locator('.device-card').filter(has_text='Update workstation')
     first.locator('.device-update').click()

@@ -21,6 +21,17 @@ impl AuthorizationServer {
         client: &str,
         token: &str,
     ) -> Result<Option<TransferGrant>> {
+        self.capture_transfer_grant_hash(account, client, &digest(token))
+    }
+    // Internal cluster forwarding revalidates the digest of the actual
+    // authenticated bearer. Unlike family-only checks this cannot borrow a
+    // different access token from the same OAuth family.
+    pub(crate) fn capture_transfer_grant_hash(
+        &self,
+        account: AccountId,
+        client: &str,
+        token_digest: &[u8; 32],
+    ) -> Result<Option<TransferGrant>> {
         if !self.tenant_mode {
             return Ok(None);
         }
@@ -37,7 +48,7 @@ impl AuthorizationServer {
             .lock()
             .map_err(|_| anyhow::anyhow!("authorization storage unavailable"))?;
         let Some(row) = db
-            .tenant_token(&digest(token), Utc::now().timestamp())?
+            .tenant_token(token_digest, Utc::now().timestamp())?
             .filter(|r| {
                 r.token.kind == 0
                     && r.account_id == account
@@ -56,6 +67,77 @@ impl AuthorizationServer {
             family: stored.family,
         }))
     }
+    /// Single-node delegated authority check. The same issuer/database
+    /// lock serializes exact OAuth family revocation and member mutations,
+    /// then the callback may inspect relay state in issuer->relay order.
+    pub(crate) fn with_shared_runtime_grant<R>(
+        &self,
+        grant: &TransferGrant,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if !self.tenant_mode {
+            return Ok(None);
+        }
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        ensure!(i.tokens.healthy, "authorization unavailable");
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("authorization storage unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization storage unavailable"))?;
+        let transaction = db.cluster_authority_transaction()?;
+        let rows = db.tenant_family_live_fenced(
+            grant.account,
+            &grant.client_id,
+            grant.family,
+            Utc::now().timestamp(),
+        )?;
+        let mut authorized = false;
+        for row in &rows {
+            if self.transfer_row_valid(&db, &i, &i.tokens.stored_sql(row)?)? {
+                authorized = true;
+                break;
+            }
+        }
+        if !authorized {
+            return Ok(None);
+        }
+        let result = db.with_shared_spaces(f)?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
+        Ok(Some(result))
+    }
+
+    /// Only the exact authenticated native socket/relay call site may use
+    /// this; no browser or MCP principal can approve device-local consent.
+    pub(crate) fn with_shared_device_runtime<R>(
+        &self,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "authorization unavailable"
+        );
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("authorization storage unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization storage unavailable"))?;
+        db.with_shared_spaces(f)
+    }
+
     pub(crate) fn with_transfer_grant<R>(
         &self,
         grant: &TransferGrant,

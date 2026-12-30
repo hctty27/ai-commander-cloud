@@ -1,6 +1,20 @@
 //! Typed database operations shared by Cloud's SQLite and PostgreSQL stores.
 //! PostgreSQL uses an owned connection thread: the sync postgres driver must
 //! never enter its private Tokio runtime on Cloud's existing runtime thread.
+// Coordination foundation; no live cluster mode until dispatch and authorization are integrated.
+#[allow(dead_code)]
+mod cluster;
+pub(crate) use cluster::Route as ClusterRoute;
+pub(crate) use cluster::data as cluster_data;
+pub(crate) use cluster::forward as cluster_forward;
+pub(crate) use cluster::http as cluster_http;
+#[cfg(test)]
+pub(crate) use cluster::lifecycle::Gate as ClusterGate;
+pub(crate) use cluster::lifecycle::{
+    Guard as ClusterGuard, Phase as ClusterPhase, Work as ClusterWork,
+};
+pub(crate) use cluster::runtime as cluster_runtime;
+pub(crate) use cluster::transient as cluster_transient;
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -8,7 +22,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::types::{FromSql, ToSqlOutput, Value};
 use std::path::Path;
 
-pub(crate) use pg::{PostgresConfig, Schema};
+pub(crate) use pg::{ClusterStartup, PostgresConfig, Schema};
 pub(crate) use rusqlite::{TransactionBehavior, params};
 
 pub(crate) trait Params {
@@ -59,6 +73,9 @@ impl Connection {
     }
     pub(crate) fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))
+    }
+    pub(crate) fn is_shared_cluster(&self) -> bool {
+        matches!(self, Self::Postgres(c) if c.is_shared_cluster())
     }
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
         match self {
@@ -154,6 +171,20 @@ impl Connection {
     pub(crate) fn unchecked_immediate_transaction(&self) -> Result<Transaction<'_>> {
         self.begin(true)
     }
+    /// Cluster runtime fences hold explicit row locks through a synchronous
+    /// enqueue/publication. READ COMMITTED ensures a waiting SELECT FOR SHARE
+    /// sees a committed revocation instead of using a stale snapshot.
+    pub(crate) fn cluster_authority_transaction(&self) -> Result<Option<Transaction<'_>>> {
+        if !self.is_shared_cluster() {
+            return Ok(None);
+        }
+        self.execute_batch("BEGIN ISOLATION LEVEL READ COMMITTED")?;
+        Ok(Some(Transaction {
+            conn: self,
+            finished: false,
+        }))
+    }
+
     fn begin(&self, immediate: bool) -> Result<Transaction<'_>> {
         match self {
             Self::Sqlite(c) => c.execute_batch(if immediate {
@@ -312,6 +343,7 @@ mod postgres_tests {
             ready.legacy_account(),
             legacy.oauth_subject,
         )?;
+        auth.exercise_shared_spaces()?;
         let owner = ready.legacy_account();
         let period = crate::usage::Period {
             start: 1000,
@@ -347,6 +379,10 @@ mod postgres_tests {
         let token = [9; 32];
         relay.ensure_tenant_account(other)?;
         relay.tenant_insert_device(owner, device, "original-name", &token, "{}")?;
+        cluster::exercise_registry(&cfg, owner, other, device)?;
+        cluster::exercise_transient_flows(&cfg, owner, other)?;
+        cluster::exercise_registry_actor(&cfg)?;
+        cluster::exercise_cluster_controller(&cfg)?;
         assert!(relay.save_device_alias(Some(owner), device, Some("研发中台_测试"))?);
         assert!(!relay.save_device_alias(Some(other), device, Some("foreign"))?);
         assert_eq!(
@@ -364,6 +400,11 @@ mod postgres_tests {
         assert!(!relay.assign_device_group(other, device, Some(foreign))?);
         assert!(relay.assign_device_group(owner, device, Some(group))?);
         assert_eq!(relay.device_groups(owner)?.memberships[0].group_id, group);
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&device),
+            Some(&(group, "Work".into()))
+        );
+        assert!(relay.device_group_projection(other)?.is_empty());
         // A second runtime cannot claim the same persistent store.
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
         let saved = relay.tenant_devices()?;
@@ -472,7 +513,34 @@ mod postgres_tests {
             relay.tenant_device_revoked(owner, device, &token)?,
             Some(true)
         );
+        cluster::exercise_revoked_registry(&cfg, owner, device)?;
         assert_eq!(relay.tenant_device_revoked(other, device, &token)?, None);
+        let dispatch_device = Uuid::new_v4();
+        relay.tenant_insert_device(owner, dispatch_device, "dispatch-fixture", &[8; 32], "{}")?;
+        cluster::exercise_dispatches(&cfg, owner, other, dispatch_device)?;
+        let quota_devices = [Uuid::new_v4(), Uuid::new_v4()];
+        for (device, token_byte) in quota_devices.into_iter().zip([6u8, 7u8]) {
+            relay.tenant_insert_device(
+                other,
+                device,
+                &format!("quota-fixture-{token_byte}"),
+                &[token_byte; 32],
+                "{}",
+            )?;
+        }
+        cluster::exercise_dispatch_quota_race(&cfg, other, quota_devices)?;
+        let actual_device = Uuid::new_v4();
+        relay.tenant_insert_device(owner, actual_device, "actual-call-fixture", &[5; 32], "{}")?;
+        cluster::exercise_actual_db_calls(
+            &cfg,
+            &mut auth,
+            &relay,
+            owner,
+            other,
+            actual_device,
+            legacy.oauth_subject,
+        )?;
+
         drop(relay);
         drop(auth);
         // Direct database constraints must also reject reparenting and
@@ -502,6 +570,76 @@ mod postgres_tests {
             .is_err()
         );
         assert!(c.execute("INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id) VALUES(?1,?2,?3,?4,?5,?6)",params![Uuid::new_v4().to_string(),1000,"fixture","{}",owner.db(),device.to_string()]).is_err());
+        // An existing standalone process is an explicit startup blocker.
+        assert!(ClusterStartup::open(&cfg).is_err());
+        drop(c);
+        // Two real independent auth/relay store pairs can attach only through
+        // the serialized cluster startup token. Standalone remains excluded.
+        let first = ClusterStartup::open(&cfg)?;
+        assert!(ClusterStartup::open(&cfg).is_err());
+        let (mut a_auth, a_prepared) =
+            AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1020, Some(first.config()))?;
+        let (mut a_relay, a_marker) =
+            Db::open_tenant_prepare_backend(no_sqlite, &a_prepared, &legacy, Some(first.config()))?;
+        let a_ready = a_auth.finish_tenant(&a_relay, &a_prepared, &a_marker, &legacy)?;
+        a_relay.set_tenant_ready(&a_ready)?;
+        assert!(a_relay.cluster_compatible());
+        drop(first);
+        assert!(Connection::postgres(&cfg, Schema::Auth).is_err());
+        assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
+        let second = ClusterStartup::open(&cfg)?;
+        let (mut b_auth, b_prepared) =
+            AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1030, Some(second.config()))?;
+        let (mut b_relay, b_marker) = Db::open_tenant_prepare_backend(
+            no_sqlite,
+            &b_prepared,
+            &legacy,
+            Some(second.config()),
+        )?;
+        let b_ready = b_auth.finish_tenant(&b_relay, &b_prepared, &b_marker, &legacy)?;
+        b_relay.set_tenant_ready(&b_ready)?;
+        assert!(b_relay.cluster_compatible());
+        drop(second);
+        assert_eq!(a_ready.legacy_account(), b_ready.legacy_account());
+        let shared = Uuid::new_v4();
+        a_relay.tenant_insert_device(owner, shared, "shared-fixture", &[4; 32], "{}")?;
+        assert_eq!(
+            b_relay.tenant_device_revoked(owner, shared, &[4; 32])?,
+            Some(false)
+        );
+        let (credential_owner, snapshot) = b_relay.tenant_device_for_token(&[4; 32])?.unwrap();
+        assert_eq!((credential_owner, snapshot.id), (owner, shared));
+        assert!(b_relay.tenant_device_snapshot(other, shared)?.is_none());
+        assert!(b_relay.tenant_device_for_token(&[255; 32])?.is_none());
+        assert!(
+            !b_relay
+                .tenant_account_devices(other)?
+                .iter()
+                .any(|d| d.id == shared)
+        );
+        assert!(b_relay.save_device_alias(Some(owner), shared, Some("peer-alias"))?);
+        assert_eq!(
+            a_relay
+                .tenant_device_snapshot(owner, shared)?
+                .unwrap()
+                .alias
+                .as_deref(),
+            Some("peer-alias")
+        );
+        assert!(b_relay.tenant_revoke_owner(owner, shared, "{}")?);
+        assert_eq!(
+            a_relay.tenant_device_revoked(owner, shared, &[4; 32])?,
+            Some(true)
+        );
+        assert!(
+            a_relay
+                .tenant_device_snapshot(owner, shared)?
+                .unwrap()
+                .revoked
+        );
+        assert!(a_relay.tenant_device_for_token(&[4; 32])?.is_none());
+        drop((a_auth, a_relay, b_auth, b_relay));
+        assert!(Connection::postgres(&cfg, Schema::Relay).is_ok());
         Ok(())
     }
     #[test]
@@ -555,6 +693,10 @@ mod postgres_tests {
         let group = Uuid::new_v4();
         assert!(relay.create_device_group(owner, group, "工作电脑", "工作电脑")?);
         assert!(relay.assign_device_group(owner, id, Some(group))?);
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&id),
+            Some(&(group, "工作电脑".into()))
+        );
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"

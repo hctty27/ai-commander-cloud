@@ -15,7 +15,7 @@ WEB_ASSETS = {
     "web/dashboard.css.br", "web/dashboard.css.gz", "web/dashboard.js.br",
     "web/dashboard.js.gz", "web/dashboard_etags.rs", "release.version",
 }
-REQUIRED_CI = ("cloud-linux", "frontend")
+REQUIRED_CLOUD_CI = {"cloud-linux", "cloud-release-native"}
 REQUIRED_BROWSER = ("integration-dashboard", "dashboard-browser (chromium)", "dashboard-browser (webkit)")
 
 
@@ -109,7 +109,7 @@ def proof(api, repo, merge, parents, tree, ancestor, paths):
     args=(head,base,pr["number"],pr["head"]["ref"],tree(merge),pr["created_at"],pr["merged_at"])
     ci = successful_jobs(api, repo, "ci.yml", *args)
     browsers = successful_jobs(api, repo, "compatibility.yml", *args)
-    return Evidence(REQUIRED_CI[0] in ci, REQUIRED_CI[1] in ci, set(REQUIRED_BROWSER) <= browsers)
+    return Evidence(REQUIRED_CLOUD_CI <= ci, "frontend" in ci, set(REQUIRED_BROWSER) <= browsers)
 
 
 def choose(event, ref_type, only_ui, verified):

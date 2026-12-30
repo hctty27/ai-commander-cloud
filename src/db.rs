@@ -15,6 +15,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "cluster_calls.rs"]
+#[allow(dead_code)]
+mod cluster_calls;
+#[allow(unused_imports)]
+pub(crate) use cluster_calls::ClusterAdmission;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DevicePlatform {
     Linux,
@@ -211,6 +217,9 @@ impl Db {
         self.tenant = Some(ready.clone());
         Ok(())
     }
+    pub(crate) fn cluster_compatible(&self) -> bool {
+        self.conn.is_shared_cluster() && self.tenant.is_some()
+    }
     pub(crate) fn tenant_ready(&self) -> Option<&TenantReady> {
         self.tenant.as_ref()
     }
@@ -257,6 +266,53 @@ impl Db {
             out.push((AccountId::from_db(&raw)?, device));
         }
         Ok(out)
+    }
+    // Cluster callers must refresh exact durable device state instead of
+    // interpreting the process-local startup cache as authority.
+    pub(crate) fn tenant_device_snapshot(
+        &self,
+        account: AccountId,
+        id: Uuid,
+    ) -> Result<Option<SavedDevice>> {
+        self.checked_tenant()?;
+        let mut rows = self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id WHERE d.account_id=?1 AND d.id=?2",
+            params![account.db(), id.to_string()],
+        )?;
+        ensure!(rows.len() <= 1, "duplicate durable device identity");
+        Ok(rows.pop())
+    }
+    pub(crate) fn tenant_device_for_token(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<(AccountId, SavedDevice)>> {
+        self.checked_tenant()?;
+        // The unique durable token index is shared by both nodes; take the
+        // tenant from that exact row, never from an agent-supplied account.
+        let owner: Option<String> = self.conn.query_row(
+            "SELECT d.account_id FROM devices d JOIN tenant_owners o ON o.account_id=d.account_id
+             WHERE d.token_hash=?1 AND d.revoked=0",
+            [hash.as_slice()],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let account = AccountId::from_db(&owner)?;
+        let mut rows = self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id
+              WHERE d.token_hash=?1 AND d.account_id=?2 AND d.revoked=0",
+            params![hash.as_slice(), owner],
+        )?;
+        ensure!(rows.len() <= 1, "duplicate durable device credential");
+        Ok(rows.pop().map(|device| (account, device)))
+    }
+    pub(crate) fn tenant_account_devices(&self, account: AccountId) -> Result<Vec<SavedDevice>> {
+        self.checked_tenant()?;
+        self.load_devices_where(
+            " JOIN tenant_owners o ON o.account_id=d.account_id WHERE d.account_id=?1",
+            [account.db()],
+        )
     }
     pub(crate) fn tenant_insert_device(
         &self,
@@ -341,6 +397,78 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    // Only for dormant share requests; callers must revalidate before any
+    // future activation. Does not read device credentials or grant access.
+    pub(crate) fn tenant_owns_live_device(&self, account: AccountId, id: Uuid) -> Result<bool> {
+        self.checked_tenant()?;
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND account_id=?2 AND revoked=0)",
+            params![id.to_string(), account.db()],
+            |r| r.get(0),
+        )
+    }
+
+    /// Browser member projection, called only after the exact space membership
+    /// and durable consent have been checked. Return public display metadata,
+    /// never pairing credentials, original hostname behind an alias or groups.
+    pub(crate) fn tenant_shared_public_device(
+        &self,
+        owner: AccountId,
+        device: Uuid,
+        expected: &crate::wire::AccessGrant,
+    ) -> Result<Option<(String, Option<DevicePlatform>)>> {
+        self.checked_tenant()?;
+        let row = self.conn.query_row(
+            "SELECT COALESCE(a.alias,d.name),p.platform,b.client_id,b.grant_id,b.epoch,b.access_mode,b.runtime_contract
+             FROM devices d JOIN device_bindings b ON b.device_id=d.id
+             LEFT JOIN device_aliases a ON a.device_id=d.id
+             LEFT JOIN device_platforms p ON p.device_id=d.id
+             WHERE d.id=?1 AND d.account_id=?2 AND d.revoked=0
+               AND b.wire_pending=0 AND b.runtime_contract IS NOT NULL",
+            params![device.to_string(), owner.db()],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            )),
+        ).optional()?;
+        let Some((name, platform, client, grant, epoch, mode, contract)) = row else {
+            return Ok(None);
+        };
+        let mode = match mode.as_str() {
+            "full_current_account_v1" => crate::wire::AccessMode::FullCurrentAccountV1,
+            "full_linux_root_v1" => crate::wire::AccessMode::FullLinuxRootV1,
+            _ => anyhow::bail!("invalid durable share device mode"),
+        };
+        let grant_id = Uuid::parse_str(&grant)?;
+        ensure!(
+            grant_id.to_string() == grant,
+            "invalid durable share grant identity"
+        );
+        let binding = DeviceBinding::restored_mode(
+            client,
+            grant_id,
+            epoch.try_into()?,
+            false,
+            mode,
+            Some(&contract),
+        )?;
+        if !binding.is_account_wide()
+            || !binding.runtime_activated()
+            || binding.access_grant().as_ref() != Some(expected)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            name,
+            platform.as_deref().and_then(DevicePlatform::parse),
+        )))
+    }
+
     pub(crate) fn tenant_device_revoked(
         &self,
         account: AccountId,
@@ -735,10 +863,19 @@ impl Db {
         self.load_devices()
     }
     fn load_devices(&self) -> Result<Vec<SavedDevice>> {
-        let mut q = self
-            .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id")?;
-        let rows = q.query_map([], |r| {
+        self.load_devices_where("", [])
+    }
+    fn load_devices_where<P: crate::storage::Params>(
+        &self,
+        suffix: &str,
+        params: P,
+    ) -> Result<Vec<SavedDevice>> {
+        // All suffixes above are fixed SQL; values remain bound parameters.
+        let sql = format!(
+            "SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id{suffix}"
+        );
+        let mut q = self.conn.prepare(&sql)?;
+        let rows = q.query_map(params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -811,6 +948,36 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    // One account-scoped join for the MCP device-list projection; no group
+    // name or membership is an authorization input.
+    pub(crate) fn device_group_projection(
+        &self,
+        account: AccountId,
+    ) -> Result<std::collections::HashMap<Uuid, (Uuid, String)>> {
+        self.checked_tenant()?;
+        let mut result = std::collections::HashMap::new();
+        for row in self
+            .conn
+            .prepare(
+                "SELECT m.device_id,g.id,g.name FROM device_group_members m
+             JOIN device_groups g ON g.id=m.group_id AND g.account_id=m.account_id
+             JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0
+             WHERE m.account_id=?1",
+            )?
+            .query_map([account.db()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+        {
+            let (device, group, name) = row?;
+            result.insert(Uuid::parse_str(&device)?, (Uuid::parse_str(&group)?, name));
+        }
+        Ok(result)
     }
 
     pub(crate) fn device_groups(&self, account: AccountId) -> Result<crate::device_groups::Groups> {
@@ -1340,5 +1507,76 @@ mod full_pending_transaction_tests {
         );
         drop(db);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shared_browser_metadata_tests {
+    use super::*;
+    use crate::{oauth_db::AuthDb, wire::AccessMode};
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn exact_durable_shared_metadata_is_public_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aic-shared-browser-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let legacy = LegacyConfig {
+            auth_identity: &[1; 32],
+            relay_identity: &[2; 32],
+            session_binding: &[3; 32],
+            oidc_issuer: "https://oidc.example.invalid",
+            oidc_subject: "owner",
+            oauth_subject: "owner",
+            static_client: "fixture-client",
+            static_redirect: "http://127.0.0.1:7777/callback",
+        };
+        let (mut auth, prep) =
+            AuthDb::open_tenant_prepare(&dir.join("auth.sqlite"), &legacy, 1000)?;
+        let (mut db, marker) = Db::open_tenant_prepare(&dir.join("relay.sqlite"), &prep, &legacy)?;
+        let ready = auth.finish_tenant(&db, &prep, &marker, &legacy)?;
+        db.set_tenant_ready(&ready)?;
+        let owner = ready.legacy_account();
+        let foreign = AccountId::new();
+        let id = Uuid::new_v4();
+        let hash = [23; 32];
+        let mut binding =
+            DeviceBinding::new_account_mode(Uuid::new_v4(), 1, AccessMode::FullCurrentAccountV1)?;
+        let grant = binding.access_grant().context("fixture grant missing")?;
+        db.tenant_insert_full_pending(owner, id, "private-hostname", &hash, &binding, "{}")?;
+        assert!(db.tenant_shared_public_device(owner, id, &grant)?.is_none());
+        binding.mark_runtime_activated();
+        db.tenant_activate_full_runtime(owner, id, &hash, &binding, "{}")?;
+        assert!(db.tenant_save_device_platform(owner, id, &hash, DevicePlatform::Linux)?);
+        db.save_device_alias(Some(owner), id, Some("Public alias"))?;
+        assert_eq!(
+            db.tenant_shared_public_device(owner, id, &grant)?,
+            Some(("Public alias".into(), Some(DevicePlatform::Linux)))
+        );
+        assert!(
+            db.tenant_shared_public_device(foreign, id, &grant)?
+                .is_none()
+        );
+        assert!(
+            db.tenant_shared_public_device(owner, Uuid::new_v4(), &grant)?
+                .is_none()
+        );
+        let changed =
+            DeviceBinding::new_account_mode(Uuid::new_v4(), 1, AccessMode::FullCurrentAccountV1)?
+                .access_grant()
+                .context("changed fixture grant missing")?;
+        assert!(
+            db.tenant_shared_public_device(owner, id, &changed)?
+                .is_none()
+        );
+        assert!(db.tenant_revoke_self(owner, id, &hash, "{}")?);
+        assert!(db.tenant_shared_public_device(owner, id, &grant)?.is_none());
+        Ok(())
     }
 }

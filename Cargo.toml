@@ -27,6 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock","std"]
 futures-util = { version = "0.3" }
 rand = "0.8"
 rusqlite = { version = "0.37", features = ["bundled"] }
+ring = "=0.17.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rmcp = { version = "3.17.0", features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +35,11 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = { version = "2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
 oxide-auth = { version = "=0.6.1" }
@@ -42,8 +48,9 @@ openidconnect = { version = "=4.0.1" }
 axum-server = { version = "=0.7.3", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 url = { version = "2" }
-ai-commander-protocol = { git = "https://github.com/hctty27/ai-commander.git", rev = "ca33701f797d2eddf4fb159dafc2fdbcff51b78d", features = ["tls-client", "official-update"] }
+ai-commander-protocol = { git = "https://github.com/hctty27/ai-commander.git", rev = "84e14b94f62d4cd2d4e329b2c812c4eb61d90ad0", features = ["tls-client", "official-update"] }
 postgres = { version = "0.19", default-features = false }
+async-nats = { version = "=0.53.0", default-features = false, features = ["ring", "server_2_10", "server_2_11", "server_2_12"] }
 bytes = { version = "1", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 webpki-roots = "1"

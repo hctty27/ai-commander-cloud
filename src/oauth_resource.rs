@@ -253,6 +253,7 @@ impl OAuthResource {
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({
                 "resource": self.resource,
+                "resource_name": "AI Commander",
                 "authorization_servers": [self.issuer],
                 "bearer_methods_supported": ["header"],
                 "scopes_supported": [SCOPE]

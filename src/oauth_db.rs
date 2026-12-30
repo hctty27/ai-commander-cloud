@@ -53,6 +53,11 @@ pub(crate) struct AuthDb {
     tenant: Option<TenantReady>,
 }
 impl AuthDb {
+    #[cfg(test)]
+    pub(crate) fn exercise_shared_spaces(&self) -> Result<()> {
+        crate::shared_spaces::exercise(&self.conn)
+    }
+
     pub fn open(path: &Path, identity: &[u8; 32]) -> Result<Self> {
         Self::open_inner(path, identity, false, None)
     }
@@ -186,6 +191,7 @@ impl AuthDb {
         ready.verify_auth(&self.conn)?;
         // Establish full credential schema before accepting listener.
         AccountStore::open(&mut self.conn)?;
+        crate::shared_spaces::SharedSpaces::new(&self.conn)?;
         self.tenant = Some(ready.clone());
         Ok(ready)
     }
@@ -207,6 +213,50 @@ impl AuthDb {
         );
         Ok(())
     }
+    pub(crate) fn cluster_authority_transaction(
+        &self,
+    ) -> Result<Option<crate::storage::Transaction<'_>>> {
+        self.checked_tenant()?;
+        self.conn.cluster_authority_transaction()
+    }
+
+    pub(crate) fn with_shared_spaces<R>(
+        &self,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<R> {
+        self.checked_tenant()?;
+        f(&crate::shared_spaces::SharedSpaces::initialized(&self.conn))
+    }
+
+    pub(crate) fn with_shared_spaces_read_fenced<R>(
+        &self,
+        actor: AccountId,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let tx = self.cluster_authority_transaction()?;
+        let result = self.with_shared_spaces(|store| {
+            store.lock_browser_memberships(actor)?;
+            f(store)
+        })?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn record_shared_space_oidc_mail(
+        &self,
+        account: AccountId,
+        issuer: &str,
+        subject: &str,
+        email: Option<&crate::account_auth::EmailAddress>,
+        now: i64,
+    ) -> Result<()> {
+        self.with_shared_spaces(|store| {
+            store.record_oidc_mail(account, issuer, subject, email, now)
+        })
+    }
+
     pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
         self.checked_tenant()?;
         self.conn.query_row(

@@ -118,6 +118,7 @@ pub(super) struct RequestUpdate {
     headers: HeaderMap,
     done: oneshot::Sender<RequestDisposition>,
     attempt: AttemptGuard,
+    cluster_guard: Option<crate::storage::ClusterGuard>,
 }
 
 fn eligible(
@@ -342,6 +343,16 @@ pub(super) async fn request(
     else {
         return status(StatusCode::UNAUTHORIZED, "owner session required");
     };
+    // Hold this admission through the queued native exchange, even after
+    // an asynchronous browser request returns. A draining node cannot
+    // accept a new update while preparing an idle device handoff.
+    let cluster_guard = match s.cluster_runtime() {
+        Some(cluster) => match cluster.admit(crate::storage::ClusterWork::Session) {
+            Some(guard) => Some(guard),
+            None => return status(StatusCode::CONFLICT, "update_busy"),
+        },
+        None => None,
+    };
     let stamp = {
         let inner = s.inner.lock().unwrap();
         inner
@@ -391,6 +402,7 @@ pub(super) async fn request(
                     headers,
                     done,
                     attempt: guard,
+                    cluster_guard,
                 }) {
                     let request = error.into_inner();
                     device
@@ -515,6 +527,7 @@ pub(super) async fn exchange(
         headers,
         done,
         attempt,
+        cluster_guard: _cluster_guard,
     } = request;
     let release = &offer.release;
     let authorized = || {

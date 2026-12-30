@@ -95,6 +95,62 @@ impl AccountHttp {
         self.delivery.is_some()
     }
 
+    /// Only authenticated owners with a freshly committed exact invite may
+    /// invoke this. The configured transport is shared with transactional
+    /// account mail; fixture capture never reaches the network.
+    pub(crate) async fn deliver_shared_invite(
+        &self,
+        origin: &str,
+        email: &EmailAddress,
+        token: &str,
+        expires: i64,
+        locale: Locale,
+    ) -> bool {
+        let Ok(_permit) = self.mail_slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        let remaining = expires - Utc::now().timestamp();
+        if remaining <= 0 {
+            return false;
+        }
+        match self.delivery.as_ref() {
+            Some(MailDelivery::Resend(mailer)) => {
+                let Ok(mail) = MailRequest::render_shared_invite(origin, email, token, locale)
+                else {
+                    return false;
+                };
+                account_mail::send_bounded(mailer, &mail, remaining)
+                    .await
+                    .is_ok()
+            }
+            Some(MailDelivery::Fixture(path)) => {
+                let Ok(mail) =
+                    MailRequest::render_fixture_shared_invite(origin, email, token, locale)
+                else {
+                    return false;
+                };
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW);
+                let Ok(mut file) =
+                    opts.open(path.join(format!("{}.json", mail.invitation_idempotency())))
+                else {
+                    return false;
+                };
+                let value = mail.fixture_shared_invite(token, expires, locale);
+                match serde_json::to_vec(&value) {
+                    Ok(bytes) => file.write_all(&bytes).is_ok(),
+                    Err(_) => false,
+                }
+            }
+            None => false,
+        }
+    }
+
     async fn authenticate(
         &self,
         issuer: &AuthorizationServer,
@@ -221,7 +277,7 @@ struct LoginForm {
     email: String,
     password: String,
 }
-fn locale(value: &str) -> Option<Locale> {
+pub(crate) fn locale(value: &str) -> Option<Locale> {
     match value {
         "en" => Some(Locale::En),
         "zh-CN" => Some(Locale::ZhCn),
@@ -457,7 +513,7 @@ async fn link_google(
     if proof.account() != principal.account_id() {
         return problem(StatusCode::UNAUTHORIZED, "invalid_credentials");
     }
-    match issuer.start_google_link(&h, proof) {
+    match issuer.start_google_link(&h, proof).await {
         Ok((url, cookie)) => cookies_response(StatusCode::OK, json!({"url":url}), &[cookie]),
         Err(_) => problem(StatusCode::FORBIDDEN, "identity_link_unavailable"),
     }
@@ -585,4 +641,5 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/clients", get(authorized_clients))
         .route("/account/clients/revoke", post(revoke_client))
         .route("/account/clients/extend", post(extend_client))
+        .merge(crate::shared_space_http::routes())
 }

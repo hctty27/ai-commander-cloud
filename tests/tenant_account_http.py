@@ -3,7 +3,7 @@ All mail, OIDC signing credentials and files are synthetic and private."""
 import base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
-BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
+BIN=pathlib.Path(os.environ.get('AIC_TEST_CLOUD_BIN_DIR',pathlib.Path(__file__).resolve().parents[1]/'target/debug')).resolve()
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 def b64(x):return base64.urlsafe_b64encode(x).decode().rstrip('=')
@@ -15,6 +15,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     td=pathlib.Path(td);td.chmod(0o700)
+    if os.environ.get('AIC_TEST_SHARED_SPACE')=='1':
+        # Exercise the actual binary's production startup, not a mode mock.
+        # Rejection must occur before TLS/DB/OIDC config or network activity.
+        clean={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}
+        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
+               'AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
+               'AIC_TEST_CLUSTER_SHARED_ONLY')
+        for flag in flags:
+            for value in ('1','0',''):
+                refused=subprocess.run([str(BIN/'server'),'127.0.0.1:1',str(td/'unused.sqlite')],
+                    env={**clean,'AIC_NAMED_HTTPS_MODE':'production-candidate','AIC_TENANT_MODE':'1',flag:value},
+                    capture_output=True,text=True,timeout=10)
+                assert refused.returncode!=0 and f'{flag} not allowed for named HTTPS server' in refused.stderr
+        check('actual production startup refuses all shared fixture controls before external configuration',
+              not (td/'unused.sqlite').exists())
     key=td/'id-signing.pem'
     subprocess.run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',str(key)],check=True,capture_output=True)
     key.chmod(0o600)
@@ -28,7 +43,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert not routed_fixture
         from runtime_family_matrix import WireProxy
         family_proxy=WireProxy(int(addr.split(':')[1]))
-    issuer=family_proxy.url if family_proxy else 'https://localhost:'+addr.split(':')[1]
+    local_copy=os.environ.get('AIC_TEST_CLUSTER_LOCAL_COPY')=='1'
+    gateway_port=port() if os.environ.get('AIC_TEST_CLUSTER_GATEWAY')=='1' or local_copy else None
+    assert not gateway_port or (os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1' and not family_proxy and not routed_fixture)
+    issuer=family_proxy.url if family_proxy else 'https://localhost:'+str(gateway_port or int(addr.split(':')[1]))
     resource=issuer+'/mcp'
     redirect=f'http://127.0.0.1:{port()}/callback'
     anti_callbacks=['https://antigravity.google/oauth-callback','https://antigravity.google.com/oauth/callback']
@@ -39,6 +57,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     oidc_client='synthetic-oidc-tenant';oidc_secret=secrets.token_urlsafe(32);introspection=secrets.token_urlsafe(32)
     static_client='tenant-static-client';introspector='tenant-introspector'
     codes={}
+    claim_email={}
+    claim_verified={}
     class Provider(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def send_json(self,value,status=200):
@@ -46,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             self.send_response(status);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body)
         def do_GET(self):
             if self.path=='/.well-known/openid-configuration':
-                self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':provider+'/jwks','response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid'],'code_challenge_methods_supported':['S256']})
+                self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':provider+'/jwks','response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid','email'],'code_challenge_methods_supported':['S256']})
             elif self.path=='/jwks':
                 self.send_json({'keys':[{'kty':'RSA','kid':'fixture','use':'sig','alg':'RS256','n':b64(modulus),'e':'AQAB'}]})
             else:self.send_error(404)
@@ -62,14 +82,14 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             now=int(time.time());access=secrets.token_urlsafe(32)
             # Both signed subjects intentionally claim identical verified email.
             # The application must never join them by email.
-            claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':email,'email_verified':True}
+            claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':claim_email.get(subject,email),'email_verified':claim_verified.get(subject,True)}
             jwt=b64(json.dumps({'alg':'RS256','typ':'JWT','kid':'fixture'}).encode())+'.'+b64(json.dumps(claims).encode())
             sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(key)],input=jwt.encode())
             self.send_json({'access_token':access,'token_type':'Bearer','expires_in':300,'id_token':jwt+'.'+b64(sig)})
     httpd=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);provider=f'http://127.0.0.1:{httpd.server_port}'
     threading.Thread(target=httpd.serve_forever,daemon=True).start()
     context=ssl.create_default_context(cafile=str(ca_cert))
-    if family_proxy:
+    if family_proxy or gateway_port:
         # Keep the exact canonical HTTPS Host and TLS SNI/certificate while
         # connecting the synthetic owner/MCP test client directly to the
         # configured loopback backend. Only the native Agent's opaque TCP
@@ -86,20 +106,27 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         handler=BackendHTTPS(context=context)
     else:handler=urllib.request.HTTPSHandler(context=context)
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),handler,NoRedirect())
-    def req(path,*,obj=None,form=None,headers=None):
+    def req(path,*,obj=None,form=None,headers=None,requester=None,binary=None,binary_response=False):
         h=dict(headers or {})
-        if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
+        if binary is not None:h['Content-Type']='application/octet-stream';data=binary
+        elif form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
         elif obj is not None:h['Content-Type']='application/json';data=json.dumps(obj).encode()
         else:data=None
-        try:r=opener.open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
+        try:r=(requester or opener).open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
         except urllib.error.HTTPError as e:r=e
         with r:
-            raw=r.read().decode()
+            data=r.read()
+            if binary_response:return r.status,data,r.headers
+            raw=data.decode()
             try:body=json.loads(raw) if raw else {}
             except ValueError:body={'raw':raw}
             return r.status,body,r.headers
     base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
     if routed_fixture:base['AIC_TEST_PUBLIC_DIRECT_ROUTED']='1'
+    if os.environ.get('AIC_TEST_SHARED_SPACE')=='1':base['AIC_TEST_SHARED_SPACE']='1'
+    if os.environ.get('AIC_TEST_SHARED_HTTP')=='1':base['AIC_TEST_SHARED_HTTP']='1'
+    if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':base['AIC_TEST_SHARED_CLUSTER']='1'
+    if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1':base['AIC_TEST_SHARED_CLUSTER_TRACE']='1'
     if family_proxy:base['AIC_NAMED_LOOPBACK_PROXY']='1'
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
     if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
@@ -107,14 +134,27 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert root.is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
         tenant['AIC_COMPONENT_RELEASE_ROOT']=str(root)
     proc=None
-    def launch(env):
-        p=subprocess.Popen([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    def launch(env,bind=addr):
+        p=subprocess.Popen([str(BIN/'server'),bind,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
+        # An empty Web channel is valid; its watcher may announce the embedded
+        # fallback before the server's readiness marker. Accept only that
+        # exact diagnostic in this explicitly configured synthetic fixture.
+        if env.get('AIC_WEB_RELEASE_ROOT') and marker.strip()=='Web activation unavailable; retaining last verified dashboard or embedded fallback':
+            marker=p.stdout.readline()
         expected='named HTTPS private-proxy candidate' if routed_fixture else 'named HTTPS loopback candidate'
-        assert expected in marker,'named tenant startup failed'
+        if expected not in marker:
+            p.terminate();p.wait(timeout=8)
+            raise AssertionError('named tenant startup failed: '+marker.strip()[:240])
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)
+        if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1' and p.stdout is not None:
+            output=p.stdout.read()
+            if isinstance(output,bytes):output=output.decode(errors="replace")
+            for line in output.splitlines():
+                if line.startswith(("AIC_SYNTHETIC_CLUSTER_FORWARD ","AIC_SYNTHETIC_CLUSTER_TRANSFER ")):
+                    print(line,flush=True)
     def cookie(h,name):
         return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith(name+'='))
     def flow_finish(url,flow,subject,session=None):
@@ -168,6 +208,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if scope is not None:form['scope']=scope
         return req('/token',form=form,headers=headers)
     def anti_matrix(cs,csrf,strict_client,strict_refresh,backend):
+        google_callback='https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-synthetic-a'
+        google_other='https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-synthetic-b'
+        google_client=anti_registration([google_callback])
+        google_ident,google_csrf,google_params,google_verifier=consent(cs,google_client,google_callback)
+        status,_,header=decide(cs,google_ident,google_csrf);assert status in (302,303)
+        assert header['Location'].startswith(google_callback+'?')
+        google_code=urllib.parse.parse_qs(urllib.parse.urlparse(header['Location']).query)['code'][0]
+        google_form={'grant_type':'authorization_code','client_id':google_client,'redirect_uri':google_callback,'resource':resource,'code':google_code,'code_verifier':google_verifier}
+        check(backend+' Gemini callback exact binding rejects another user-bound URI',req('/token',form={**google_form,'redirect_uri':google_other})[0]==400)
+        google_access,google_refresh=exchange(cs,google_client,consent(cs,google_client,google_callback))
+        check(backend+' Gemini dynamic DCR callback and PKCE code exchange',introspect(google_access)['active'])
+        for bad in ['https://oauth-redirect.googleusercontent.com.evil.invalid/r/synthetic','https://oauth-redirect.googleusercontent.com/r/x?next=evil','https://oauth-redirect.googleusercontent.com/r/x/y']:
+            check(backend+' rejects unauthorized Gemini-like redirect',req('/register',obj={'redirect_uris':[bad],'token_endpoint_auth_method':'none'})[0]==400)
         one=anti_registration(anti_callbacks+[unrelated_callback])
         two=anti_registration([anti_callbacks[1]])
         ordinary=anti_registration([unrelated_callback])
@@ -281,6 +334,211 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         csrf=session(cs)['csrf']
         return req('/signin/logout',form={'consent_id':'','csrf':csrf},headers={'Origin':issuer,'Cookie':cs})
     try:
+        if os.environ.get('AIC_TEST_WEB_ACTIVATION')=='1':
+            from web_channel_http import setup as web_setup, exercise as web_exercise
+            fixture=web_setup(td)
+            proc=launch({**base,'AIC_WEB_RELEASE_ROOT':str(fixture[0]),'AIC_WEB_RELEASE_PUBLIC_KEY_HEX':fixture[1]})
+            web_exercise(req,fixture,proc,check)
+            raise SystemExit(0)
+        if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
+            assert not routed_fixture and not family_proxy
+            shared_only=os.environ.get('AIC_TEST_CLUSTER_SHARED_ONLY')=='1'
+            assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
+            cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
+            parsed=urllib.parse.urlsplit(cluster_pg)
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path=='/aic_cluster_http'
+            cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
+                         'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
+                         'AIC_TEST_CLUSTER_MODE':'1'}
+            for env_key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
+                cluster_env[env_key]=os.environ[env_key]
+            def control(path,op,peer=None):
+                args={'op':op}
+                if peer is not None:args['peer']=peer
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(12);sock.connect(str(path));sock.sendall(json.dumps(args).encode()+b'\n')
+                    raw=sock.makefile('rb').readline(4096)
+                    return json.loads(raw)
+            a_socket=td/'a.sock';b_socket=td/'b.sock';c_socket=td/'c.sock'
+            if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':
+                # This share fixture requires an unambiguous verified recipient;
+                # other standalone fixtures explicitly prove duplicate-email denial.
+                claim_email[old_subject]='synthetic-cluster-owner@example.invalid'
+            proc=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
+            if not shared_only:
+                cli_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_CLUSTER_CONTROL_SOCKET':str(a_socket)}
+                cli=subprocess.run([str(BIN/'server'),'cluster-control','status'],env=cli_env,capture_output=True,text=True,timeout=15)
+                check('actual built-in local operator status matches owner-only socket',cli.returncode==0 and json.loads(cli.stdout)==control(a_socket,'status'))
+                # A different trust root still permits a syntactically valid
+                # isolated named config, but cannot join the existing TLS peer.
+                bad_tls=td/'wrong-peer-ca';bad_tls.mkdir(mode=0o700)
+                bad_ca,_=ca(bad_tls)
+                bad_socket=td/'wrong-peer.sock'
+                bad_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|cluster_env|{'AIC_TLS_CA':str(bad_ca),'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(bad_socket)}
+                bad=subprocess.run([str(BIN/'server'),f'127.0.0.1:{port()}',str(relaydb)],env=bad_env,capture_output=True,text=True,timeout=30)
+                check('cluster join with wrong peer TLS CA fails before operator socket/serving',bad.returncode!=0 and 'cluster peer TLS readiness verification failed' in bad.stderr and not bad_socket.exists())
+                check('existing native Cloud remains ready after wrong peer CA refusal',control(a_socket,'status')['ready'])
+            st,_,h=google(old_subject);assert st==303
+            A=cookie(h,'__Host-aic_oidc_session')
+            csrf=session(A)['csrf']
+            st,b,_=req('/register',obj={'client_name':'Cluster synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+            assert st==201
+            client=b['client_id']
+            owner,owner_refresh=exchange(A,client)
+            sibling,sibling_refresh=exchange(A,client)
+            known=set()
+            assert account('/account/register',{'email':email,'locale':'en'})[0]==202
+            assert account('/account/verify',{'token':wait_mail('signup',known),'password':password})[0]==200
+            B,bcsrf=login(password)
+            foreign,foreign_refresh=exchange(B,client)
+            foreign_sibling,foreign_sibling_refresh=exchange(B,client)
+            cluster_tokens=[(owner,owner_refresh,A),(sibling,sibling_refresh,A),(foreign,foreign_refresh,B),(foreign_sibling,foreign_sibling_refresh,B)]
+            cluster_identities=[introspect(token) for token,_,_ in cluster_tokens]
+            def renew_cluster_tokens():
+                for index,(token,refresh_token,cs) in enumerate(cluster_tokens):
+                    actual=introspect(token)
+                    if actual.get('active') and actual['exp']>int(time.time())+180:continue
+                    def families():
+                        st,body,_=req('/account/clients',headers={'Cookie':cs});assert st==200
+                        return next(c['grant_families'] for c in body['clients'] if c['client_id']==client)
+                    before=families()
+                    st,body,_=refresh(refresh_token,client);assert st==200
+                    next_token,next_refresh=body['access_token'],body['refresh_token']
+                    fresh=introspect(next_token)
+                    assert fresh['active'] and all(fresh.get(k)==cluster_identities[index].get(k) for k in ('account_id','client_id','sub','aud'))
+                    assert families()==before
+                    cluster_tokens[index]=(next_token,next_refresh,cs)
+                return tuple(token for token,_,_ in cluster_tokens)
+            peer_port=port()
+            class ClusterPeerConnection(http.client.HTTPSConnection):
+                def __init__(self,*args,**kwargs):
+                    super().__init__(*args,**kwargs)
+                    def connect_peer(address,*args,**kwargs):
+                        assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                        return socket.create_connection(('127.0.0.1',peer_port),*args,**kwargs)
+                    self._create_connection=connect_peer
+            class ClusterPeerHTTPS(urllib.request.HTTPSHandler):
+                def https_open(self,request):
+                    return self.do_open(ClusterPeerConnection,request,context=self._context)
+            peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
+            def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
+            peer=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
+            gateway=None
+            try:
+                if gateway_port:
+                    if local_copy:from cluster_local_gateway import Gateway
+                    else:from cluster_gateway import Gateway
+                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert)
+                gateway_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+                def gateway_req(path,**kwargs):return req(path,requester=gateway_opener,**kwargs)
+                if shared_only:
+                    from cluster_route_matrix import execute as cluster_execute
+                    cluster_execute(req,peer_req,lambda:peer,stop,issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,None,None,gateway,gateway_req,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens)
+                    raise SystemExit(0)
+                a_status=control(a_socket,'status');b_status=control(b_socket,'status')
+                check('gateway readiness only reports live ready nodes',req('/health/ready')[0]==200 and peer_req('/health/ready')[0]==200 and a_status['ready'] and b_status['ready'])
+                c=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{port()}')
+                try:
+                    check('idle third fixture node drains independently',control(c_socket,'begin',a_status['node'])['ok'])
+                    cancelled=control(c_socket,'cancel',a_status['node'])
+                    check('explicit abort reopens exact draining node',cancelled['ok'] and cancelled['phase']=='ready' and cancelled['ready'] and cancelled['peer'] is None)
+                    check('drain can be safely retried after abort',control(c_socket,'begin',a_status['node'])['ok'])
+                    c_done=control(c_socket,'finish',a_status['node'])
+                    check('empty drained node seals without stopping the process',c_done['ok'] and c_done['phase']=='sealed' and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
+                finally:stop(c)
+                # OIDC authorization starts on A, but completes on B. Wrong
+                # browser cookie cannot consume the actual state.
+                st,_,h=req('/signin/dashboard');assert st==303
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                target=urllib.parse.urlparse(h['Location'])
+                op={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,old_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                check('cluster OAuth wrong browser cannot consume real Google state',peer_req(path,headers={'Cookie':'__Secure-aic_oidc_flow=wrong'})[0]==401)
+                st,_,h=peer_req(path,headers={'Cookie':flow});assert st==303
+                C=cookie(h,'__Host-aic_oidc_session')
+                check('cluster Google callback on peer preserves cookie and canonical redirect',h['Location']=='/' and session(C)['authenticated'])
+                check('cluster OIDC state replay rejected',req(path,headers={'Cookie':flow})[0]==401)
+                # Consent and code remain on A, with resume, decision and
+                # exchange all arriving via the other actual HTTPS socket.
+                ident,csrf2,params,v=consent(A,client)
+                st,b,_=peer_req('/authorize/resume?'+urllib.parse.urlencode({'consent_id':ident}),headers={'Cookie':A})
+                check('cluster consent resumes on peer',st==200 and ident in b['raw'])
+                bad={'consent_id':ident,'csrf':csrf2,'decision':'allow'}
+                st,_,_=peer_req('/authorize/browser-decision',form=bad,headers={'Cookie':B,'Origin':issuer})
+                check('foreign browser cannot consume cluster consent',st in (400,403))
+                st,_,h=peer_req('/authorize/browser-decision',form=bad,headers={'Cookie':A,'Origin':issuer})
+                assert st in (302,303)
+                out=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+                check('cluster consent decision preserved exact client state',out['state']==[params['state']])
+                form={'grant_type':'authorization_code','client_id':client,'redirect_uri':params['redirect_uri'],'resource':resource,'code':out['code'][0],'code_verifier':v}
+                st,b,_=peer_req('/token',form=form)
+                check('cluster PKCE code exchange on other HTTPS node',st==200 and introspect(b['access_token'])['active'])
+                check('cluster code replay refused at original node',req('/token',form=form)[0]==400)
+                # Create a consent without a browser login on A. Google start,
+                # callback, resume and decision can all enter B.
+                v=secrets.token_urlsafe(32)
+                params={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
+                st,b,_=req('/authorize?'+urllib.parse.urlencode(params));assert st==200
+                ident=b['consent_id']
+                query=urllib.parse.urlencode({'consent_id':ident})
+                st,_,h=peer_req('/signin/start?'+query);assert st==303
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                op={k:v[0] for k,v in urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,old_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                st,_,h=peer_req(path,headers={'Cookie':flow})
+                check('cluster consent-origin Google state continues on peer',st==303 and h['Location']=='/authorize/resume?'+query)
+                C=cookie(h,'__Host-aic_oidc_session')
+                st,b,_=peer_req(h['Location'],headers={'Cookie':C});assert st==200
+                csrf2=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+                st,_,h=peer_req('/authorize/browser-decision',form={'consent_id':ident,'csrf':csrf2,'decision':'allow'},headers={'Cookie':C,'Origin':issuer})
+                assert st in (302,303)
+                out=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+                st,b,_=peer_req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':out['code'][0],'code_verifier':v})
+                check('cluster consent-origin Google completes exact PKCE exchange',st==200 and introspect(b['access_token'])['active'])
+                # Account linking stays bound to the exact verified local
+                # session and current password even when callback changes node.
+                st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf);assert st==200
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                op={k:v[0] for k,v in urllib.parse.parse_qs(urllib.parse.urlparse(b['url']).query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,linked_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                st,_,h=peer_req(path,headers={'Cookie':flow+'; '+B})
+                check('cluster account link callback preserves exact local account',st==303 and h['Location']=='/?linked=google' and session(B)['authenticated'] and session(A)['authenticated'])
+                def replace_sealed_node(which,expected):
+                    # Only this disposable fixture's exact sealed process
+                    # can be replaced. Ports and trusted TLS identity stay
+                    # fixed; the new registry incarnation has a fresh ID.
+                    global proc,peer,a_socket,b_socket
+                    assert gateway and which in ('a','b')
+                    old,old_socket,bind=(proc,a_socket,addr) if which=='a' else (peer,b_socket,f'127.0.0.1:{peer_port}')
+                    status=control(old_socket,'status')
+                    assert status['node']==expected and status['phase']=='sealed' and old.poll() is None,status
+                    stop(old)
+                    # Repeated rollovers replace a sealed process again.
+                    # SIGTERM may leave its Unix socket inode; the production
+                    # binder correctly refuses to unlink an existing path.
+                    # Each exact sealed incarnation gets a fresh local path;
+                    # never remove or reuse an unrelated or live socket.
+                    new_socket=td/f'{which}-{expected}.sock'
+                    assert not new_socket.exists() and not new_socket.is_symlink()
+                    new=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(new_socket)},bind)
+                    if which=='a':proc,a_socket=new,new_socket
+                    else:peer,b_socket=new,new_socket
+                    new_status=control(new_socket,'status')
+                    assert new_status['node']!=expected and new_status['ready'],new_status
+                    gateway.wait(which,'UP')
+                    return new_status
+                from cluster_route_matrix import execute as cluster_execute
+                cluster_execute(req,peer_req,lambda:peer,stop,
+                                issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,
+                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req,
+                                replace_sealed_node if gateway else None,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens)
+            finally:
+                if gateway:gateway.close()
+                if peer.poll() is None:stop(peer)
+            raise SystemExit(0)
         proc=launch(base)
         st,_,h=google(old_subject);check('legacy signed Google owner creates existing browser session',st==303)
         A=cookie(h,'__Host-aic_oidc_session')
@@ -303,6 +561,125 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('explicit verification sets password',account('/account/verify',{'token':signup,'password':password})[:2]==(200,{'completed':True}))
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
+        space_path='/account/shared-spaces'
+        check('shared spaces requires browser authentication',req(space_path)[0]==403)
+        check('shared space creation requires CSRF',account(space_path,{'name':'Wrong'},cs=A,csrf='wrong')[0]==403)
+        st,b,_=account(space_path,{'name':'Synthetic shared space'},cs=A,csrf=currentA['csrf']);assert st==200
+        space=b['id']
+        check('new shared space visible only to owner',req(space_path,headers={'Cookie':A})[1]['spaces'][0]['id']==space and req(space_path,headers={'Cookie':B})[1]['spaces']==[])
+        invite_path=space_path+'/'+space+'/invite'
+        mail_before=set(maildir.glob('*.json'))
+        check('shared invite mail requires exact owner Origin and CSRF',
+              account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf='wrong')[0]==403
+              and account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf'],origin='https://foreign.invalid')[0]==403
+              and set(maildir.glob('*.json'))==mail_before)
+        st,b,_=account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf']);assert st==200 and b['sent']
+        invitation=b['token']
+        def capture_invitation(before,recipient,token,language):
+            files=set(maildir.glob('*.json'))-before;assert len(files)==1
+            record_path=files.pop();record=json.loads(record_path.read_text())
+            assert record_path.stat().st_mode&0o777==0o600 and record['purpose']=='shared_invite'
+            assert record['email']==recipient and record['token']==token and record['locale']==language
+            assert token in record['text'] and token in record['html'] and issuer+'/#spaces' in record['text']
+            assert token not in record_path.name and 0<record['expires']-int(time.time())<=900
+            assert ('共享空间' if language=='zh-CN' else 'shared-space') in record['subject']
+            record_path.unlink()
+        capture_invitation(mail_before,email,invitation,'zh-CN')
+        check('actual Chinese shared invitation captured by private synthetic outbox with exact code',True)
+        mail_before=set(maildir.glob('*.json'))
+        st,repeated,_=account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf'])
+        check('repeated invitation mail is suppressed and returns manual code fallback',
+              st==200 and not repeated['sent'] and repeated['token']!=invitation and set(maildir.glob('*.json'))==mail_before)
+        synthetic_recipient='invite-english@example.invalid'
+        st,english,_=account(invite_path,{'email':synthetic_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        assert st==200 and english['sent']
+        capture_invitation(mail_before,synthetic_recipient,english['token'],'en')
+        check('actual English invitation body delivered only to synthetic outbox',True)
+        # The fixture capture location is synthetic and private. Temporarily
+        # make that exact path absent to exercise delivery failure without a
+        # real provider or a real recipient.
+        held_maildir=maildir.with_name('synthetic-mail-held')
+        maildir.rename(held_maildir)
+        try:
+            st,failed,_=account(invite_path,{'email':'invite-failure@example.invalid','send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+            check('provider capture failure preserves exact manual invitation code',
+                  st==200 and not failed['sent'] and len(failed['token'])==43)
+        finally:
+            held_maildir.rename(maildir)
+        from concurrent.futures import ThreadPoolExecutor
+        send_barrier=threading.Barrier(2)
+        concurrent_recipient='invite-concurrent@example.invalid'
+        mail_before=set(maildir.glob('*.json'))
+        def concurrent_invite():
+            send_barrier.wait(timeout=10)
+            return account(invite_path,{'email':concurrent_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first=pool.submit(concurrent_invite);second=pool.submit(concurrent_invite)
+            concurrent=[first.result(timeout=20),second.result(timeout=20)]
+        assert all(item[0]==200 for item in concurrent)
+        assert sum(item[1]['sent'] for item in concurrent)==1
+        assert concurrent[0][1]['token']!=concurrent[1][1]['token']
+        captured=next(item[1]['token'] for item in concurrent if item[1]['sent'])
+        capture_invitation(mail_before,concurrent_recipient,captured,'en')
+        check('concurrent duplicate owner requests produce exactly one synthetic email',True)
+        check('mail invitation cannot be used by other browser account',account(space_path+'/accept',{'token':invitation},cs=A,csrf=currentA['csrf'])[0]==404)
+        check('exact verified email can consume single-use shared invitation',account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==404)
+        check('member can see shared space but cannot invite',req(space_path,headers={'Cookie':B})[1]['spaces'][0]['role']=='member' and account(space_path+'/'+space+'/invite',{'email':email},cs=B,csrf=bcsrf)[0]==404)
+        st,b,_=req(space_path+'/'+space+'/members',headers={'Cookie':A});assert st==200
+        member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
+        check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
+        device_requests='/shared-spaces/'+space+'/device-requests'
+        sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
+        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled}))
+        member_devices='/shared-spaces/'+space+'/devices'
+        check('shared member metadata requires exact browser membership and never lists pending requests',
+              req(member_devices,headers={'Cookie':B})[:2]==(200,{'devices':[],'device_sharing_available':sharing_enabled})
+              and req(member_devices)[0]==401 and req(member_devices,headers={'Cookie':A})[0]==404
+              and req('/shared-spaces/00000000-0000-0000-0000-000000000001/devices',headers={'Cookie':B})[0]==404)
+        check('member cannot inspect pending device requests',req(device_requests,headers={'Cookie':B})[0]==404)
+        check('foreign or unknown device cannot be requested for sharing',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf=currentA['csrf'])[0]==404)
+        check('pending device requests require CSRF',account(device_requests,{'device_id':'00000000-0000-0000-0000-000000000001'},cs=A,csrf='wrong')[0]==401)
+        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        pending=b['token']
+        check('owner removes member and revokes outstanding invitation',account(space_path+'/'+space+'/remove',{'account_id':member_id},cs=A,csrf=currentA['csrf'])[0]==200 and req(space_path,headers={'Cookie':B})[1]['spaces']==[] and account(space_path+'/accept',{'token':pending},cs=B,csrf=bcsrf)[0]==404)
+        check('owner cannot leave his own space',account(space_path+'/'+space+'/leave',{},cs=A,csrf=currentA['csrf'])[0]==404)
+        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        check('new invitation creates new membership and member may leave',account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+
+        # Same signed email on two distinct accounts is never an account merge
+        # or an unambiguous invitation target. Old Google-only session obtains
+        # fresh verified claims only through the actual OIDC callback.
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        st,ambiguous,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        check('two exact account identities with the same verified email cannot redeem ambiguous invitation',
+              account(space_path+'/accept',{'token':ambiguous['token']},cs=B,csrf=bcsrf)[0]==404)
+        distinct='synthetic-google-only@example.invalid'
+        claim_email[old_subject]=distinct
+        time.sleep(1.05) # distinct signed issue time for a changed provider claim
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        check('fresh signed distinct Google claim removes ambiguity without merging accounts',
+              account(space_path+'/accept',{'token':ambiguous['token']},cs=B,csrf=bcsrf)[0]==200)
+        assert account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200
+        st,google_space,_=account(space_path,{'name':'Google only member'},cs=B,csrf=bcsrf);assert st==200
+        google_space=google_space['id']
+        st,target,_=account(space_path+'/'+google_space+'/invite',{'email':distinct},cs=B,csrf=bcsrf);assert st==200
+        check('existing Google-only account may join by exact verified signed email',
+              account(space_path+'/accept',{'token':target['token']},cs=signed_a,csrf=signed_csrf)[0]==200)
+        assert account(space_path+'/'+google_space+'/leave',{},cs=signed_a,csrf=signed_csrf)[0]==200
+        st,target,_=account(space_path+'/'+google_space+'/invite',{'email':distinct},cs=B,csrf=bcsrf);assert st==200
+        claim_verified[old_subject]=False
+        time.sleep(1.05)
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        check('fresh unverified provider email cannot redeem invitation',
+              account(space_path+'/accept',{'token':target['token']},cs=signed_a,csrf=signed_csrf)[0]==404)
+        claim_email.pop(old_subject,None);claim_verified.pop(old_subject,None)
+
         check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
         # Real named HTTPS sessions + exact cookies, synthetic expiry only.
         # GET is read-only; only the same-origin CSRF-gated POST extends the
@@ -422,6 +799,26 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             from file_transfer_matrix import execute as file_transfer_execute
             prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA,privacy_inspect=inspect_privacy_result)
             prior_transfer_audit['A'].update(run_runtime_family('SQLite'))
+        st,b,_=req('/register',obj={'client_name':'B-only synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+        assert st==201
+        onlyB=b['client_id']
+        onlyToken,onlyRefresh=exchange(B,onlyB)
+        only_identity=introspect(onlyToken)
+        if os.environ.get('AIC_TEST_ROOT_SHARED')=='1':
+            # Root Agent only; the synthetic HTTPS Cloud remains ordinary UID.
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and not os.environ.get('AIC_TEST_PG_URL')
+            from shared_root_uid_matrix import execute as root_execute
+            old_ai=introspect(oldA)
+            if not old_ai.get('active') or old_ai['exp']<=int(time.time())+180:
+                st,fresh,_=refresh(oldRefresh,shared);assert st==200
+                oldA=fresh['access_token'];assert introspect(oldA)['account_id']==ai['account_id']
+            root_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,oldA,Btoken,onlyToken,shared,email,ai['account_id'],check)
+            raise SystemExit(0)
+        if os.environ.get('AIC_TEST_SHARED_OLD_AGENT')=='1':
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and not os.environ.get('AIC_TEST_PG_URL')
+            from shared_old_agent_matrix import execute as old_execute
+            old_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,onlyToken,email,check)
+            raise SystemExit(0)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
@@ -430,7 +827,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
                 from tenant_account_browser import check_live_devices
                 browser_check=lambda:check_live_devices(issuer,A,email,password,check)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit)
+            same_member_family=exchange(B,shared)[0] if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1' else None
+            if same_member_family:
+                primary,sibling=introspect(Btoken),introspect(same_member_family)
+                assert primary['active'] and sibling['active'] and same_member_family!=Btoken
+                assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -456,11 +858,6 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             return next_access,next_refresh
         def revoke_client(cs,csrf,client,origin=issuer):
             return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
-        st,b,_=req('/register',obj={'client_name':'B-only synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
-        assert st==201
-        onlyB=b['client_id']
-        onlyToken,onlyRefresh=exchange(B,onlyB)
-        only_identity=introspect(onlyToken)
         ac,bc=clients(A),clients(B)
         check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
         a_grant=ac[shared]['grant_families'][0]
@@ -524,6 +921,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        mail_before=set(maildir.glob('*.json'))
+        restored_recipient='invite-restored@example.invalid'
+        st,restored_invite,_=account(invite_path,{'email':restored_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        assert st==200 and restored_invite['sent']
+        capture_invitation(mail_before,restored_recipient,restored_invite['token'],'en')
+        check(backend+' actual shared invitation delivery preserves verified database transaction',True)
         check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
         if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
@@ -541,16 +944,31 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
             prior_transfer_audit['A'].update(run_runtime_family('PostgreSQL'))
             if os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
-                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,120)
-                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,120)
-                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,120)
-                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,120)
+                # The shared relay fixture adds real staged 256MiB transfer
+                # cancellation and Finish verification. Freshen ordinary
+                # short access tokens through OAuth before that longer run.
+                minimum=180 if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' else 120
+                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,minimum)
+                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,minimum)
+                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,minimum)
+                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,minimum)
 
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit)
+            same_member_family=exchange(B,shared)[0] if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1' else None
+            if same_member_family:
+                primary,sibling=introspect(Btoken),introspect(same_member_family)
+                assert primary['active'] and sibling['active'] and same_member_family!=Btoken
+                assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 
+        if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
+            oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,90)
+            A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,90)
+            Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,90)
+            onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,90)
+            assert all(introspect(token)['active'] for token in (oldA,A2,Btoken,onlyToken))
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)
         st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf)
         check('fresh verified local account can initiate explicit Google link',st==200)
@@ -566,6 +984,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('password reset request generic accepted',account('/account/reset/request',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
         reset=wait_mail('reset',known)
         check('password reset GET is harmless',req('/account/reset')[0]==200 and session(localB)['authenticated'])
+        check('all exact synthetic OAuth families active immediately before reset',all(introspect(t)['active'] for t in (oldA,A2,Btoken,linkedToken,onlyToken)))
         check('explicit password reset committed',account('/account/reset',{'token':reset,'password':new_password})[:2]==(200,{'completed':True}))
         check('reset invalidates B local/Google sessions and same-account grants only',not session(localB)['authenticated'] and not session(linkedB)['authenticated'] and all(not introspect(t)['active'] for t in (Btoken,linkedToken,onlyToken)) and all(introspect(t)['active'] for t in (oldA,A2)) and session(A)['authenticated'])
         check('B refresh rejected after reset; A grant family survives',refresh(Brefresh,shared)[0]==400 and refresh(linkedRefresh,shared)[0]==400 and refresh(onlyRefresh,onlyB)[0]==400 and refresh(A2refresh,shared)[0]==200)

@@ -140,3 +140,52 @@ remain on the deployment host only. Copy no existing production secrets into
 this repository. `AIC_RELEASE_REPOSITORY` continues to point to the Agent release
 repository; optional `AIC_CLOUD_REPOSITORY` selects the Cloud help documentation
 repository for self-hosting (default: hctty27/ai-commander-cloud).
+
+## Independent Web channel (Cloud v0.5 candidate)
+
+A `web-vX.Y.Z` tag uses `frontend/web.version` independently of Cloud and
+Agent releases. GitHub publishes a Web archive, signed manifest, detached
+signature and checksums. When Cloud R2 mirroring is enabled, the optional
+Web mirror writes only `web/vX.Y.Z/packages/<archive>`, the matching manifest,
+signature and checksums under `web/vX.Y.Z/`; it never overwrites an existing
+object or activates a release. The signed manifest declares the same-origin
+Cloud API compatibility contract, currently **1**.
+
+For a Cloud build that includes the Web watcher, configure a shared,
+readable directory owned by root or the Cloud process UID (not writable by
+group/other users) and the trusted Cloud Web public key:
+
+```sh
+AIC_WEB_RELEASE_ROOT=/data/web
+AIC_WEB_RELEASE_PUBLIC_KEY_HEX=<trusted-ed25519-public-key-64-hex>
+```
+
+Use the identical mounted Web directory on the same-region nodes. The Cloud
+container needs read access, not the signing key or R2 write credentials.
+Extracting files or replacing the active pointer is an operator action.
+Download the **four signed Web release files** to a private staging directory
+and run the repository's Python 3.10+ / OpenSSL activation utility on the
+host that owns the shared directory:
+
+```sh
+python3 scripts/activate-web.py activate --root /data/web \
+  --public-key "$AIC_WEB_RELEASE_PUBLIC_KEY_HEX" --dist /path/to/web-release
+python3 scripts/activate-web.py status --root /data/web \
+  --public-key "$AIC_WEB_RELEASE_PUBLIC_KEY_HEX"
+python3 scripts/activate-web.py rollback --root /data/web \
+  --public-key "$AIC_WEB_RELEASE_PUBLIC_KEY_HEX"
+```
+
+The utility verifies the signed package, member hashes, compatibility and
+immutable version identity, stages it without overwriting an old release,
+then atomically switches `active.json`. Cloud validates the signed directory
+independently and swaps the in-memory HTML/asset snapshot without restarting
+its listener. The prior verified immutable asset generation remains available
+for pages already open; rollback swaps the active and prior generations.
+The HTML and same-origin configuration response are not cached; only exact
+content-hashed assets are immutable-cacheable. Invalid or incompatible
+activations retain the last verified dashboard (or the embedded fallback
+before a first successful activation). Existing API, WebSocket, OAuth, MCP,
+Agent and database endpoints are unchanged. No Web activation is performed
+by a release workflow. This candidate does not imply the cluster release
+gates have already passed.
