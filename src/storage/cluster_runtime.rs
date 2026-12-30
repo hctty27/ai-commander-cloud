@@ -242,7 +242,7 @@ impl Runtime {
 
     pub(crate) async fn idle_handoff_allowed(&self) -> bool {
         let state = self.snapshot();
-        if state.phase != Phase::Draining || state.active[1..].iter().any(|n| *n != 0) {
+        if state.phase != Phase::Draining || state.active[1..4].iter().any(|n| *n != 0) {
             return false;
         }
         let Some(peer) = *self.handoff_peer.lock().await else {
@@ -252,7 +252,7 @@ impl Runtime {
             return false;
         }
         let state = self.snapshot();
-        state.phase == Phase::Draining && state.active[1..].iter().all(|n| *n == 0)
+        state.phase == Phase::Draining && state.active[1..4].iter().all(|n| *n == 0)
     }
 
     pub(crate) async fn pending_handoffs(&self) -> Result<i64> {

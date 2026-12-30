@@ -58,7 +58,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             check('owner approves native pairing on peer',peer_req('/device/approve',obj={'user_code':code},headers=ah)[0]==200)
             pair.communicate(timeout=20);assert pair.returncode==0
             device=json.loads((prefix/'os-user-pair.json').read_text())['device_id'];uuid.UUID(device)
-            agent=subprocess.Popen([str(exe),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             ready(req,device)
             ready(peer_req,device)
             # A separate disposable pairing issued by B is polled and
@@ -212,7 +212,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     current=control_a('status')
                     if current['handoff_busy']>0 and current['handoff_pending']==0:break
                     time.sleep(.1)
-                check('actual native busy proof retains running terminal',current['handoff_busy']>0 and current['connections']==1 and agent.pid==agent_pid and agent.poll() is None)
+                assert current['handoff_busy']>0 and current['connections']==1 and agent.pid==agent_pid and agent.poll() is None,{'operator':current,'agent_exit':agent.poll()}
+                check('actual native busy proof retains running terminal',True)
                 continued=rpc(gateway_req,sibling,'interact_with_process',{'deviceId':device,'pid':background_pid,'input':marker+'\n','timeout_ms':1000})
                 # A concurrent idle probe may explicitly decline an admission
                 # before any action. Only retry that exact no-effect refusal.
