@@ -577,12 +577,22 @@ impl Relay {
         s.tenant = true;
         s.restore(db)
     }
-    pub(crate) fn matching_pair_flows(&self, key: crate::storage::cluster_transient::FlowKey)
-        -> Option<[crate::storage::cluster_transient::FlowKey; 2]> {
-        self.inner.lock().unwrap().pairs.iter().find_map(|(device_code, pair)| {
-            let keys = [pair_flow_key(false, device_code), pair_flow_key(true, &pair.user_code)];
-            keys.contains(&key).then_some(keys)
-        })
+    pub(crate) fn matching_pair_flows(
+        &self,
+        key: crate::storage::cluster_transient::FlowKey,
+    ) -> Option<[crate::storage::cluster_transient::FlowKey; 2]> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pairs
+            .iter()
+            .find_map(|(device_code, pair)| {
+                let keys = [
+                    pair_flow_key(false, device_code),
+                    pair_flow_key(true, &pair.user_code),
+                ];
+                keys.contains(&key).then_some(keys)
+            })
     }
 
     pub(crate) fn cluster_runtime(&self) -> Option<Arc<crate::storage::cluster_runtime::Runtime>> {
@@ -3576,8 +3586,15 @@ async fn admin_session_renew(State(s): State<Relay>, h: HeaderMap) -> Response {
 }
 fn pair_flow_key(user: bool, raw: &str) -> crate::storage::cluster_transient::FlowKey {
     use crate::storage::cluster_transient::{FlowKey, FlowKind};
-    let domain = if user { "pairing-user:" } else { "pairing-device:" };
-    FlowKey { kind: FlowKind::Pairing, hash: digest(&format!("{domain}{raw}")) }
+    let domain = if user {
+        "pairing-user:"
+    } else {
+        "pairing-device:"
+    };
+    FlowKey {
+        kind: FlowKind::Pairing,
+        hash: digest(&format!("{domain}{raw}")),
+    }
 }
 
 pub(crate) fn pair_route_key(
@@ -3585,22 +3602,34 @@ pub(crate) fn pair_route_key(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Option<crate::storage::cluster_transient::FlowKey> {
-    let content_type = headers.get(axum::http::header::CONTENT_TYPE)?.to_str().ok()?
-        .split(';').next()?.trim();
-    if content_type != "application/json" &&
-        !(content_type.starts_with("application/") && content_type.ends_with("+json")) {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    if content_type != "application/json"
+        && !(content_type.starts_with("application/") && content_type.ends_with("+json"))
+    {
         return None;
     }
     match path {
         "/device/verify" | "/device/approve" => {
             let p: Approve = serde_json::from_slice(body).ok()?;
-            (p.user_code.len() == 12 && p.user_code.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
-                .then(|| pair_flow_key(true, &p.user_code))
+            (p.user_code.len() == 12
+                && p.user_code
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
+            .then(|| pair_flow_key(true, &p.user_code))
         }
         "/device/poll" => {
             let p: Poll = serde_json::from_slice(body).ok()?;
-            (p.device_code.len() == 43 && p.device_code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-                .then(|| pair_flow_key(false, &p.device_code))
+            (p.device_code.len() == 43
+                && p.device_code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            .then(|| pair_flow_key(false, &p.device_code))
         }
         _ => None,
     }
@@ -3913,7 +3942,11 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
                     "invalid full pairing request fields",
                 );
             }
-            if s.pairing_issuer.is_none() || s.admin_session.is_none() || i.db.is_none() || !i.healthy {
+            if s.pairing_issuer.is_none()
+                || s.admin_session.is_none()
+                || i.db.is_none()
+                || !i.healthy
+            {
                 return status(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "full pairing requires verified owner and persistent authorization storage",
@@ -3954,13 +3987,24 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
         let ttl = Duration::from_secs(300);
         // Register both identifiers before either is exposed; a partial
         // reservation must never expose the pairing or leave it usable.
-        let registered = cluster.register_flow(keys[0], None, ttl).await.unwrap_or(false);
-        if !registered || !cluster.continue_flow(keys[0], keys[1], None, ttl).await.unwrap_or(false) {
+        let registered = cluster
+            .register_flow(keys[0], None, ttl)
+            .await
+            .unwrap_or(false);
+        if !registered
+            || !cluster
+                .continue_flow(keys[0], keys[1], None, ttl)
+                .await
+                .unwrap_or(false)
+        {
             s.inner.lock().unwrap().pairs.remove(&dc);
             if registered {
                 let _ = cluster.retire_flow(keys[0]).await;
             }
-            return status(StatusCode::SERVICE_UNAVAILABLE, "pairing temporarily unavailable");
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "pairing temporarily unavailable",
+            );
         }
     }
     let mut response = json!({"device_code":dc,"user_code":uc,"expires_in":300,"interval":2});

@@ -41,7 +41,12 @@ fn unavailable() -> Response {
     )
 }
 
-async fn retire_if_consumed(context: &RouteContext, cluster: &Runtime, key: FlowKey, pair_keys: Option<[FlowKey; 2]>) {
+async fn retire_if_consumed(
+    context: &RouteContext,
+    cluster: &Runtime,
+    key: FlowKey,
+    pair_keys: Option<[FlowKey; 2]>,
+) {
     let issuer = &context.issuer;
     if key.kind == FlowKind::Pairing {
         if context.relay.matching_pair_flows(key).is_none() {
@@ -49,7 +54,9 @@ async fn retire_if_consumed(context: &RouteContext, cluster: &Runtime, key: Flow
                 for key in keys {
                     let _ = cluster.retire_flow(key).await;
                 }
-            } else { let _ = cluster.retire_flow(key).await; }
+            } else {
+                let _ = cluster.retire_flow(key).await;
+            }
         }
         return;
     }
@@ -117,7 +124,9 @@ pub(super) async fn route(
         let Some(_guard) = cluster.hold_flow(key).await else {
             return unavailable();
         };
-        let pair_keys = (key.kind == FlowKind::Pairing).then(|| context.relay.matching_pair_flows(key)).flatten();
+        let pair_keys = (key.kind == FlowKind::Pairing)
+            .then(|| context.relay.matching_pair_flows(key))
+            .flatten();
         let response = next.run(Request::from_parts(parts, Body::from(body))).await;
         retire_if_consumed(&context, cluster, key, pair_keys).await;
         return response;
@@ -158,7 +167,8 @@ pub(super) async fn start(
     context: RouteContext,
     local: Router,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let cluster = context.issuer
+    let cluster = context
+        .issuer
         .cluster
         .as_ref()
         .context("issuer cluster unavailable")?
@@ -198,7 +208,9 @@ pub(super) async fn start(
                     // This router is deliberately the ordinary local
                     // issuer router, not the public forwarding router.
                     let key = inbound.request.key;
-                    let pair_keys = (key.kind == FlowKind::Pairing).then(|| context.relay.matching_pair_flows(key)).flatten();
+                    let pair_keys = (key.kind == FlowKind::Pairing)
+                        .then(|| context.relay.matching_pair_flows(key))
+                        .flatten();
                     let response = local
                         .oneshot(request)
                         .await

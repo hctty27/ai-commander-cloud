@@ -1450,11 +1450,23 @@ impl AuthorizationServer {
         let local = issuer.clone().finish_combined(relay.clone());
         let mut forwarders = Vec::new();
         let public = if issuer.cluster.is_some() {
-            let context = cluster_issuer_http::RouteContext { issuer: issuer.clone(), relay: relay.clone() };
+            let context = cluster_issuer_http::RouteContext {
+                issuer: issuer.clone(),
+                relay: relay.clone(),
+            };
             forwarders.push(cluster_issuer_http::start(context.clone(), local.clone()).await?);
-            local.layer(middleware::from_fn_with_state(context, cluster_issuer_http::route))
-                .layer(middleware::from_fn_with_state(issuer.clone(), issuer_host_gate))
-        } else { local };
+            local
+                .layer(middleware::from_fn_with_state(
+                    context,
+                    cluster_issuer_http::route,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    issuer.clone(),
+                    issuer_host_gate,
+                ))
+        } else {
+            local
+        };
         match relay.activate_cluster_forwarder().await {
             Ok(Some(forwarder)) => forwarders.push(forwarder),
             Ok(None) => {}
@@ -2127,7 +2139,12 @@ pub(crate) fn cluster_route_key(
 ) -> Option<crate::storage::cluster_transient::FlowKey> {
     use crate::storage::cluster_transient::{FlowKey, FlowKind};
 
-    if method.as_str() == "POST" && matches!(uri.path(), "/device/verify" | "/device/approve" | "/device/poll") {
+    if method.as_str() == "POST"
+        && matches!(
+            uri.path(),
+            "/device/verify" | "/device/approve" | "/device/poll"
+        )
+    {
         return crate::relay::pair_route_key(uri.path(), headers, body);
     }
     let (kind, key) = match (method.as_str(), uri.path()) {
