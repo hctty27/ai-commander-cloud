@@ -1,6 +1,7 @@
 //! Authenticated, TLS-verified node-addressed NATS Core control plane.
-//! Data-plane commands and results are deliberately not broker messages yet:
-//! first prove exact peer identity, fencing and bounded transport behavior.
+//! The broker transports transient requests/replies only. Exact original
+//! authorization and fenced native dispatch remain receiver responsibilities.
+use super::forward::{ForwardReply, ForwardRequest, MAX_FORWARD_BYTES};
 use anyhow::{Context, Result, ensure};
 use async_nats::{Client, ConnectOptions, Subscriber};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,15 @@ struct ProbeReply {
 
 fn subject(node: Uuid) -> String {
     format!("aic.cluster.v1.node.{node}")
+}
+
+fn forward_subject(node: Uuid) -> String {
+    format!("aic.cluster.v1.call.{node}")
+}
+
+pub(crate) struct InboundForward {
+    reply: async_nats::Subject,
+    pub(crate) request: ForwardRequest,
 }
 
 impl Broker {
@@ -96,6 +106,72 @@ impl Broker {
             .await
             .map_err(|_| anyhow::anyhow!("cluster broker flush failed"))?;
         Ok(sub)
+    }
+
+    pub(crate) async fn subscribe_forward(&self) -> Result<Subscriber> {
+        let sub = self
+            .client
+            .subscribe(forward_subject(self.node))
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster forward subscription failed"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster broker flush failed"))?;
+        Ok(sub)
+    }
+
+    pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
+        ensure!(self.connected() && request.from == self.node, "cluster source unavailable");
+        request.validate(request.route.node)?;
+        let body = serde_json::to_vec(request)?;
+        ensure!(body.len() <= MAX_FORWARD_BYTES, "invalid forwarded request size");
+        // Core NATS is not a durable queue. Never retry a timed-out send:
+        // the recipient may already have admitted the exact logical call.
+        let response = self
+            .client
+            .request(forward_subject(request.route.node), body.into())
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster forwarded call outcome uncertain; do not retry automatically"))?;
+        ensure!(response.payload.len() <= MAX_FORWARD_BYTES, "forwarded reply too large");
+        let reply: ForwardReply = serde_json::from_slice(&response.payload)
+            .map_err(|_| anyhow::anyhow!("invalid forwarded reply; outcome uncertain"))?;
+        reply.into_result(request)
+    }
+
+    pub(crate) fn decode_forward(&self, message: async_nats::Message) -> Option<InboundForward> {
+        if message.subject.as_str() != forward_subject(self.node)
+            || message.payload.len() > MAX_FORWARD_BYTES
+        {
+            return None;
+        }
+        let reply = message.reply?;
+        if !reply.as_str().starts_with("_INBOX.") {
+            return None;
+        }
+        let request: ForwardRequest = serde_json::from_slice(&message.payload).ok()?;
+        request.validate(self.node).ok()?;
+        Some(InboundForward { reply, request })
+    }
+
+    pub(crate) async fn answer_forward(
+        &self,
+        inbound: InboundForward,
+        result: serde_json::Value,
+    ) -> Result<()> {
+        ensure!(inbound.request.route.node == self.node, "wrong forwarded destination");
+        let reply = ForwardReply::new(&inbound.request, result);
+        let body = serde_json::to_vec(&reply)?;
+        ensure!(body.len() <= MAX_FORWARD_BYTES, "invalid forwarded result size");
+        self.client
+            .publish(inbound.reply, body.into())
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster forward reply failed"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster forward reply flush failed"))?;
+        Ok(())
     }
 
     // Probe is safe to repeat, but a timeout is reported explicitly. An

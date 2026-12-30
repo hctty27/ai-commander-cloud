@@ -21,6 +21,17 @@ impl AuthorizationServer {
         client: &str,
         token: &str,
     ) -> Result<Option<TransferGrant>> {
+        self.capture_transfer_grant_hash(account, client, &digest(token))
+    }
+    // Internal cluster forwarding revalidates the digest of the actual
+    // authenticated bearer. Unlike family-only checks this cannot borrow a
+    // different access token from the same OAuth family.
+    pub(crate) fn capture_transfer_grant_hash(
+        &self,
+        account: AccountId,
+        client: &str,
+        token_digest: &[u8; 32],
+    ) -> Result<Option<TransferGrant>> {
         if !self.tenant_mode {
             return Ok(None);
         }
@@ -37,7 +48,7 @@ impl AuthorizationServer {
             .lock()
             .map_err(|_| anyhow::anyhow!("authorization storage unavailable"))?;
         let Some(row) = db
-            .tenant_token(&digest(token), Utc::now().timestamp())?
+            .tenant_token(token_digest, Utc::now().timestamp())?
             .filter(|r| {
                 r.token.kind == 0
                     && r.account_id == account

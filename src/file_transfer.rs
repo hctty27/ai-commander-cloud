@@ -424,6 +424,7 @@ fn scoped_endpoint(
         scope: Scope::Tenant(grant.account),
         client: Some(grant.client_id.clone()),
         grant: Some(grant.clone()),
+        forward_digest: None,
     };
     if device.revoked || !device.wire_ready() || !device.allows(&access) {
         return None;

@@ -7,6 +7,7 @@ mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
 pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Work as ClusterWork};
 pub(crate) use cluster::runtime as cluster_runtime;
+pub(crate) use cluster::forward as cluster_forward;
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -65,6 +66,9 @@ impl Connection {
     }
     pub(crate) fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))
+    }
+    pub(crate) fn is_shared_cluster(&self) -> bool {
+        matches!(self, Self::Postgres(c) if c.is_shared_cluster())
     }
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
         match self {
@@ -552,6 +556,7 @@ mod postgres_tests {
             Db::open_tenant_prepare_backend(no_sqlite, &a_prepared, &legacy, Some(first.config()))?;
         let a_ready = a_auth.finish_tenant(&a_relay, &a_prepared, &a_marker, &legacy)?;
         a_relay.set_tenant_ready(&a_ready)?;
+        assert!(a_relay.cluster_compatible());
         drop(first);
         assert!(Connection::postgres(&cfg, Schema::Auth).is_err());
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
@@ -566,6 +571,7 @@ mod postgres_tests {
         )?;
         let b_ready = b_auth.finish_tenant(&b_relay, &b_prepared, &b_marker, &legacy)?;
         b_relay.set_tenant_ready(&b_ready)?;
+        assert!(b_relay.cluster_compatible());
         drop(second);
         assert_eq!(a_ready.legacy_account(), b_ready.legacy_account());
         let shared = Uuid::new_v4();

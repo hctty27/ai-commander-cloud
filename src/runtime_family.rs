@@ -60,6 +60,7 @@ fn access(grant: &TransferGrant) -> Access {
         scope: Scope::Tenant(grant.account),
         client: Some(grant.client_id.clone()),
         grant: Some(grant.clone()),
+        forward_digest: None,
     }
 }
 

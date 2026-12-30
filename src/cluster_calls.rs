@@ -192,6 +192,66 @@ impl Db {
         Ok(true)
     }
 
+    /// Only cluster-owned work may remain active while a cluster starts.
+    /// Legacy standalone metadata requires the existing standalone recovery
+    /// before switching deployment modes; do not globally clear reservations.
+    pub(crate) fn tenant_require_cluster_recovery_ready(&self) -> Result<()> {
+        self.checked_tenant()?;
+        ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
+        let unowned = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_calls c
+             WHERE c.status NOT IN ('completed','failed','interrupted')
+             AND NOT EXISTS (SELECT 1 FROM aic_cluster.dispatches d WHERE d.id=c.id
+                AND d.account_id=c.account_id AND d.device_id=c.device_id AND d.phase='admitted'))
+             OR EXISTS(SELECT 1 FROM account_usage_reservations r
+             WHERE NOT EXISTS (SELECT 1 FROM aic_cluster.dispatches d WHERE d.id=r.id
+                 AND d.account_id=r.account_id AND d.phase='admitted' AND d.metered))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(!unowned, "recover legacy standalone operations before cluster startup");
+        Ok(())
+    }
+
+    pub(crate) fn tenant_cluster_orphans(
+        &self,
+    ) -> Result<Vec<(AccountId, Uuid, Uuid, ClusterRoute)>> {
+        self.checked_tenant()?;
+        ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
+        // Candidate discovery is only a hint. Each mutation rechecks the
+        // exact node lease, account, device, generation and fence in its own
+        // transaction. A live peer's call is never interrupted on startup.
+        self.conn.prepare(
+            "SELECT d.account_id,d.device_id,d.id,d.node_id,d.generation,d.fence
+             FROM aic_cluster.dispatches d
+             WHERE d.phase='admitted' AND NOT EXISTS (SELECT 1 FROM aic_cluster.nodes n
+               WHERE n.id=d.node_id AND n.phase IN ('starting','ready','draining')
+               AND n.expires_at>clock_timestamp()) ORDER BY d.id LIMIT ?1",
+        )?.query_map([CALL_PAGE], |row| {
+            Ok((
+                AccountId::from_db(&row.get::<_, String>(0)?)?,
+                row.get::<_, String>(1)?.parse()?,
+                row.get::<_, String>(2)?.parse()?,
+                ClusterRoute {
+                    node: row.get::<_, String>(3)?.parse()?,
+                    generation: row.get::<_, String>(4)?.parse()?,
+                    fence: row.get(5)?,
+                },
+            ))
+        })?.collect()
+    }
+
+    pub(crate) fn tenant_recover_cluster_orphans(&self) -> Result<usize> {
+        let candidates = self.tenant_cluster_orphans()?;
+        let mut recovered = 0;
+        for (account, device, id, route) in candidates {
+            if self.tenant_recover_cluster_call(account, device, id, route)? {
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Reconcile one exact orphaned call, never all active work at startup.
     /// The old node must have irrevocably lost its DB lease; no replay occurs.
     pub(crate) fn tenant_recover_cluster_call(

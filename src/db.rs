@@ -218,7 +218,7 @@ impl Db {
         Ok(())
     }
     pub(crate) fn cluster_compatible(&self) -> bool {
-        self.conn.is_postgres() && self.tenant.is_some()
+        self.conn.is_shared_cluster() && self.tenant.is_some()
     }
     pub(crate) fn tenant_ready(&self) -> Option<&TenantReady> {
         self.tenant.as_ref()

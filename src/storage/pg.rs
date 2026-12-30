@@ -192,12 +192,14 @@ pub(super) fn redact_error(e: anyhow::Error) -> anyhow::Error {
 }
 type Job = Box<dyn FnOnce(&mut Client) + Send>;
 pub(crate) struct Connection {
+    shared_cluster: bool,
     tasks: Option<mpsc::Sender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Connection {
     pub(super) fn open(config: &PostgresConfig, schema: Schema) -> Result<Self> {
         let config = config.clone();
+        let shared_cluster = config.shared_cluster;
         let (tasks, rx) = mpsc::channel::<Job>();
         let (init, ready) = mpsc::sync_channel(1);
         let worker=thread::Builder::new().name(format!("postgres-{}",schema.name())).spawn(move||{
@@ -219,9 +221,13 @@ impl Connection {
             .recv()
             .context("PostgreSQL connector stopped before readiness")??;
         Ok(Self {
+            shared_cluster,
             tasks: Some(tasks),
             worker: Some(worker),
         })
+    }
+    pub(super) fn is_shared_cluster(&self) -> bool {
+        self.shared_cluster
     }
     fn call<T: Send + 'static>(
         &self,

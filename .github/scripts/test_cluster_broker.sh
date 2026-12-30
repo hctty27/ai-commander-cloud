@@ -18,13 +18,14 @@ openssl x509 -req -in "$fixture/server.csr" -CA "$fixture/ca.crt" -CAkey "$fixtu
   -CAcreateserial -out "$fixture/server.crt" -days 1 -extfile "$fixture/extensions" >/dev/null 2>&1
 cat > "$fixture/nats.conf" <<'CONF'
 port: 4222
+max_payload: 4194304
 tls { cert_file: "/fixture/server.crt", key_file: "/fixture/server.key", timeout: 3 }
 authorization {
   users: [
     { user: "aicfixture", password: "disposable-only-not-production",
       permissions: {
-        publish: ["aic.cluster.v1.node.*", "_INBOX.>"],
-        subscribe: ["aic.cluster.v1.node.*", "_INBOX.>"]
+        publish: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "_INBOX.>"],
+        subscribe: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "_INBOX.>"]
       }
     }
   ]

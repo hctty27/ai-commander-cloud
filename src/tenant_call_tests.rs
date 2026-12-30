@@ -70,6 +70,7 @@ fn seed(db: &Db, store: &Store, count: usize) -> Result<(Access, Uuid, Uuid)> {
             scope: Scope::Tenant(owner),
             client: None,
             grant: None,
+            forward_digest: None,
         },
         device,
         first,
