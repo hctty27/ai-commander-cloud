@@ -516,7 +516,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     status=control(old_socket,'status')
                     assert status['node']==expected and status['phase']=='sealed' and old.poll() is None,status
                     stop(old)
-                    new_socket=td/f'{which}-replacement.sock'
+                    # Repeated rollovers replace a sealed process again.
+                    # SIGTERM may leave its Unix socket inode; the production
+                    # binder correctly refuses to unlink an existing path.
+                    # Each exact sealed incarnation gets a fresh local path;
+                    # never remove or reuse an unrelated or live socket.
+                    new_socket=td/f'{which}-{expected}.sock'
+                    assert not new_socket.exists() and not new_socket.is_symlink()
                     new=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(new_socket)},bind)
                     if which=='a':proc,a_socket=new,new_socket
                     else:peer,b_socket=new,new_socket

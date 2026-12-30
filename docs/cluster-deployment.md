@@ -29,8 +29,14 @@ gateway highly available.
    bind a wildcard address). No fixed host/container IP is required.
 4. Both nodes must have a private, distinct, writable control directory
    owned by the dedicated Cloud service UID. Prefer a per-container tmpfs
-   (UID/GID 65532, mode 0700 for the official image). The owner-only Unix
-   socket is never exposed over HTTP.
+   (UID/GID 65532, mode 0700 for the official image), recreated empty for each
+   replacement container. The owner-only Unix socket is never exposed over
+   HTTP. If a supervisor instead keeps a persistent host control directory,
+   use a fresh owner-private socket pathname for every process incarnation.
+   Startup deliberately refuses any existing pathname; it will not remove a
+   socket that might belong to a live process. Reusing a static persistent
+   path requires the operator to verify that the exact previous process is
+   stopped and the path is its stale socket before separately removing it.
 
 Add only these settings to existing **named HTTPS tenant PostgreSQL**
 configuration on each node. Substitute your own endpoints and mounted CA files;
