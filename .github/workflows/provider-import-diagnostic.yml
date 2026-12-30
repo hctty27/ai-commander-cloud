@@ -1,0 +1,56 @@
+name: Shared attachment isolated provider diagnostic
+on:
+  push:
+    branches: [test/shared-attachment-import-routed]
+permissions:
+  contents: read
+concurrency:
+  group: shared-attachment-routed-diagnostic
+  cancel-in-progress: true
+env:
+  NATIVE_FIXTURE_REV: 84e14b94f62d4cd2d4e329b2c812c4eb61d90ad0
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  isolated-provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Build exact Cloud and test source policy
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo test --locked --lib file_transfer::attachment::tests
+          cargo build --locked --bins
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: ${{ env.NATIVE_FIXTURE_REV }}
+          path: fixture-shared-space-agent
+          persist-credentials: false
+      - name: Build exact native fixture once
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = "$NATIVE_FIXTURE_REV"
+          CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-shared-space-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-shared-space-agent/Cargo.toml --bin agent
+          cp target/debug/agent target/debug/shared-space-agent
+          sha256sum target/debug/shared-space-agent
+          python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
+      - name: Real named HTTPS, SQLite and shared attachment provider in sealed namespaces
+        env:
+          AIC_TEST_SHARED_SPACE: "1"
+          AIC_TEST_SHARED_HTTP: "1"
+          AIC_TENANT_RELAY_MATRIX: "1"
+        run: |
+          set -euo pipefail
+          AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
