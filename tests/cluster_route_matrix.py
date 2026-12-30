@@ -171,8 +171,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             # A drain is coordinated through an owner-only Unix socket, not
             # by a public MCP or browser request. Existing work must complete.
             a=control_a('status');b=control_b('status')
-            result=rpc(peer_req,sibling,'start_process',{'deviceId':device,'command':'sleep 3; printf %s '+marker,'timeout_ms':5000})
+            result=rpc(peer_req,sibling,'start_process',{'deviceId':device,'command':'sleep 1.7; printf %s '+marker,'timeout_ms':2000})
             cid=result.get('structuredContent',{}).get('call_id');assert cid
+            check('native command is still pending before drain',result.get('structuredContent',{}).get('status') in ('pending','executing'))
             check('local operator starts drain with ready peer',control_a('begin',b['node'])['ok'])
             check('gateway removes draining backend without stopping connection',req('/health/ready')[0]==503 and peer_req('/health/ready')[0]==200 and control_a('status')['connections']>=1)
             check('cannot drain last ready peer',not control_b('begin',a['node'])['ok'])
@@ -184,7 +185,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 result=rpc(peer_req,sibling,'get_tool_result',{'call_id':cid})
                 if result.get('structuredContent',{}).get('status')=='completed':break
                 time.sleep(.1)
-            check('previous admitted native command completes during drain',result.get('structuredContent',{}).get('status')=='completed' and marker in result['content'][0]['text'])
+            assert result.get('structuredContent',{}).get('status')=='completed' and marker in result['content'][0]['text'],json.dumps(result)[:1800]
+            check('previous admitted native command completes during drain',True)
             check('draining node does not admit unrelated new native call',rpc(peer_req,sibling,'read_file',{'deviceId':device,'path':str(path)}).get('isError',False))
         finally:
             for process in (agent,pair,peer):
