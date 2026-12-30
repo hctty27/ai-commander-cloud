@@ -314,8 +314,9 @@ pub(super) async fn fetch(
             // Never forward the previous URL as a Referer or carry headers.
         }
     };
+    let expected_size = response.content_length();
     ensure!(
-        response.content_length().is_none_or(|n| n <= max_bytes),
+        expected_size.is_none_or(|n| n <= max_bytes),
         "file exceeds peer or OS offset limit"
     );
     ensure!(
@@ -325,22 +326,30 @@ pub(super) async fn fetch(
             .is_none_or(|h| h.as_bytes() == b"identity"),
         "encoded attachment refused"
     );
+    // No spool exists until admission, DNS, TLS, redirect and header checks
+    // have succeeded. No asynchronous receive (including EOF) is allowed to
+    // cross the authorization boundary without another live check.
+    ensure!(live(), "transfer authority expired");
     let mut out = Spool::create(max_bytes)?;
-    while live() {
-        let Some(chunk) = response
+    loop {
+        ensure!(live(), "transfer authority expired");
+        let chunk = response
             .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!("attachment download interrupted"))?
-        else {
+            .map_err(|_| anyhow::anyhow!("attachment download interrupted"))?;
+        ensure!(live(), "transfer authority expired");
+        let Some(chunk) = chunk else {
+            ensure!(
+                expected_size.is_none_or(|size| size == out.size),
+                "attachment download interrupted"
+            );
             return Ok(out);
         };
-        ensure!(live(), "transfer authority expired");
         out.append(&chunk)?;
         if !chunk.is_empty() {
             progress(out.size);
         }
     }
-    anyhow::bail!("transfer authority expired")
 }
 #[cfg(test)]
 mod tests {

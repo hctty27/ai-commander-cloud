@@ -2800,15 +2800,13 @@ pub(super) fn tools() -> Vec<Tool> {
         json!({"deviceId":{"type":"string"},"path":props_path(),"filename":{"type":"string"}});
     if shared_http_enabled() {
         let selector = json!({"type":"string","description":"Exact UUID from shared_spaces; required when multiple shared spaces grant access"});
-        if shared_runtime::mode() == shared_runtime::SharedMode::Fixture {
-            upload_props["spaceId"] = selector.clone();
-        }
+        upload_props["spaceId"] = selector.clone();
         prepare_props["spaceId"] = selector.clone();
         download_props["spaceId"] = selector;
     }
     let mut upload = tool(
         "upload_attachment",
-        "Transfer a user-selected ChatGPT file to your authorized device. Existing destination is never overwritten. Shared provider-URL attachments are not supported in production; use standalone prepare_file_upload or copy_device_file.",
+        "Transfer a user-selected attachment from an authorized public HTTPS file reference to your own or explicitly shared device. Supports the ChatGPT file input contract and other clients supplying the same file reference, without forwarding caller credentials. Existing destination is never overwritten.",
         upload_props,
         vec!["deviceId", "path", "file"],
     );
@@ -3347,13 +3345,6 @@ pub(super) async fn call_identified(
     };
     match name {
         "upload_attachment" => {
-            if matches!(ep.authority, EndpointAuthority::Delegated { .. })
-                && shared_runtime::mode() == shared_runtime::SharedMode::Production
-            {
-                return fail(
-                    "Shared provider-URL attachments are not supported; use prepare_file_upload with OAuth Bearer and X-AIC-Transfer-Capability, or copy_device_file from an authorized device",
-                );
-            }
             if !fields(&a, &["deviceId", "path", "overwrite", "file", "spaceId"]) {
                 return fail("invalid attachment arguments");
             }
@@ -3401,6 +3392,26 @@ pub(super) async fn call_identified(
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };
+            // The native receipt, member/share epoch, exact actor grant and
+            // generation remain the authority. Return admission only under
+            // that fence, before scheduling even the provider DNS lookup.
+            let status = if e.delegated() {
+                match e
+                    .with_authority(relay, false, |_| Ok(e.status()))
+                    .ok()
+                    .flatten()
+                {
+                    Some(status) => status,
+                    None => {
+                        e.cancel();
+                        e.phase("authorization_lost");
+                        settle_transfer_usage(relay, &e, false);
+                        return fail("transfer unavailable");
+                    }
+                }
+            } else {
+                e.status()
+            };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
@@ -3419,11 +3430,14 @@ pub(super) async fn call_identified(
                     } else {
                         fetch.await?
                     };
+                    // Never cross from provider scratch to native staging
+                    // after the exact originating actor/route was revoked.
+                    ensure!(entry.live(&r), "transfer authority expired");
                     install_spool(&r, &entry, spool, path, overwrite).await
                 })
                 .await
             });
-            result(e.status())
+            result(status)
         }
         "prepare_file_upload" => {
             if !fields(&a, &["deviceId", "path", "overwrite", "spaceId"]) {
