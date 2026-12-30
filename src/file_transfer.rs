@@ -2383,6 +2383,16 @@ fn settle_transfer_usage(relay: &Relay, e: &Entry, consumed: bool) {
         }
     }
 }
+// No capability, transfer ID or worker was exposed. Immediately release the
+// exact local entry and usage reservation instead of delaying rolling drain
+// until the unused lease expires. The janitor's later settlement is idempotent.
+async fn discard_unpublished_transfer(relay: &Relay, e: &Arc<Entry>) {
+    expire_entry(&relay.file_transfers, e);
+    settle_transfer_usage(relay, e, false);
+    if let Some(cluster) = relay.cluster.as_ref() {
+        let _ = cluster.retire_transfer(e.id).await;
+    }
+}
 fn reserve_error(error: anyhow::Error) -> Value {
     if let Some(limit) = error.downcast_ref::<crate::usage::Exhausted>() {
         monthly_limit_error(limit.0)
@@ -3451,6 +3461,11 @@ pub(super) async fn call_identified(
         {
             return fail("transfer route or authority changed; nothing ran");
         }
+        if selector.shared.is_some() && !matches!(cluster.shared_http_ready().await, Ok(true)) {
+            return fail(
+                "Shared HTTP unavailable while cluster nodes are updating; retry after upgrade",
+            );
+        }
         relay.transfer_endpoint_exact(&grant, selector, role)
     } else {
         relay.http_transfer_endpoint(&grant, device, space, role)
@@ -3560,12 +3575,28 @@ pub(super) async fn call_identified(
                 Err(error) => return reserve_error(error),
             };
             // Native destination is held only in this exact one-file entry,
-            // not accepted back from the HTTP data sender.
-            let mut s = e.state.lock().unwrap();
-            s.upload_target = Some((path, overwrite));
-            drop(s);
-            let mut response = json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"});
-            describe_http_authority(&e, &mut response, &key);
+            // not accepted back from the HTTP data sender. Do not expose a
+            // member's raw capability after its final authorization fence.
+            let prepare = || {
+                let mut s = e.state.lock().unwrap();
+                s.upload_target = Some((path, overwrite));
+                drop(s);
+                let mut response = json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"});
+                describe_http_authority(&e, &mut response, &key);
+                response
+            };
+            let response = if e.delegated() {
+                e.with_authority(relay, false, |_| Ok(e.not_cancelled().then(prepare)))
+                    .ok()
+                    .flatten()
+                    .flatten()
+            } else {
+                Some(prepare())
+            };
+            let Some(response) = response else {
+                discard_unpublished_transfer(relay, &e).await;
+                return fail("transfer unavailable");
+            };
             result(response)
         }
         "download_device_file" => {
@@ -3584,12 +3615,27 @@ pub(super) async fn call_identified(
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };
+            let response = || {
+                let mut response = json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"note":if e.delegated() {"Wait for ready, then provide exact requester OAuth Bearer and separate transfer capability."} else {"Wait for ready, then use authenticated browser or exact HTTP authorization header."}});
+                describe_http_authority(&e, &mut response, &key);
+                response
+            };
+            let response = if e.delegated() {
+                e.with_authority(relay, false, |_| Ok(e.not_cancelled().then(response)))
+                    .ok()
+                    .flatten()
+                    .flatten()
+            } else {
+                Some(response())
+            };
+            let Some(response) = response else {
+                discard_unpublished_transfer(relay, &e).await;
+                return fail("transfer unavailable");
+            };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), download_worker(&r, &entry, path)).await
             });
-            let mut response = json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"note":if e.delegated() {"Wait for ready, then provide exact requester OAuth Bearer and separate transfer capability."} else {"Wait for ready, then use authenticated browser or exact HTTP authorization header."}});
-            describe_http_authority(&e, &mut response, &key);
             result(response)
         }
         _ => fail("file transfer operation unavailable"),

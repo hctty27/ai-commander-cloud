@@ -60,13 +60,8 @@ where
             if failed {
                 return None;
             }
-            if !gate() {
-                return Some((
-                    Err(io::Error::other("transfer interrupted")),
-                    (stream, gate, Bytes::new(), eof, true, lifetime),
-                ));
-            }
             let mut output = BytesMut::with_capacity(AUTHORIZED_CHUNK);
+            let mut empty_frames = 0usize;
             loop {
                 if !pending.is_empty() {
                     let count = (AUTHORIZED_CHUNK - output.len()).min(pending.len());
@@ -99,7 +94,22 @@ where
                         eof = true;
                         break;
                     }
-                    Some(Some(Ok(bytes))) => pending = bytes,
+                    Some(Some(Ok(bytes))) => {
+                        if bytes.is_empty() {
+                            empty_frames += 1;
+                            if empty_frames == 32 {
+                                if !gate() {
+                                    failed = true;
+                                    break;
+                                }
+                                empty_frames = 0;
+                                tokio::task::yield_now().await;
+                            }
+                        } else {
+                            empty_frames = 0;
+                            pending = bytes;
+                        }
+                    }
                     Some(Some(Err(_))) => {
                         failed = true;
                         break;
@@ -359,8 +369,17 @@ impl PeerData {
             }
         } else {
             sender.send_request(outgoing).await
-        }
-        .map_err(|_| anyhow::anyhow!("cluster data outcome uncertain"))?;
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(_) => {
+                if let Err(error) = require_current(shared_gate.as_ref()) {
+                    connection.abort();
+                    return Err(error);
+                }
+                return Err(anyhow::anyhow!("cluster data outcome uncertain"));
+            }
+        };
         if let Err(error) = require_current(shared_gate.as_ref()) {
             connection.abort();
             return Err(error);

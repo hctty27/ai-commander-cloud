@@ -166,6 +166,21 @@ pub(super) async fn route(
             // authority, including ongoing request/response body checks.
             return next.run(req).await;
         }
+        let gate = if let Some(gate) = gate {
+            // Both request/response bounded buffers and a little framing
+            // overhead use the existing host-responsive memory admission.
+            let reservation = match crate::resources::global_memory_budget().reserve(512 * 1024) {
+                Ok(reservation) => reservation,
+                Err(_) => return unavailable(),
+            };
+            let guarded: crate::storage::cluster_data::SharedHttpGate = Arc::new(move || {
+                let _ = &reservation;
+                gate()
+            });
+            Some(guarded)
+        } else {
+            None
+        };
         return match cluster
             .forward_transfer_data(owner.address, req, gate)
             .await

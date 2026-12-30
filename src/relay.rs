@@ -2453,6 +2453,11 @@ impl Relay {
                 else {
                     return fail("transfer device unavailable or ambiguous");
                 };
+                if !matches!(cluster.shared_http_ready().await, Ok(true)) {
+                    return fail(
+                        "Shared HTTP unavailable while cluster nodes are updating; retry after upgrade",
+                    );
+                }
                 let route = selector.endpoint.route;
                 let Some(credential) = access.forward_digest else {
                     return fail("cluster file transfer authorization unavailable");

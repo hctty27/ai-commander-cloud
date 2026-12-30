@@ -2,6 +2,7 @@
 //! capability secrets never enter the cluster database.
 use super::*;
 use crate::oauth_issuer::TransferGrant;
+use anyhow::Context;
 
 // An exact source/destination pair; no capability or caller-controlled network address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -205,7 +206,7 @@ impl Registry {
             "invalid cluster HTTP endpoint"
         );
         let changed = self.client.execute(
-            "UPDATE aic_cluster.nodes SET http_endpoint=$1 WHERE id=$2 AND phase='starting' AND http_endpoint IS NULL",
+            "UPDATE aic_cluster.nodes SET http_endpoint=$1,shared_http_v1=TRUE WHERE id=$2 AND phase='starting' AND http_endpoint IS NULL",
             &[&addr.to_string(), &self.node.to_string()],
         ).map_err(|e| redact_error(e.into()))?;
         if changed == 1 {
@@ -278,6 +279,25 @@ impl Registry {
         .transpose()
     }
 
+    /// A rolling cluster may still have v0.5.0 nodes that cannot preserve
+    /// the second capability header. Do not create delegated HTTP operations
+    /// until every live routing incarnation understands the new path.
+    pub(crate) fn shared_http_ready(&mut self) -> Result<bool> {
+        Ok(self
+            .client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes
+              WHERE id=$1 AND shared_http_v1 AND http_endpoint IS NOT NULL
+                AND expires_at>clock_timestamp() AND phase IN ('ready','draining'))
+             AND NOT EXISTS(SELECT 1 FROM aic_cluster.nodes
+              WHERE NOT shared_http_v1 AND expires_at>clock_timestamp()
+                AND phase IN ('starting','ready','draining'))",
+                &[&self.node.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?
+            .get(0))
+    }
+
     pub(crate) fn register_shared_http(
         &mut self,
         binding: SharedHttpBinding,
@@ -302,6 +322,10 @@ impl Registry {
                 WHERE r.account_id=$9 AND r.device_id=$5 AND r.node_id=$6 AND r.generation=$7
                    AND r.fence=$8 AND r.ready AND d.revoked=0 AND r.expires_at>clock_timestamp()
                    AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')
+                   AND n.shared_http_v1 AND n.http_endpoint IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM aic_cluster.nodes mixed
+                     WHERE NOT mixed.shared_http_v1 AND mixed.expires_at>clock_timestamp()
+                       AND mixed.phase IN ('starting','ready','draining'))
                 ON CONFLICT(id) DO NOTHING RETURNING id
              )
              INSERT INTO aic_cluster.transfer_http_bindings

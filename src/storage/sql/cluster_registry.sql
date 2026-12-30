@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS aic_cluster.nodes (
     expires_at TIMESTAMPTZ NOT NULL
 );
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
+-- Old v0.5.0 nodes retain the default false on startup/publication. New
+-- nodes advertise only when their private HTTPS data endpoint is registered.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS shared_http_v1 BOOLEAN NOT NULL DEFAULT FALSE;
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;

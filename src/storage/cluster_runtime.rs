@@ -179,6 +179,13 @@ impl Runtime {
             .await
     }
 
+    pub(crate) async fn shared_http_ready(&self) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(|r| r.shared_http_ready())
+            .await
+    }
+
     pub(crate) async fn register_shared_http(
         &self,
         binding: SharedHttpBinding,
