@@ -122,7 +122,12 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, member,
             member_id = members['members'][0]['account_id']
             request_path = '/shared-spaces/' + sid + '/device-requests'
             st, pending, _ = req(request_path, obj={'device_id': device}, headers=ah)
-            assert st == 200 and pending['state'] == 'pending_local_consent' and not pending['device_sharing_available']
+            # Availability describes the whole named tenant Cloud, not
+            # whether this particular old Agent negotiated shared runtime.
+            # Per-device authorization still requires its own native consent.
+            assert (st == 200 and pending['device_id'] == device
+                    and pending['state'] == 'pending_local_consent'
+                    and pending['device_sharing_available'] is True)
             epoch = pending['share_epoch']
             # Observe over multiple real consent synchronization/heartbeat
             # windows; the old binary cannot negotiate a local share prompt.
@@ -134,14 +139,18 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, member,
                 assert not (prefix / 'shared-space-receipts.json').exists()
                 time.sleep(.5)
             st, requests, _ = req(request_path, headers=ah)
-            # The list schema exposes durable state/epoch; the initial
-            # request response separately reports capability unavailable.
-            assert st == 200 and any(row['share_epoch'] == epoch and row['state'] == 'pending_local_consent'
-                for row in requests['requests'])
+            # Global sharing remains enabled, but this device has no
+            # native receipt and its durable request must remain pending.
+            assert st == 200 and requests['device_sharing_available'] is True
+            assert any(row['device_id'] == device and row['share_epoch'] == epoch
+                       and row['state'] == 'pending_local_consent' for row in requests['requests'])
             st, rows, _ = req('/devices', headers=bh)
+            scoped_status, scoped, _ = req('/shared-spaces/' + sid + '/devices', headers=bh)
             check('old Agent stays invisible in member browser and MCP lists after real polling',
                   st == 200 and all(row['id'] != device for row in rows) and
-                  device not in list_devices(member) and not list_devices(member, sid))
+                  scoped_status == 200 and scoped['device_sharing_available'] is True and scoped['devices'] == [] and
+                  device not in list_devices(member) and not list_devices(member, sid) and
+                  device not in list_devices(member_other_family) and not list_devices(member_other_family, sid))
             denied = [
                 tool(token, 'read_file', {'deviceId': selector, 'path': str(proof), **extra})
                 for token in (member, member_other_family)
