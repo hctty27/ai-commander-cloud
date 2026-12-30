@@ -1166,10 +1166,31 @@ impl Relay {
         let device = matching.next()?;
         matching.next().is_none().then_some(device.id)
     }
+    fn with_group_metadata(&self, scope: Scope, mut result: Value) -> Value {
+        let Some(rows) = result.as_array_mut() else { return result; };
+        let groups = match scope {
+            Scope::Tenant(account) => {
+                let i = self.inner.lock().unwrap();
+                match i.tenant_db().and_then(|db| db.device_group_projection(account)) {
+                    Ok(groups) => groups,
+                    Err(_) => return fail("device group metadata unavailable"),
+                }
+            }
+            Scope::Fixture => HashMap::new(),
+        };
+        for row in rows {
+            let group = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+                .and_then(|id| groups.get(&id));
+            row["group_id"] = json!(group.map(|(id, _)| id));
+            row["group_name"] = json!(group.map(|(_, name)| name));
+        }
+        result
+    }
+
     async fn list_cluster_scoped(&self, scope: Scope, access: Option<&Access>) -> Value {
         let Some(cluster) = self.cluster.as_ref() else {
             return match access {
-                Some(access) => self.list_mcp_scoped(access),
+                Some(access) => self.with_group_metadata(scope, self.list_mcp_scoped(access)),
                 None => self.list_scoped(scope),
             };
         };
@@ -1275,7 +1296,12 @@ impl Relay {
             }
             rows.push(row);
         }
-        json!(rows)
+        let rows = json!(rows);
+        if access.is_some() {
+            self.with_group_metadata(scope, rows)
+        } else {
+            rows
+        }
     }
 
     fn list_scoped(&self, scope: Scope) -> Value {
@@ -5884,6 +5910,36 @@ fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
         Some(open_world),
     ))
 }
+fn group_filter_properties() -> Value {
+    json!({
+        "group_id": {"type":"string","description":"Optional exact ID of an authorized personal device group"},
+        "group_name": {"type":"string","description":"Optional exact personal device group name (case-insensitive)"}
+    })
+}
+
+fn filter_device_groups(mut rows: Value, args: &Value) -> Value {
+    if !rows.is_array() { return rows; }
+    let id = match args.get("group_id") {
+        None => None,
+        Some(value) => match value.as_str().and_then(|raw| Uuid::parse_str(raw).ok()) {
+            Some(id) => Some(id.to_string()),
+            None => return fail("group_id must be a valid group UUID"),
+        },
+    };
+    let name = match args.get("group_name") {
+        None => None,
+        Some(value) => match value.as_str().and_then(crate::device_groups::checked_name) {
+            Some((_, key)) => Some(key),
+            None => return fail("group_name must be a valid group name"),
+        },
+    };
+    rows.as_array_mut().unwrap().retain(|row| {
+        id.as_ref().is_none_or(|id| row["group_id"].as_str() == Some(id.as_str()))
+            && name.as_ref().is_none_or(|key| row["group_name"].as_str().is_some_and(|name| name.to_lowercase() == *key))
+    });
+    rows
+}
+
 fn device_props() -> Value {
     json!({"deviceId":{"type":"string","description":"ID from list_devices"}})
 }
@@ -5951,8 +6007,8 @@ fn list_tools() -> Vec<Tool> {
         native("move_file"),
         tool(
             "list_devices",
-            "List paired devices and online/offline status. Use the id or unique device_name in deviceId for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
-            json!({}),
+            "List paired devices, online/offline status and personal group_id/group_name (null when ungrouped). Optionally filter by exact group ID or group name. Groups are presentation only, not authorization. Use the id or unique device_name in deviceId for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
+            group_filter_properties(),
             vec![],
         ),
         tool(
@@ -6347,6 +6403,8 @@ fn shared_catalog_preserves_exact_remote_schema() {
             .contains("unique device_name")
     );
     changed["description"] = previous["description"].clone();
+    assert_eq!(changed["inputSchema"]["properties"], group_filter_properties());
+    changed["inputSchema"]["properties"] = previous["inputSchema"]["properties"].clone();
     let catalog = crate::local_tool_catalog::native_tool_catalog();
     // Only these explicitly negotiated additions may differ from the old
     // remote schema; every legacy property, annotation and required field
@@ -6636,6 +6694,7 @@ impl ServerHandler for Mcp {
                     .0
                     .list_cluster_scoped(access.scope, Some(&access))
                     .await;
+                let rows = filter_device_groups(rows, &a);
                 if rows["isError"] == true {
                     rows
                 } else {

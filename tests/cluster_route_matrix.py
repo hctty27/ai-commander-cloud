@@ -71,6 +71,20 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             check('peer lists exact remote device online',any(r['id']==device and r['status']=='online' for r in rows))
             rows=json.loads(rpc(peer_req,foreign,'list_devices',{})['content'][0]['text'])
             check('peer list excludes foreign tenant device',not any(r['id']==device for r in rows))
+            # The durable personal group is live across readers. A different
+            # tenant cannot see its name or gain access by guessing the ID.
+            st,g,_=req('/device-groups/create',obj={'name':'研发分组'},headers=ah);assert st==200
+            assert peer_req('/device-groups/assign',obj={'device_id':device,'group_id':g['id']},headers=ah)[0]==200
+            rows=json.loads(rpc(peer_req,owner,'list_devices',{'group_name':'研发分组'})['content'][0]['text'])
+            check('peer MCP group name filter and metadata',len(rows)==1 and rows[0]['id']==device and rows[0]['group_id']==g['id'] and rows[0]['group_name']=='研发分组')
+            rows=json.loads(rpc(peer_req,foreign,'list_devices',{'group_id':g['id']})['content'][0]['text'])
+            check('foreign account cannot use private group to expose device',not rows)
+            assert peer_req('/device-groups/rename',obj={'group_id':g['id'],'name':'研发新分组'},headers=ah)[0]==200
+            rows=json.loads(rpc(req,owner,'list_devices',{'group_name':'研发新分组'})['content'][0]['text'])
+            check('MCP group rename visible without reconnect',len(rows)==1 and rows[0]['group_name']=='研发新分组')
+            assert req('/device-groups/assign',obj={'device_id':device,'group_id':None},headers=ah)[0]==200
+            rows=json.loads(rpc(peer_req,owner,'list_devices',{})['content'][0]['text'])
+            check('MCP ungrouped device reports null metadata',any(r['id']==device and r['group_id'] is None and r['group_name'] is None for r in rows))
             # Native agent is connected only to node A. All requests below
             # enter node B via the exact TLS host with a different backend socket.
             result=rpc(peer_req,owner,'read_file',{'deviceId':'cluster-native-fixture','path':str(path)})
