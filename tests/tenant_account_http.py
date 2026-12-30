@@ -312,8 +312,34 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=account(space_path,{'name':'Synthetic shared space'},cs=A,csrf=currentA['csrf']);assert st==200
         space=b['id']
         check('new shared space visible only to owner',req(space_path,headers={'Cookie':A})[1]['spaces'][0]['id']==space and req(space_path,headers={'Cookie':B})[1]['spaces']==[])
-        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200 and not b['sent']
+        invite_path=space_path+'/'+space+'/invite'
+        mail_before=set(maildir.glob('*.json'))
+        check('shared invite mail requires exact owner Origin and CSRF',
+              account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf='wrong')[0]==403
+              and account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf'],origin='https://foreign.invalid')[0]==403
+              and set(maildir.glob('*.json'))==mail_before)
+        st,b,_=account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf']);assert st==200 and b['sent']
         invitation=b['token']
+        def capture_invitation(before,recipient,token,language):
+            files=set(maildir.glob('*.json'))-before;assert len(files)==1
+            record_path=files.pop();record=json.loads(record_path.read_text())
+            assert record_path.stat().st_mode&0o777==0o600 and record['purpose']=='shared_invite'
+            assert record['email']==recipient and record['token']==token and record['locale']==language
+            assert token in record['text'] and token in record['html'] and issuer+'/#spaces' in record['text']
+            assert token not in record_path.name and 0<record['expires']-int(time.time())<=900
+            assert ('共享空间' if language=='zh-CN' else 'shared-space') in record['subject']
+            record_path.unlink()
+        capture_invitation(mail_before,email,invitation,'zh-CN')
+        check('actual Chinese shared invitation captured by private synthetic outbox with exact code',True)
+        mail_before=set(maildir.glob('*.json'))
+        st,repeated,_=account(invite_path,{'email':email,'send_email':True,'locale':'zh-CN'},cs=A,csrf=currentA['csrf'])
+        check('repeated invitation mail is suppressed and returns manual code fallback',
+              st==200 and not repeated['sent'] and repeated['token']!=invitation and set(maildir.glob('*.json'))==mail_before)
+        synthetic_recipient='invite-english@example.invalid'
+        st,english,_=account(invite_path,{'email':synthetic_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        assert st==200 and english['sent']
+        capture_invitation(mail_before,synthetic_recipient,english['token'],'en')
+        check('actual English invitation body delivered only to synthetic outbox',True)
         check('mail invitation cannot be used by other browser account',account(space_path+'/accept',{'token':invitation},cs=A,csrf=currentA['csrf'])[0]==404)
         check('exact verified email can consume single-use shared invitation',account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==404)
         check('member can see shared space but cannot invite',req(space_path,headers={'Cookie':B})[1]['spaces'][0]['role']=='member' and account(space_path+'/'+space+'/invite',{'email':email},cs=B,csrf=bcsrf)[0]==404)
@@ -587,6 +613,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        mail_before=set(maildir.glob('*.json'))
+        restored_recipient='invite-restored@example.invalid'
+        st,restored_invite,_=account(invite_path,{'email':restored_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])
+        assert st==200 and restored_invite['sent']
+        capture_invitation(mail_before,restored_recipient,restored_invite['token'],'en')
+        check(backend+' actual shared invitation delivery preserves verified database transaction',True)
         check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
         if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)

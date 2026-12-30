@@ -251,10 +251,49 @@ impl<'a> SharedSpaces<'a> {
         email: &EmailAddress,
         now: i64,
     ) -> Result<Option<String>> {
+        Ok(self
+            .invite_with_delivery(space, actor, email, now, false)?
+            .map(|(token, _, _)| token))
+    }
+
+    /// An email attempt is a separate opt-in side effect. Reserve its abuse
+    /// allowance in the same serializable transaction as the exact invitation:
+    /// concurrent clicks cannot create multiple deliveries to a recipient.
+    /// Existing code-only invitations remain available as the safe fallback.
+    pub(crate) fn invite_with_delivery(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        email: &EmailAddress,
+        now: i64,
+        request_delivery: bool,
+    ) -> Result<Option<(String, i64, bool)>> {
         let tx = self.conn.unchecked_immediate_transaction()?;
         if !Self::owner(&tx, space, actor)? {
             return Ok(None);
         }
+        let delivery_allowed = if request_delivery {
+            // Count issued invitations, even if the provider failed or the
+            // invitation was revoked. No sender reset, replay, or raw token
+            // persistence is needed. The allowance is scoped to this owner.
+            let recent: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM shared_space_invites i
+                 JOIN shared_spaces s ON s.id=i.space_id
+                 WHERE s.owner_account_id=?1 AND i.created>?2",
+                params![actor.db(), now.saturating_sub(600)],
+                |r| r.get(0),
+            )?;
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM shared_space_invites i
+                 JOIN shared_spaces s ON s.id=i.space_id
+                 WHERE s.owner_account_id=?1 AND i.email=?2 AND i.created>?3)",
+                params![actor.db(), email.as_str(), now.saturating_sub(60)],
+                |r| r.get(0),
+            )?;
+            recent < 20 && !duplicate
+        } else {
+            false
+        };
         let raw = secret();
         let expiry = now
             .checked_add(INVITE_SECONDS)
@@ -278,7 +317,7 @@ impl<'a> SharedSpaces<'a> {
         )?;
         Self::audit(&tx, space, actor, None, "invite", now)?;
         tx.commit()?;
-        Ok(Some(raw))
+        Ok(Some((raw, expiry, delivery_allowed)))
     }
 
     pub(crate) fn accept(&self, actor: AccountId, raw: &str, now: i64) -> Result<Option<Uuid>> {

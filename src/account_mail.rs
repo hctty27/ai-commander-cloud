@@ -97,6 +97,109 @@ impl MailRequest {
             html,
         })
     }
+
+    pub(crate) fn render_shared_invite(
+        origin: &str,
+        email: &EmailAddress,
+        token: &str,
+        locale: Locale,
+    ) -> Result<Self> {
+        Self::render_shared_invite_link(origin_url(origin)?, email, token, locale)
+    }
+
+    /// The named synthetic fixture uses a loopback TLS port. It never
+    /// constructs the production provider, whose strict HTTPS origin
+    /// validation remains unchanged.
+    pub(crate) fn render_fixture_shared_invite(
+        origin: &str,
+        email: &EmailAddress,
+        token: &str,
+        locale: Locale,
+    ) -> Result<Self> {
+        let link = Url::parse(origin)?;
+        ensure!(
+            link.scheme() == "https"
+                && link.host_str().is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+                && link.path() == "/"
+                && link.username().is_empty()
+                && link.password().is_none()
+                && link.query().is_none()
+                && link.fragment().is_none()
+                && origin == link.origin().ascii_serialization(),
+            "invalid fixture account origin"
+        );
+        Self::render_shared_invite_link(link, email, token, locale)
+    }
+
+    fn render_shared_invite_link(
+        mut link: Url,
+        email: &EmailAddress,
+        token: &str,
+        locale: Locale,
+    ) -> Result<Self> {
+        ensure!(
+            crate::wire::canonical_device_secret(token),
+            "invalid shared invitation token"
+        );
+        // No recipient or token in the URL/history. The existing verified
+        // account must explicitly paste the short-lived code and POST it.
+        link.set_fragment(Some("spaces"));
+        let (lang, subject, heading, body, action, label, ignore) = match locale {
+            Locale::En => (
+                "en",
+                "AI Commander shared-space invitation",
+                "You've been invited to a shared space",
+                "Sign in with this verified email address, open Shared spaces, and paste the invitation code below. The code expires in 15 minutes and can be used once.",
+                "Open AI Commander",
+                "Invitation code",
+                "If you did not expect this invitation, ignore this email. No account or device access is granted automatically.",
+            ),
+            Locale::ZhCn => (
+                "zh-CN",
+                "AI Commander 共享空间邀请",
+                "你已收到共享空间邀请",
+                "请使用此已验证邮箱登录，打开共享空间并粘贴下方邀请码。邀请码 15 分钟内有效，仅可使用一次。",
+                "打开 AI Commander",
+                "邀请码",
+                "如果你没有预期收到此邀请，请忽略。此邮件不会自动创建账号或授予设备权限。",
+            ),
+        };
+        let text = Zeroizing::new(format!(
+            "{heading}\n\n{body}\n\n{action}: {link}\n{label}: {token}\n\n{ignore}\n"
+        ));
+        let html = Zeroizing::new(format!(
+            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{subject}</title></head><body style=\"margin:24px;font-family:Arial,sans-serif;font-size:16px;line-height:1.5;color:#161616\"><main><h1 style=\"font-size:24px\">{heading}</h1><p>{body}</p><p><a style=\"display:inline-block;padding:14px 22px;background:#222;color:#fff;text-decoration:none;border-radius:8px\" href=\"{link}\">{action}</a></p><p>{label}: <code style=\"overflow-wrap:anywhere;word-break:break-all\">{token}</code></p><p>{ignore}</p></main></body></html>"
+        ));
+        let digest: String = crate::wire::digest(&format!("aic:shared-invite-mail:v1:{token}"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            idempotency: format!("aic-shared-invite-{digest}"),
+            to: email.clone(),
+            subject,
+            text,
+            html,
+        })
+    }
+
+    pub(crate) fn fixture_shared_invite(&self, token: &str, expires: i64, locale: Locale) -> serde_json::Value {
+        serde_json::json!({
+            "purpose": "shared_invite",
+            "email": self.to.as_str(),
+            "token": token,
+            "expires": expires,
+            "locale": match locale { Locale::En => "en", Locale::ZhCn => "zh-CN" },
+            "subject": self.subject,
+            "text": self.text.as_str(),
+            "html": self.html.as_str(),
+        })
+    }
+
+    pub(crate) fn invitation_idempotency(&self) -> &str {
+        &self.idempotency
+    }
+
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendFailure {
@@ -286,4 +389,34 @@ mod tests {
             "ACCOUNT_ACTUAL bilingual fixed transactional link, bounded identical mock retry, no network"
         );
     }
+
+    #[tokio::test]
+    async fn shared_invite_bilingual_fixed_origin_and_idempotent_mock_retry() {
+        let email = EmailAddress::parse("synthetic@example.invalid").unwrap();
+        let token = crate::wire::secret();
+        let en = MailRequest::render_shared_invite(
+            "https://example.test", &email, &token, Locale::En,
+        ).unwrap();
+        let zh = MailRequest::render_shared_invite(
+            "https://example.test", &email, &token, Locale::ZhCn,
+        ).unwrap();
+        assert!(en.subject.contains("shared-space") && zh.subject.contains("共享空间"));
+        assert!(en.text.contains("https://example.test/#spaces") && zh.html.contains(&token));
+        assert!(!en.text.contains(&format!("#token={token}")) && !en.idempotency.contains(&token));
+        assert_eq!(en.idempotency, zh.idempotency);
+        for bad in ["http://example.test", "https://evil.test/path", "https://localhost:1234"] {
+            assert!(MailRequest::render_shared_invite(bad, &email, &token, Locale::En).is_err());
+        }
+        assert!(MailRequest::render_fixture_shared_invite("https://localhost:1234", &email, &token, Locale::En).is_ok());
+        assert!(MailRequest::render_fixture_shared_invite("https://evil.test:1234", &email, &token, Locale::En).is_err());
+        let mock = Mock {
+            seen: Mutex::new(Vec::new()),
+            fail_once: true,
+        };
+        send_bounded(&mock, &en, 900).await.unwrap();
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1], "retry uses exact same id and payload");
+    }
+
 }
