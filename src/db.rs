@@ -15,6 +15,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "cluster_calls.rs"]
+#[allow(dead_code)]
+mod cluster_calls;
+#[allow(unused_imports)]
+pub(crate) use cluster_calls::ClusterAdmission;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DevicePlatform {
     Linux,

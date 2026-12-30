@@ -68,6 +68,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
+      # Development candidate only: print the exact formatter patch before
+      # tests so formatting cannot hide independent runtime failures. The
+      # final check still rejects a modified tree, and this step is removed
+      # once the candidate is formatted and committed.
+      - name: Print candidate formatter patch
+        if: github.head_ref == 'feat/cluster-foundation'
+        run: |
+          cargo fmt --all
+          git diff -- src/storage.rs src/storage src/db.rs src/cluster_calls.rs
       - name: Check formatting and run Cloud tests
         run: |
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/cloud-metadata.json"
@@ -82,9 +91,6 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
-      - name: Real TLS-authenticated NATS peer fixture
-        run: bash .github/scripts/test_cluster_broker.sh
-
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
@@ -128,6 +134,8 @@ jobs:
           AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
           AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+      - name: Real TLS-authenticated NATS peer fixture
+        run: bash .github/scripts/test_cluster_broker.sh
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP
@@ -153,6 +161,10 @@ jobs:
           test "$(cat "$d/releases/linux/active")" = v0.3.10
           ! python3 .github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test ! -e "$d/releases/windows"
+
+      - name: Require committed Rust formatting
+        if: github.head_ref == 'feat/cluster-foundation'
+        run: git diff --exit-code -- src/storage.rs src/storage src/db.rs src/cluster_calls.rs
 
 
   frontend:

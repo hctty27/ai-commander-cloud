@@ -4,6 +4,7 @@
 // Coordination foundation; no live cluster mode until dispatch and authorization are integrated.
 #[allow(dead_code)]
 mod cluster;
+pub(crate) use cluster::Route as ClusterRoute;
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -495,6 +496,10 @@ mod postgres_tests {
             )?;
         }
         cluster::exercise_dispatch_quota_race(&cfg, other, quota_devices)?;
+        let actual_device = Uuid::new_v4();
+        relay.tenant_insert_device(owner, actual_device, "actual-call-fixture", &[5; 32], "{}")?;
+        cluster::exercise_actual_db_calls(&cfg, &mut auth, &relay, owner, other, actual_device, legacy.oauth_subject)?;
+
         drop(relay);
         drop(auth);
         // Direct database constraints must also reject reparenting and

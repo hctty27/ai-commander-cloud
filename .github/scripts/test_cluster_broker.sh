@@ -42,4 +42,7 @@ export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
 export AIC_TEST_NATS_USER="aicfixture"
 export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
 export AIC_TEST_NATS_CA="$fixture/ca.crt"
-cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture
+if ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
+  docker logs "$cid" 2>&1
+  exit 1
+fi

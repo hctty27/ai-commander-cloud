@@ -162,6 +162,12 @@ impl Broker {
             .publish(reply, body.into())
             .await
             .map_err(|_| anyhow::anyhow!("cluster broker reply failed"))?;
+        // A short-lived responder may drop immediately on drain. Flush the
+        // final response before considering the broker exchange complete.
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster broker reply flush failed"))?;
         Ok(true)
     }
 }
@@ -205,8 +211,12 @@ mod tests {
             ensure!(b.answer_probe(message).await?, "fixture probe rejected");
             Ok::<_, anyhow::Error>(())
         });
-        a.probe(peer).await?;
-        server.await??;
+        let (probe, server) = tokio::join!(
+            a.probe(peer),
+            tokio::time::timeout(Duration::from_secs(5), server)
+        );
+        server.context("fixture responder did not receive a request")???;
+        probe?;
         assert!(a.probe(Uuid::new_v4()).await.is_err());
         Ok(())
     }

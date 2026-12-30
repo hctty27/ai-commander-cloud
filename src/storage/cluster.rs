@@ -443,3 +443,85 @@ pub(super) fn exercise_dispatch_quota_race(
 ) -> Result<()> {
     dispatch::exercise_quota_race(config, account, devices)
 }
+
+
+#[cfg(test)]
+pub(super) fn exercise_actual_db_calls(
+    cfg: &PostgresConfig,
+    auth: &mut crate::oauth_db::AuthDb,
+    relay: &crate::db::Db,
+    account: AccountId,
+    other: AccountId,
+    device: Uuid,
+    subject: &str,
+) -> Result<()> {
+    use crate::{
+        calls::{CallOrigin, RecordedCall},
+        db::ClusterAdmission,
+        oauth_db::{SavedToken, TenantSavedToken},
+        oauth_issuer::TransferGrant,
+        usage::Period,
+    };
+    let mut node = Registry::connect(cfg)?;
+    let mut peer = Registry::connect(cfg)?;
+    assert!(node.activate()?);
+    assert!(peer.activate()?);
+    let route = node.claim(account, device, Uuid::new_v4())?.unwrap();
+    let family = Uuid::new_v4();
+    let grant = TransferGrant { account, client_id: "fixture-client".into(), family };
+    let now = chrono::Utc::now().timestamp();
+    let token = |kind, expires| TenantSavedToken {
+        account_id: account,
+        oauth_subject: subject.to_owned(),
+        token: SavedToken {
+            kind,
+            hash: crate::wire::digest(&crate::wire::secret()),
+            family,
+            expires,
+            client_id: Some(grant.client_id.clone()),
+            redirect: Some("http://127.0.0.1:7777/callback".into()),
+        },
+    };
+    let access = token(0, now+600);
+    let refresh = token(1, now+3600);
+    assert!(auth.issue_pair_sql(&access, &refresh, now, None)?);
+    let make_call = || {
+        let mut call=RecordedCall::new(Uuid::new_v4(),device,"read_file".into());
+        call.ephemeral_result=true;
+        call.origin=Some(CallOrigin::from_grant(&grant));
+        call
+    };
+    let period=Period {start:7000,end:8000};
+    let mut call=make_call();
+    assert_eq!(relay.tenant_insert_cluster_call(&grant,&call,route,Some(period))?,ClusterAdmission::Admitted);
+    assert_eq!(relay.tenant_insert_cluster_call(&grant,&call,route,Some(period))?,ClusterAdmission::Duplicate);
+    assert_eq!(relay.usage(account,period)?.reserved,1);
+    let wrong=Route {fence:route.fence+1,..route};
+    assert!(!relay.tenant_save_cluster_call(&grant,&call,wrong,None)?);
+    call.status="executing".into();
+    assert!(relay.tenant_save_cluster_call(&grant,&call,route,None)?);
+    call.status="completed".into();
+    call.finish_metadata(Some(5));
+    assert!(relay.tenant_save_cluster_call(&grant,&call,route,Some(true))?);
+    assert!(!relay.tenant_save_cluster_call(&grant,&call,route,Some(true))?);
+    assert_eq!(relay.usage(account,period)?.used,1);
+    assert_eq!(relay.tenant_call(account,call.id)?.unwrap().status,"completed");
+    assert!(relay.tenant_call(other,call.id)?.is_none());
+    let mut lost=make_call();
+    assert_eq!(relay.tenant_insert_cluster_call(&grant,&lost,route,Some(period))?,ClusterAdmission::Admitted);
+    lost.status="executing".into();
+    assert!(relay.tenant_save_cluster_call(&grant,&lost,route,None)?);
+    assert!(auth.revoke_token_sql(&access.token.hash,&grant.client_id,now+1,false)?);
+    assert_eq!(relay.tenant_insert_cluster_call(&grant,&make_call(),route,Some(period))?,ClusterAdmission::Unavailable);
+    assert!(!relay.tenant_save_cluster_call(&grant,&lost,route,None)?);
+    assert!(!relay.tenant_recover_cluster_call(account,device,lost.id,route)?);
+    node.client.execute("UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1", &[&node.node().to_string()])?;
+    assert!(relay.tenant_recover_cluster_call(account,device,lost.id,route)?);
+    assert!(!relay.tenant_recover_cluster_call(account,device,lost.id,route)?);
+    let recovered=relay.tenant_call(account,lost.id)?.unwrap();
+    assert_eq!(recovered.status,"interrupted");
+    assert!(recovered.outcome_uncertain && recovered.result.is_none());
+    let usage=relay.usage(account,period)?;
+    assert_eq!((usage.used,usage.reserved),(1,0));
+    Ok(())
+}
