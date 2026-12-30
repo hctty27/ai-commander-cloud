@@ -350,6 +350,28 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             check('rename never modifies local agent launch or paired credential',launch_before==(ar/'installed'/'launch.json').read_bytes() and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes() and ap.poll() is None)
             check('restore default name and retain id',req('/device/rename',obj={'device_id':a,'alias':None},headers=Aheaders)[0]==200 and listing(A2)[a]['device_name']=='tenant-A' and 'device_alias' not in listing(A2)[a])
             check('restore B original name',req('/device/rename',obj={'device_id':b,'alias':None},headers=Bheaders)[0]==200 and listing(Btoken)[b]['device_name']=='tenant-B')
+            # Actual paired owner/device, not arbitrary fixture IDs. Pending
+            # requests cannot expose or execute shared devices until the
+            # explicit native consent protocol is wired.
+            st,space,_=req('/account/shared-spaces',obj={'name':'Native fixture share'},headers=Aheaders);assert st==200
+            shares='/shared-spaces/'+space['id']+'/device-requests'
+            st,pending,_=req(shares,obj={'device_id':a},headers=Aheaders);assert st==200
+            epoch=pending['share_epoch'];assert pending['state']=='pending_local_consent' and not pending['device_sharing_available']
+            check('actual owner can request exact paired device; duplicate is idempotent',
+                  req(shares,obj={'device_id':a},headers=Aheaders)[1]['share_epoch']==epoch)
+            check('foreign device cannot be requested nor other-account pending requests inspected',
+                  req(shares,obj={'device_id':b},headers=Aheaders)[0]==404 and req(shares,headers=Bheaders)[0]==404)
+            check('pending share does not change actual MCP ownership or local pairing',
+                  a not in listing(Btoken) and a in listing(A2) and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes())
+            check('cancel request requires exact owner and share epoch',
+                  req(shares+'/cancel',obj={'device_id':a,'share_epoch':epoch},headers=Bheaders)[0]==404 and
+                  req(shares+'/cancel',obj={'device_id':a,'share_epoch':str(uuid.uuid4())},headers=Aheaders)[0]==404 and
+                  req(shares+'/cancel',obj={'device_id':a,'share_epoch':epoch},headers=Aheaders)[0]==200)
+            check('re-request has distinct epoch; no stale cancellation',
+                  req(shares,obj={'device_id':a},headers=Aheaders)[1]['share_epoch']!=epoch and
+                  req(shares+'/cancel',obj={'device_id':a,'share_epoch':epoch},headers=Aheaders)[0]==404)
+            next_epoch=req(shares,headers=Aheaders)[1]['requests'][0]['share_epoch']
+            assert req(shares+'/cancel',obj={'device_id':a,'share_epoch':next_epoch},headers=Aheaders)[0]==200
             # Group metadata must not change the actual native identity or MCP scope.
             def gp(action,payload,headers=Aheaders):return req('/device-groups/'+action,obj=payload,headers=headers)[:2]
             def gs(headers=Aheaders):

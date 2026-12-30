@@ -5,6 +5,10 @@ use crate::{
     storage::{Connection, OptionalExtension, params},
     wire::{digest, secret},
 };
+use ai_commander_protocol::{
+    runtime_family::FamilyStamp,
+    shared_space::{SharedDeviceConsent, SharedSpaceConsentDecision, SharedSpaceConsentRequest},
+};
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
@@ -36,6 +40,44 @@ pub(crate) struct DeviceShareRequest {
     device_id: Uuid,
     share_epoch: Uuid,
     created: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct SharedSpaceLabel {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MemberDeviceAccess {
+    pub space: SharedSpaceLabel,
+    pub owner: AccountId,
+    pub member_epoch: Uuid,
+    pub consent: SharedDeviceConsent,
+}
+
+/// Build one record per authorized shared device. Owner-private groups are
+/// absent by construction. The caller must supply only candidates already
+/// checked against the live exact device owner/native consent and grant.
+pub(crate) fn shared_projection(
+    candidates: impl IntoIterator<Item = MemberDeviceAccess>,
+    filter_space_name: Option<&str>,
+) -> std::collections::BTreeMap<Uuid, Vec<SharedSpaceLabel>> {
+    let mut devices: std::collections::BTreeMap<Uuid, Vec<SharedSpaceLabel>> =
+        std::collections::BTreeMap::new();
+    for candidate in candidates {
+        if filter_space_name.is_some_and(|name| candidate.space.name != name.trim()) {
+            continue;
+        }
+        let spaces = devices.entry(candidate.consent.device_id).or_default();
+        if !spaces.iter().any(|s| s.id == candidate.space.id) {
+            spaces.push(candidate.space);
+        }
+    }
+    for spaces in devices.values_mut() {
+        spaces.sort_by(|a,b| (&a.name,a.id).cmp(&(&b.name,b.id)));
+    }
+    devices
 }
 
 pub(crate) struct SharedSpaces<'a> {
@@ -321,6 +363,193 @@ impl<'a> SharedSpaces<'a> {
         Ok(Some(rows))
     }
 
+    // Called only after the transport has authenticated the exact device
+    // and current access grant. No browser account can use this function to
+    // approve a share. A pending request is not a runnable authorization.
+    pub(crate) fn pending_device_consents(
+        &self,
+        owner: AccountId,
+        stamp: &FamilyStamp,
+    ) -> Result<Vec<SharedSpaceConsentRequest>> {
+        if !stamp.valid() {
+            return Ok(Vec::new());
+        }
+        self.conn
+            .prepare(
+                "SELECT s.id,s.name,r.share_epoch FROM shared_space_device_requests r
+                 JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
+                 LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+                 WHERE r.owner_account_id=?1 AND r.device_id=?2 AND r.revoked IS NULL
+                   AND c.share_epoch IS NULL ORDER BY s.id",
+            )?
+            .query_map(params![owner.db(), stamp.device_id.to_string()], |r| {
+                let share_epoch = Uuid::parse_str(&r.get::<_, String>(2)?)?;
+                Ok(SharedSpaceConsentRequest {
+                    request_id: share_epoch,
+                    owner_account_id: owner.as_uuid(),
+                    space_id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    space_name: r.get(1)?,
+                    share_epoch,
+                    stamp: stamp.clone(),
+                })
+            })?
+            .collect()
+    }
+
+    // A future authenticated native runtime endpoint must re-check the
+    // exact device token, durable owner, grant, generation and advertised
+    // shared-space capability before calling this operation. A browser
+    // role or a legacy device transfer grant is never a substitute.
+    pub(crate) fn activate_device_consent(
+        &self,
+        owner: AccountId,
+        current: &FamilyStamp,
+        decision: &SharedSpaceConsentDecision,
+        now: i64,
+    ) -> Result<bool> {
+        let SharedSpaceConsentDecision::Approved {
+            request_id,
+            consent,
+        } = decision else {
+            return Ok(false);
+        };
+        if consent.owner_account_id != owner.as_uuid()
+            || !consent.matches_device(current)
+            || *request_id != consent.share_epoch
+        {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_device_requests r
+             JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
+             WHERE r.space_id=?1 AND r.device_id=?2 AND r.owner_account_id=?3
+               AND r.share_epoch=?4 AND r.revoked IS NULL)",
+            params![consent.space_id.to_string(), consent.device_id.to_string(), owner.db(),
+                consent.share_epoch.to_string()],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            return Ok(false);
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
+                [consent.share_epoch.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            let previous: SharedDeviceConsent = serde_json::from_str(&existing)?;
+            return Ok(previous == *consent);
+        }
+        let changed = tx.execute(
+            "INSERT INTO shared_space_device_consents(share_epoch,receipt_id,receipt_json,activated)
+             VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+            params![consent.share_epoch.to_string(), consent.local_consent_id.to_string(),
+                serde_json::to_string(consent)?, now],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        Self::consent_audit(&tx, owner, consent, "activate", now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    // Candidate grants for one real actor; the dispatcher must additionally
+    // verify the actor's exact OAuth family/client and live native receipt.
+    // No owner group joins or device credentials. Multiple authorized spaces
+    // may yield candidates for one device; projection deduplicates by ID.
+    pub(crate) fn member_device_access(
+        &self,
+        actor: AccountId,
+        device: Option<Uuid>,
+        space: Option<Uuid>,
+    ) -> Result<Vec<MemberDeviceAccess>> {
+        let rows = self.conn.prepare(
+            "SELECT s.id,s.name,s.owner_account_id,m.epoch,c.receipt_json,r.device_id,r.share_epoch
+             FROM shared_space_members m JOIN shared_spaces s ON s.id=m.space_id
+             JOIN shared_space_device_requests r ON r.space_id=s.id
+               AND r.owner_account_id=s.owner_account_id AND r.revoked IS NULL
+             JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+             WHERE m.account_id=?1 AND (?2 IS NULL OR r.device_id=?2)
+               AND (?3 IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id",
+        )?.query_map(params![actor.db(), device.map(|v| v.to_string()), space.map(|v| v.to_string())], |r| {
+            let owner = AccountId::from_db(&r.get::<_, String>(2)?)?;
+            let space = SharedSpaceLabel {
+                id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                name: r.get(1)?,
+            };
+            let consent: SharedDeviceConsent = serde_json::from_str(&r.get::<_, String>(4)?)?;
+            let member_epoch = Uuid::parse_str(&r.get::<_, String>(3)?)?;
+            ensure!(
+                consent.valid() && consent.space_id == space.id
+                    && consent.owner_account_id == owner.as_uuid()
+                    && consent.device_id == Uuid::parse_str(&r.get::<_,String>(5)?)?
+                    && consent.share_epoch == Uuid::parse_str(&r.get::<_,String>(6)?)?
+                    && actor != owner && !member_epoch.is_nil(),
+                "invalid durable sharing receipt"
+            );
+            Ok(MemberDeviceAccess {space,owner,member_epoch,consent})
+        })?.collect::<Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn revoke_local_consent(
+        &self,
+        owner: AccountId,
+        current: &FamilyStamp,
+        consent: &SharedDeviceConsent,
+        now: i64,
+    ) -> Result<bool> {
+        if consent.owner_account_id != owner.as_uuid() || !consent.matches_device(current) {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let current_json: Option<String> = tx.query_row(
+            "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
+            [consent.share_epoch.to_string()], |r| r.get(0),
+        ).optional()?;
+        let Some(current_json) = current_json else {
+            return Ok(false);
+        };
+        if serde_json::from_str::<SharedDeviceConsent>(&current_json)? != *consent {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE shared_space_device_requests SET revoked=?1
+             WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
+               AND share_epoch=?5 AND revoked IS NULL",
+            params![now,consent.space_id.to_string(),consent.device_id.to_string(),
+                owner.db(),consent.share_epoch.to_string()],
+        )? == 1;
+        if !changed {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
+            [consent.share_epoch.to_string()])?;
+        Self::consent_audit(&tx, owner, consent, "local_revoke", now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn consent_audit(
+        conn: &Connection,
+        actor: AccountId,
+        consent: &SharedDeviceConsent,
+        action: &str,
+        now: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO shared_space_consent_audit(id,space_id,device_id,actor_account_id,share_epoch,action,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![Uuid::new_v4().to_string(),consent.space_id.to_string(),consent.device_id.to_string(),
+                actor.db(),consent.share_epoch.to_string(),action,now],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn cancel_device(
         &self,
         space: Uuid,
@@ -346,6 +575,10 @@ impl<'a> SharedSpaces<'a> {
             ],
         )? == 1;
         if changed {
+            tx.execute(
+                "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
+                [epoch.to_string()],
+            )?;
             Self::device_audit(&tx, space, device, actor, epoch, "cancel_request", now)?;
         }
         tx.commit()?;
@@ -461,10 +694,56 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     let second = store.request_device(two, owner, device, 13)?.unwrap();
     assert_ne!(request, second);
     assert!(store.requested_devices(space, member)?.is_none());
+    assert!(store.member_device_access(member, Some(device), None)?.is_empty());
+    let stamp = FamilyStamp {
+        device_id: device,
+        access_grant: crate::wire::AccessGrant::new(
+            crate::wire::AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 1, "a".repeat(64),
+        ).unwrap(),
+        session_generation: Uuid::new_v4(),
+    };
+    assert!(store.pending_device_consents(foreign, &stamp)?.is_empty());
+    let pending_consents = store.pending_device_consents(owner, &stamp)?;
+    assert_eq!(pending_consents.len(), 2);
+    let mut approved = Vec::new();
+    for request in pending_consents {
+        let consent = SharedDeviceConsent {
+            device_id: device,
+            owner_account_id: owner.as_uuid(),
+            space_id: request.space_id,
+            share_epoch: request.share_epoch,
+            local_consent_id: Uuid::new_v4(),
+            access_grant: stamp.access_grant.clone(),
+        };
+        let decision = SharedSpaceConsentDecision::Approved {
+            request_id: request.request_id,
+            consent: consent.clone(),
+        };
+        assert!(!store.activate_device_consent(member, &stamp, &decision, 13)?);
+        assert!(store.activate_device_consent(owner, &stamp, &decision, 13)?);
+        assert!(store.activate_device_consent(owner, &stamp, &decision, 13)?);
+        approved.push(consent);
+    }
+    assert!(store.pending_device_consents(owner, &stamp)?.is_empty());
+    let grants = store.member_device_access(member, Some(device), None)?;
+    assert_eq!(grants.len(), 2);
+    let projection = shared_projection(grants.clone(), None);
+    assert_eq!(projection.len(), 1);
+    assert_eq!(projection.get(&device).unwrap().len(), 2);
+    let filtered = shared_projection(grants, Some("Another space"));
+    assert_eq!(filtered.get(&device).unwrap().len(), 1);
+    assert_eq!(filtered.get(&device).unwrap()[0].id, two);
+    assert_eq!(store.member_device_access(member, Some(device), Some(space))?.len(), 1);
+    assert!(store.member_device_access(foreign, Some(device), None)?.is_empty());
     assert!(!store.cancel_device(space, member, device, request, 14)?);
     assert!(store.cancel_device(space, owner, device, request, 14)?);
     assert!(store.requested_devices(space, owner)?.unwrap().is_empty());
     assert_eq!(store.requested_devices(two, owner)?.unwrap().len(), 1);
+    let stale = approved.iter().find(|c| c.space_id == space).unwrap();
+    assert!(!store.activate_device_consent(owner, &stamp, &SharedSpaceConsentDecision::Approved {
+        request_id: stale.share_epoch,
+        consent: stale.clone(),
+    }, 15)?);
     let newer = store.request_device(space, owner, device, 15)?.unwrap();
     assert_ne!(request, newer);
     assert!(!store.cancel_device(space, owner, device, request, 15)?);
@@ -475,6 +754,10 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.accept(member, &pending, 16)?.is_none());
     assert!(store.role(space, member)?.is_none());
     assert_eq!(store.role(two, member)?, Some(Role::Member));
+    assert_eq!(store.member_device_access(member, Some(device), None)?.len(), 1);
+    let sibling = approved.iter().find(|c| c.space_id == two).unwrap();
+    assert!(store.revoke_local_consent(owner, &stamp, sibling, 16)?);
+    assert!(store.member_device_access(member, Some(device), None)?.is_empty());
     assert!(store.leave(two, member, 17)?);
     assert!(store.role(two, member)?.is_none());
     assert!(!store.leave(two, owner, 17)?);

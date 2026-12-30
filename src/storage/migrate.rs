@@ -133,6 +133,22 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "shared_space_device_consents",
+        &["share_epoch", "receipt_id", "receipt_json", "activated"],
+    ),
+    (
+        "shared_space_consent_audit",
+        &[
+            "id",
+            "space_id",
+            "device_id",
+            "actor_account_id",
+            "share_epoch",
+            "action",
+            "created",
+        ],
+    ),
+    (
         "shared_space_audit",
         &[
             "id",
@@ -280,8 +296,12 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     }
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
-    } else if !relay && !actual.iter().any(|v| v.starts_with("shared_space_device_")) {
-        expected.retain(|v| !v.starts_with("shared_space_device_"));
+    } else if !relay {
+        if !actual.iter().any(|v| v.starts_with("shared_space_device_")) {
+            expected.retain(|v| !v.starts_with("shared_space_device_") && v != "shared_space_consent_audit");
+        } else if !actual.contains("shared_space_device_consents") && !actual.contains("shared_space_consent_audit") {
+            expected.retain(|v| v != "shared_space_device_consents" && v != "shared_space_consent_audit");
+        }
     }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
     if relay {
