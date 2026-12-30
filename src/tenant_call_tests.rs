@@ -610,3 +610,67 @@ fn same_database_metadata_only_completion_write_cost() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn metered_call_reservation_is_atomic_and_persists_only_confirmed_completion() -> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (a, device, _) = seed(&db, &store, 0)?;
+    let Scope::Tenant(account) = a.scope else {
+        unreachable!()
+    };
+    let p = crate::usage::Period {
+        start: 1000,
+        end: 2000,
+    };
+    let sql = store.sql()?;
+    sql.execute(
+        "INSERT INTO account_usage_limits(account_id,monthly_limit) VALUES(?1,1)",
+        [account.db()],
+    )?;
+    let mut call = RecordedCall::new(Uuid::new_v4(), device, "read_file".into());
+    assert_eq!(
+        db.tenant_insert_call_metered(account, &call, p)?,
+        Some(true)
+    );
+    let again = RecordedCall::new(Uuid::new_v4(), device, "read_file".into());
+    assert_eq!(db.tenant_insert_call_metered(account, &again, p)?, None);
+    assert!(db.tenant_call(account, again.id)?.is_none());
+    assert_eq!(db.usage(account, p)?.reserved, 1);
+    call.status = "failed".into();
+    db.tenant_save_call_metered(account, &call, Some(true))?;
+    db.tenant_save_call_metered(account, &call, Some(true))?;
+    assert_eq!(db.usage(account, p)?.used, 1);
+    assert_eq!(db.usage(account, p)?.reserved, 0);
+    assert_eq!(db.tenant_insert_call_metered(account, &again, p)?, None);
+    let next = crate::usage::Period {
+        start: 2000,
+        end: 3000,
+    };
+    assert_eq!(
+        db.tenant_insert_call_metered(account, &again, next)?,
+        Some(true)
+    );
+    let mut interrupted = again.clone();
+    interrupted.interrupt();
+    db.tenant_save_call_metered(account, &interrupted, Some(false))?;
+    assert_eq!(db.usage(account, next)?.used, 0);
+    assert_eq!(db.usage(account, next)?.reserved, 0);
+    let pending = RecordedCall::new(Uuid::new_v4(), device, "read_file".into());
+    assert_eq!(
+        db.tenant_insert_call_metered(account, &pending, next)?,
+        Some(true)
+    );
+    drop(sql);
+    drop(db);
+    let relay = Relay::persistent_tenant(store.open()?)?;
+    let i = relay.inner.lock().unwrap();
+    let db = i.tenant_db()?;
+    assert_eq!(db.usage(account, p)?.used, 1);
+    assert_eq!(db.usage(account, next)?.reserved, 0);
+    assert_eq!(
+        db.tenant_call(account, pending.id)?.unwrap().status,
+        "interrupted"
+    );
+    Ok(())
+}

@@ -140,6 +140,21 @@ const RELAY: &[(&str, &[&str])] = &[
     ("audit", &["id", "event_json", "account_id"]),
     ("support_cases", &["id", "record_json", "account_id"]),
     ("tenant_system_audit", &["id", "event_json"]),
+    ("account_usage_limits", &["account_id", "monthly_limit"]),
+    (
+        "account_usage_periods",
+        &[
+            "account_id",
+            "period_start",
+            "period_end",
+            "used",
+            "reserved",
+        ],
+    ),
+    (
+        "account_usage_reservations",
+        &["id", "account_id", "period_start"],
+    ),
 ];
 fn locked_source(path: &Path) -> Result<(File, Connection)> {
     let parent = path.parent().context("SQLite source parent missing")?;
@@ -205,6 +220,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
             .any(|v| v == "device_groups" || v == "device_group_members")
     {
         expected.retain(|v| v != "device_groups" && v != "device_group_members");
+    }
+    if relay && !actual.iter().any(|v| v.starts_with("account_usage_")) {
+        expected.retain(|v| !v.starts_with("account_usage_"));
     }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
     if relay {
@@ -410,6 +428,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/device_aliases.sql"),
                 include_str!("sql/tenant_relay_tables.sql"),
                 include_str!("sql/device_groups.sql"),
+                include_str!("sql/account_usage.sql"),
             ],
             include_str!("sql/tenant_relay_constraints.sql"),
         ),
@@ -418,7 +437,8 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
         tx.batch_execute(sql)?;
     }
     for (table, cols) in tables {
-        if matches!(*table, "device_groups" | "device_group_members")
+        if (matches!(*table, "device_groups" | "device_group_members")
+            || table.starts_with("account_usage_"))
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
                 .exists([*table])?

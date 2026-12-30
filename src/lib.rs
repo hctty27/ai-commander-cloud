@@ -20,6 +20,7 @@ pub mod support;
 mod tenant_migration;
 mod tenant_scope;
 pub mod tls;
+mod usage;
 
 pub use ai_commander_protocol::{inventory, local_tool_catalog, public_net, tls_client, wire};
 pub use storage::migrate::run as migrate_sqlite_to_postgres;

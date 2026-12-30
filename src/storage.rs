@@ -313,6 +313,17 @@ mod postgres_tests {
             legacy.oauth_subject,
         )?;
         let owner = ready.legacy_account();
+        let period = crate::usage::Period {
+            start: 1000,
+            end: 2000,
+        };
+        let reservation = Uuid::new_v4();
+        assert!(relay.reserve_usage(owner, period, reservation)?);
+        assert_eq!(relay.usage(owner, period)?.reserved, 1);
+        relay.settle_usage(owner, reservation, true)?;
+        relay.settle_usage(owner, reservation, true)?;
+        assert_eq!(relay.usage(owner, period)?.used, 1);
+        assert_eq!(relay.usage(owner, period)?.remaining, Some(9999));
         let raw = crate::wire::secret();
         let csrf = crate::wire::secret();
         let binding = legacy.session_binding;
@@ -525,6 +536,13 @@ mod postgres_tests {
         let ready = auth.finish_tenant(&relay, &prep, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
         let owner = ready.legacy_account();
+        let period = crate::usage::Period {
+            start: 1000,
+            end: 2000,
+        };
+        let reservation = Uuid::new_v4();
+        assert!(relay.reserve_usage(owner, period, reservation)?);
+        relay.settle_usage(owner, reservation, true)?;
         let id = Uuid::new_v4();
         let grant = Uuid::new_v4();
         let hash = [23; 32];
@@ -559,6 +577,8 @@ mod postgres_tests {
         let ready = auth.finish_tenant(&relay, &prep, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
         assert_eq!(ready.legacy_account(), owner);
+        assert_eq!(relay.usage(owner, period)?.used, 1);
+        assert_eq!(relay.usage(owner, period)?.remaining, Some(9999));
         let rows = relay.tenant_devices()?;
         assert_eq!(rows.len(), 1);
         let saved = &rows[0].1;

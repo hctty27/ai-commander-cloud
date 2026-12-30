@@ -25,6 +25,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
         assert not r.get('isError',False),'native file transfer tool refused'
         return json.loads(r['content'][0]['text'])
     def status(token,id):return tool(token,'file_transfer_status',{'transferId':id})
+    def quota(token):return tool(token,'get_monthly_usage',{})
+    def settled(token,used,reserved):
+        until=time.monotonic()+10
+        while time.monotonic()<until:
+            q=quota(token)
+            if q['used']==used and q['reserved']==reserved:return True
+            time.sleep(.05)
+        return False
+
     def await_phase(token,id,phase,timeout=60):
         end=time.monotonic()+timeout
         while time.monotonic()<end:
@@ -190,10 +199,13 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             # Enrollment capacity is resource-backed, not a fixed per-account
             # or per-device waiting-upload count. These grants reserve only
             # bounded metadata; cancelling them never starts native work.
+            before_wait=quota(A2);before_other=quota(Btoken)
             waiting=[tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(root/'d'/f'queued-{n}.bin')}) for n in range(4)]
             check('several same-account same-device pending file grants coexist',all(g['phase']=='waiting_upload' for g in waiting))
+            check('queued transfers reserve one allowance each without consuming it',quota(A2)['reserved']==before_wait['reserved']+4 and quota(A2)['used']==before_wait['used'])
             for g in waiting:
                 assert tool(A2,'cancel_file_transfer',{'transferId':g['transfer_id']})['phase']=='cancelled'
+            check('cancelled queued transfer reservations are refunded',settled(A2,before_wait['used'],before_wait['reserved']) and quota(Btoken)==before_other)
             check('cancelled queued uploads never create destination files',not any((root/'d'/f'queued-{n}.bin').exists() for n in range(4)))
             bad=root/'d'/'forbidden.bin'
             check('same DCR but different account cannot create native transfer',tool(Btoken,'prepare_file_upload',{'deviceId':d,'path':str(bad)},True) and tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(root/'a'/'x'),'destinationDeviceId':b,'destinationPath':str(root/'b'/'x')},True) and not bad.exists())
@@ -210,6 +222,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             ref=tool(A2,'upload_attachment',{'deviceId':d,'path':str(fixture_target),'file':{'file_id':'file_public_synthetic','download_url':fixture_url}})
             result=await_phase(A2,ref['transfer_id'],'completed')
             check('actual authorized public HTTPS attachment fetch and native commit byte-identical',fixture_target.read_bytes()==b'v0.4.1\n' and result['sha256']==hashlib.sha256(b'v0.4.1\n').hexdigest())
+            assert settled(A2,before_wait['used']+1,before_wait['reserved'])
+            before_upload=quota(A2)
             data=secrets.token_bytes(10*1024*1024);expected=hashlib.sha256(data).hexdigest()
             target=root/'d'/'incoming.bin'
             grant=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
@@ -228,6 +242,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             assert st==202 and json.loads(r)['complete']
             s=await_phase(A2,aid,'completed');meter.finish('upload-resume (includes validation calls)',10)
             check('native binary upload resumes exact HTTP range and commits verified file once',s['sha256']==expected and file_hash(target)==expected and http(url,headers,b'x')[0]==409)
+            check('chunked upload and repeated status calls consume exactly one allowance',settled(A2,before_upload['used']+1,before_upload['reserved']))
+            before_download=quota(A2)
             meter=Meter([server_pid,dp.pid]);meter.start()
             dl=tool(A2,'download_device_file',{'deviceId':d,'path':str(target),'filename':'fixture.bin'})
             did=dl['transfer_id'];s=await_phase(A2,did,'ready');u=dl['download_url']
@@ -239,6 +255,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             check('authenticated exact Range download returns requested bytes',st==206 and x==data[half:] and h.get('Content-Range')==f'bytes {half}-{len(data)-1}/{len(data)}')
             cancelled=tool(A2,'cancel_file_transfer',{'transferId':did})
             check('cancelled ready download link immediately unavailable',cancelled['phase']=='cancelled' and http(u,{'Cookie':A})[0]==404)
+            check('download range, status and cancellation do not bill the logical transfer twice',settled(A2,before_download['used']+1,before_download['reserved']) and quota(Btoken)==before_other)
             check('explicit overwrite request refused; destination preserved',tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target),'overwrite':True},True) and file_hash(target)==expected)
             # Tiny ZIP through the generic binary client bridge, not a
             # claimed native ChatGPT host attachment test.

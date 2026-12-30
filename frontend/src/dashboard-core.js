@@ -16,6 +16,17 @@ const zh={
   "Pairing":"配对",
   "AI assistants":"AI 助手",
   "Account":"账户",
+  "Usage":"用量",
+  "Monthly tool calls":"本月调用次数",
+  "Loading usage…":"正在加载用量…",
+  "Usage unavailable":"暂时无法获取用量",
+  "Next reset":"下次重置",
+  "{n} remaining":"剩余 {n} 次",
+  "{n} in progress":"{n} 次调用进行中",
+  "Unlimited":"不限次数",
+  "You have used at least 80% of your monthly allowance.":"本月调用额度已使用至少 80%。",
+  "Monthly allowance reached. New metered calls resume after the reset.":"本月额度已用尽，重置后可继续发起计费调用。",
+  "All remaining calls are currently reserved.":"剩余额度暂由进行中的调用占用。",
   "Your devices, connected.":"连接你的设备",
   "Device summary":"设备概览",
   "Total devices":"全部设备",
@@ -223,6 +234,7 @@ function initialLocale(){
 }
 let locale=initialLocale(),devices=[],lastMessage=null;
 let groupingEnabled=false,groupsAvailable=false,groupRows=emptyGroups(),groupRevision=0;
+let monthlyUsageEnabled=false,monthlyUsage=null,usageRevision=0,usageBusy=false;
 function t(key,values={}){const phrase=locale==='zh-CN'?(zh[key]||emailAuthText(locale,key)):key;return phrase.replace(/\{(\w+)\}/g,(_,name)=>String(values[name]??''))}
 function applyLocale(){
  document.documentElement.lang=locale;
@@ -230,7 +242,7 @@ function applyLocale(){
  for(const n of document.querySelectorAll('[data-placeholder]'))n.placeholder=t(n.dataset.placeholder);
  for(const n of document.querySelectorAll('[data-aria]'))n.setAttribute('aria-label',t(n.dataset.aria));
  languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);accountViews.setLocale(locale);authorizedClientView.setLocale(locale);
- if(loggedIn())renderDevices();
+ if(loggedIn()){renderDevices();renderUsage()}
  if(lastMessage)$('message').textContent=t(lastMessage.key,lastMessage.values);
 }
 function setLocale(next){locale=next;try{localStorage.setItem(LOCALE_KEY,next)}catch{}applyLocale()}
@@ -511,15 +523,54 @@ document.addEventListener('keydown',event=>{
  if(event.key!=='Escape'||document.querySelector('.device-dialog'))return;
  const menu=document.querySelector('details.compact-menu[open]');if(menu){menu.open=false;menu.querySelector('summary')?.focus()}
 });
-const consoleViews=['devices','pair','clients','account'];
+function readMonthlyUsage(value){
+ if(!value||!Number.isSafeInteger(value.used)||value.used<0||!Number.isSafeInteger(value.reserved)||value.reserved<0||!Number.isSafeInteger(value.period_start)||!Number.isSafeInteger(value.resets_at)||value.resets_at<=value.period_start)return null;
+ if(value.limit!==null&&(!Number.isSafeInteger(value.limit)||value.limit<=0||!Number.isSafeInteger(value.remaining)||value.remaining<0))return null;
+ if(value.limit===null&&value.remaining!==null)return null;
+ return value;
+}
+function renderUsage(){
+ const v=monthlyUsage;
+ $('usage-content').hidden=!v;
+ if(!v)return;
+ const number=new Intl.NumberFormat(locale);
+ $('usage-used').textContent=number.format(v.used);
+ $('usage-limit').textContent=v.limit===null?t('Unlimited'):'/ '+number.format(v.limit);
+ const progress=$('usage-progress'),pct=v.limit===null?0:v.used/v.limit*100;
+ progress.hidden=v.limit===null;progress.value=Math.min(100,pct);
+ $('usage-percent').textContent=v.limit===null?'':new Intl.NumberFormat(locale,{style:'percent',maximumFractionDigits:1}).format(pct/100);
+ $('usage-remaining').textContent=v.limit===null?t('Unlimited'):t('{n} remaining',{n:number.format(v.remaining)});
+ $('usage-reserved').hidden=v.reserved===0;$('usage-reserved').textContent=t('{n} in progress',{n:number.format(v.reserved)});
+ $('usage-reset').textContent=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'short'}).format(new Date(v.resets_at*1000));
+ const warning=$('usage-warning');
+ warning.hidden=v.limit===null||(pct<80&&v.remaining>0);
+ warning.textContent=pct>=100?t('Monthly allowance reached. New metered calls resume after the reset.'):v.remaining===0?t('All remaining calls are currently reserved.'):t('You have used at least 80% of your monthly allowance.');
+}
+async function refreshUsage(epoch=sessionEpoch){
+ if(!monthlyUsageEnabled||usageBusy||!loggedIn())return;
+ const revision=++usageRevision;usageBusy=true;
+ if(!monthlyUsage){$('usage-loading').hidden=false;$('usage-unavailable').hidden=true;}
+ try {
+  const v=readMonthlyUsage(await request('/account/usage','GET',undefined,undefined,epoch));
+  if(!v)throw new UiError('Unexpected response');
+  if(epoch!==sessionEpoch||revision!==usageRevision)return;
+  monthlyUsage=v;$('usage-unavailable').hidden=true;renderUsage();
+ }catch(error){
+  if(epoch===sessionEpoch&&revision===usageRevision){monthlyUsage=null;$('usage-unavailable').hidden=false;renderUsage();}
+ }finally{
+  if(epoch===sessionEpoch&&revision===usageRevision){usageBusy=false;$('usage-loading').hidden=true;}
+ }
+}
+const consoleViews=['devices','pair','clients','usage','account'];
 function showConsoleView(view,focus=false){
  if(focus)for(const menu of document.querySelectorAll('details.compact-menu[open]'))menu.open=false;
- if(!consoleViews.includes(view)||view==='account'&&!accountCapabilities.identity)view='devices';
+ if(!consoleViews.includes(view)||view==='account'&&!accountCapabilities.identity||view==='usage'&&!monthlyUsageEnabled)view='devices';
  for(const section of document.querySelectorAll('[data-console-view]'))section.hidden=section.dataset.consoleView!==view;
  for(const link of document.querySelectorAll('[data-console-nav]')){
    if(link.dataset.consoleNav===view)link.setAttribute('aria-current','page');
    else link.removeAttribute('aria-current');
  }
+ if(view==='usage')void refreshUsage();
  if(focus){
    window.scrollTo({top:0,behavior:'auto'});
    const heading=document.querySelector('[data-console-view="'+view+'"] h1');
@@ -540,6 +591,7 @@ document.querySelector('#app').addEventListener('click',event=>{
 window.addEventListener('popstate',()=>{if(loggedIn())showConsoleView(currentConsoleView(),true)});
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;sessionRenewAt=Infinity;renewInFlight=false;
+ monthlyUsageEnabled=false;monthlyUsage=null;usageBusy=false;++usageRevision;document.querySelector('[data-console-nav=usage]').hidden=true;renderUsage();$('usage-unavailable').hidden=true;$('usage-loading').hidden=false;
  owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
  authorizedClientRows=[];authorizedClientNavigation={previous:null,next:null};++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
@@ -562,11 +614,11 @@ async function enterDashboard(signal,epoch=sessionEpoch){
  await refresh(signal,epoch);ensureSession(epoch);
  $('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;
  const identity=accountCapabilities.identity;
- accountViews.setIdentity(identity);$('account-root').hidden=!identity;document.querySelector('[data-console-nav=account]').hidden=!identity;document.body.dataset.console='ready';showConsoleView(currentConsoleView());
+ accountViews.setIdentity(identity);$('account-root').hidden=!identity;document.querySelector('[data-console-nav=account]').hidden=!identity;document.body.dataset.console='ready';document.querySelector('[data-console-nav=usage]').hidden=!monthlyUsageEnabled;showConsoleView(currentConsoleView());
  $('authorized-clients').hidden=!accountCapabilities.authorizedClients;
  if(accountCapabilities.authorizedClients)void refreshAuthorizedClients(epoch);
  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);
- clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh(undefined,epoch).catch(e=>showError(e))},5000)
+ clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden){refresh(undefined,epoch).catch(e=>showError(e));if(!$('usage-content').closest('[data-console-view]').hidden)void refreshUsage(epoch)}},5000)
 }
 function revealCredential(visible){
  $('credential').type=visible?'text':'password';
@@ -638,6 +690,7 @@ async function initAuth(){
      if(typeof session.authenticated!=='boolean')throw new UiError('Unexpected response');
      accountCapabilities=readAccountCapabilities(session);
      groupingEnabled=session.authenticated===true&&session.device_groups===true;
+     monthlyUsageEnabled=session.authenticated===true&&session.monthly_usage===true;
      pairView.setLocalizedInstallers(session.authenticated===true&&session.localized_installers===true);
      const notice=$('oidc-auth').querySelector('.notice');
      notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';
