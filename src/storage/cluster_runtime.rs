@@ -189,7 +189,11 @@ impl Runtime {
             return Ok(false);
         }
         if Instant::now() >= deadline {
-            let _ = self.controller.actor().call(move |r| r.retire_flow(key)).await;
+            let _ = self
+                .controller
+                .actor()
+                .call(move |r| r.retire_flow(key))
+                .await;
             return Ok(false);
         }
         flows.insert(key, LocalFlow { deadline, guard });
@@ -216,7 +220,10 @@ impl Runtime {
         let Some(predecessor) = flows.get(&parent) else {
             return Ok(false);
         };
-        let Some(guard) = self.controller.continue_work(&predecessor.guard, Work::Flow) else {
+        let Some(guard) = self
+            .controller
+            .continue_work(&predecessor.guard, Work::Flow)
+        else {
             return Ok(false);
         };
         if flows.contains_key(&child)
@@ -229,7 +236,11 @@ impl Runtime {
             return Ok(false);
         }
         if Instant::now() >= deadline {
-            let _ = self.controller.actor().call(move |r| r.retire_flow(child)).await;
+            let _ = self
+                .controller
+                .actor()
+                .call(move |r| r.retire_flow(child))
+                .await;
             return Ok(false);
         }
         flows.insert(child, LocalFlow { deadline, guard });
@@ -268,7 +279,11 @@ impl Runtime {
             .actor()
             .call(move |r| r.retire_flow(key))
             .await?;
-        if retired || flows.get(&key).is_some_and(|f| Instant::now() >= f.deadline) {
+        if retired
+            || flows
+                .get(&key)
+                .is_some_and(|f| Instant::now() >= f.deadline)
+        {
             flows.remove(&key);
         }
         Ok(retired)
