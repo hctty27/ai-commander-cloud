@@ -420,19 +420,26 @@ pub(super) fn exercise_registry_actor(config: &PostgresConfig) -> Result<()> {
     actor::exercise(config)
 }
 
-
 #[cfg(test)]
 pub(super) fn exercise_cluster_controller(config: &PostgresConfig) -> Result<()> {
     controller::exercise(config)
 }
 
-
 #[cfg(test)]
-pub(super) fn exercise_dispatches(config: &PostgresConfig, owner: AccountId, other: AccountId, device: Uuid) -> Result<()> {
+pub(super) fn exercise_dispatches(
+    config: &PostgresConfig,
+    owner: AccountId,
+    other: AccountId,
+    device: Uuid,
+) -> Result<()> {
     dispatch::exercise(config, owner, other, device)
 }
 
 #[cfg(test)]
-pub(super) fn exercise_dispatch_quota_race(config: &PostgresConfig, account: AccountId, devices: [Uuid; 2]) -> Result<()> {
+pub(super) fn exercise_dispatch_quota_race(
+    config: &PostgresConfig,
+    account: AccountId,
+    devices: [Uuid; 2],
+) -> Result<()> {
     dispatch::exercise_quota_race(config, account, devices)
 }

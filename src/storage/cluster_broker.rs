@@ -62,7 +62,10 @@ impl Broker {
                 && matches!(parsed.path(), "" | "/"),
             "broker endpoint requires explicit TLS and no embedded credentials"
         );
-        ensure!(!user.is_empty() && !password.is_empty(), "broker credentials required");
+        ensure!(
+            !user.is_empty() && !password.is_empty(),
+            "broker credentials required"
+        );
         let client = ConnectOptions::with_user_and_password(user, password)
             .name(format!("aic-cloud-{node}"))
             .require_tls(true)
@@ -79,24 +82,46 @@ impl Broker {
     }
 
     pub(crate) async fn subscribe(&self) -> Result<Subscriber> {
-        let sub = self.client.subscribe(subject(self.node)).await
+        let sub = self
+            .client
+            .subscribe(subject(self.node))
+            .await
             .map_err(|_| anyhow::anyhow!("cluster broker subscription failed"))?;
-        self.client.flush().await.map_err(|_| anyhow::anyhow!("cluster broker flush failed"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster broker flush failed"))?;
         Ok(sub)
     }
 
     // Probe is safe to repeat, but a timeout is reported explicitly. An
     // internal probe is not evidence of account/device authorization.
     pub(crate) async fn probe(&self, destination: Uuid) -> Result<()> {
-        ensure!(!destination.is_nil() && destination != self.node, "invalid probe destination");
-        let request = Probe { version: 1, id: Uuid::new_v4(), from: self.node, to: destination };
+        ensure!(
+            !destination.is_nil() && destination != self.node,
+            "invalid probe destination"
+        );
+        let request = Probe {
+            version: 1,
+            id: Uuid::new_v4(),
+            from: self.node,
+            to: destination,
+        };
         let body = serde_json::to_vec(&request)?;
-        let response = self.client.request(subject(destination), body.into()).await
+        let response = self
+            .client
+            .request(subject(destination), body.into())
+            .await
             .map_err(|_| anyhow::anyhow!("cluster peer unavailable or outcome unknown"))?;
-        ensure!(response.payload.len() <= MAX_CONTROL_BYTES, "invalid peer reply size");
+        ensure!(
+            response.payload.len() <= MAX_CONTROL_BYTES,
+            "invalid peer reply size"
+        );
         let reply: ProbeReply = serde_json::from_slice(&response.payload)?;
         ensure!(
-            reply.version == 1 && reply.id == request.id && reply.from == destination
+            reply.version == 1
+                && reply.id == request.id
+                && reply.from == destination
                 && reply.to == self.node,
             "wrong cluster peer reply"
         );
@@ -109,7 +134,9 @@ impl Broker {
         {
             return Ok(false);
         }
-        let Some(reply) = message.reply else { return Ok(false); };
+        let Some(reply) = message.reply else {
+            return Ok(false);
+        };
         // Accept only NATS inbox response subjects, not arbitrary control topics.
         if !reply.as_str().starts_with("_INBOX.") {
             return Ok(false);
@@ -117,15 +144,23 @@ impl Broker {
         let Ok(probe) = serde_json::from_slice::<Probe>(&message.payload) else {
             return Ok(false);
         };
-        if probe.version != 1 || probe.id.is_nil() || probe.to != self.node
-            || probe.from.is_nil() || probe.from == self.node
+        if probe.version != 1
+            || probe.id.is_nil()
+            || probe.to != self.node
+            || probe.from.is_nil()
+            || probe.from == self.node
         {
             return Ok(false);
         }
         let body = serde_json::to_vec(&ProbeReply {
-            version: 1, id: probe.id, from: self.node, to: probe.from,
+            version: 1,
+            id: probe.id,
+            from: self.node,
+            to: probe.from,
         })?;
-        self.client.publish(reply, body.into()).await
+        self.client
+            .publish(reply, body.into())
+            .await
             .map_err(|_| anyhow::anyhow!("cluster broker reply failed"))?;
         Ok(true)
     }
@@ -145,9 +180,23 @@ mod tests {
         let user = std::env::var("AIC_TEST_NATS_USER")?;
         let password = std::env::var("AIC_TEST_NATS_PASSWORD")?;
         let ca = PathBuf::from(std::env::var_os("AIC_TEST_NATS_CA").context("fixture CA missing")?);
-        let bad = Broker::connect(Uuid::new_v4(), &endpoint, user.clone(), "invalid-synthetic-password".into(), ca.clone()).await;
+        let bad = Broker::connect(
+            Uuid::new_v4(),
+            &endpoint,
+            user.clone(),
+            "invalid-synthetic-password".into(),
+            ca.clone(),
+        )
+        .await;
         assert!(bad.is_err());
-        let a = Broker::connect(Uuid::new_v4(), &endpoint, user.clone(), password.clone(), ca.clone()).await?;
+        let a = Broker::connect(
+            Uuid::new_v4(),
+            &endpoint,
+            user.clone(),
+            password.clone(),
+            ca.clone(),
+        )
+        .await?;
         let b = Broker::connect(Uuid::new_v4(), &endpoint, user, password, ca).await?;
         let mut sub = b.subscribe().await?;
         let peer = b.node;

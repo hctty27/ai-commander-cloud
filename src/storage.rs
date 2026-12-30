@@ -486,7 +486,13 @@ mod postgres_tests {
         cluster::exercise_dispatches(&cfg, owner, other, dispatch_device)?;
         let quota_devices = [Uuid::new_v4(), Uuid::new_v4()];
         for (device, token_byte) in quota_devices.into_iter().zip([6u8, 7u8]) {
-            relay.tenant_insert_device(other, device, &format!("quota-fixture-{token_byte}"), &[token_byte; 32], "{}")?;
+            relay.tenant_insert_device(
+                other,
+                device,
+                &format!("quota-fixture-{token_byte}"),
+                &[token_byte; 32],
+                "{}",
+            )?;
         }
         cluster::exercise_dispatch_quota_race(&cfg, other, quota_devices)?;
         drop(relay);
