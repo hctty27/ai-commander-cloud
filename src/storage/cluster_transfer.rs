@@ -109,6 +109,53 @@ impl ExactCopyEndpoint {
             }
     }
 }
+/// An exact one-file delegated HTTP coordinator. The capability itself never
+/// enters the registry. Authority is revalidated under the actor's bearer
+/// transaction at ingress, and independently with the native receipt at target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SharedHttpBinding {
+    pub(crate) id: Uuid,
+    pub(crate) selector: ExactCopyEndpoint,
+    pub(crate) download: bool,
+}
+impl SharedHttpBinding {
+    pub(crate) fn direction(self) -> &'static str {
+        if self.download { "download" } else { "upload" }
+    }
+    pub(crate) fn valid_for(self, grant: &TransferGrant) -> bool {
+        !self.id.is_nil()
+            && !grant.family.is_nil()
+            && self.selector.shared.is_some()
+            && self.selector.valid_for(grant.account)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedHttpRoute {
+    pub(crate) binding: SharedHttpBinding,
+    pub(crate) grant: TransferGrant,
+}
+pub(crate) struct TransferDataRoute {
+    pub(crate) node: Uuid,
+    pub(crate) address: std::net::SocketAddr,
+    pub(crate) shared: Option<SharedHttpRoute>,
+}
+
+fn parse_digest(raw: &str) -> Result<[u8; 32]> {
+    ensure!(
+        raw.len() == 64
+            && raw
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "invalid receipt digest"
+    );
+    let mut digest = [0u8; 32];
+    for (i, out) in digest.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(digest)
+}
+
 /// A single immutable parent/child pair, known before any source native I/O.
 /// Legacy owned copies retain their existing CopySink descriptor and SQL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -167,27 +214,115 @@ impl Registry {
         Ok(changed == 1)
     }
 
-    pub(crate) fn transfer_data_owner(
-        &mut self,
-        id: Uuid,
-    ) -> Result<Option<(Uuid, std::net::SocketAddr)>> {
+    pub(crate) fn transfer_data_owner(&mut self, id: Uuid) -> Result<Option<TransferDataRoute>> {
         let row = self.client.query_opt(
-            "SELECT r.node_id,n.http_endpoint FROM aic_cluster.transfer_routes r JOIN aic_cluster.nodes n ON n.id=r.node_id
+            "SELECT r.node_id,n.http_endpoint,r.account_id,r.client_id,r.family_id,r.device_id,r.generation,r.fence,
+                    b.owner_id,b.space_id,b.member_epoch,b.share_epoch,b.receipt_id,b.consent_digest,b.direction
+             FROM aic_cluster.transfer_routes r JOIN aic_cluster.nodes n ON n.id=r.node_id
+             LEFT JOIN aic_cluster.transfer_http_bindings b ON b.transfer_id=r.id
              WHERE r.id=$1 AND r.retired_at IS NULL AND n.http_endpoint IS NOT NULL
+               AND (b.transfer_id IS NULL OR b.closed_at IS NULL)
                AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')",
             &[&id.to_string()],
         ).map_err(|e| redact_error(e.into()))?;
         row.map(|row| {
-            let node: String = row.get(0);
-            let endpoint: String = row.get(1);
-            let addr = endpoint.parse()?;
+            let node = Uuid::parse_str(row.get::<_, &str>(0))?;
+            let addr = row.get::<_, &str>(1).parse()?;
             ensure!(
                 super::data::private_endpoint(addr, self.fixture_peer_loopback),
                 "invalid cluster data endpoint"
             );
-            Ok((Uuid::parse_str(&node)?, addr))
+            let shared = if let Some(owner) = row.get::<_, Option<&str>>(8) {
+                let grant = TransferGrant {
+                    account: AccountId::from_db(row.get::<_, &str>(2))?,
+                    client_id: row.get(3),
+                    family: Uuid::parse_str(row.get::<_, &str>(4))?,
+                };
+                let binding = SharedHttpBinding {
+                    id,
+                    selector: ExactCopyEndpoint {
+                        endpoint: CopyEndpoint {
+                            device: Uuid::parse_str(row.get::<_, &str>(5))?,
+                            route: Route {
+                                node,
+                                generation: Uuid::parse_str(row.get::<_, &str>(6))?,
+                                fence: row.get(7),
+                            },
+                        },
+                        owner: Uuid::parse_str(owner)?,
+                        shared: Some(CopySharedSelector {
+                            space_id: Uuid::parse_str(row.get::<_, &str>(9))?,
+                            member_epoch: Uuid::parse_str(row.get::<_, &str>(10))?,
+                            share_epoch: Uuid::parse_str(row.get::<_, &str>(11))?,
+                            local_consent_id: Uuid::parse_str(row.get::<_, &str>(12))?,
+                            consent_digest: parse_digest(row.get::<_, &str>(13))?,
+                        }),
+                    },
+                    download: match row.get::<_, &str>(14) {
+                        "download" => true,
+                        "upload" => false,
+                        _ => anyhow::bail!("invalid HTTP transfer direction"),
+                    },
+                };
+                ensure!(binding.valid_for(&grant), "invalid HTTP transfer authority");
+                Some(SharedHttpRoute { binding, grant })
+            } else {
+                None
+            };
+            Ok(TransferDataRoute {
+                node,
+                address: addr,
+                shared,
+            })
         })
         .transpose()
+    }
+
+    pub(crate) fn register_shared_http(
+        &mut self,
+        binding: SharedHttpBinding,
+        grant: &TransferGrant,
+    ) -> Result<bool> {
+        if !binding.valid_for(grant) || binding.selector.endpoint.route.node != self.node {
+            return Ok(false);
+        }
+        let ep = binding.selector.endpoint;
+        let share = binding
+            .selector
+            .shared
+            .context("missing HTTP transfer receipt")?;
+        // The metadata row and coordinator route become visible atomically.
+        // No partially registered row can be mistaken for a personal route.
+        let changed = self.client.execute(
+            "WITH inserted AS (
+                INSERT INTO aic_cluster.transfer_routes(id,account_id,client_id,family_id,device_id,node_id,generation,fence)
+                SELECT $1,$2,$3,$4,r.device_id,r.node_id,r.generation,r.fence
+                FROM aic_cluster.device_routes r JOIN aic_cluster.nodes n ON n.id=r.node_id
+                JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
+                WHERE r.account_id=$9 AND r.device_id=$5 AND r.node_id=$6 AND r.generation=$7
+                   AND r.fence=$8 AND r.ready AND d.revoked=0 AND r.expires_at>clock_timestamp()
+                   AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')
+                ON CONFLICT(id) DO NOTHING RETURNING id
+             )
+             INSERT INTO aic_cluster.transfer_http_bindings
+               (transfer_id,owner_id,space_id,member_epoch,share_epoch,receipt_id,consent_digest,direction)
+             SELECT id,$9,$10,$11,$12,$13,$14,$15 FROM inserted",
+            &[&binding.id.to_string(), &grant.account.db(), &grant.client_id, &grant.family.to_string(),
+              &ep.device.to_string(), &ep.route.node.to_string(), &ep.route.generation.to_string(), &ep.route.fence,
+              &binding.selector.owner.to_string(), &share.space_id.to_string(), &share.member_epoch.to_string(),
+              &share.share_epoch.to_string(), &share.local_consent_id.to_string(), &digest_text(share.consent_digest), &binding.direction()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn close_shared_http(&mut self, id: Uuid) -> Result<bool> {
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.transfer_http_bindings b SET closed_at=clock_timestamp()
+             FROM aic_cluster.transfer_routes r
+             WHERE b.transfer_id=$1 AND r.id=b.transfer_id AND r.node_id=$2 AND b.closed_at IS NULL",
+            &[&id.to_string(), &self.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn register_transfer(

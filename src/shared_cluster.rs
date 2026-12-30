@@ -140,20 +140,6 @@ async fn candidates(
         .await)
 }
 
-/// Specific user-facing unsupported response only after proving a member's
-/// exact live delegated endpoint, never from a bare device UUID.
-pub(in crate::relay) async fn exact_shared_http_candidate(
-    s: &Relay,
-    caller: &Access,
-    device: Uuid,
-    space: Option<Uuid>,
-) -> bool {
-    enabled(s)
-        && candidates(s, caller, Some(device), space)
-            .await
-            .is_ok_and(|rows| rows.len() == 1)
-}
-
 pub(in crate::relay) async fn extend_listing(
     s: &Relay,
     caller: &Access,

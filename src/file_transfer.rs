@@ -107,6 +107,7 @@ struct Entry {
     grant: TransferGrant,
     endpoints: Vec<Endpoint>,
     remote_copy_pair: Option<CopyPairAuthority>,
+    shared_http: bool,
     cluster_work: Mutex<ClusterTransferWork>,
     lease: Mutex<Lease>,
     capability: Mutex<Capability>,
@@ -479,8 +480,8 @@ fn next_native_uuid(counter: &AtomicU64) -> Result<Uuid> {
     Ok(Uuid::from_u128((prior + 1) as u128))
 }
 // Raw delegated HTTPS uses separate Bearer and transfer-capability headers.
-// It is supported on standalone named tenants; clustered HTTP bytes require
-// a separate verified routing design. Fixture provider URL tests stay isolated.
+// Clustered raw HTTP uses an exact metadata-only coordinator and verified
+// private TLS data forwarding. Fixture provider URL tests stay isolated.
 fn shared_http_enabled() -> bool {
     shared_runtime::raw_http_enabled()
 }
@@ -676,6 +677,33 @@ impl Entry {
                 .iter()
                 .any(|ep| matches!(ep.authority, EndpointAuthority::Delegated { .. }))
     }
+    fn shared_http_binding(
+        &self,
+    ) -> Result<Option<crate::storage::cluster_runtime::SharedHttpBinding>> {
+        if !self.shared_http {
+            return Ok(None);
+        }
+        let [ep] = self.endpoints.as_slice() else {
+            anyhow::bail!("invalid HTTP transfer endpoint count")
+        };
+        let EndpointAuthority::Delegated { access, role, .. } = &ep.authority else {
+            anyhow::bail!("invalid HTTP transfer authority")
+        };
+        let Some(route) = ep.cluster_route else {
+            return Ok(None);
+        };
+        Ok(Some(crate::storage::cluster_runtime::SharedHttpBinding {
+            id: self.id,
+            selector: ExactCopyEndpoint::delegated(
+                access,
+                CopyEndpoint {
+                    device: ep.stamp.device_id(),
+                    route,
+                },
+            )?,
+            download: *role == FileTransferRole::Source,
+        }))
+    }
     fn binding(&self, ep: &Endpoint) -> Result<Option<SharedTransferBinding>> {
         let EndpointAuthority::Delegated {
             access,
@@ -711,6 +739,16 @@ impl Entry {
         &self,
         relay: &Relay,
         new: bool,
+        f: impl FnOnce(&Inner) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.with_authority_bearer(relay, new, None, f)
+    }
+
+    fn with_authority_bearer<R>(
+        &self,
+        relay: &Relay,
+        new: bool,
+        bearer_hash: Option<&[u8; 32]>,
         f: impl FnOnce(&Inner) -> Result<R>,
     ) -> Result<Option<R>> {
         let issuer = relay
@@ -797,6 +835,17 @@ impl Entry {
                     }
                 }
             }
+            // Raw HTTP cannot release bytes after explicit coordinator closure.
+            // Status/cancel still use the original family authority and may
+            // report terminal status without reopening the raw capability.
+            if bearer_hash.is_some() && relay.cluster.is_some() {
+                let (Some(store), Some(binding)) = (store, self.shared_http_binding()?) else {
+                    return Ok(None);
+                };
+                if !store.cluster_http_registry_current(&self.grant, binding)? {
+                    return Ok(None);
+                }
+            }
             if !all_current(&i, store, self)
                 || (new
                     && !self.endpoints.iter().all(|ep| {
@@ -815,9 +864,17 @@ impl Entry {
             f(&i).map(Some)
         };
         if self.delegated() {
-            return Ok(issuer
-                .with_shared_runtime_grant(&self.grant, |store| check(Some(store)))?
-                .flatten());
+            return Ok(match bearer_hash {
+                Some(hash) => issuer
+                    .with_shared_runtime_bearer(&self.grant, hash, |store| check(Some(store)))?,
+                None => {
+                    issuer.with_shared_runtime_grant(&self.grant, |store| check(Some(store)))?
+                }
+            }
+            .flatten());
+        }
+        if bearer_hash.is_some() {
+            return Ok(None);
         }
         Ok(issuer
             .with_transfer_grant(&self.grant, || check(None))?
@@ -1240,18 +1297,39 @@ impl Relay {
                     EndpointAuthority::Owned => grant.account,
                     EndpointAuthority::Delegated { access, .. } => access.owner,
                 };
-                ensure!(
-                    cluster
-                        .register_transfer_for_owner(
-                            id,
-                            grant.clone(),
-                            owner,
-                            primary.stamp.device_id(),
-                            route
-                        )
-                        .await?,
-                    "transfer route unavailable or duplicate"
-                );
+                if endpoints.len() == 1
+                    && matches!(phase, "waiting_upload" | "preparing")
+                    && let EndpointAuthority::Delegated { access, role, .. } = &primary.authority
+                {
+                    let binding = crate::storage::cluster_runtime::SharedHttpBinding {
+                        id,
+                        selector: ExactCopyEndpoint::delegated(
+                            access,
+                            CopyEndpoint {
+                                device: primary.stamp.device_id(),
+                                route,
+                            },
+                        )?,
+                        download: *role == FileTransferRole::Source,
+                    };
+                    ensure!(
+                        cluster.register_shared_http(binding, grant.clone()).await?,
+                        "shared HTTP transfer route unavailable or duplicate"
+                    );
+                } else {
+                    ensure!(
+                        cluster
+                            .register_transfer_for_owner(
+                                id,
+                                grant.clone(),
+                                owner,
+                                primary.stamp.device_id(),
+                                route
+                            )
+                            .await?,
+                        "transfer route unavailable or duplicate"
+                    );
+                }
             }
             ClusterTransferWork::Active(guard)
         } else {
@@ -1304,11 +1382,16 @@ impl Relay {
         // Working buffers are separately reserved when a queued job runs.
         let metadata = self.file_transfers.memory.reserve(METADATA_BYTES)?;
         let key = secret();
+        let shared_http = remote_copy_pair.is_none()
+            && endpoints.len() == 1
+            && matches!(phase, "waiting_upload" | "preparing")
+            && matches!(endpoints[0].authority, EndpointAuthority::Delegated { .. });
         let entry = Arc::new(Entry {
             id,
             grant,
             endpoints,
             remote_copy_pair,
+            shared_http,
             cluster_work: Mutex::new(cluster_work),
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&key)),
@@ -2979,8 +3062,21 @@ pub(super) async fn call_identified(
                 })
                 .ok()
                 .flatten();
-            if e.cancelled.load(Ordering::Acquire) && !e.usage_started.load(Ordering::Acquire) {
-                settle_transfer_usage(relay, &e, false);
+            if e.cancelled.load(Ordering::Acquire) {
+                if e.shared_http
+                    && let Some(cluster) = relay.cluster.as_ref()
+                {
+                    // No successful cancellation response until the proxy-side
+                    // fence can also observe the closure of this exact entry.
+                    if cluster.close_shared_http(e.id).await.is_err() {
+                        return fail(
+                            "transfer cancellation outcome uncertain; do not retry automatically",
+                        );
+                    }
+                }
+                if !e.usage_started.load(Ordering::Acquire) {
+                    settle_transfer_usage(relay, &e, false);
+                }
             }
             return status
                 .map(result)
@@ -3337,9 +3433,29 @@ pub(super) async fn call_identified(
     } else {
         FileTransferRole::Destination
     };
-    let Some(ep) = exact_id(&a, "deviceId")
-        .and_then(|id| relay.http_transfer_endpoint(&grant, id, space, role))
-    else {
+    let Some(device) = exact_id(&a, "deviceId") else {
+        return fail("invalid transfer device");
+    };
+    let ep = if let Some(cluster) = relay.cluster.as_ref() {
+        let Some((selector, proof)) = cluster_copy_selector(relay, &grant, device, space).await
+        else {
+            return fail("transfer device unavailable or ambiguous");
+        };
+        // A forwarded request is tied to the exact immutable selected receipt,
+        // never silently substituted with a new membership or owner grant.
+        if selector.endpoint.route.node != cluster.node()
+            || forwarded.map(|(_, route)| route) != Some(selector.endpoint.route)
+            || proof != expected_source
+            || (selector.shared.is_some()
+                && (!shared_http_enabled() || !shared_runtime::cluster::enabled(relay)))
+        {
+            return fail("transfer route or authority changed; nothing ran");
+        }
+        relay.transfer_endpoint_exact(&grant, selector, role)
+    } else {
+        relay.http_transfer_endpoint(&grant, device, space, role)
+    };
+    let Some(ep) = ep else {
         return fail("device does not support this transfer");
     };
     let Some(path) = path_arg(&a, "path") else {
@@ -3492,18 +3608,18 @@ fn describe_http_authority(e: &Entry, response: &mut Value, key: &str) {
 /// a transfer URL alone, an owner token or a sibling grant cannot fetch the
 /// member's anonymous bytes. Never serialize the bearer or accept it in a URL.
 struct HttpAuthority {
-    bearer: Option<String>,
+    bearer_hash: Option<[u8; 32]>,
 }
 impl HttpAuthority {
     async fn capture(relay: &Relay, e: &Entry, h: &HeaderMap, download: bool) -> Option<Self> {
         if !e.delegated() {
             return ((download && relay.admin_get(h) == Some(Scope::Tenant(e.grant.account)))
                 || entry_capability(e, h))
-            .then_some(Self { bearer: None });
+            .then_some(Self { bearer_hash: None });
         }
         if !shared_http_enabled()
             || !shared_runtime::relay_enabled(relay)
-            || relay.cluster.is_some()
+            || !e.shared_http
             || e.remote_copy_pair.is_some()
             || e.endpoints.len() != 1
         {
@@ -3538,34 +3654,24 @@ impl HttpAuthority {
             return None;
         }
         let this = Self {
-            bearer: Some(token.to_owned()),
+            bearer_hash: Some(digest(token)),
         };
         this.current(relay, e).then_some(this)
     }
     fn current(&self, relay: &Relay, e: &Entry) -> bool {
-        if let Some(token) = &self.bearer {
-            // The same local issuer that authorized MCP validates the exact
-            // access-token row on each chunk, in addition to the family and
-            // shared device receipt/epoch/generation fence below. No HTTP
-            // introspection network request per chunk or bearer in storage.
-            if relay
-                .pairing_issuer
-                .as_ref()
-                .and_then(|issuer| {
-                    issuer
-                        .capture_transfer_grant(e.grant.account, &e.grant.client_id, token)
-                        .ok()
-                        .flatten()
-                })
-                .as_ref()
-                != Some(&e.grant)
-            {
-                return false;
-            }
+        if let Some(hash) = &self.bearer_hash {
+            // No network introspection per chunk; check the exact live access
+            // row inside the family/member/receipt/generation SQL fence.
+            e.not_cancelled()
+                && e.with_authority_bearer(relay, false, Some(hash), |_| Ok(e.not_cancelled()))
+                    .ok()
+                    .flatten()
+                    == Some(true)
         } else if e.delegated() {
-            return false;
+            false
+        } else {
+            e.live(relay)
         }
-        e.live(relay)
     }
 }
 fn entry_capability(e: &Entry, h: &HeaderMap) -> bool {
@@ -4134,6 +4240,7 @@ mod tests {
             },
             endpoints: Vec::new(),
             remote_copy_pair: None,
+            shared_http: false,
             cluster_work: Mutex::new(ClusterTransferWork::Standalone),
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&secret())),

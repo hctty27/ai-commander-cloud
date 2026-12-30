@@ -4,6 +4,7 @@
 pub(crate) use super::broker::{InboundForward, InboundHttp};
 pub(crate) use super::transfer::{
     CopyEndpoint, CopyPairAuthority, CopySharedSelector, CopySink, ExactCopyEndpoint,
+    SharedHttpBinding, TransferDataRoute,
 };
 use super::{
     LEASE_SECONDS, PostgresConfig, Route,
@@ -155,10 +156,7 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) async fn transfer_data_owner(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<(Uuid, std::net::SocketAddr)>> {
+    pub(crate) async fn transfer_data_owner(&self, id: Uuid) -> Result<Option<TransferDataRoute>> {
         self.controller
             .actor()
             .call(move |r| r.transfer_data_owner(id))
@@ -169,6 +167,7 @@ impl Runtime {
         &self,
         addr: std::net::SocketAddr,
         request: axum::http::Request<axum::body::Body>,
+        shared_gate: Option<super::data::SharedHttpGate>,
     ) -> Result<axum::http::Response<axum::body::Body>> {
         let guard = self
             .admit(Work::Transfer)
@@ -176,7 +175,25 @@ impl Runtime {
         self.peer_data
             .get()
             .ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
-            .forward(addr, request, guard)
+            .forward(addr, request, guard, shared_gate)
+            .await
+    }
+
+    pub(crate) async fn register_shared_http(
+        &self,
+        binding: SharedHttpBinding,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_shared_http(binding, &grant))
+            .await
+    }
+
+    pub(crate) async fn close_shared_http(&self, id: Uuid) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.close_shared_http(id))
             .await
     }
 

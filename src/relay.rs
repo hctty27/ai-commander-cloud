@@ -470,7 +470,7 @@ fn private_json(value: Value) -> Response {
     )
         .into_response()
 }
-fn bearer(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(h: &HeaderMap) -> Option<&str> {
     let mut values = h.get_all("authorization").iter();
     let raw = values.next()?.to_str().ok()?;
     if values.next().is_some() {
@@ -2445,14 +2445,44 @@ impl Relay {
                     .flatten()
                     .is_none()
             {
-                if shared_runtime::cluster::exact_shared_http_candidate(self, access, device, space)
-                    .await
-                {
-                    return fail(
-                        "Shared HTTP upload/download is not supported in clustered mode; device-to-device copy remains available",
-                    );
+                if !shared_runtime::raw_http_enabled() || !shared_runtime::cluster::enabled(self) {
+                    return fail("device not paired, revoked or offline");
                 }
-                return fail("device not paired, revoked or offline");
+                let Some((selector, Some(proof))) =
+                    file_transfer::cluster_copy_selector(self, &grant, device, space).await
+                else {
+                    return fail("transfer device unavailable or ambiguous");
+                };
+                let route = selector.endpoint.route;
+                let Some(credential) = access.forward_digest else {
+                    return fail("cluster file transfer authorization unavailable");
+                };
+                if route.node == cluster.node() {
+                    return file_transfer::call_identified(
+                        self,
+                        grant,
+                        name,
+                        args,
+                        Some((Uuid::new_v4(), route)),
+                        Some(credential),
+                        Some(proof),
+                    )
+                    .await;
+                }
+                let Ok(request) = crate::storage::cluster_forward::ForwardRequest::shared(
+                    cluster.node(),
+                    route,
+                    &grant,
+                    credential,
+                    proof,
+                    name.into(),
+                    args,
+                ) else {
+                    return fail("cluster file transfer unavailable");
+                };
+                return cluster.forward(&request).await.unwrap_or_else(|_| {
+                    fail("cluster file transfer outcome uncertain; do not retry automatically")
+                });
             }
         }
         let status = matches!(name, "file_transfer_status" | "cancel_file_transfer");
@@ -2532,7 +2562,13 @@ impl Relay {
             forward_digest: None,
         };
         if request.shared.is_some() {
-            if request.tool == "copy_device_file" {
+            if matches!(
+                request.tool.as_str(),
+                "copy_device_file"
+                    | "prepare_file_upload"
+                    | "download_device_file"
+                    | "upload_attachment"
+            ) {
                 let Some(grant) = access.grant.clone() else {
                     return fail("shared authorization unavailable");
                 };
@@ -2540,7 +2576,7 @@ impl Relay {
                     || file_transfer::target_device(&request.tool, &request.args)
                         != Some(request.device)
                 {
-                    return fail("shared copy unavailable");
+                    return fail("shared transfer unavailable");
                 }
                 return file_transfer::call_identified(
                     self,

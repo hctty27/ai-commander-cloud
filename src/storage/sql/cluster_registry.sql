@@ -144,3 +144,18 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transfer_copy_bindings (
         OR (destination_space IS NOT NULL AND destination_member_epoch IS NOT NULL AND destination_share_epoch IS NOT NULL
             AND destination_receipt_id IS NOT NULL AND destination_consent_digest IS NOT NULL AND length(destination_consent_digest)=64))
 );
+
+-- Delegated raw HTTPS metadata. This is never a capability or file spool:
+-- OAuth actor and exact generation/fence remain in transfer_routes, while
+-- the physical owner and immutable member/native-consent identity are pinned.
+CREATE TABLE IF NOT EXISTS aic_cluster.transfer_http_bindings (
+    transfer_id TEXT PRIMARY KEY REFERENCES aic_cluster.transfer_routes(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES aic_auth.local_accounts(id),
+    space_id TEXT NOT NULL,
+    member_epoch TEXT NOT NULL,
+    share_epoch TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    consent_digest TEXT NOT NULL CHECK(length(consent_digest)=64),
+    direction TEXT NOT NULL CHECK(direction IN ('upload','download')),
+    closed_at TIMESTAMPTZ
+);

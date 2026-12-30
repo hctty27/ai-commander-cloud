@@ -952,6 +952,82 @@ impl<'a> SharedSpaces<'a> {
         )
     }
 
+    /// Valid only inside the live actor transaction. Physical device receipt
+    /// and generation are independently checked by cluster_authority_current.
+    pub(crate) fn cluster_http_registry_current(
+        &self,
+        actor: &crate::oauth_issuer::TransferGrant,
+        binding: crate::storage::cluster_runtime::SharedHttpBinding,
+    ) -> Result<bool> {
+        if !self.conn.is_shared_cluster() || !binding.valid_for(actor) {
+            return Ok(false);
+        }
+        let selector = binding.selector;
+        let share = selector.shared.expect("validated shared HTTP binding");
+        let route = selector.endpoint.route;
+        let consent_digest = share
+            .consent_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT b.transfer_id FROM aic_cluster.transfer_http_bindings b
+             JOIN aic_cluster.transfer_routes r ON r.id=b.transfer_id
+             WHERE b.transfer_id=?1 AND r.account_id=?2 AND r.client_id=?3 AND r.family_id=?4
+               AND r.device_id=?5 AND r.node_id=?6 AND r.generation=?7 AND r.fence=?8
+               AND b.owner_id=?9 AND b.space_id=?10 AND b.member_epoch=?11 AND b.share_epoch=?12
+               AND b.receipt_id=?13 AND b.consent_digest=?14 AND b.direction=?15
+               AND r.retired_at IS NULL AND b.closed_at IS NULL FOR SHARE OF r,b",
+                params![
+                    binding.id.to_string(),
+                    actor.account.db(),
+                    &actor.client_id,
+                    actor.family.to_string(),
+                    selector.endpoint.device.to_string(),
+                    route.node.to_string(),
+                    route.generation.to_string(),
+                    route.fence,
+                    selector.owner.to_string(),
+                    share.space_id.to_string(),
+                    share.member_epoch.to_string(),
+                    share.share_epoch.to_string(),
+                    share.local_consent_id.to_string(),
+                    consent_digest,
+                    binding.direction()
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub(crate) fn cluster_shared_http_current(
+        &self,
+        actor: &crate::oauth_issuer::TransferGrant,
+        binding: crate::storage::cluster_runtime::SharedHttpBinding,
+    ) -> Result<bool> {
+        if !binding.valid_for(actor) {
+            return Ok(false);
+        }
+        let selector = binding.selector;
+        let share = selector.shared.expect("validated shared HTTP binding");
+        for row in self.member_device_access(
+            actor.account,
+            Some(selector.endpoint.device),
+            Some(share.space_id),
+        )? {
+            if selector.matches_member_access(&row)? {
+                return Ok(
+                    self.cluster_authority_current(&row, selector.endpoint.route)?
+                        && self.cluster_http_registry_current(actor, binding)?,
+                );
+            }
+        }
+        Ok(false)
+    }
+
     fn cluster_binding_current(
         &self,
         owner: AccountId,
