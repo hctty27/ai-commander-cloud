@@ -283,6 +283,7 @@ pub(super) async fn fetch(
                 .resolve_to_addrs(&host, &addresses)
                 .build()
                 .map_err(|_| anyhow::anyhow!("attachment transport unavailable"))?;
+            ensure!(live(), "transfer authority expired");
             let response = tokio::time::timeout(
                 Duration::from_secs(120),
                 client

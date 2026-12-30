@@ -105,7 +105,7 @@ jobs:
       - name: Actual shared-space delegated native WSS and local interactive consent (isolated SQLite fixture)
         run: |
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
-          AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TENANT_RELAY_MATRIX=1 bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
@@ -245,7 +245,9 @@ jobs:
         # One invocation exercises fresh SQLite, actual offline migration,
         # then the separately restored PostgreSQL native matrix. Ordinary
         # transfers and slow hash regressions remain in cloud-linux.
-        run: python3 tests/tenant_account_http.py
+        # Isolated routed HTTPS provider tests run through the same account,
+        # native transport and database entry without an external URL.
+        run: bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
       - name: Release-profile HAProxy, TLS NATS and cross-node shared PostgreSQL19
         env:
           AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
