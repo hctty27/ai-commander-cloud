@@ -428,7 +428,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('actual local consent exposes one shared device with exact space and no private owner groups',
                     visible['ownership']=='shared' and [x['id'] for x in visible['shared_spaces']]==[first[0]] and
                     'group_id' not in visible and 'group_name' not in visible)
-                result=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                result=tool(Btoken,'read_file',{'deviceId':'tenant-A','path':str(ar/'proof.txt')})
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
                 st,audit,_=req(first[1]+'/audit',headers=Aheaders);assert st==200
                 check('shared runtime audit records real member/device and outcome without command or output',
@@ -440,6 +440,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 visible=listing(Btoken)
                 check('same device shared through two spaces is listed once',a in visible and
                     {x['id'] for x in visible[a]['shared_spaces']}=={first[0],second[0]})
+                filtered=json.loads(message(tool(Btoken,'list_devices',{'space_id':first[0]})))
+                check('shared MCP filters by exact space ID without private groups',len(filtered)==1 and filtered[0]['id']==a and
+                    [x['id'] for x in filtered[0]['shared_spaces']]==[first[0]])
+                filtered_name=json.loads(message(tool(Btoken,'list_devices',{'space_name':'Synthetic native share 2'})))
+                check('shared MCP filters by space name',len(filtered_name)==1 and filtered_name[0]['id']==a and
+                    [x['id'] for x in filtered_name[0]['shared_spaces']]==[second[0]])
                 # Removing one membership does not invalidate sibling space.
                 assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
                 check('exact membership removal preserves independent shared space',

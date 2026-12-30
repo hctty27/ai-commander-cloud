@@ -83,23 +83,23 @@ pub(crate) fn shared_projection(
 
 #[derive(serde::Serialize)]
 pub(crate) struct RuntimeAuditSummary {
-    id:Uuid,
-    actor_account_id:Uuid,
-    device_id:Uuid,
-    tool:String,
-    outcome:String,
-    created:i64,
+    id: Uuid,
+    actor_account_id: Uuid,
+    device_id: Uuid,
+    tool: String,
+    outcome: String,
+    created: i64,
 }
 
 pub(crate) struct NativeMemberRevoke {
-    pub consent:SharedDeviceConsent,
-    pub member_account:Uuid,
-    pub member_epoch:Uuid,
+    pub consent: SharedDeviceConsent,
+    pub member_account: Uuid,
+    pub member_epoch: Uuid,
 }
 
 pub(crate) struct NativeConsentRevoke {
-    pub request:SharedSpaceConsentRequest,
-    pub expected:Option<SharedDeviceConsent>,
+    pub request: SharedSpaceConsentRequest,
+    pub expected: Option<SharedDeviceConsent>,
 }
 
 pub(crate) struct NativeConsentProbe {
@@ -452,24 +452,38 @@ impl<'a> SharedSpaces<'a> {
     pub(crate) fn owned_space_labels(
         &self,
         owner: AccountId,
-    ) -> Result<std::collections::BTreeMap<Uuid,Vec<SharedSpaceLabel>>> {
-        let rows=self.conn.prepare(
-            "SELECT r.device_id,s.id,s.name FROM shared_space_device_requests r
+    ) -> Result<std::collections::BTreeMap<Uuid, Vec<SharedSpaceLabel>>> {
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT r.device_id,s.id,s.name FROM shared_space_device_requests r
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
-             WHERE r.owner_account_id=?1 AND r.revoked IS NULL ORDER BY r.device_id,s.name,s.id"
-        )?.query_map([owner.db()], |r|Ok((
-            Uuid::parse_str(&r.get::<_,String>(0)?)?,
-            SharedSpaceLabel{id:Uuid::parse_str(&r.get::<_,String>(1)?)?,name:r.get(2)?}
-        )))?.collect::<Result<Vec<_>>>()?;
-        let mut devices:std::collections::BTreeMap<Uuid,Vec<SharedSpaceLabel>>=std::collections::BTreeMap::new();
-        for (id,space) in rows{devices.entry(id).or_default().push(space);}
+             WHERE r.owner_account_id=?1 AND r.revoked IS NULL ORDER BY r.device_id,s.name,s.id",
+            )?
+            .query_map([owner.db()], |r| {
+                Ok((
+                    Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    SharedSpaceLabel {
+                        id: Uuid::parse_str(&r.get::<_, String>(1)?)?,
+                        name: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let mut devices: std::collections::BTreeMap<Uuid, Vec<SharedSpaceLabel>> =
+            std::collections::BTreeMap::new();
+        for (id, space) in rows {
+            devices.entry(id).or_default().push(space);
+        }
         Ok(devices)
     }
 
     pub(crate) fn native_member_revocations(
-        &self,owner:AccountId,stamp:&FamilyStamp,
-    )->Result<Vec<NativeMemberRevoke>>{
+        &self,
+        owner: AccountId,
+        stamp: &FamilyStamp,
+    ) -> Result<Vec<NativeMemberRevoke>> {
         let rows=self.conn.prepare(
             "SELECT receipt_json,member_account_id,member_epoch FROM shared_space_member_runtime_revocations
              WHERE owner_account_id=?1 AND device_id=?2 ORDER BY created,share_epoch,member_account_id",
@@ -484,8 +498,10 @@ impl<'a> SharedSpaces<'a> {
     }
 
     pub(crate) fn acknowledge_native_member_revocation(
-        &self,owner:AccountId,revoke:&NativeMemberRevoke,
-    )->Result<bool>{
+        &self,
+        owner: AccountId,
+        revoke: &NativeMemberRevoke,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1 AND owner_account_id=?2
              AND member_account_id=?3 AND member_epoch=?4 AND device_id=?5",
@@ -496,34 +512,54 @@ impl<'a> SharedSpaces<'a> {
 
     pub(crate) fn native_revocations(
         &self,
-        owner:AccountId,
-        stamp:&FamilyStamp,
-    )->Result<Vec<NativeConsentRevoke>>{
-        self.conn.prepare(
-            "SELECT r.space_id,r.space_name,r.share_epoch,r.receipt_json
+        owner: AccountId,
+        stamp: &FamilyStamp,
+    ) -> Result<Vec<NativeConsentRevoke>> {
+        self.conn
+            .prepare(
+                "SELECT r.space_id,r.space_name,r.share_epoch,r.receipt_json
              FROM shared_space_device_revocations r
-             WHERE r.owner_account_id=?1 AND r.device_id=?2 ORDER BY r.created,r.share_epoch"
-        )?.query_map(params![owner.db(),stamp.device_id.to_string()],|r|{
-            let epoch=Uuid::parse_str(&r.get::<_,String>(2)?)?;
-            let request=SharedSpaceConsentRequest {
-                request_id:epoch,owner_account_id:owner.as_uuid(),space_id:Uuid::parse_str(&r.get::<_,String>(0)?)?,
-                space_name:r.get(1)?,share_epoch:epoch,stamp:stamp.clone(),
-            };
-            let expected=r.get::<_,Option<String>>(3)?.map(|v|serde_json::from_str::<SharedDeviceConsent>(&v)).transpose()?;
-            ensure!(request.valid(),"invalid persisted share revocation");
-            Ok(NativeConsentRevoke{request,expected})
-        })?.collect()
+             WHERE r.owner_account_id=?1 AND r.device_id=?2 ORDER BY r.created,r.share_epoch",
+            )?
+            .query_map(params![owner.db(), stamp.device_id.to_string()], |r| {
+                let epoch = Uuid::parse_str(&r.get::<_, String>(2)?)?;
+                let request = SharedSpaceConsentRequest {
+                    request_id: epoch,
+                    owner_account_id: owner.as_uuid(),
+                    space_id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    space_name: r.get(1)?,
+                    share_epoch: epoch,
+                    stamp: stamp.clone(),
+                };
+                let expected = r
+                    .get::<_, Option<String>>(3)?
+                    .map(|v| serde_json::from_str::<SharedDeviceConsent>(&v))
+                    .transpose()?;
+                ensure!(request.valid(), "invalid persisted share revocation");
+                Ok(NativeConsentRevoke { request, expected })
+            })?
+            .collect()
     }
 
     pub(crate) fn acknowledge_native_revocation(
-        &self,owner:AccountId,request:&SharedSpaceConsentRequest,
-    )->Result<bool>{
-        if !request.valid()||request.owner_account_id!=owner.as_uuid(){return Ok(false);}
+        &self,
+        owner: AccountId,
+        request: &SharedSpaceConsentRequest,
+    ) -> Result<bool> {
+        if !request.valid() || request.owner_account_id != owner.as_uuid() {
+            return Ok(false);
+        }
         Ok(self.conn.execute(
             "DELETE FROM shared_space_device_revocations WHERE share_epoch=?1 AND space_id=?2
              AND device_id=?3 AND owner_account_id=?4 AND space_name=?5",
-            params![request.share_epoch.to_string(),request.space_id.to_string(),request.stamp.device_id.to_string(),
-                owner.db(),&request.space_name])?==1)
+            params![
+                request.share_epoch.to_string(),
+                request.space_id.to_string(),
+                request.stamp.device_id.to_string(),
+                owner.db(),
+                &request.space_name
+            ],
+        )? == 1)
     }
 
     pub(crate) fn native_consent_probes(
@@ -534,43 +570,62 @@ impl<'a> SharedSpaces<'a> {
         if !stamp.valid() {
             return Ok(Vec::new());
         }
-        self.conn.prepare(
-            "SELECT s.id,s.name,r.share_epoch,c.receipt_json
+        self.conn
+            .prepare(
+                "SELECT s.id,s.name,r.share_epoch,c.receipt_json
              FROM shared_space_device_requests r
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
              WHERE r.owner_account_id=?1 AND r.device_id=?2 AND r.revoked IS NULL ORDER BY s.id",
-        )?.query_map(params![owner.db(),stamp.device_id.to_string()], |r| {
-            let share_epoch=Uuid::parse_str(&r.get::<_,String>(2)?)?;
-            let request=SharedSpaceConsentRequest {
-                request_id:share_epoch,
-                owner_account_id:owner.as_uuid(),
-                space_id:Uuid::parse_str(&r.get::<_,String>(0)?)?,
-                space_name:r.get(1)?,
-                share_epoch,
-                stamp:stamp.clone(),
-            };
-            let expected:Option<SharedDeviceConsent>=r.get::<_,Option<String>>(3)?
-                .map(|raw|serde_json::from_str::<SharedDeviceConsent>(&raw)).transpose()?;
-            ensure!(request.valid(), "invalid native share request");
-            // A changed grant requires a new owner share epoch, not implicit
-            // re-approval under a different pairing/credential.
-            if expected.as_ref().is_some_and(|receipt|!request.matches_consent(receipt)) {
-                return Ok(None);
-            }
-            Ok(Some(NativeConsentProbe{request,expected}))
-        })?.filter_map(|row|match row {Ok(Some(probe))=>Some(Ok(probe)),Ok(None)=>None,Err(e)=>Some(Err(e))}).collect()
+            )?
+            .query_map(params![owner.db(), stamp.device_id.to_string()], |r| {
+                let share_epoch = Uuid::parse_str(&r.get::<_, String>(2)?)?;
+                let request = SharedSpaceConsentRequest {
+                    request_id: share_epoch,
+                    owner_account_id: owner.as_uuid(),
+                    space_id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    space_name: r.get(1)?,
+                    share_epoch,
+                    stamp: stamp.clone(),
+                };
+                let expected: Option<SharedDeviceConsent> = r
+                    .get::<_, Option<String>>(3)?
+                    .map(|raw| serde_json::from_str::<SharedDeviceConsent>(&raw))
+                    .transpose()?;
+                ensure!(request.valid(), "invalid native share request");
+                // A changed grant requires a new owner share epoch, not implicit
+                // re-approval under a different pairing/credential.
+                if expected
+                    .as_ref()
+                    .is_some_and(|receipt| !request.matches_consent(receipt))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(NativeConsentProbe { request, expected }))
+            })?
+            .filter_map(|row| match row {
+                Ok(Some(probe)) => Some(Ok(probe)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect()
     }
 
     pub(crate) fn runtime_audit_recent(
         &self,
-        space:Uuid,
-        actor:AccountId,
-        before:Option<(i64,Uuid)>,
-    )->Result<Option<Vec<RuntimeAuditSummary>>>{
-        let Some(role)=self.role(space,actor)? else{return Ok(None);};
-        let (time,id)=before.map_or((i64::MAX,"~".to_owned()),|(t,id)|(t,id.to_string()));
-        let member=if role==Role::Member{Some(actor.db())}else{None};
+        space: Uuid,
+        actor: AccountId,
+        before: Option<(i64, Uuid)>,
+    ) -> Result<Option<Vec<RuntimeAuditSummary>>> {
+        let Some(role) = self.role(space, actor)? else {
+            return Ok(None);
+        };
+        let (time, id) = before.map_or((i64::MAX, "~".to_owned()), |(t, id)| (t, id.to_string()));
+        let member = if role == Role::Member {
+            Some(actor.db())
+        } else {
+            None
+        };
         let rows=self.conn.prepare(
             "SELECT id,actor_account_id,device_id,tool,outcome,created FROM shared_space_runtime_audit
              WHERE space_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR actor_account_id=?2)
@@ -591,14 +646,21 @@ impl<'a> SharedSpaces<'a> {
         actor: AccountId,
         lease: Uuid,
         call_id: Uuid,
-        client_digest: [u8;32],
+        client_digest: [u8; 32],
         oauth_family: Uuid,
         tool: &str,
         outcome: &str,
         now: i64,
     ) -> Result<()> {
-        ensure!(actor!=access.owner && !lease.is_nil() && !call_id.is_nil() && client_digest!=[0;32] && !oauth_family.is_nil(), "invalid shared runtime audit");
-        let client_digest:String=client_digest.iter().map(|v|format!("{v:02x}")).collect();
+        ensure!(
+            actor != access.owner
+                && !lease.is_nil()
+                && !call_id.is_nil()
+                && client_digest != [0; 32]
+                && !oauth_family.is_nil(),
+            "invalid shared runtime audit"
+        );
+        let client_digest: String = client_digest.iter().map(|v| format!("{v:02x}")).collect();
         self.conn.execute(
             "INSERT INTO shared_space_runtime_audit(id,space_id,device_id,actor_account_id,share_epoch,member_epoch,lease_id,call_id,client_digest,oauth_family_id,tool,outcome,created)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
@@ -757,7 +819,10 @@ impl<'a> SharedSpaces<'a> {
             "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
             [consent.share_epoch.to_string()],
         )?;
-        tx.execute("DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1",[consent.share_epoch.to_string()])?;
+        tx.execute(
+            "DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1",
+            [consent.share_epoch.to_string()],
+        )?;
         Self::consent_audit(&tx, owner, consent, "local_revoke", now)?;
         tx.commit()?;
         Ok(true)
@@ -862,7 +927,13 @@ impl<'a> SharedSpaces<'a> {
         )
     }
 
-    fn record_member_removal(conn: &Connection, space: Uuid, member: AccountId, member_epoch:Uuid, now:i64) -> Result<()> {
+    fn record_member_removal(
+        conn: &Connection,
+        space: Uuid,
+        member: AccountId,
+        member_epoch: Uuid,
+        now: i64,
+    ) -> Result<()> {
         let revision = Self::next_invitation_revision(conn, space)?;
         conn.execute(
             "INSERT INTO shared_space_member_revocations(space_id,account_id,revoked_revision)
@@ -883,18 +954,31 @@ impl<'a> SharedSpaces<'a> {
         Ok(())
     }
 
-    fn remove_member_row(conn:&Connection,space:Uuid,member:AccountId,now:i64)->Result<bool>{
-        let epoch:Option<String>=conn.query_row(
-            "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2",
-            params![space.to_string(),member.db()],|r|r.get(0),
-        ).optional()?;
-        let Some(epoch)=epoch else{return Ok(false);};
-        let epoch=Uuid::parse_str(&epoch)?;
+    fn remove_member_row(
+        conn: &Connection,
+        space: Uuid,
+        member: AccountId,
+        now: i64,
+    ) -> Result<bool> {
+        let epoch: Option<String> = conn
+            .query_row(
+                "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2",
+                params![space.to_string(), member.db()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(epoch) = epoch else {
+            return Ok(false);
+        };
+        let epoch = Uuid::parse_str(&epoch)?;
         if conn.execute(
             "DELETE FROM shared_space_members WHERE space_id=?1 AND account_id=?2 AND epoch=?3",
-            params![space.to_string(),member.db(),epoch.to_string()],
-        )?!=1{return Ok(false);}
-        Self::record_member_removal(conn,space,member,epoch,now)?;
+            params![space.to_string(), member.db(), epoch.to_string()],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        Self::record_member_removal(conn, space, member, epoch, now)?;
         Ok(true)
     }
 
@@ -948,7 +1032,7 @@ impl<'a> SharedSpaces<'a> {
     pub(crate) fn leave(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
         // Owner cannot leave without transferring ownership (not supported).
         let tx = self.conn.unchecked_immediate_transaction()?;
-        let changed = Self::remove_member_row(&tx,space,actor,now)?;
+        let changed = Self::remove_member_row(&tx, space, actor, now)?;
         if changed {
             tx.execute(
                 "UPDATE shared_space_invites SET revoked=?1 WHERE space_id=?2
@@ -978,7 +1062,7 @@ impl<'a> SharedSpaces<'a> {
         if !Self::owner(&tx, space, actor)? || actor == member {
             return Ok(false);
         }
-        let changed = Self::remove_member_row(&tx,space,member,now)?;
+        let changed = Self::remove_member_row(&tx, space, member, now)?;
         if changed {
             // An older unredeemed invitation must not restore removed access.
             tx.execute(

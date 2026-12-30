@@ -4364,7 +4364,7 @@ async fn full_runtime_handshake(
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
     let (transfer_tx, transfer_rx) = mpsc::channel(2);
-    let (shared_tx,shared_rx)=mpsc::channel(2);
+    let (shared_tx, shared_rx) = mpsc::channel(2);
     let update = web_update::offer(
         updates,
         update_busy,
@@ -4398,7 +4398,7 @@ async fn full_runtime_handshake(
             transfer_extended: extended,
             resource_streaming,
             family_runtime,
-            shared: share_runtime.then(||shared_runtime::SharedConnection::new(shared_tx)),
+            shared: share_runtime.then(|| shared_runtime::SharedConnection::new(shared_tx)),
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -4528,9 +4528,9 @@ async fn agent(
         let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
-        let share_runtime=family_runtime&&shared_runtime::negotiated(&h);
+        let share_runtime = family_runtime && shared_runtime::negotiated(&h);
         let frame_max = if share_runtime {
-            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME+4096
+            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME + 4096
         } else if family_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
         } else {
@@ -4570,7 +4570,9 @@ async fn agent(
         if family_runtime {
             runtime_family::advertise(&mut response);
         }
-        if share_runtime { shared_runtime::advertise(&mut response); }
+        if share_runtime {
+            shared_runtime::advertise(&mut response);
+        }
         if update_busy {
             response.headers_mut().insert(
                 ai_commander_protocol::official_update::UPDATE_BUSY_HEADER,
@@ -4810,8 +4812,8 @@ async fn full_runtime_conn(
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
-    mut shared_rx:mpsc::Receiver<shared_runtime::SharedCall>,
-    share_runtime:bool,
+    mut shared_rx: mpsc::Receiver<shared_runtime::SharedCall>,
+    share_runtime: bool,
     mut families: Option<runtime_family::Session>,
 ) {
     let id = stamp.device_id();
@@ -4820,7 +4822,7 @@ async fn full_runtime_conn(
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
-    let mut share_cursor=0usize;
+    let mut share_cursor = 0usize;
     let mut recoverable = false;
     loop {
         tokio::select! {
@@ -4958,7 +4960,9 @@ async fn full_runtime_conn(
         }
     }
     shared_rx.close();
-    while let Ok(call)=shared_rx.try_recv(){shared_runtime::reject_queued(&s,call);}
+    while let Ok(call) = shared_rx.try_recv() {
+        shared_runtime::reject_queued(&s, call);
+    }
     transcript.abort();
     let terminal = *stop_rx.borrow();
     recoverable &= families.is_some();
@@ -5787,6 +5791,17 @@ impl ServerHandler for Mcp {
     ) -> Result<ListToolsResult, ErrorData> {
         let mut r = ListToolsResult::default();
         r.tools = list_tools();
+        if shared_runtime::enabled() {
+            if let Some(entry) = r.tools.iter_mut().find(|tool| tool.name.as_ref() == "list_devices") {
+                *entry = tool(
+                    "list_devices",
+                    "List this account's own and explicitly shared devices, optionally filtered by shared space.",
+                    json!({"space_id":{"type":"string","description":"Exact shared-space UUID"},
+                           "space_name":{"type":"string","description":"Exact shared-space display name"}}),
+                    vec![],
+                );
+            }
+        }
         if ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -5833,7 +5848,7 @@ impl ServerHandler for Mcp {
             },
             "list_devices" => {
                 let rows = self.0.list_mcp_scoped(&access);
-                let rows=shared_runtime::extend_listing(&self.0,&access,rows,&a);
+                let rows = shared_runtime::extend_listing(&self.0, &access, rows, &a);
                 if rows["isError"] == true {
                     rows
                 } else {
@@ -5871,6 +5886,12 @@ impl ServerHandler for Mcp {
             {
                 let id = self.0.select_device_scoped(a.get("deviceId"), &access);
                 if let Some(id) = id {
+                    if shared_runtime::conflicts_owned_selection(&self.0, &access, a.get("deviceId")) {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            "device selection ambiguous; use exact device ID",
+                        )])
+                        .into());
+                    }
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
                     let mut result = self
@@ -5881,7 +5902,10 @@ impl ServerHandler for Mcp {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
-                } else if let Some(value)=shared_runtime::maybe_call(&self.0,&access,a.get("deviceId"),name,a.clone()).await {
+                } else if let Some(value) =
+                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
+                        .await
+                {
                     value
                 } else {
                     fail(
