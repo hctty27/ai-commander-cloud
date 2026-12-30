@@ -481,11 +481,14 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 result={}
                 for label,cloud in (('a',proc),('b',peer)):
                     assert cloud.poll() is None, 'benchmark Cloud stopped'
-                    try:lines=pathlib.Path(f'/proc/{cloud.pid}/status').read_text().splitlines()
-                    except OSError:return {}
+                    try:
+                        lines=pathlib.Path(f'/proc/{cloud.pid}/status').read_text().splitlines()
+                        stat=pathlib.Path(f'/proc/{cloud.pid}/stat').read_text().rsplit(')',1)[1].split()
+                    except (OSError,IndexError):return {}
                     values=[line.split()[1] for line in lines if line.startswith('VmRSS:')]
-                    if len(values)!=1:return {}
-                    result[label]=int(values[0])
+                    if len(values)!=1 or len(stat)<13:return {}
+                    # Process-relative user+system CPU ticks, no cmdline/name.
+                    result[label]=(int(values[0]),int(stat[11])+int(stat[12]))
                 return result
             gateway=None
             try:

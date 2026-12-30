@@ -198,15 +198,20 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         # rank P95 latency, median latency and measured throughput; no
         # production inference. Stream hashes in bounded 1MiB reads.
         def measure_download(value, fields, mode, index, token):
+            # A broad DB transaction estimate includes heartbeat/janitor and
+            # unrelated fixture statements; it is not an exact gate counter.
+            pg_before=int(query("SELECT xact_commit FROM pg_stat_database WHERE datname=current_database()"))
+            peak={};cpu_begin={};cpu_end={}
+            def sample_memory():
+                if cloud_memory is not None:
+                    for node,(rss,ticks) in cloud_memory().items():
+                        peak[node]=max(peak.get(node,0),rss)
+                        cpu_begin.setdefault(node,ticks);cpu_end[node]=ticks
+            sample_memory()
             began = time.monotonic()
             conn = open_request(0, value, False, fields, timeout=30)
             measured = hashlib.sha256()
             size = 0
-            peak={}
-            def sample_memory():
-                if cloud_memory is not None:
-                    for node,rss in cloud_memory().items():peak[node]=max(peak.get(node,0),rss)
-            sample_memory()
             response_code,declared=None,None
             def failure(reason):
                 active=inspect_access(token) if inspect_access is not None else {}
@@ -232,7 +237,10 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 conn.close()
             assert size == total, failure('body_size')
             elapsed=time.monotonic()-began
-            return measured.hexdigest(),elapsed,size/CHUNK/elapsed,peak
+            sample_memory()
+            pg_after=int(query("SELECT xact_commit FROM pg_stat_database WHERE datname=current_database()"))
+            cpu={node:round((cpu_end[node]-cpu_begin[node])/os.sysconf('SC_CLK_TCK'),3) for node in cpu_begin if node in cpu_end}
+            return measured.hexdigest(),elapsed,size/CHUNK/elapsed,peak,cpu,max(0,pg_after-pg_before)
 
         fresh_access()
         personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
@@ -256,10 +264,10 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 if mode=='shared' and state.get('transfer_capability'):value['transfer_capability']=state['transfer_capability']
                 if mode=='personal' and state.get('authorization_header'):value['authorization_header']=state['authorization_header']
                 fields=headers(value,token) if mode=='shared' else [('Authorization',value['authorization_header'])]
-                actual,elapsed,rate,peak=measure_download(value,fields,mode,index,token)
+                actual,elapsed,rate,peak,cpu,db_transactions=measure_download(value,fields,mode,index,token)
                 assert actual==expected_hash, ('32 MiB exact benchmark hash',mode,index)
                 timings[mode].append((elapsed,rate,peak))
-                print('MEASURE exact 32MiB sample',mode,index+1,'seconds',round(elapsed,3),'MiB/s',round(rate,2),'Cloud RSS MiB',{k:round(v/1024,2) for k,v in peak.items()},flush=True)
+                print('MEASURE exact 32MiB sample',mode,index+1,'seconds',round(elapsed,3),'MiB/s',round(rate,2),'Cloud RSS MiB',{k:round(v/1024,2) for k,v in peak.items()},'Cloud CPU seconds',cpu,'approx DB committed transactions',db_transactions,flush=True)
                 # Keep exact original sibling grant live under its own capability;
                 # validity here is an independent check, not a benchmark sample.
                 for retained_grant,retained_payload in retained:

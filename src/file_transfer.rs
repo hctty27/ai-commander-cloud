@@ -3906,10 +3906,40 @@ async fn http_upload(
     };
     let checkpoint = spool.checkpoint();
     let start = spool.size;
-    let mut stream = body.into_data_stream();
+    // Delegated data uses the same bounded microbatch as the ingress proxy,
+    // because private TLS can split those authorized batches again. The gate
+    // runs immediately before the batch is yielded to the synchronous spool
+    // append (no intervening await); the outer cancellation/deadline still
+    // takes priority. Ordinary upload keeps its existing frame semantics.
+    let shared = e.shared_http;
+    let mut stream: Pin<
+        Box<
+            dyn futures_util::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>
+                + Send,
+        >,
+    > = if shared {
+        let (r, entry) = (relay.clone(), e.clone());
+        let auth = HttpAuthority {
+            bearer_hash: http.bearer_hash,
+        };
+        let gate: crate::storage::cluster_data::SharedHttpGate =
+            Arc::new(move || auth.current(&r, &entry));
+        Box::pin(crate::storage::cluster_data::gated_data(
+            body.into_data_stream(),
+            gate,
+            None,
+        ))
+    } else {
+        Box::pin(
+            body.into_data_stream()
+                .map(|item| item.map_err(std::io::Error::other)),
+        )
+    };
     let receive = async {
         loop {
-            ensure!(http.current(&relay, &e), "transfer authority changed");
+            if !shared {
+                ensure!(http.current(&relay, &e), "transfer authority changed");
+            }
             let next = tokio::select! {
                 biased;
                 _ = e.cancel_notify.notified() => anyhow::bail!("upload cancelled"),
@@ -3917,7 +3947,11 @@ async fn http_upload(
             };
             let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|_| anyhow::anyhow!("upload interrupted"))?;
-            ensure!(http.current(&relay, &e), "transfer authority changed");
+            if !shared {
+                ensure!(http.current(&relay, &e), "transfer authority changed");
+            } else {
+                ensure!(e.not_cancelled(), "transfer authority changed");
+            }
             ensure!(spool.size.checked_add(chunk.len() as u64).is_some_and(|n| n <= limit), "upload exceeds declared range");
             spool.append(&chunk)?;
             e.progress(spool.size);
