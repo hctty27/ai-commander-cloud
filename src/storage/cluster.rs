@@ -281,34 +281,59 @@ impl Registry {
     }
 
     pub(crate) fn account_routes(&mut self, account: AccountId) -> Result<Vec<(Uuid, Route)>> {
-        let rows=self.client.query(
-            "SELECT r.device_id,r.node_id,r.generation,r.fence FROM aic_cluster.device_routes r
+        let rows = self
+            .client
+            .query(
+                "SELECT r.device_id,r.node_id,r.generation,r.fence FROM aic_cluster.device_routes r
              JOIN aic_cluster.nodes n ON n.id=r.node_id
              JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
              WHERE r.account_id=$1 AND d.revoked=0 AND r.expires_at>clock_timestamp()
                AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')",
-            &[&account.db()],
-        ).map_err(|e| redact_error(e.into()))?;
-        rows.into_iter().map(|row| {
-            let device=Uuid::parse_str(&row.get::<_,String>(0))?;
-            Ok((device,Route { node:Uuid::parse_str(&row.get::<_,String>(1))?,
-                generation:Uuid::parse_str(&row.get::<_,String>(2))?,fence:row.get(3) }))
-        }).collect()
+                &[&account.db()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        rows.into_iter()
+            .map(|row| {
+                let device = Uuid::parse_str(&row.get::<_, String>(0))?;
+                Ok((
+                    device,
+                    Route {
+                        node: Uuid::parse_str(&row.get::<_, String>(1))?,
+                        generation: Uuid::parse_str(&row.get::<_, String>(2))?,
+                        fence: row.get(3),
+                    },
+                ))
+            })
+            .collect()
     }
 
     // Deferred result payloads live on their original owner, not on whichever
     // node currently hosts the device. Keep the exact historical fence.
-    pub(crate) fn dispatch_owner(&mut self, account: AccountId,id:Uuid) -> Result<Option<(Uuid,Route)>> {
-        let row=self.client.query_opt(
-            "SELECT device_id,node_id,generation,fence FROM aic_cluster.dispatches
+    pub(crate) fn dispatch_owner(
+        &mut self,
+        account: AccountId,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, Route)>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT device_id,node_id,generation,fence FROM aic_cluster.dispatches
              WHERE account_id=$1 AND id=$2",
-            &[&account.db(),&id.to_string()],
-        ).map_err(|e| redact_error(e.into()))?;
+                &[&account.db(), &id.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
         row.map(|row| {
-            let device=Uuid::parse_str(&row.get::<_,String>(0))?;
-            Ok((device,Route { node:Uuid::parse_str(&row.get::<_,String>(1))?,
-                generation:Uuid::parse_str(&row.get::<_,String>(2))?,fence:row.get(3) }))
-        }).transpose()
+            let device = Uuid::parse_str(&row.get::<_, String>(0))?;
+            Ok((
+                device,
+                Route {
+                    node: Uuid::parse_str(&row.get::<_, String>(1))?,
+                    generation: Uuid::parse_str(&row.get::<_, String>(2))?,
+                    fence: row.get(3),
+                },
+            ))
+        })
+        .transpose()
     }
 
     // Retain the row when releasing so the next owner increments the fence.
@@ -581,12 +606,21 @@ pub(super) fn exercise_actual_db_calls(
     );
     assert!(!relay.tenant_save_cluster_call(&grant, &lost, route, None)?);
     assert!(!relay.tenant_recover_cluster_call(account, device, lost.id, route)?);
-    assert!(!relay.tenant_cluster_orphans()?.iter().any(|(_, _, id, _)| *id == lost.id));
+    assert!(
+        !relay
+            .tenant_cluster_orphans()?
+            .iter()
+            .any(|(_, _, id, _)| *id == lost.id)
+    );
     node.client.execute(
         "UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1",
         &[&node.node().to_string()],
     )?;
-    assert!(relay.tenant_cluster_orphans()?.contains(&(account, device, lost.id, route)));
+    assert!(
+        relay
+            .tenant_cluster_orphans()?
+            .contains(&(account, device, lost.id, route))
+    );
     assert!(relay.tenant_recover_cluster_call(account, device, lost.id, route)?);
     assert!(!relay.tenant_recover_cluster_call(account, device, lost.id, route)?);
     let recovered = relay.tenant_call(account, lost.id)?.unwrap();

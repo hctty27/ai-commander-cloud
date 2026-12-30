@@ -209,7 +209,10 @@ impl Db {
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        ensure!(!unowned, "recover legacy standalone operations before cluster startup");
+        ensure!(
+            !unowned,
+            "recover legacy standalone operations before cluster startup"
+        );
         Ok(())
     }
 
@@ -221,24 +224,27 @@ impl Db {
         // Candidate discovery is only a hint. Each mutation rechecks the
         // exact node lease, account, device, generation and fence in its own
         // transaction. A live peer's call is never interrupted on startup.
-        self.conn.prepare(
-            "SELECT d.account_id,d.device_id,d.id,d.node_id,d.generation,d.fence
+        self.conn
+            .prepare(
+                "SELECT d.account_id,d.device_id,d.id,d.node_id,d.generation,d.fence
              FROM aic_cluster.dispatches d
              WHERE d.phase='admitted' AND NOT EXISTS (SELECT 1 FROM aic_cluster.nodes n
                WHERE n.id=d.node_id AND n.phase IN ('starting','ready','draining')
                AND n.expires_at>clock_timestamp()) ORDER BY d.id LIMIT ?1",
-        )?.query_map([CALL_PAGE], |row| {
-            Ok((
-                AccountId::from_db(&row.get::<_, String>(0)?)?,
-                row.get::<_, String>(1)?.parse()?,
-                row.get::<_, String>(2)?.parse()?,
-                ClusterRoute {
-                    node: row.get::<_, String>(3)?.parse()?,
-                    generation: row.get::<_, String>(4)?.parse()?,
-                    fence: row.get(5)?,
-                },
-            ))
-        })?.collect()
+            )?
+            .query_map([CALL_PAGE], |row| {
+                Ok((
+                    AccountId::from_db(&row.get::<_, String>(0)?)?,
+                    row.get::<_, String>(1)?.parse()?,
+                    row.get::<_, String>(2)?.parse()?,
+                    ClusterRoute {
+                        node: row.get::<_, String>(3)?.parse()?,
+                        generation: row.get::<_, String>(4)?.parse()?,
+                        fence: row.get(5)?,
+                    },
+                ))
+            })?
+            .collect()
     }
 
     pub(crate) fn tenant_recover_cluster_orphans(&self) -> Result<usize> {

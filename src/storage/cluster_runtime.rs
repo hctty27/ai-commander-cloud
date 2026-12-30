@@ -1,12 +1,13 @@
 //! Runtime wiring for the PostgreSQL registry and authenticated NATS broker.
 //! It owns the node heartbeat and per-device leases independently of socket
 //! traffic, so a long file/terminal operation cannot starve its route renewal.
+pub(crate) use super::broker::InboundForward;
 use super::{
     LEASE_SECONDS, PostgresConfig, Route,
     actor::Actor,
     broker::Broker,
-    forward::ForwardRequest,
     controller::Controller,
+    forward::ForwardRequest,
     lifecycle::{Guard, Phase, Work},
 };
 use anyhow::{Result, ensure};
@@ -14,7 +15,6 @@ use futures_util::StreamExt;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
-pub(crate) use super::broker::InboundForward;
 
 pub(crate) struct BrokerConfig {
     pub(crate) endpoint: String,
@@ -119,16 +119,31 @@ impl Runtime {
             .await
     }
 
-    pub(crate) async fn account_routes(&self,account: crate::account_auth::AccountId) -> Result<Vec<(Uuid,Route)>> {
-        self.controller.actor().call(move |r| r.account_routes(account)).await
+    pub(crate) async fn account_routes(
+        &self,
+        account: crate::account_auth::AccountId,
+    ) -> Result<Vec<(Uuid, Route)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.account_routes(account))
+            .await
     }
 
-    pub(crate) async fn dispatch_owner(&self,account: crate::account_auth::AccountId,id:Uuid) -> Result<Option<(Uuid,Route)>> {
-        self.controller.actor().call(move |r| r.dispatch_owner(account,id)).await
+    pub(crate) async fn dispatch_owner(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, Route)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.dispatch_owner(account, id))
+            .await
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
-        let _guard = self.admit(Work::Call).ok_or_else(|| anyhow::anyhow!("cluster node draining or unavailable; nothing ran"))?;
+        let _guard = self
+            .admit(Work::Call)
+            .ok_or_else(|| anyhow::anyhow!("cluster node draining or unavailable; nothing ran"))?;
         self.broker.forward(request).await
     }
 
@@ -149,7 +164,10 @@ impl Runtime {
     }
 
     pub(crate) async fn peer_live(&self, node: Uuid) -> Result<bool> {
-        self.controller.actor().call(move |r| r.peer_live(node)).await
+        self.controller
+            .actor()
+            .call(move |r| r.peer_live(node))
+            .await
     }
 
     pub(crate) async fn claim_device(
@@ -345,20 +363,29 @@ mod tests {
             family: Uuid::new_v4(),
         };
         let request = ForwardRequest::new(
-            b.node(), lease.route(), account, device, &grant, [9; 32],
-            "ping".into(), serde_json::json!({}),
+            b.node(),
+            lease.route(),
+            account,
+            device,
+            &grant,
+            [9; 32],
+            "ping".into(),
+            serde_json::json!({}),
         )?;
         let mut sub = a.subscribe_forward().await?;
         let (response, receipt) = tokio::join!(b.forward(&request), async {
             let message = tokio::time::timeout(Duration::from_secs(3), sub.next())
-                .await?.ok_or_else(|| anyhow::anyhow!("forward subscription closed"))?;
-            let inbound = a.decode_forward(message)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("forward subscription closed"))?;
+            let inbound = a
+                .decode_forward(message)
                 .ok_or_else(|| anyhow::anyhow!("invalid forwarded fixture"))?;
             assert_eq!(inbound.request.id, request.id);
             assert_eq!(inbound.request.validate(a.node())?, account);
             assert_eq!(inbound.request.device, device);
             assert_eq!(inbound.request.route, lease.route());
-            a.answer_forward(inbound, serde_json::json!({"fixture":"forwarded"})).await
+            a.answer_forward(inbound, serde_json::json!({"fixture":"forwarded"}))
+                .await
         });
         receipt?;
         assert_eq!(response?, serde_json::json!({"fixture":"forwarded"}));

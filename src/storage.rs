@@ -5,9 +5,9 @@
 #[allow(dead_code)]
 mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
+pub(crate) use cluster::forward as cluster_forward;
 pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Work as ClusterWork};
 pub(crate) use cluster::runtime as cluster_runtime;
-pub(crate) use cluster::forward as cluster_forward;
 mod dialect;
 pub mod migrate;
 mod pg;

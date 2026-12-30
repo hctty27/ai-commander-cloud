@@ -122,18 +122,31 @@ impl Broker {
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
-        ensure!(self.connected() && request.from == self.node, "cluster source unavailable");
+        ensure!(
+            self.connected() && request.from == self.node,
+            "cluster source unavailable"
+        );
         request.validate(request.route.node)?;
         let body = serde_json::to_vec(request)?;
-        ensure!(body.len() <= MAX_FORWARD_BYTES, "invalid forwarded request size");
+        ensure!(
+            body.len() <= MAX_FORWARD_BYTES,
+            "invalid forwarded request size"
+        );
         // Core NATS is not a durable queue. Never retry a timed-out send:
         // the recipient may already have admitted the exact logical call.
         let response = self
             .client
             .request(forward_subject(request.route.node), body.into())
             .await
-            .map_err(|_| anyhow::anyhow!("cluster forwarded call outcome uncertain; do not retry automatically"))?;
-        ensure!(response.payload.len() <= MAX_FORWARD_BYTES, "forwarded reply too large");
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "cluster forwarded call outcome uncertain; do not retry automatically"
+                )
+            })?;
+        ensure!(
+            response.payload.len() <= MAX_FORWARD_BYTES,
+            "forwarded reply too large"
+        );
         let reply: ForwardReply = serde_json::from_slice(&response.payload)
             .map_err(|_| anyhow::anyhow!("invalid forwarded reply; outcome uncertain"))?;
         reply.into_result(request)
@@ -159,10 +172,16 @@ impl Broker {
         inbound: InboundForward,
         result: serde_json::Value,
     ) -> Result<()> {
-        ensure!(inbound.request.route.node == self.node, "wrong forwarded destination");
+        ensure!(
+            inbound.request.route.node == self.node,
+            "wrong forwarded destination"
+        );
         let reply = ForwardReply::new(&inbound.request, result);
         let body = serde_json::to_vec(&reply)?;
-        ensure!(body.len() <= MAX_FORWARD_BYTES, "invalid forwarded result size");
+        ensure!(
+            body.len() <= MAX_FORWARD_BYTES,
+            "invalid forwarded result size"
+        );
         self.client
             .publish(inbound.reply, body.into())
             .await
