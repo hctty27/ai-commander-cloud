@@ -90,7 +90,7 @@ impl Payload {
         let memory = global_memory_budget()
             .reserve(
                 (self.bytes.len() as u64)
-                    .saturating_mul(8)
+                    .saturating_mul(24)
                     .saturating_add(METADATA_BYTES),
             )
             .ok()?;
@@ -248,15 +248,21 @@ impl Registry {
         // Purge wakes it immediately. Notifications are armed before checking
         // the registry to avoid a lost completion/withdrawal wakeup.
         let weak = Arc::downgrade(self);
+        let exact = Arc::downgrade(&entry);
         let changed = entry.changed.clone();
         handle.spawn(async move {
             loop {
                 let notified = changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let deadline = match weak.upgrade().and_then(|r| r.deadline_or_purge(id)) {
-                    Some(deadline) => deadline,
-                    None => return,
+                let deadline = match (weak.upgrade(), exact.upgrade()) {
+                    (Some(registry), Some(current)) => {
+                        match registry.deadline_or_purge(&current) {
+                            Some(deadline) => deadline,
+                            None => return,
+                        }
+                    }
+                    _ => return,
                 };
                 tokio::select! {
                     _ = &mut notified => {},
@@ -267,12 +273,15 @@ impl Registry {
         Ok(entry)
     }
 
-    fn deadline_or_purge(&self, id: Uuid) -> Option<Instant> {
+    fn deadline_or_purge(&self, expected: &Arc<Entry>) -> Option<Instant> {
         let mut rows = self.rows.lock().ok()?;
-        let entry = rows.get(&id)?;
+        let entry = rows.get(&expected.id)?;
+        if !Arc::ptr_eq(entry, expected) {
+            return None;
+        }
         let deadline = entry.state.lock().ok()?.deadline();
         if deadline.is_none_or(|d| d <= Instant::now()) {
-            if let Some(entry) = rows.remove(&id) {
+            if let Some(entry) = rows.remove(&expected.id) {
                 entry.invalidate();
             }
             None
@@ -285,7 +294,8 @@ impl Registry {
         if !rows.get(&entry.id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
             return None;
         }
-        Snapshot::of(&entry.state.lock().ok()?, Instant::now())
+        let state = entry.state.lock().ok()?;
+        Snapshot::of(&state, Instant::now())
     }
 
     /// The dispatcher can check this before admission; a queued operation
@@ -469,25 +479,42 @@ fn render(entry: &Entry, snapshot: &Snapshot, raw: bool) -> (Value, bool, Option
     }
 }
 
+fn plain_text(block: &Value) -> Option<&str> {
+    if block.as_object().is_some_and(|fields| fields.len() == 2) && block["type"] == "text" {
+        block["text"].as_str()
+    } else {
+        None
+    }
+}
+
 fn wrapper(entry: &Entry, status: &str, uncertain: bool, result: Option<Value>) -> Value {
     let mut text = format!("Remote call {}: {}", entry.id, status);
     let mut blocks = Vec::new();
     let available = result.is_some();
     if let Some(value) = &result {
-        if let Some(native) = value.get("content").and_then(Value::as_array) {
-            // Reject malformed/unsupported content while retaining structured
-            // output in the polling envelope, just as ordinary call results.
-            if serde_json::from_value::<Vec<rmcp::model::ContentBlock>>(json!(native)).is_ok() {
-                let first_text = native.first().and_then(|b| {
-                    if b["type"] == "text" { b["text"].as_str() } else { None }
-                });
-                if let Some(first) = first_text {
+        let native = value.get("content").and_then(Value::as_array);
+        if let Some(native) = native {
+            // Common text-only output needs no second JSON decode. Reject
+            // malformed/unsupported blocks while retaining structured result.
+            if native.iter().all(|block| plain_text(block).is_some())
+                || serde_json::from_value::<Vec<rmcp::model::ContentBlock>>(json!(native)).is_ok()
+            {
+                if let Some(first) = native.first().and_then(plain_text) {
                     text.push_str("\n\n");
                     text.push_str(first);
                     blocks.extend(native.iter().skip(1).cloned());
                 } else {
                     blocks.extend(native.iter().cloned());
                 }
+            }
+        }
+        if let Some(structured) = value.get("structuredContent").filter(|v| !v.is_null()) {
+            let rendered = structured.to_string();
+            if !native.is_some_and(|blocks| {
+                blocks.iter().any(|block| plain_text(block) == Some(rendered.as_str()))
+            }) {
+                text.push_str("\n\nStructured result: ");
+                text.push_str(&rendered);
             }
         }
     } else if status != "pending" {
@@ -604,12 +631,12 @@ mod tests {
         *first.state.lock().unwrap() = State::Pending { deadline: Instant::now() };
         assert!(!registry.is_pending(&first));
         assert!(!registry.publish(&first, Outcome::Completed, false, None));
-        assert!(registry.deadline_or_purge(first.id).is_none());
+        assert!(registry.deadline_or_purge(&first).is_none());
         let second = registry.create(Uuid::new_v4(), actor, share, stamp).unwrap();
         *second.state.lock().unwrap() = State::Ready {
             deadline: Instant::now(), outcome: Outcome::Completed, uncertain: false, data: None,
         };
         assert!(registry.snapshot(&second).is_none());
-        assert!(registry.deadline_or_purge(second.id).is_none());
+        assert!(registry.deadline_or_purge(&second).is_none());
     }
 }
