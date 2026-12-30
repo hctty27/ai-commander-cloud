@@ -578,15 +578,32 @@ mod postgres_tests {
         assert_eq!((credential_owner, snapshot.id), (owner, shared));
         assert!(b_relay.tenant_device_snapshot(other, shared)?.is_none());
         assert!(b_relay.tenant_device_for_token(&[255; 32])?.is_none());
-        assert!(!b_relay.tenant_account_devices(other)?.iter().any(|d| d.id == shared));
+        assert!(
+            !b_relay
+                .tenant_account_devices(other)?
+                .iter()
+                .any(|d| d.id == shared)
+        );
         assert!(b_relay.save_device_alias(Some(owner), shared, Some("peer-alias"))?);
-        assert_eq!(a_relay.tenant_device_snapshot(owner, shared)?.unwrap().alias.as_deref(), Some("peer-alias"));
+        assert_eq!(
+            a_relay
+                .tenant_device_snapshot(owner, shared)?
+                .unwrap()
+                .alias
+                .as_deref(),
+            Some("peer-alias")
+        );
         assert!(b_relay.tenant_revoke_owner(owner, shared, "{}")?);
         assert_eq!(
             a_relay.tenant_device_revoked(owner, shared, &[4; 32])?,
             Some(true)
         );
-        assert!(a_relay.tenant_device_snapshot(owner, shared)?.unwrap().revoked);
+        assert!(
+            a_relay
+                .tenant_device_snapshot(owner, shared)?
+                .unwrap()
+                .revoked
+        );
         assert!(a_relay.tenant_device_for_token(&[4; 32])?.is_none());
         drop((a_auth, a_relay, b_auth, b_relay));
         assert!(Connection::postgres(&cfg, Schema::Relay).is_ok());

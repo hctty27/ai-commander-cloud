@@ -268,18 +268,26 @@ mod tests {
             let mut registry = super::super::Registry::connect(&setup)?;
             // Durable relay triggers use the same schema search path as the
             // normal relay connection; a raw registry fixture must set it too.
-            registry.client.batch_execute("SET search_path TO aic_relay, pg_catalog")
+            registry
+                .client
+                .batch_execute("SET search_path TO aic_relay, pg_catalog")
                 .map_err(|e| anyhow::anyhow!("fixture relay schema: {:?}", e.code()))?;
             let hash = crate::wire::digest(&crate::wire::secret());
-            registry.client.execute(
-                "INSERT INTO aic_relay.tenant_owners(account_id) VALUES($1)",
-                &[&account.db()],
-            ).map_err(|e| anyhow::anyhow!("fixture owner insert: {:?}", e.code()))?;
-            registry.client.execute(
-                "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
+            registry
+                .client
+                .execute(
+                    "INSERT INTO aic_relay.tenant_owners(account_id) VALUES($1)",
+                    &[&account.db()],
+                )
+                .map_err(|e| anyhow::anyhow!("fixture owner insert: {:?}", e.code()))?;
+            registry
+                .client
+                .execute(
+                    "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
                  VALUES($1,'cluster-runtime-fixture',$2,0,$3)",
-                &[&device.to_string(), &hash.as_slice(), &account.db()],
-            ).map_err(|e| anyhow::anyhow!("fixture device insert: {:?}", e.code()))?;
+                    &[&device.to_string(), &hash.as_slice(), &account.db()],
+                )
+                .map_err(|e| anyhow::anyhow!("fixture device insert: {:?}", e.code()))?;
             Ok(())
         })
         .await??;

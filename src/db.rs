@@ -305,7 +305,7 @@ impl Db {
             params![hash.as_slice(), owner],
         )?;
         ensure!(rows.len() <= 1, "duplicate durable device credential");
-        Ok(rows.pop().map(|device| (account,device)))
+        Ok(rows.pop().map(|device| (account, device)))
     }
     pub(crate) fn tenant_account_devices(&self, account: AccountId) -> Result<Vec<SavedDevice>> {
         self.checked_tenant()?;
@@ -793,9 +793,15 @@ impl Db {
     fn load_devices(&self) -> Result<Vec<SavedDevice>> {
         self.load_devices_where("", [])
     }
-    fn load_devices_where<P: crate::storage::Params>(&self, suffix: &str, params: P) -> Result<Vec<SavedDevice>> {
+    fn load_devices_where<P: crate::storage::Params>(
+        &self,
+        suffix: &str,
+        params: P,
+    ) -> Result<Vec<SavedDevice>> {
         // All suffixes above are fixed SQL; values remain bound parameters.
-        let sql = format!("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id{suffix}");
+        let sql = format!(
+            "SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id{suffix}"
+        );
         let mut q = self.conn.prepare(&sql)?;
         let rows = q.query_map(params, |r| {
             Ok((

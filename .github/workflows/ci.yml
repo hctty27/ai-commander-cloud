@@ -79,8 +79,7 @@ jobs:
           assert protocol["source"].startswith("git+https://github.com/hctty27/ai-commander.git?rev=")
           assert all(x["name"]!="ai-commander" for x in p)
           PY_METADATA
-          cargo fmt --all
-          git diff -- src/
+          cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
       - uses: actions/checkout@v4
@@ -156,9 +155,6 @@ jobs:
           test "$(cat "$d/releases/linux/active")" = v0.3.10
           ! python3 .github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test ! -e "$d/releases/windows"
-      - name: Require committed Rust formatting
-        if: always()
-        run: git diff --exit-code -- src/
 
 
 

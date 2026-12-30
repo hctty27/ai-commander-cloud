@@ -167,22 +167,27 @@ impl Inner {
         // Never replace a live connection or the state of an in-flight
         // handshake. Its next authorization check compares durable state.
         if let Some(local) = self.devices.get(&id) {
-            ensure!(local.scope == scope && bool::from(local.token_hash.ct_eq(hash)),
-                "cluster device identity changed");
+            ensure!(
+                local.scope == scope && bool::from(local.token_hash.ct_eq(hash)),
+                "cluster device identity changed"
+            );
             if local.conn.is_some() || self.full_handshake_slots.contains_key(&id) {
                 return Ok(true);
             }
         }
-        self.devices.insert(id, Device {
-            scope,
-            name: durable.name,
-            alias: durable.alias,
-            token_hash: durable.hash,
-            revoked: durable.revoked,
-            conn: None,
-            binding: durable.binding,
-            platform: durable.platform,
-        });
+        self.devices.insert(
+            id,
+            Device {
+                scope,
+                name: durable.name,
+                alias: durable.alias,
+                token_hash: durable.hash,
+                revoked: durable.revoked,
+                conn: None,
+                binding: durable.binding,
+                platform: durable.platform,
+            },
+        );
         Ok(true)
     }
     fn durable_cluster_device_matches(&self, id: Uuid, local: &Device) -> bool {
@@ -192,12 +197,22 @@ impl Inner {
         let Scope::Tenant(account) = local.scope else {
             return false;
         };
-        let Ok(Some(durable)) = self.tenant_db().and_then(|db| db.tenant_device_snapshot(account,id)) else {
+        let Ok(Some(durable)) = self
+            .tenant_db()
+            .and_then(|db| db.tenant_device_snapshot(account, id))
+        else {
             return false;
         };
-        !durable.revoked && bool::from(local.token_hash.ct_eq(&durable.hash))
-            && durable.binding.as_ref().map(|b| (b.stamp(),b.wire_pending(),b.runtime_activated()))
-                == local.binding.as_ref().map(|b| (b.stamp(),b.wire_pending(),b.runtime_activated()))
+        !durable.revoked
+            && bool::from(local.token_hash.ct_eq(&durable.hash))
+            && durable
+                .binding
+                .as_ref()
+                .map(|b| (b.stamp(), b.wire_pending(), b.runtime_activated()))
+                == local
+                    .binding
+                    .as_ref()
+                    .map(|b| (b.stamp(), b.wire_pending(), b.runtime_activated()))
     }
     fn call(&self, scope: Scope, id: Uuid) -> Result<Option<OwnedCall>> {
         if let Some(c) = self.calls.get(&id) {
@@ -2170,7 +2185,7 @@ impl Relay {
         i.healthy
             && i.devices.get(&stamp.device_id()).is_some_and(|d| {
                 !d.revoked
-                    && i.durable_cluster_device_matches(stamp.device_id(),d)
+                    && i.durable_cluster_device_matches(stamp.device_id(), d)
                     && d.wire_ready()
                     && d.allows(access)
                     && d.binding.as_ref().and_then(|b| b.access_grant()).as_ref()
@@ -3980,8 +3995,11 @@ fn bound_full_snapshot(
         return None;
     }
     let device = i.devices.get(&id)?;
-    if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash))
-        || !i.durable_cluster_device_matches(id,device) {
+    if device.revoked
+        || device.conn.is_some()
+        || !bool::from(device.token_hash.ct_eq(token_hash))
+        || !i.durable_cluster_device_matches(id, device)
+    {
         return None;
     }
     let binding = device.binding.as_ref().filter(|b| {
@@ -4567,8 +4585,15 @@ async fn agent(
         if i.cluster_enabled {
             match i.refresh_cluster_credential(&sha) {
                 Ok(true) => (),
-                Ok(false) => return status(StatusCode::UNAUTHORIZED, "unknown or revoked device token"),
-                Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, "persistent relay state unavailable"),
+                Ok(false) => {
+                    return status(StatusCode::UNAUTHORIZED, "unknown or revoked device token");
+                }
+                Err(_) => {
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "persistent relay state unavailable",
+                    );
+                }
             }
         }
         if !i.healthy {
