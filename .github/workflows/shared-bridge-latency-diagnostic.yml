@@ -1,0 +1,35 @@
+name: Shared bridge tiny PG latency diagnostic
+on:
+  push:
+    branches: [test/shared-attachment-bridge-latency]
+permissions:
+  contents: read
+concurrency:
+  group: shared-bridge-latency-diagnostic
+  cancel-in-progress: true
+jobs:
+  latency-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d postgres"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact existing bridge before and after TCP_NODELAY, real disposable PG19
+        env:
+          PG_FIXTURE_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: python3 tests/shared_attachment_bridge_latency_diagnostic.py
