@@ -3,7 +3,7 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None,http_connections=None,new_http_family=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -12,7 +12,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
     ah={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
     bh={'Cookie':B,'Origin':issuer,'X-AIC-CSRF':Bcsrf}
     def rpc(request,token,name,args):
-        st,b,_=request('/mcp',obj={'jsonrpc':'2.0','id':980,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        method,params=('tools/list',{}) if name=='__catalog__' else ('tools/call',{'name':name,'arguments':args})
+        st,b,_=request('/mcp',obj={'jsonrpc':'2.0','id':980,'method':method,'params':params},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         if st==200 and 'raw' in b:
             b=next(v for v in (json.loads(x[6:]) for x in b['raw'].splitlines() if x.startswith('data: ')) if v.get('id')==980)
         assert st==200 and 'result' in b, f'cluster MCP request failed: {st}'
@@ -105,7 +106,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 check('full A-B-A replacement preserves pairing and same native process',agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before and control_a('status')['connections']==1 and control_b('status')['connections']==0)
             if os.environ.get("AIC_TEST_CLUSTER_LOCAL_COPY")=="1":
                 from cluster_shared_copy_local import execute as local_copy
-                local_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,gateway,root,device,env,binary,stop)
+                local_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,gateway,root,device,env,binary,stop,
+                           member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens)
                 return
             if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1":
                 if renew_tokens: owner,sibling,foreign,member_sibling=renew_tokens()
@@ -267,7 +269,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1":
                         if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
                         from cluster_shared_copy_matrix import execute as shared_copy
-                        shared_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,control_a,control_b,gateway,root,device,root,other,second_root,stop)
+                        shared_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,control_a,control_b,gateway,root,device,root,other,second_root,stop,
+                                    member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens)
                         if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
                 finally:
                     for p in (second_agent,second_pair):

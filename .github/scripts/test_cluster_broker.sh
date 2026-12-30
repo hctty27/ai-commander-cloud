@@ -69,5 +69,12 @@ fi
 
 # Exercise the complete named HTTPS ingress on two disposable Cloud
 # processes, shared PostgreSQL, authenticated TLS NATS and a real native Agent.
-AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_CLUSTER=1 AIC_SHARED_AGENT_BIN="${AIC_SHARED_AGENT_BIN:-$PWD/target/debug/shared-space-agent}" AIC_FILE_TRANSFER_AGENT="${AIC_FILE_TRANSFER_AGENT:-$PWD/target/debug/file-transfer-agent}" \
+export AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_CLUSTER=1 AIC_TEST_SHARED_HTTP=1
+export AIC_SHARED_AGENT_BIN="${AIC_SHARED_AGENT_BIN:-$PWD/target/debug/shared-space-agent}" AIC_FILE_TRANSFER_AGENT="${AIC_FILE_TRANSFER_AGENT:-$PWD/target/debug/file-transfer-agent}"
+if "$release_native"; then
+  # Provider fixture uses actual public-IP classification and TLS, but only
+  # isolated synthetic namespace endpoints are reachable from this child.
+  bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
+else
   python3 tests/tenant_account_http.py
+fi

@@ -1,0 +1,424 @@
+"""Raw shared HTTP data-plane proof on two actual named HTTPS Cloud nodes.
+Only synthetic clients, verified temporary CA, native temporary roots, private
+loopback peer routes. Credentials and bytes are never printed in diagnostics.
+"""
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import time
+import urllib.parse
+import uuid
+
+CHUNK = 1024 * 1024
+
+
+def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
+            rpc, check, *, a_device, a_root, b_device, b_root, main,
+            sibling_space, create_space, add_device, remove_member, listing,
+            usage, wait, http_connections, pg_probe=None, new_http_family=None):
+    assert os.environ.get('AIC_TEST_SHARED_HTTP') == '1'
+    assert member_sibling and len(http_connections) == 2
+    origin = urllib.parse.urlsplit(issuer)
+    assert origin.scheme == 'https' and origin.hostname == 'localhost'
+    assert origin.port and not origin.path and not origin.query and not origin.fragment
+    tls = ssl.create_default_context(cafile=str(ca))
+    requests = (req, peer_req)
+
+    # PostgreSQL proof is restricted to the disposable synthetic cluster DB.
+    # Inspect only the new metadata schema and its exact current receipt/route
+    # join; never print receipt JSON, capability, actor bearer, path or bytes.
+    pg = urllib.parse.urlsplit(os.environ['AIC_TEST_CLUSTER_PG_URL'])
+    assert pg.hostname in ('localhost','127.0.0.1') and pg.path == '/aic_cluster_http'
+    assert pg.username and pg.password and pg.port
+    pg_env = dict(os.environ, PGPASSWORD=urllib.parse.unquote(pg.password))
+    def query(sql):
+        if shutil.which('psql'):
+            command = ['psql','-X','-q','-At','-h',pg.hostname,'-p',str(pg.port),'-U',pg.username,'-d','aic_cluster_http','-c',sql]
+        else:
+            container = os.environ.get('AIC_TEST_PG_CONTAINER')
+            assert container and all(c in '0123456789abcdef' for c in container), 'disposable PostgreSQL query unavailable'
+            command = ['docker','exec','-e','PGPASSWORD',container,'psql','-X','-q','-At','-h','127.0.0.1',
+                       '-U',pg.username,'-d','aic_cluster_http','-c',sql]
+        result = subprocess.run(command,env=pg_env,capture_output=True,text=True,timeout=15)
+        assert result.returncode == 0, 'synthetic metadata query failed'
+        return result.stdout.strip()
+
+    metadata_schema = set(query("SELECT column_name FROM information_schema.columns WHERE table_schema='aic_cluster' AND table_name='transfer_http_bindings'").splitlines())
+    check('cluster shared raw registry contains only immutable routing and receipt metadata',
+          metadata_schema == {'transfer_id','owner_id','space_id','member_epoch','share_epoch',
+                              'receipt_id','consent_digest','direction','closed_at'})
+    def exact_metadata(value, device, space, direction):
+        for identifier in (value['transfer_id'],device,space,main[2]):uuid.UUID(identifier)
+        assert direction in ('upload','download')
+        raw = query("SELECT json_build_object('digest',b.consent_digest,'receipt',c.receipt_json) "
+                    "FROM aic_cluster.transfer_routes t JOIN aic_cluster.transfer_http_bindings b ON b.transfer_id=t.id "
+                    "JOIN aic_cluster.device_routes d ON d.device_id=t.device_id AND d.account_id=b.owner_id "
+                    "AND d.node_id=t.node_id AND d.generation=t.generation AND d.fence=t.fence "
+                    "JOIN aic_auth.shared_space_members m ON m.space_id=b.space_id AND m.account_id=t.account_id AND m.epoch=b.member_epoch "
+                    "JOIN aic_auth.shared_space_device_requests r ON r.space_id=b.space_id AND r.device_id=t.device_id "
+                    "AND r.owner_account_id=b.owner_id AND r.share_epoch=b.share_epoch AND r.revoked IS NULL "
+                    "JOIN aic_auth.shared_space_device_consents c ON c.share_epoch=b.share_epoch AND c.receipt_id=b.receipt_id "
+                    f"WHERE t.id='{value['transfer_id']}' AND t.account_id='{main[2]}' AND t.device_id='{device}' AND b.space_id='{space}' "
+                    f"AND b.direction='{direction}' AND b.owner_id<>t.account_id AND b.closed_at IS NULL AND t.retired_at IS NULL AND d.ready")
+        assert raw, 'exact actor/owner/receipt/route metadata not found'
+        row = json.loads(raw)
+        assert row['digest'] == hashlib.sha256(row['receipt'].encode()).hexdigest(), 'durable receipt digest mismatch'
+        if pg_probe: pg_probe(value,device,space,direction)
+
+    def actor_tool(node, name, args, token=member):
+        return rpc(requests[node], token, name, args)
+
+    def status(grant, node=1, token=member):
+        result = actor_tool(node, 'file_transfer_status', {'transferId': grant['transfer_id']}, token)
+        if result.get('isError', False):
+            return None
+        return json.loads(result['content'][0]['text'])
+
+    def phase(grant, expected, node=1, token=member):
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            value = status(grant, node, token)
+            assert value is not None, 'exact actor transfer status disappeared'
+            if value['phase'] == expected:
+                return value
+            assert value['phase'] not in ('failed', 'cancelled', 'commit_uncertain',
+                                         'interrupted', 'completed', 'ready'), (
+                value['phase'], value.get('failure'))
+            time.sleep(.1)
+        raise AssertionError('shared raw HTTP phase deadline')
+
+    def grant(node, device, path, name, space=None, token=member):
+        args = {'deviceId': device, 'path': str(path)}
+        if space is not None:
+            args['spaceId'] = space
+        result = actor_tool(node, name, args, token)
+        assert not result.get('isError', False), 'exact shared HTTP admission refused'
+        value = json.loads(result['content'][0]['text'])
+        uuid.UUID(value['transfer_id'])
+        assert value['authorization_scheme'] == 'Bearer'
+        assert value['transfer_capability_header'] == 'X-AIC-Transfer-Capability'
+        assert 'authorization_header' not in value and value['transfer_capability']
+        return value
+
+    def data_path(value, upload=False):
+        url = value['upload_url' if upload else 'download_url']
+        parsed = urllib.parse.urlsplit(url)
+        assert parsed.scheme == 'https' and parsed.netloc == origin.netloc
+        assert parsed.path == '/file-transfer/' + ('upload/' if upload else 'download/') + value['transfer_id']
+        assert not parsed.query and not parsed.fragment and parsed.username is None
+        return parsed.path
+
+    def headers(value, token=member):
+        return [('Authorization', 'Bearer ' + token),
+                ('X-AIC-Transfer-Capability', value['transfer_capability'])]
+
+    def open_request(node, value, upload, fields, length=None, timeout=20, path_override=None):
+        conn = http_connections[node](origin.hostname, origin.port, context=tls, timeout=timeout)
+        conn.putrequest('POST' if upload else 'GET', path_override or data_path(value, upload))
+        conn.putheader('Connection', 'close')
+        if upload:
+            conn.putheader('Content-Type', 'application/octet-stream')
+            conn.putheader('Content-Length', str(length))
+        for key, val in fields:
+            conn.putheader(key, val)
+        conn.endheaders()
+        return conn
+
+    def http(node, value, upload, fields, payload=b'', path_override=None):
+        conn = open_request(node, value, upload, fields, len(payload) if upload else None, path_override=path_override)
+        try:
+            if upload and payload:
+                conn.send(payload)
+            response = conn.getresponse()
+            body = response.read(4 * CHUNK + 4096)
+            assert response.getheader('Cache-Control') == 'no-store'
+            if response.status != 404 or not response.getheader('Content-Type', '').startswith('application/json'):
+                assert response.getheader('X-Content-Type-Options') == 'nosniff'
+            return response.status, body, response.headers
+        finally:
+            conn.close()
+
+    def rejected_fields(value):
+        cap = value['transfer_capability']
+        return [
+            [], [('Authorization', 'AICTransfer ' + cap)],
+            [('Authorization', 'Bearer ' + member)],
+            [('Cookie', bh['Cookie']), ('X-AIC-Transfer-Capability', cap)],
+            [('Cookie', ah['Cookie']), ('X-AIC-Transfer-Capability', cap)],
+            headers(value, owner), headers(value, member_sibling),
+            headers(value, 'invalid-synthetic-bearer'),
+            [('Authorization', 'Bearer ' + member),
+             ('X-AIC-Transfer-Capability', secrets.token_urlsafe(32))],
+            headers(value) + [('Authorization', 'Bearer ' + member)],
+            headers(value) + [('X-AIC-Transfer-Capability', cap)],
+        ]
+
+    def denies_bytes(node, value, upload, fields, payload=b''):
+        code, body, _ = http(node, value, upload, fields, payload)
+        concealed = body in (b'', b'Not Found')
+        if not concealed and body.startswith(b'{'):
+            concealed = json.loads(body) == {'error': 'transfer unavailable'}
+        assert code == 404 and concealed, 'inexact HTTP authority was not concealed'
+
+    def denied_status(value, token):
+        return all(actor_tool(node, action, {'transferId': value['transfer_id']}, token).get('isError', False)
+                   for node in (0, 1) for action in ('file_transfer_status', 'cancel_file_transfer'))
+
+    def owner_used():
+        result = actor_tool(0, 'get_monthly_usage', {}, owner)
+        assert not result.get('isError', False)
+        return json.loads(result['content'][0]['text'])['used']
+
+    def audit_complete(space, device, operation):
+        st, data, _ = req(space[1]+'/audit', headers=ah)
+        return st == 200 and any(row['actor_account_id'] == space[2] and row['device_id'] == device
+            and row['tool'] == operation and row['outcome'] == 'completed'
+            and set(row) == {'id', 'actor_account_id', 'device_id', 'tool', 'outcome', 'created'}
+            for row in data['rows'])
+
+    # Both nodes host distinct real native devices. A has two consent epochs;
+    # omitting spaceId MUST be denied, not guessed by the ingress.
+    baseline, physical_owner_before = usage()['used'], owner_used()
+    ambiguous = a_root / 'cluster-raw-http-ambiguous.bin'
+    for node in (0, 1):
+        assert actor_tool(node, 'prepare_file_upload',
+                          {'deviceId': a_device, 'path': str(ambiguous)}).get('isError', False)
+    check('cluster shared raw HTTP exact space ambiguity denied before quota or target mutation',
+          not ambiguous.exists() and usage()['used'] == baseline and usage()['reserved'] == 0)
+
+    # Each direction creates a fresh transfer; first bytes arrive through
+    # the non-owning node, second contiguous range through the coordinator.
+    retained = []
+    for coordinator, device, native_root in ((0, a_device, a_root), (1, b_device, b_root)):
+        ingress = 1 - coordinator
+        payload = os.urandom(2 * CHUNK + 37)
+        half = len(payload) // 2
+        target = native_root / f'cluster-shared-http-upload-{coordinator}.bin'
+        up = grant(ingress, device, target, 'prepare_file_upload', main[0])
+        for node in (coordinator, ingress):
+            for invalid in rejected_fields(up):
+                denies_bytes(node, up, True, invalid, b'x')
+            assert http(node, up, True, headers(up), b'x',
+                        path_override=data_path(up, True)+'?fixture=1')[0] == 404
+            assert http(node, up, False, headers(up),
+                        path_override='/file-transfer/download/'+up['transfer_id'])[0] == 404
+            assert denied_status(up, owner) and denied_status(up, member_sibling)
+            before = status(up, node)
+            assert before['phase'] == 'waiting_upload' and before['bytes_transferred'] == 0
+        assert not target.exists()
+        exact_metadata(up, device, main[0], 'upload')
+        h = headers(up)
+        ok, body, _ = http(ingress, up, True, h + [('Content-Range', f'bytes 0-{half-1}/{len(payload)}')], payload[:half])
+        assert ok == 202 and json.loads(body)['offset'] == half and not target.exists()
+        # Replay, gap, inconsistent total, and malformed range must not
+        # mutate staged bytes or consume more usage. Retry valid next range.
+        for node in (coordinator, ingress):
+            for start, total in ((0, len(payload)), (half+1, len(payload)), (half, len(payload)+1)):
+                code, _, _ = http(node, up, True, h + [('Content-Range', f'bytes {start}-{start}/{total}')], b'x')
+                assert code == 409
+            assert http(node, up, True, h + [('Content-Range', 'not-a-range')], b'x')[0] == 400
+            assert status(up, node)['bytes_transferred'] == half and not target.exists()
+        duplicate = [('Content-Range', f'bytes {half}-{half}/{len(payload)}')]*2
+        assert http(ingress, up, True, h+duplicate, b'x')[0] == 400
+        next_range = [('Content-Range', f'bytes {half}-{len(payload)-1}/{len(payload)}')]
+        # Closing a truncated, authenticated cross-node request must restore
+        # the prior exact checkpoint rather than silently consume its bytes.
+        conn = open_request(ingress, up, True, h+next_range, len(payload)-half)
+        try:
+            conn.send(payload[half:half+65536])
+            wait(lambda: (status(up, coordinator) or {}).get('bytes_transferred', 0) > half)
+        finally:
+            conn.close()
+        wait(lambda: ((status(up, ingress) or {}).get('phase') == 'waiting_upload'
+                      and (status(up, coordinator) or {}).get('bytes_transferred') == half))
+        assert not target.exists()
+        # Two small contending continuations are still one accepted
+        # range; a one-byte request cannot mask a conflict as transport loss
+        # while the peer is rejecting a large still-sending body.
+        one_range = [('Content-Range', f'bytes {half}-{half}/{len(payload)}')]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(http, node, up, True, h+one_range, payload[half:half+1])
+                       for node in (coordinator, ingress)]
+            replies = [f.result(timeout=30) for f in results]
+        assert sorted(r[0] for r in replies) == [202,409], 'shared raw concurrent range duplicated or lost'
+        assert json.loads(next(r[1] for r in replies if r[0] == 202))['offset'] == half+1
+        assert status(up, coordinator)['bytes_transferred'] == half+1
+        final_range = [('Content-Range', f'bytes {half+1}-{len(payload)-1}/{len(payload)}')]
+        ok, body, _ = http(coordinator, up, True, h+final_range, payload[half+1:])
+        assert ok == 202 and json.loads(body)['offset'] == len(payload)
+        completed = phase(up, 'completed', ingress)
+        digest = hashlib.sha256(payload).hexdigest()
+        check(f'cluster shared HTTP upload to node {coordinator} cross-ingress contiguous ranges exact SHA',
+              target.read_bytes() == payload and completed['sha256'] == digest and completed['size'] == len(payload))
+        assert http(ingress, up, True, h, b'x')[0] in (404, 409) and target.read_bytes() == payload
+
+        dl = grant(ingress, device, target, 'download_device_file', main[0])
+        phase(dl, 'ready', coordinator)
+        exact_metadata(dl, device, main[0], 'download')
+        for node in (coordinator, ingress):
+            for invalid in rejected_fields(dl):
+                denies_bytes(node, dl, False, invalid + [('Range', 'bytes=100-299')])
+            assert denied_status(dl, owner) and denied_status(dl, member_sibling)
+            code, body, rh = http(node, dl, False, headers(dl) + [('Range', 'bytes=100-299')])
+            assert code == 206 and body == payload[100:300] and rh['Content-Range'] == f'bytes 100-299/{len(payload)}'
+            code, body, rh = http(node, dl, False, headers(dl) + [('Range', f'bytes={len(payload)}-')])
+            assert code == 416 and rh['Content-Range'] == f'bytes */{len(payload)}'
+            assert http(node, dl, False, headers(dl)+[('Range','bytes=0-10'),('Range','bytes=0-10')])[0] == 416
+            assert http(node, dl, False, headers(dl), path_override=data_path(dl)+'?fixture=1')[0] == 404
+            assert http(node, dl, True, headers(dl), path_override='/file-transfer/upload/'+dl['transfer_id'])[0] == 404
+        began = time.monotonic()
+        code, body, _ = http(ingress, dl, False, headers(dl))
+        elapsed = time.monotonic() - began
+        print("MEASURE same-host shared clustered raw download node", coordinator, "MiB/s", round(len(payload) / CHUNK / elapsed, 2), flush=True)
+        check(f'cluster shared HTTP download from node {coordinator} both ingress exact range and full SHA',
+              code == 200 and body == payload and hashlib.sha256(body).hexdigest() == digest)
+        wait(lambda: audit_complete(main, device, 'file_transfer.http_upload') and audit_complete(main, device, 'file_transfer.http_download'))
+        retained.append((dl, payload))
+    wait(lambda: usage()['used'] == baseline + 4 and usage()['reserved'] == 0)
+    check('four cluster shared HTTP transfers charged actual actor once, not physical owner or range requests',
+          usage()['used'] == baseline + 4 and owner_used() == physical_owner_before)
+
+    # A newly minted, distinct synthetic OAuth family may rotate its own
+    # token without borrowing any primary-family or owner credential. The
+    # new token of that same family must access its exact original grant;
+    # revoke this family via the real issuer and deny subsequent bytes.
+    if new_http_family:
+        extra, rotate, revoke, introspect = new_http_family()
+        try:
+            family_dl = grant(1, a_device, a_root / 'cluster-shared-http-upload-0.bin',
+                              'download_device_file', main[0], extra)
+            phase(family_dl, 'ready', 0, extra)
+            assert denied_status(family_dl, member)
+            fresh = rotate()
+            assert introspect(fresh)['active']
+            code, body, _ = http(1, family_dl, False, headers(family_dl, fresh) + [('Range', 'bytes=0-255')])
+            assert code == 206 and body == retained[0][1][:256]
+            # If the issuer invalidates the prior access token on rotation,
+            # the old bearer must no longer be able to read this range.
+            if not introspect(extra)['active']:
+                for node in (0, 1):
+                    denies_bytes(node, family_dl, False, headers(family_dl, extra))
+            revoke()
+            assert not introspect(fresh)['active']
+            for node in (0, 1):
+                denies_bytes(node, family_dl, False, headers(family_dl, fresh))
+            # A revoked bearer may be refused before MCP JSON-RPC dispatch
+            # (HTTP 401), so only query the still-authorized primary actor.
+            check('fresh token of same exact HTTP family works; revoked family cannot retrieve bytes',
+                  denied_status(family_dl, member) and
+                  http(0, retained[0][0], False, headers(retained[0][0]) + [('Range', 'bytes=0-255')])[:2]
+                    == (206, retained[0][1][:256]))
+        finally:
+            revoke()
+
+    # Fresh per-space consent and member epoch, independent from the four
+    # original live grants. Revoke during an incomplete body across nodes.
+    revoked = create_space('Synthetic clustered raw HTTP member revoke')
+    add_device(revoked, a_device, a_root, peer_req)
+    target = a_root / 'cluster-shared-http-revoked.bin'
+    up = grant(1, a_device, target, 'prepare_file_upload', revoked[0])
+    payload = retained[0][1]
+    half = len(payload) // 2
+    conn = open_request(1, up, True, headers(up) + [('Content-Range', f'bytes 0-{len(payload)-1}/{len(payload)}')], len(payload))
+    try:
+        conn.send(payload[:half])
+        wait(lambda: (status(up, 0) or {}).get('bytes_transferred', 0) > 0)
+        remove_member(revoked, peer_req)
+        try:
+            conn.send(payload[half:])
+            response = conn.getresponse()
+            assert response.status != 202
+            response.read()
+        except (OSError, http.client.HTTPException):
+            pass
+    finally:
+        conn.close()
+    for node in (0, 1):
+        denies_bytes(node, up, True, headers(up), b'x')
+    check('cross-node membership revoke cancels stalled upload without native commit or retained actor status',
+          not target.exists() and denied_status(up, member))
+
+    # A large response exercises actual streaming with an unread socket
+    # backlog. Already queued bytes are allowed, but the peer must terminate
+    # rather than deliver the whole file after the exact share is withdrawn.
+    stream_space = create_space('Synthetic clustered raw HTTP device withdrawal')
+    add_device(stream_space, b_device, b_root, req)
+    large = b_root / 'cluster-shared-http-large.bin'
+    total = 32 * CHUNK + 19
+    with large.open('wb') as f:
+        f.truncate(total)
+    dl = grant(0, b_device, large, 'download_device_file', stream_space[0])
+    phase(dl, 'ready', 1)
+
+    # Same-host sample, not a production benchmark: compare the same file
+    # bytes through the same remote HTTP ingress once under shared and owned
+    # authority. Stream hashes in bounded chunks, not a large in-memory read.
+    def measure_download(value, fields):
+        began = time.monotonic()
+        conn = open_request(0, value, False, fields, timeout=30)
+        measured = hashlib.sha256()
+        size = 0
+        try:
+            response = conn.getresponse()
+            assert response.status == 200 and int(response.getheader('Content-Length')) == total
+            while True:
+                part = response.read(CHUNK)
+                if not part: break
+                size += len(part); measured.update(part)
+        finally:
+            conn.close()
+        assert size == total
+        return measured.hexdigest(), size / CHUNK / (time.monotonic() - began)
+
+    shared_sha, shared_rate = measure_download(dl, headers(dl))
+    personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
+    assert not personal.get('isError', False), 'personal HTTP benchmark admission refused'
+    personal = json.loads(personal['content'][0]['text'])
+    phase(personal, 'ready', 1, owner)
+    personal_sha, personal_rate = measure_download(personal, [('Authorization', personal['authorization_header'])])
+    zero_hash = hashlib.sha256()
+    for _ in range(total // CHUNK):
+        zero_hash.update(b'\0' * CHUNK)
+    zero_hash.update(b'\0' * (total % CHUNK))
+    check('32 MiB cross-node shared and personal HTTP download hashes match using bounded client reads',
+          shared_sha == personal_sha == zero_hash.hexdigest())
+    print('MEASURE same-host 32MiB HTTP download MiB/s shared', round(shared_rate,2),
+          'personal',round(personal_rate,2),'single sample',flush=True)
+    conn = open_request(0, dl, False, headers(dl), timeout=15)
+    read = 0
+    try:
+        response = conn.getresponse()
+        assert response.status == 200 and int(response.getheader('Content-Length')) == total
+        first = response.read(65536)
+        assert first == b'\0' * len(first) and len(first) == 65536
+        read = len(first)
+        row = next(row for row in stream_space[3] if row[1] == b_device)
+        assert req(row[0] + '/cancel', obj={'device_id': b_device, 'share_epoch': row[2]}, headers=ah)[0] == 200
+        try:
+            while read < total:
+                part = response.read(CHUNK)
+                if not part: break
+                read += len(part)
+        except (OSError, http.client.HTTPException):
+            pass
+    finally:
+        conn.close()
+    for node in (0, 1):
+        denies_bytes(node, dl, False, headers(dl) + [('Range', 'bytes=0-255')])
+    check('cross-node device withdrawal terminates active HTTP stream and denies new ranges and status',
+          0 < read < total and denied_status(dl, member))
+    # The original independent main-space range remains available.
+    for dl, payload in retained:
+        code, body, _ = http(0, dl, False, headers(dl) + [('Range', 'bytes=0-255')])
+        assert code == 206 and body == payload[:256]
+    wait(lambda: usage()['reserved'] == 0)
+    check('revoked HTTP grants preserve other shared receipts and physical owner scope',
+          a_device in listing(req, owner) and b_device in listing(peer_req, owner)
+          and main[0] in {s['id'] for s in listing(req, member)[a_device]['shared_spaces']}
+          and sibling_space[0] in {s['id'] for s in listing(peer_req, member)[a_device]['shared_spaces']})

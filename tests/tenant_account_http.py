@@ -394,10 +394,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             foreign_sibling,foreign_sibling_refresh=exchange(B,client)
             cluster_tokens=[(owner,owner_refresh,A),(sibling,sibling_refresh,A),(foreign,foreign_refresh,B),(foreign_sibling,foreign_sibling_refresh,B)]
             cluster_identities=[introspect(token) for token,_,_ in cluster_tokens]
-            def renew_cluster_tokens():
+            def renew_cluster_tokens(minimum=180):
+                assert 0 <= minimum <= 240
                 for index,(token,refresh_token,cs) in enumerate(cluster_tokens):
                     actual=introspect(token)
-                    if actual.get('active') and actual['exp']>int(time.time())+180:continue
+                    if actual.get('active') and actual['exp']>int(time.time())+minimum:continue
                     def families():
                         st,body,_=req('/account/clients',headers={'Cookie':cs});assert st==200
                         return next(c['grant_families'] for c in body['clients'] if c['client_id']==client)
@@ -409,6 +410,23 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     assert families()==before
                     cluster_tokens[index]=(next_token,next_refresh,cs)
                 return tuple(token for token,_,_ in cluster_tokens)
+            # Independent same-account OAuth family for raw transfer
+            # refresh/revocation; no production credentials or mint bypass.
+            def new_cluster_http_family():
+                token, refresh_token = exchange(B, client)
+                identity = introspect(token)
+                current = [token, refresh_token]
+                assert identity['active']
+                def rotate():
+                    status, body, _ = refresh(current[1], client)
+                    assert status == 200
+                    current[:] = [body['access_token'], body['refresh_token']]
+                    fresh = introspect(current[0])
+                    assert fresh['active'] and all(fresh.get(k)==identity.get(k) for k in ('account_id','client_id','sub','aud'))
+                    return current[0]
+                def revoke():
+                    assert peer_req('/revoke',form={'token':current[1],'client_id':client})[0]==200
+                return token, rotate, revoke, introspect
             peer_port=port()
             class ClusterPeerConnection(http.client.HTTPSConnection):
                 def __init__(self,*args,**kwargs):
@@ -433,7 +451,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 def gateway_req(path,**kwargs):return req(path,requester=gateway_opener,**kwargs)
                 if shared_only:
                     from cluster_route_matrix import execute as cluster_execute
-                    cluster_execute(req,peer_req,lambda:peer,stop,issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,None,None,gateway,gateway_req,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens)
+                    cluster_execute(req,peer_req,lambda:peer,stop,issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,None,None,gateway,gateway_req,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens,
+                                    http_connections=(BackendConnection,ClusterPeerConnection) if gateway_port else None,new_http_family=new_cluster_http_family)
                     raise SystemExit(0)
                 a_status=control(a_socket,'status');b_status=control(b_socket,'status')
                 check('gateway readiness only reports live ready nodes',req('/health/ready')[0]==200 and peer_req('/health/ready')[0]==200 and a_status['ready'] and b_status['ready'])
@@ -534,7 +553,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 cluster_execute(req,peer_req,lambda:peer,stop,
                                 issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,
                                 lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req,
-                                replace_sealed_node if gateway else None,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens)
+                                replace_sealed_node if gateway else None,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens,
+                                    http_connections=(BackendConnection,ClusterPeerConnection) if gateway_port else None,new_http_family=new_cluster_http_family)
             finally:
                 if gateway:gateway.close()
                 if peer.poll() is None:stop(peer)

@@ -15,7 +15,8 @@ import uuid
 
 def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
             share_email, rpc, check, control_a, control_b, gateway, root,
-            a_device, a_root, b_device, b_root, stop, route_snapshot=None):
+            a_device, a_root, b_device, b_root, stop, route_snapshot=None,
+            member_sibling=None, http_connections=None, new_http_family=None, renew_tokens=None):
     assert os.geteuid() != 0 and issuer.startswith('https://localhost:')
     assert os.environ.get('AIC_TEST_SHARED_SPACE') == '1' and share_email
     binary = pathlib.Path(os.environ['AIC_SHARED_AGENT_BIN']).resolve()
@@ -237,17 +238,61 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
         check('ambiguous remote shared endpoint fails closed',
               tool(req, 'copy_device_file', copy_args(a_device, source_a, member_device, ambiguous)).get('isError', False)
               and not ambiguous.exists())
-        before_http = usage()['used']
-        denied_http = a_root / 'cluster-shared-http-denied.bin'
-        for entry in (req, peer_req):
-            for method in ('prepare_file_upload','download_device_file','upload_attachment'):
-                args={'deviceId':a_device,'path':str(source_a if method=='download_device_file' else denied_http),'spaceId':main[0]}
-                if method=='upload_attachment':
-                    args['file']={'download_url':'https://127.0.0.1/fixture','file_id':'fixture'}
-                http_denied=tool(entry,method,args)
-                assert http_denied.get('isError',False) and 'not supported in clustered mode' in http_denied['content'][0]['text']
-        check('cluster shared HTTP explicitly unsupported at both authenticated entries without quota or target mutation',
-              not denied_http.exists() and usage()['used']==before_http and usage()['reserved']==0)
+        if os.environ.get('AIC_TEST_SHARED_HTTP') == '1':
+            if renew_tokens: owner_token,_,member_token,member_sibling=renew_tokens(240)
+            from cluster_shared_http_matrix import execute as shared_http
+            shared_http(req,peer_req,issuer,ca,ah,bh,owner_token,member_token,member_sibling,rpc,check,
+                a_device=a_device,a_root=a_root,b_device=b_device,b_root=b_root,main=main,
+                sibling_space=sibling_space,create_space=create_space,add_device=add_device,
+                remove_member=remove_member,listing=listing,usage=usage,wait=wait,
+                http_connections=http_connections,new_http_family=new_http_family)
+        else:
+            # Existing v0.5.0 compatibility fixture explicitly refuses raw
+            # clustered HTTP unless the new synthetic fixture mode is on.
+            before_http = usage()['used']
+            denied_http = a_root / 'cluster-shared-http-denied.bin'
+            for entry in (req, peer_req):
+                for method in ('prepare_file_upload','download_device_file','upload_attachment'):
+                    args={'deviceId':a_device,'path':str(source_a if method=='download_device_file' else denied_http),'spaceId':main[0]}
+                    if method=='upload_attachment':
+                        args['file']={'download_url':'https://127.0.0.1/fixture','file_id':'fixture'}
+                    http_denied=tool(entry,method,args)
+                    assert http_denied.get('isError',False) and 'not supported in clustered mode' in http_denied['content'][0]['text']
+            check('cluster shared HTTP explicitly unsupported at both authenticated entries without quota or target mutation',
+                  not denied_http.exists() and usage()['used']==before_http and usage()['reserved']==0)
+
+        if os.environ.get('AIC_TEST_SHARED_ATTACHMENT') == '1':
+            if renew_tokens: owner_token,_,member_token,member_sibling=renew_tokens(240)
+            from shared_attachment_matrix import execute as attachment_execute
+            def create_revocable_attachment(kind):
+                assert kind in ('member','device')
+                space=create_space('Synthetic clustered attachment revoke '+kind)
+                add_device(space,a_device,a_root,peer_req)
+                path,device,epoch=space[3][0]
+                cancelled=False
+                def cancel_share():
+                    nonlocal cancelled
+                    if not cancelled:
+                        assert req(path+'/cancel',obj={'device_id':device,'share_epoch':epoch},headers=ah)[0]==200
+                        cancelled=True
+                def revoke():
+                    if kind=='member':remove_member(space,req)
+                    else:cancel_share()
+                def cleanup():
+                    cancel_share()
+                    wait(lambda:space[0] not in {s['id'] for s in listing(peer_req,member_token).get(a_device,{}).get('shared_spaces',[])})
+                return space[0],revoke,cleanup
+            attachment_execute(start=lambda token,name,args:rpc(peer_req,token,name,args),
+                status=lambda token,name,args:rpc(req,token,name,args),
+                member=member_token,owner=owner_token,other_family=member_sibling,
+                device=a_device,root=a_root,primary=main[0],sibling=sibling_space[0],
+                create_revocable=create_revocable_attachment,check=check)
+        if renew_tokens: owner_token,_,member_token,member_sibling=renew_tokens(240)
+        provider_denied = a_root / 'cluster-shared-provider-private-denied.bin'
+        check('shared provider private URL denied without target mutation',
+              tool(peer_req,'upload_attachment',{'deviceId':a_device,'path':str(provider_denied),
+                  'spaceId':main[0],'file':{'download_url':'https://127.0.0.1/fixture','file_id':'fixture'}}).get('isError',False)
+              and not provider_denied.exists())
         before = usage()['used']
         out = owner_root / 'cluster-shared-to-own.bin'
         copy(peer_req, copy_args(a_device, source_a, member_device, out, src_space=main[0]), source_a, out)
