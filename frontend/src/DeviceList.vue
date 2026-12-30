@@ -3,7 +3,7 @@ import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import type {Group,Groups,GroupAction} from './device-groups'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
+type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; reconnecting?: boolean; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -202,7 +202,7 @@ async function saveGroup(){
           <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
         </div>
       </div>
-      <span class="badge" :class="{ online: device.status === 'online' }">{{ label(device.status === 'online' ? 'Online' : 'Offline') }}</span>
+      <span class="badge" :class="{ online: device.status === 'online' }">{{ label(device.status === 'online' ? 'Online' : device.reconnecting === true ? 'Offline · Reconnecting' : 'Offline') }}</span>
       <details class="compact-menu device-menu">
         <summary :aria-label="label('Device details for {name}',{name:device.device_name})" :title="label('Device details')">⋯</summary>
         <div class="compact-menu-content">
@@ -234,7 +234,7 @@ async function saveGroup(){
           </svg>
         </div>
         <AlertDialogTitle>{{ label(selection.kind==='rename'?'Rename device':selection.kind==='update'?'Update device':selection.kind==='revoke'?'Revoke device access':'Disconnect device') }}</AlertDialogTitle>
-        <AlertDialogDescription>{{ label(selection.kind==='rename'?'Only the display name changes. The original device name and permissions stay the same.':selection.kind==='update'?'Update {name} to {version}? Remote access will pause while the device restarts.':selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}?',{name:selection.device.device_name,version:selection.device.update?.version}) }}</AlertDialogDescription>
+        <AlertDialogDescription>{{ label(selection.kind==='rename'?'Only the display name changes. The original device name and permissions stay the same.':selection.kind==='update'?'Update {name} to {version}? Remote access will pause while the device restarts.':selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}? Running tasks will be interrupted.',{name:selection.device.device_name,version:selection.device.update?.version}) }}</AlertDialogDescription>
         <div v-if="selection.kind==='rename'" class="device-alias-field">
           <label for="device-alias-input">{{ label('Device name') }}</label>
           <input id="device-alias-input" v-model="aliasInput" @input="aliasError=''" :placeholder="selection.device.original_device_name || selection.device.device_name" autocomplete="off" :disabled="busy" @keydown.enter.prevent="execute"/>

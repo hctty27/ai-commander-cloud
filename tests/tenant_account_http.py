@@ -1,6 +1,6 @@
 """Actual named HTTPS multi-account migration, email/Google and shared DCR proof.
 All mail, OIDC signing credentials and files are synthetic and private."""
-import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+import base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
@@ -21,7 +21,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     modulus=bytes.fromhex(subprocess.check_output(['openssl','rsa','-in',str(key),'-noout','-modulus'],stderr=subprocess.DEVNULL).decode().strip().split('=')[1])
     ca_cert,ca_key=ca(td)
     cert,tls_key=leaf(td,ca_cert,ca_key,'named-tenant','DNS:localhost')
-    addr=f'127.0.0.1:{port()}';issuer='https://localhost:'+addr.split(':')[1];resource=issuer+'/mcp'
+    routed_fixture=os.environ.get('AIC_TEST_PUBLIC_DIRECT_ROUTED')=='1'
+    addr=f'{"10.251.0.1" if routed_fixture else "127.0.0.1"}:{port()}'
+    family_proxy=None
+    if os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
+        assert not routed_fixture
+        from runtime_family_matrix import WireProxy
+        family_proxy=WireProxy(int(addr.split(':')[1]))
+    issuer=family_proxy.url if family_proxy else 'https://localhost:'+addr.split(':')[1]
+    resource=issuer+'/mcp'
     redirect=f'http://127.0.0.1:{port()}/callback'
     anti_callbacks=['https://antigravity.google/oauth-callback','https://antigravity.google.com/oauth/callback']
     unrelated_callback='https://example.invalid/synthetic-callback'
@@ -61,7 +69,23 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     httpd=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);provider=f'http://127.0.0.1:{httpd.server_port}'
     threading.Thread(target=httpd.serve_forever,daemon=True).start()
     context=ssl.create_default_context(cafile=str(ca_cert))
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+    if family_proxy:
+        # Keep the exact canonical HTTPS Host and TLS SNI/certificate while
+        # connecting the synthetic owner/MCP test client directly to the
+        # configured loopback backend. Only the native Agent's opaque TCP
+        # front path is interrupted; all actual server authorization stays on.
+        class BackendConnection(http.client.HTTPSConnection):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs)
+                def connect_backend(address,*args,**kwargs):
+                    assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                    return socket.create_connection(('127.0.0.1',int(addr.split(':')[1])),*args,**kwargs)
+                self._create_connection=connect_backend
+        class BackendHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self,request):return self.do_open(BackendConnection,request,context=self._context)
+        handler=BackendHTTPS(context=context)
+    else:handler=urllib.request.HTTPSHandler(context=context)
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),handler,NoRedirect())
     def req(path,*,obj=None,form=None,headers=None):
         h=dict(headers or {})
         if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
@@ -75,6 +99,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             except ValueError:body={'raw':raw}
             return r.status,body,r.headers
     base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
+    if routed_fixture:base['AIC_TEST_PUBLIC_DIRECT_ROUTED']='1'
+    if family_proxy:base['AIC_NAMED_LOOPBACK_PROXY']='1'
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
     if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
         root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
@@ -84,7 +110,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     def launch(env):
         p=subprocess.Popen([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
-        assert 'named HTTPS loopback candidate' in marker,'named tenant startup failed'
+        expected='named HTTPS private-proxy candidate' if routed_fixture else 'named HTTPS loopback candidate'
+        assert expected in marker,'named tenant startup failed'
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)
@@ -185,6 +212,47 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         assert account('/account/clients/revoke',{'client_id':one},cs,csrf)[0]==200
         assert account('/account/clients/revoke',{'client_id':ordinary},cs,csrf)[0]==200
         check(backend+' exact revocation preserves independent strict client',anti_refresh(issued_rt,one)[0]==400 and anti_refresh(unrelated_rt,ordinary,resource)[0]==400)
+    def scalability_pages(cs,csrf,foreign,foreigncsrf,protected,backend,registered_ids=None):
+        if registered_ids is None:
+            registered_ids=[]
+            for n in range(66):
+                st,body,h=req('/register',obj={'client_name':f'Pagination synthetic {n}','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+                if st==429:
+                    # Only the real public short-window abuse guard may delay
+                    # registration; never assert a fabricated total cap removal.
+                    assert h.get('Retry-After')=='60'
+                    time.sleep(60)
+                    st,body,_=req('/register',obj={'client_name':f'Pagination synthetic {n}','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+                assert st==201
+                registered_ids.append(body['client_id'])
+            check('actual public DCR succeeds beyond former 64 lifetime count',len(set(registered_ids))==66)
+        selected=registered_ids[:21]
+        for ident in selected:exchange(cs,ident)
+        for _ in range(33):exchange(cs,selected[0])
+        seen=set();after=None;pages=0
+        while True:
+            path='/account/clients'+('?'+urllib.parse.urlencode({'after_client':after}) if after else '')
+            st,body,_=req(path,headers={'Cookie':cs});assert st==200
+            assert len(body['clients'])<=20
+            for row in body['clients']:
+                assert row['client_id'] not in seen;seen.add(row['client_id'])
+            pages+=1;after=body.get('next_client')
+            if not after:break
+            assert pages<10
+        check(backend+' actual authorized client pagination traverses all distinct clients',set(selected).issubset(seen) and pages>=2)
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0]}),headers={'Cookie':cs})
+        first=body['clients'][0];assert st==200 and first['grant_family_count']==34 and len(first['grant_families'])==32
+        next=first['grant_families_next'];assert next
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'after_family':next}),headers={'Cookie':cs})
+        last=body['clients'][0];assert st==200 and len(last['grant_families'])==2 and set(g['id'] for g in last['grant_families']).isdisjoint(g['id'] for g in first['grant_families'])
+        selected_family=last['grant_families'][0]
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'before_family':last['grant_families_previous']}),headers={'Cookie':cs});assert st==200 and body['clients'][0]['grant_families']==first['grant_families']
+        st,body,_=req('/account/clients?'+urllib.parse.urlencode({'client':selected[0],'after_family':next}),headers={'Cookie':foreign});assert st==200 and body['clients']==[]
+        check(backend+' actual family cursor exact page and independent account, indexed extension',
+              extend(foreign,foreigncsrf,selected[0],selected_family)[0]==409 and extend(cs,csrf,selected[0],selected_family)[0]==200)
+        for ident in selected:assert revoke_client(cs,csrf,ident)[0]==200
+        check(backend+' scoped revoke of paged registrations preserves existing authorizations',introspect(protected)['active'])
+        return registered_ids
     def account(path,payload,cs=None,csrf=None,origin=issuer):
         headers={'Origin':origin}
         if cs:headers['Cookie']=cs
@@ -236,6 +304,42 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
+        # Real named HTTPS sessions + exact cookies, synthetic expiry only.
+        # GET is read-only; only the same-origin CSRF-gated POST extends the
+        # existing live credential. No OAuth, consent, or account switch.
+        import sqlite3
+        for cs in (A,B):
+            cookie_name,raw=cs.split('=',1)
+            if cookie_name=='__Host-aic_oidc_session':
+                table,col,dig='browser_sessions','hash',hashlib.sha256(raw.encode()).digest()
+            else:
+                table,col='local_account_sessions','token_hash'
+                # Exact domain-separated local cookie digest implemented by account_auth.rs.
+                # The synthetic fixture has only one local session at this point;
+                # update it without exposing any credential/digest.
+                dig=None
+            near=int(time.time())+1800
+            with sqlite3.connect(authdb) as fixture_db:
+                if dig is None:
+                    cur=fixture_db.execute('UPDATE local_account_sessions SET expires=?',(near,))
+                else:
+                    cur=fixture_db.execute('UPDATE browser_sessions SET expires=? WHERE hash=?',(near,dig))
+                assert cur.rowcount==1
+            status=session(cs)
+            assert status['authenticated'] and status['session_renew_after']==0
+            check('renew missing CSRF, foreign origin, and cross-account CSRF denied',
+                  account('/admin/session/renew',{},cs)[0]==403 and
+                  account('/admin/session/renew',{},cs,status['csrf'],'https://foreign.invalid')[0]==403 and
+                  account('/admin/session/renew',{},cs,session(B if cs==A else A)['csrf'])[0]==403)
+            check('session GET did not renew',session(cs)['session_renew_after']==0)
+            code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
+            check('same-origin authenticated CSRF renewal preserves exact cookie and secure flags',
+                  code==200 and body['session_renew_after']>5*86400 and cookie(headers,cookie_name)==cs and
+                  all(x in headers['Set-Cookie'] for x in ('Max-Age=604800','Secure','HttpOnly','SameSite=Lax','Path=/')))
+            stable=session(cs)
+            code,body,headers=account('/admin/session/renew',{},cs,status['csrf'])
+            check('renewal preserves CSRF and does not churn fresh cookie',
+                  stable['csrf']==status['csrf'] and code==200 and headers.get('Set-Cookie') is None)
         check('signed OIDC subject with same verified email cannot auto-link',google(linked_subject)[0]==401)
         check('simultaneous valid A and B cookies fail closed',not session(A+'; '+B)['authenticated'])
         check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)
@@ -244,11 +348,80 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         A2,A2refresh=exchange(A,shared,pendingA)
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)
+        old_ai=introspect(oldA)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        def inspect_privacy_result(cid,marker,backend):
+            import uuid,sqlite3
+            assert str(uuid.UUID(cid))==cid and re.fullmatch(r'[a-z0-9-]+',marker)
+            if backend=='PostgreSQL':
+                url=os.environ['AIC_TEST_PG_URL']
+                parsed=urllib.parse.urlsplit(url)
+                assert parsed.scheme in ('postgresql','postgres') and parsed.hostname in ('127.0.0.1','localhost')
+                env=dict(os.environ)
+                env.update(PGHOST=parsed.hostname,PGPORT=str(parsed.port or 5432),PGUSER=urllib.parse.unquote(parsed.username or ''),PGPASSWORD=urllib.parse.unquote(parsed.password or ''),PGDATABASE=urllib.parse.unquote(parsed.path.removeprefix('/')),PGSSLMODE='disable')
+                # Existing CI provisions a disposable PostgreSQL container.
+                # Use the exact database and app role over its local TCP
+                # socket; do not depend on a host client's URI defaults.
+                container=os.environ.get('AIC_TEST_PG_CONTAINER')
+                if container:
+                    assert re.fullmatch(r'[a-f0-9]{12,64}',container)
+                    command=['docker','exec','-e','PGPASSWORD','-e','PGSSLMODE',container,'psql','-X','-Atq','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p','5432','-U',env['PGUSER'],'-d',env['PGDATABASE']]
+                else:
+                    command=['psql','-X','-Atq','-v','ON_ERROR_STOP=1']
+                def query(sql):
+                    r=subprocess.run(command+['-c',sql],env=env,capture_output=True,text=True,timeout=25)
+                    if r.returncode:
+                        # Report only a fixed diagnostic class, never the
+                        # connection string, role/password, query or raw stderr.
+                        known=('password authentication failed','connection refused','permission denied','does not exist','timeout','invalid connection option')
+                        category=next((kind for kind in known if kind in r.stderr.lower()),'unknown client error')
+                        raise AssertionError('disposable PostgreSQL metadata verification failed: '+category)
+                    return r.stdout.strip()
+                raw=query("SELECT record_json FROM aic_relay.remote_calls WHERE id='"+cid+"'")
+                audit_count=int(query("SELECT count(*) FROM aic_relay.audit WHERE strpos(event_json,'"+marker+"')>0"))
+            else:
+                with sqlite3.connect('file:'+urllib.parse.quote(str(relaydb))+'?mode=ro',uri=True) as sql:
+                    raw=sql.execute('SELECT record_json FROM remote_calls WHERE id=?',(cid,)).fetchone()[0]
+                    audit_count=sql.execute('SELECT count(*) FROM audit WHERE instr(event_json,?)>0',(marker,)).fetchone()[0]
+            assert marker not in raw and audit_count==0
+            record=json.loads(raw)
+            assert record['id']==cid and record['status']=='completed' and record['ephemeral_result'] is True
+            assert record['tool']=='start_process' and record['result'] is None and 'args' not in record and 'arguments' not in record
+            assert record['origin']['family'] and len(record['origin']['client_id_digest'])==32
+            assert isinstance(record['duration_ms'],int) and record['duration_ms']>=0
+        def run_runtime_family(label):
+            if os.environ.get('AIC_TEST_RUNTIME_FAMILY')!='1':return set()
+            assert os.environ.get('AIC_FILE_TRANSFER_AGENT') and not routed_fixture
+            from runtime_family_matrix import execute as family_execute
+            ids=[]
+            def new_client():
+                st,body,_=req('/register',obj={'client_name':'Synthetic isolated family test','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+                assert st==201
+                ids.append(body['client_id']);return ids[-1]
+            def revoke_runtime(token,client):assert req('/revoke',form={'token':token,'client_id':client})[0]==200
+            def restart_cloud():
+                global proc
+                stop(proc);proc=launch(tenant)
+            try:
+                one=new_client();two=new_client()
+                ta,ra=exchange(A,one);tb,rb=exchange(A,one);tc,rc=exchange(A,two);td,rd=exchange(A,two)
+                device=family_execute(req,issuer,ca_cert,A,currentA['csrf'],Btoken,[(one,ta,ra),(one,tb,rb),(two,tc,rc),(two,td,rd)],refresh,revoke_runtime,introspect,restart_cloud,check,label,family_proxy)
+                return {device}
+            finally:
+                for client in ids:
+                    assert account('/account/clients/revoke',{'client_id':client},A,currentA['csrf'])[0] in (200,404)
         prior_transfer_audit={'A':set(),'B':set()}
+        if routed_fixture:
+            from public_direct_matrix import execute as public_direct_execute
+            public_direct_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check)
+            # Existing normal CI exercises the complete account and transfer
+            # matrices in both databases. This third isolated route fixture
+            # uses real signed accounts and avoids unrelated internet access.
+            raise SystemExit(0)
         if os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
-            prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA)
+            prior_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,same_account_other=oldA,privacy_inspect=inspect_privacy_result)
+            prior_transfer_audit['A'].update(run_runtime_family('SQLite'))
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
@@ -263,12 +436,31 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert st==200 and set(b)=={'clients'}
             assert all(set(c)=={'client_id','client_name_unverified','active_redirect_uris','authorized_at','expires_at','grant_families'} and c['authorized_at'] is None for c in b['clients'])
             return {c['client_id']:c for c in b['clients']}
+        def renew_fixture_access(token,refresh_token,client,owner,expected,minimum_seconds):
+            # Real short access-token TTL remains unchanged. The additional
+            # two native lifecycle proofs can cross 300 seconds; refresh
+            # the same disposable durable family through the normal public
+            # OAuth flow rather than changing its grant or clock.
+            current=introspect(token)
+            keys=('account_id','client_id','sub','aud')
+            if current.get('active') and current['exp']>int(time.time())+minimum_seconds:
+                assert all(current.get(key)==expected.get(key) for key in keys)
+                return token,refresh_token
+            before=clients(owner)[client]['grant_families']
+            st,body,_=refresh(refresh_token,client);assert st==200
+            next_access,next_refresh=body['access_token'],body['refresh_token']
+            after=introspect(next_access)
+            check('long-running fixture rotates short access token, preserves exact durable family and account',
+                  after['active'] and all(after.get(key)==expected.get(key) for key in keys)
+                  and clients(owner)[client]['grant_families']==before and next_refresh!=refresh_token)
+            return next_access,next_refresh
         def revoke_client(cs,csrf,client,origin=issuer):
             return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
         st,b,_=req('/register',obj={'client_name':'B-only synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
         assert st==201
         onlyB=b['client_id']
         onlyToken,onlyRefresh=exchange(B,onlyB)
+        only_identity=introspect(onlyToken)
         ac,bc=clients(A),clients(B)
         check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
         a_grant=ac[shared]['grant_families'][0]
@@ -306,6 +498,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('revoked family cannot extend',extend(B,bcsrf,shared,b_grant)[0]==409)
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
         anti_matrix(A,currentA['csrf'],shared,A2refresh,'SQLite')
+        scalable_clients=scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'SQLite')
         expired_client=anti_registration([anti_callbacks[0]])
         expired_access,expired_refresh=exchange(A,expired_client,consent(A,expired_client,anti_callbacks[0]))
         stop(proc);proc=None
@@ -333,13 +526,26 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
         check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
+        if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
+        if pg_url and os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
+            A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,240)
+            oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
+            onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,240)
+
         if pg_url and os.environ.get('AIC_FILE_TRANSFER_AGENT'):
             from file_transfer_matrix import execute as file_transfer_execute
-            migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA)
+            migrated_transfer_audit=file_transfer_execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,check,proc.pid,label='PostgreSQL',same_account_other=oldA,privacy_inspect=inspect_privacy_result)
             assert prior_transfer_audit['A'].isdisjoint(migrated_transfer_audit['B']) and prior_transfer_audit['B'].isdisjoint(migrated_transfer_audit['A'])
             for account_key in ('A','B'):prior_transfer_audit[account_key].update(migrated_transfer_audit[account_key])
+            prior_transfer_audit['A'].update(run_runtime_family('PostgreSQL'))
+            if os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
+                A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,120)
+                oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,120)
+                Btoken,Brefresh=renew_fixture_access(Btoken,Brefresh,shared,B,bi,120)
+                onlyToken,onlyRefresh=renew_fixture_access(onlyToken,onlyRefresh,onlyB,B,only_identity,120)
+
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
             execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit)
@@ -377,3 +583,4 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     finally:
         if proc is not None and proc.poll() is None:stop(proc)
         httpd.shutdown();httpd.server_close()
+        if family_proxy:family_proxy.close()

@@ -4,9 +4,8 @@ use super::*;
 use anyhow::Context;
 #[path = "file_transfer_attachment.rs"]
 mod attachment;
-#[path = "file_transfer_resources.rs"]
-mod resources;
 use crate::oauth_issuer::TransferGrant;
+use crate::resources;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
     FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -14,6 +13,8 @@ use crate::wire::{
     FILE_TRANSFER_VERSION, FileTransferBinaryChunk, FileTransferBinaryKind, FileTransferContext,
     FileTransferErrorCode, FileTransferOperation as Op, FileTransferProgress, FileTransferRequest,
     FileTransferResponse, FileTransferResult as Res, FileTransferRole, FileTransferState,
+    PUBLIC_DIRECT_FILE_TRANSFER_HEADER, PUBLIC_DIRECT_FILE_TRANSFER_VERSION,
+    public_direct_addresses, public_direct_ip,
 };
 use attachment::Spool;
 use axum::{
@@ -27,6 +28,7 @@ use resources::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    net::IpAddr,
     os::unix::fs::FileExt,
     sync::{
         OnceLock,
@@ -44,6 +46,7 @@ pub(super) struct TransferCaller(pub TransferGrant);
 struct Endpoint {
     stamp: FullRuntimeStamp,
     direct: bool,
+    public_ip: Option<IpAddr>,
     extended: bool,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -108,7 +111,26 @@ impl TransferState {
         )
     }
     fn status(&self, id: Uuid) -> Value {
-        json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport,"failure":self.failure})
+        let mut value = json!({"transfer_id":id,"phase":self.phase,"bytes_transferred":self.offset,"size":self.size,"sha256":self.sha,"transport":self.transport,"failure":self.failure});
+        let recovery = match self.failure {
+            Some("destination_path_not_found") => Some(
+                "A required destination path or parent directory was not found. Use authorized get_file_info on the requested parent to check. If confirmed absent, explain the parent from the user's request and ask whether to create it. Use create_directory only after explicit approval, then retry the original transfer. Request a fresh attachment if its reference has expired.",
+            ),
+            Some("destination_unavailable") => Some(
+                "The destination is unavailable; this Agent may not distinguish missing paths, conflicts or permissions. Check the requested parent using authorized get_file_info before suggesting any change.",
+            ),
+            Some("destination_conflict_or_exists") => Some(
+                "The destination conflicts with an existing entry or transfer. Do not overwrite; ask the user for a different destination.",
+            ),
+            Some("commit_uncertain") => Some(
+                "The final commit outcome is unknown. Check the requested destination; do not automatically retry or overwrite.",
+            ),
+            _ => None,
+        };
+        if let Some(recovery) = recovery {
+            value["failure_recovery"] = json!(recovery);
+        }
+        value
     }
 }
 pub(super) struct TransferStore {
@@ -117,11 +139,27 @@ pub(super) struct TransferStore {
     transfer_sequence: AtomicU64,
     request_sequence: Arc<AtomicU64>,
 }
+impl TransferStore {
+    // Admission and owner update share the existing registry -> issuer ->
+    // relay lock order. Never hold this guard during a network await.
+    pub(super) fn with_device_activity<R>(
+        &self,
+        device: Uuid,
+        f: impl FnOnce(bool) -> R,
+    ) -> Option<R> {
+        let entries = self.entries.lock().ok()?;
+        let active = entries.values().any(|e| {
+            e.endpoints.iter().any(|ep| ep.stamp.device_id() == device)
+                && e.state.lock().map_or(true, |state| state.active())
+        });
+        Some(f(active))
+    }
+}
 impl Default for TransferStore {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            memory: Arc::new(MemoryBudget::default()),
+            memory: resources::global_memory_budget(),
             transfer_sequence: AtomicU64::new(0),
             request_sequence: Arc::new(AtomicU64::new(0)),
         }
@@ -184,6 +222,95 @@ impl std::fmt::Display for PeerFileLimit {
     }
 }
 impl std::error::Error for PeerFileLimit {}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeTransferStage {
+    SourceOpen,
+    DestinationOpen,
+    SourceRead,
+    DestinationWrite,
+    SourceFinish,
+    Control,
+}
+#[derive(Debug)]
+struct NativeTransferFailure {
+    stage: NativeTransferStage,
+    code: FileTransferErrorCode,
+}
+impl std::fmt::Display for NativeTransferFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No paths, IDs, remote text or credential data may reach diagnostics.
+        f.write_str(self.safe_reason())
+    }
+}
+impl std::error::Error for NativeTransferFailure {}
+impl NativeTransferFailure {
+    fn safe_reason(&self) -> &'static str {
+        use FileTransferErrorCode as Code;
+        use NativeTransferStage as Stage;
+        match (self.stage, self.code) {
+            (Stage::SourceOpen, Code::NotFound) => "source_path_not_found",
+            (Stage::DestinationOpen, Code::NotFound) => "destination_path_not_found",
+            (_, Code::NotFound) => "native_path_or_transfer_not_found",
+            (
+                Stage::SourceOpen | Stage::SourceRead | Stage::SourceFinish,
+                Code::PermissionDenied,
+            ) => "source_permission_denied",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::PermissionDenied) => {
+                "destination_permission_denied"
+            }
+            (_, Code::PermissionDenied) => "native_permission_denied",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::PendingConflict) => {
+                "destination_conflict_or_exists"
+            }
+            (_, Code::PendingConflict) => "native_transfer_conflict",
+            (_, Code::HashMismatch) => "integrity_mismatch",
+            (_, Code::OffsetMismatch) => "offset_mismatch",
+            (_, Code::LimitExceeded) => "peer_capacity_limit",
+            (_, Code::Stale) => "native_transfer_stale",
+            (_, Code::Unsupported) => "native_operation_unsupported",
+            (_, Code::InvalidRequest) => "native_invalid_request",
+            (Stage::DestinationOpen | Stage::DestinationWrite, Code::IoFailure) => {
+                "destination_unavailable"
+            }
+            (Stage::SourceOpen | Stage::SourceRead | Stage::SourceFinish, Code::IoFailure) => {
+                "source_unavailable"
+            }
+            (_, Code::IoFailure) => "native_io_failure",
+        }
+    }
+}
+fn native_failure(stage: NativeTransferStage, code: FileTransferErrorCode) -> anyhow::Error {
+    if code == FileTransferErrorCode::LimitExceeded {
+        PeerFileLimit.into()
+    } else {
+        NativeTransferFailure { stage, code }.into()
+    }
+}
+fn safe_terminal_failure(
+    error: &anyhow::Error,
+    terminal: &str,
+    authority_live: bool,
+) -> Option<&'static str> {
+    if terminal == "commit_uncertain" {
+        // Even an authenticated error can follow a publish/fsync boundary.
+        // Never imply failure-before-commit or encourage a blind retry.
+        Some("commit_uncertain")
+    } else if terminal == "cancelled" {
+        None
+    } else if error.is::<ScratchSpaceUnavailable>() {
+        Some("insufficient_free_scratch_space")
+    } else if error.is::<PeerFileLimit>() {
+        Some("peer_capacity_limit")
+    } else if let Some(native) = error.downcast_ref::<NativeTransferFailure>() {
+        Some(native.safe_reason())
+    } else if !authority_live {
+        Some("transfer_authority_or_peer_unavailable")
+    } else {
+        Some("transfer_failed")
+    }
+}
+
 enum TransferReply {
     Control(FileTransferResponse),
     Chunk { offset: u64, data: Vec<u8> },
@@ -213,7 +340,26 @@ pub(super) fn capacity_negotiated(h: &HeaderMap) -> bool {
         .is_some_and(|v| v.to_str().ok() == Some(FILE_TRANSFER_CAPACITY_VERSION))
         && values.next().is_none()
 }
-pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, extended: bool) {
+pub(super) fn observed_public_direct_ip(h: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    let mut values = h.get_all(PUBLIC_DIRECT_FILE_TRANSFER_HEADER).iter();
+    if !values
+        .next()
+        .is_some_and(|v| v.to_str().ok() == Some(PUBLIC_DIRECT_FILE_TRANSFER_VERSION))
+        || values.next().is_some()
+    {
+        return None;
+    }
+    // The peer is the actual TLS socket observation from the acceptor;
+    // no forwarded header, DNS name, or device-provided address is used.
+    public_direct_ip(&peer?.to_string())
+}
+pub(super) fn advertise(
+    response: &mut Response,
+    enabled: bool,
+    direct: bool,
+    extended: bool,
+    public: bool,
+) {
     if enabled {
         response.headers_mut().insert(
             FILE_TRANSFER_HEADER,
@@ -234,6 +380,12 @@ pub(super) fn advertise(response: &mut Response, enabled: bool, direct: bool, ex
                 DIRECT_FILE_TRANSFER_HEADER,
                 HeaderValue::from_static(DIRECT_FILE_TRANSFER_VERSION),
             );
+            if public {
+                response.headers_mut().insert(
+                    PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+                    HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
+                );
+            }
         }
     }
 }
@@ -270,6 +422,7 @@ fn scoped_endpoint(
     let access = Access {
         scope: Scope::Tenant(grant.account),
         client: Some(grant.client_id.clone()),
+        grant: Some(grant.clone()),
     };
     if device.revoked || !device.wire_ready() || !device.allows(&access) {
         return None;
@@ -286,6 +439,7 @@ fn scoped_endpoint(
         Endpoint {
             stamp,
             direct: c.transfer_direct,
+            public_ip: c.transfer_public_ip,
             extended: c.transfer_extended,
             lock: c.transfer_lock.clone(),
         },
@@ -360,16 +514,31 @@ impl Entry {
         }
     }
     fn live(&self, relay: &Relay) -> bool {
+        self.current(relay, false)
+    }
+    fn admissible(&self, relay: &Relay) -> bool {
+        self.current(relay, true)
+    }
+    fn current(&self, relay: &Relay, new: bool) -> bool {
         !self.cancelled.load(Ordering::Acquire)
             && self.deadline() > Instant::now()
             && relay.pairing_issuer.as_ref().and_then(|issuer| {
                 issuer
                     .with_transfer_grant(&self.grant, || {
-                        relay
-                            .inner
-                            .lock()
-                            .ok()
-                            .is_some_and(|i| all_current(&i, self))
+                        relay.inner.lock().ok().is_some_and(|i| {
+                            all_current(&i, self)
+                                && (!new
+                                    || self.endpoints.iter().all(|ep| {
+                                        i.devices
+                                            .get(&ep.stamp.device_id())
+                                            .and_then(|d| d.conn.as_ref())
+                                            .is_some_and(|c| {
+                                                !c.update.as_ref().is_some_and(
+                                                    web_update::ConnectionUpdates::in_flight,
+                                                )
+                                            })
+                                    }))
+                        })
                     })
                     .ok()
                     .flatten()
@@ -495,7 +664,10 @@ impl Relay {
                 upload_total: None,
             }),
         });
-        ensure!(entry.live(self), "device transfer authority unavailable");
+        ensure!(
+            entry.admissible(self),
+            "device transfer authority unavailable or update pending"
+        );
         entries.insert(entry.id, entry.clone());
         drop(entries);
         let store = self.file_transfers.clone();
@@ -568,6 +740,14 @@ async fn exchange_step(
     Ok(reply)
 }
 async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Res> {
+    let stage = match &op {
+        Op::OpenRead { .. } => NativeTransferStage::SourceOpen,
+        Op::OpenWrite { .. } => NativeTransferStage::DestinationOpen,
+        Op::Finish if e.state.lock().unwrap().phase != "finishing" => {
+            NativeTransferStage::SourceFinish
+        }
+        _ => NativeTransferStage::Control,
+    };
     let TransferReply::Control(reply) = exchange_step(
         relay,
         e,
@@ -579,10 +759,7 @@ async fn step(relay: &Relay, e: &Arc<Entry>, ep: &Endpoint, op: Op) -> Result<Re
         anyhow::bail!("unexpected binary response")
     };
     match reply.result {
-        Res::Error {
-            code: FileTransferErrorCode::LimitExceeded,
-        } => Err(PeerFileLimit.into()),
-        Res::Error { .. } => anyhow::bail!("native transfer refused"),
+        Res::Error { code } => Err(native_failure(stage, code)),
         result => Ok(result),
     }
 }
@@ -607,7 +784,18 @@ pub(super) async fn execute_step(
     stamp: &FullRuntimeStamp,
     d: TransferDispatch,
     stop: &mut watch::Receiver<ConnectionStop>,
+    mut families: Option<&mut runtime_family::Session>,
+    recoverable: &mut bool,
 ) -> Option<bool> {
+    #[derive(Debug)]
+    struct OriginEnded;
+    impl std::fmt::Display for OriginEnded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("transfer origin ended")
+        }
+    }
+    impl std::error::Error for OriginEnded {}
+    let family_negotiated = families.is_some();
     let cleanup = d.command.cleanup();
     let timeout = d.command.timeout();
     let ctx = d.command.context();
@@ -629,7 +817,8 @@ pub(super) async fn execute_step(
         let expected_read = match &d.command {
             TransferCommand::Control(request) => {
                 ensure!(
-                    request.valid_for_with_capacity(stamp, extended),
+                    request.valid_for_with_capacity(stamp, extended)
+                        && public_operation_authorized(&d.entry, stamp, &request.operation),
                     "invalid transfer request"
                 );
                 let raw = serde_json::to_string(request)?;
@@ -668,16 +857,17 @@ pub(super) async fn execute_step(
             let frame = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => anyhow::bail!("native transfer progress timed out"),
                 _ = heartbeat.tick() => {
-                    ensure!(cleanup || d.entry.live(relay), "transfer authority changed");
+                    if let Some(session)=families.as_mut() { session.maintain(relay,socket,stamp).await?; }
+                    if !cleanup && !d.entry.live(relay) { return Err(OriginEnded.into()); }
                     tokio::time::timeout_at(deadline, socket.send(Message::Ping(vec![1].into()))).await??;
                     continue;
                 }
                 frame = socket.next() => frame,
             };
             let Some(frame) = frame else {
-                break;
+                return Err(runtime_family::transport_error());
             };
-            match frame? {
+            match frame.map_err(|_| runtime_family::transport_error())? {
                 Message::Binary(bytes) => {
                     let Some((offset, limit)) = expected_read else {
                         anyhow::bail!("unexpected binary response")
@@ -698,6 +888,11 @@ pub(super) async fn execute_step(
                 }
                 Message::Text(text) => {
                     ensure!(text.len() <= 256 * 1024, "transfer response bound");
+                    if let Some(session) = families.as_mut() {
+                        if session.control_text(text.as_bytes())? {
+                            continue;
+                        }
+                    }
                     if let Ok(frame) = serde_json::from_str::<FileTransferProgress>(&text) {
                         let TransferCommand::Control(request) = &d.command else {
                             anyhow::bail!("unexpected transfer progress")
@@ -717,10 +912,9 @@ pub(super) async fn execute_step(
                                 ),
                             "transfer progress mismatch"
                         );
-                        ensure!(
-                            d.entry.live(relay) && d.entry.advance(),
-                            "transfer authority expired"
-                        );
+                        if !d.entry.live(relay) || !d.entry.advance() {
+                            return Err(OriginEnded.into());
+                        }
                         progress = Some((frame.processed_bytes, frame.total_bytes));
                         // Heartbeats and duplicate/non-advancing progress
                         // cannot extend this operation's deadline.
@@ -752,12 +946,28 @@ pub(super) async fn execute_step(
                     tokio::time::timeout_at(deadline, socket.send(Message::Pong(p))).await??
                 }
                 Message::Pong(_) => {}
+                Message::Close(close) if runtime_family::retryable_close(&close) => {
+                    return Err(runtime_family::transport_error());
+                }
                 _ => anyhow::bail!("transfer connection terminated"),
             }
         }
-        anyhow::bail!("transfer connection terminated")
     };
-    let r = tokio::select! {biased;_=stop.changed()=>None,v=exchange=>v.ok()};
+    let outcome = tokio::select! {biased;_=stop.changed()=>None,v=exchange=>Some(v)};
+    if family_negotiated
+        && outcome.as_ref().is_some_and(|result| {
+            result.as_ref().err().is_some_and(|error| {
+                runtime_family::transport_lost(error) || error.is::<OriginEnded>()
+            })
+        })
+        && relay.with_current_runtime(stamp, |_| Some(())).is_some()
+    {
+        // Keep the existing exact stage cleanup/no replay. A grant-origin
+        // cancellation can require closing the transport mid-hash; only
+        // independently live sibling background leases may resume.
+        *recoverable = true;
+    }
+    let r = outcome.and_then(Result::ok);
     let alive = r.is_some();
     let r = r.filter(|_| cleanup || d.entry.live(relay));
     let _ = d.reply.send(r);
@@ -853,12 +1063,14 @@ async fn read_data(
         context(e, ep)?,
         Op::Read { offset, limit },
     ));
-    let TransferReply::Chunk {
-        offset: actual,
-        data,
-    } = exchange_step(relay, e, ep, cmd).await?
-    else {
-        anyhow::bail!("source read refused")
+    let (actual, data) = match exchange_step(relay, e, ep, cmd).await? {
+        TransferReply::Chunk { offset, data } => (offset, data),
+        TransferReply::Control(reply) => match reply.result {
+            Res::Error { code } => {
+                return Err(native_failure(NativeTransferStage::SourceRead, code));
+            }
+            _ => anyhow::bail!("source read refused"),
+        },
     };
     ensure!(
         offset == actual && data.len() == limit as usize,
@@ -882,8 +1094,12 @@ async fn write_data(
     let TransferReply::Control(reply) = exchange_step(relay, e, ep, cmd).await? else {
         anyhow::bail!("unexpected destination response")
     };
-    let Res::Ack { offset: next } = reply.result else {
-        anyhow::bail!("destination write refused")
+    let next = match reply.result {
+        Res::Ack { offset } => offset,
+        Res::Error { code } => {
+            return Err(native_failure(NativeTransferStage::DestinationWrite, code));
+        }
+        _ => anyhow::bail!("destination write refused"),
     };
     ensure!(next == offset + len, "destination offset mismatch");
     Ok(())
@@ -1000,11 +1216,6 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
             Err(anyhow::anyhow!("queued transfer unavailable"))
         };
     if let Err(error) = result {
-        if error.is::<ScratchSpaceUnavailable>() {
-            e.state.lock().unwrap().failure = Some("insufficient_free_scratch_space");
-        } else if error.is::<PeerFileLimit>() {
-            e.state.lock().unwrap().failure = Some("peer_capacity_limit");
-        }
         let prior = e.state.lock().unwrap().phase;
         let terminal = if prior == "finishing" {
             "commit_uncertain"
@@ -1016,8 +1227,13 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
         if prior != "finishing" {
             e.phase("cancelling");
         }
+        let failure = safe_terminal_failure(&error, terminal, e.live(&relay));
         cleanup(&relay, &e).await;
-        e.phase(terminal);
+        {
+            let mut state = e.state.lock().unwrap();
+            state.failure = failure;
+            state.phase = terminal;
+        }
         audit_transfer(&relay, &e, "failed_or_cancelled");
     } else {
         audit_transfer(&relay, &e, "completed")
@@ -1035,44 +1251,116 @@ fn direct_state(result: Res, size: u64) -> Result<(DirectStatus, u64)> {
     ensure!(offset <= size, "invalid direct transfer offset");
     Ok((state, offset))
 }
+fn public_pair(source: &Endpoint, sink: &Endpoint) -> Option<(IpAddr, IpAddr)> {
+    if !source.direct || !sink.direct {
+        return None;
+    }
+    public_direct_addresses(&source.public_ip?.to_string(), &sink.public_ip?.to_string())
+}
+fn public_operation_authorized(entry: &Entry, stamp: &FullRuntimeStamp, op: &Op) -> bool {
+    if !op.is_public_direct() {
+        return true;
+    }
+    let [source, sink] = entry.endpoints.as_slice() else {
+        return false;
+    };
+    let Some((source_ip, sink_ip)) = public_pair(source, sink) else {
+        return false;
+    };
+    match op {
+        Op::PublicDirectListen {
+            peer_device_id,
+            source_address,
+            destination_address,
+            ..
+        } => {
+            *stamp == source.stamp
+                && *peer_device_id == sink.stamp.device_id()
+                && source_address == &source_ip.to_string()
+                && destination_address == &sink_ip.to_string()
+        }
+        Op::PublicDirectConnect {
+            peer_device_id,
+            source_address,
+            destination_address,
+            endpoint,
+            ..
+        } => {
+            *stamp == sink.stamp
+                && *peer_device_id == source.stamp.device_id()
+                && source_address == &source_ip.to_string()
+                && destination_address == &sink_ip.to_string()
+                && endpoint.valid()
+                && endpoint.address == source_ip.to_string()
+        }
+        _ => false,
+    }
+}
 async fn attempt_direct(
     relay: &Relay,
     e: &Arc<Entry>,
     source: &Endpoint,
     sink: &Endpoint,
     size: u64,
+    offset: u64,
+    public: Option<(IpAddr, IpAddr)>,
 ) -> Result<()> {
     let key = secret();
-    let Res::DirectOffered { endpoint } = step(
-        relay,
-        e,
-        source,
-        Op::DirectListen {
-            peer_device_id: sink.stamp.device_id(),
-            secret: key.clone(),
-        },
-    )
-    .await?
-    else {
-        anyhow::bail!("direct route unavailable")
-    };
-    ensure!(endpoint.valid(), "invalid direct endpoint");
-    let _ = direct_state(
-        step(
+    let op = if let Some((source_ip, sink_ip)) = public {
+        let source_address = source_ip.to_string();
+        let destination_address = sink_ip.to_string();
+        let Res::PublicDirectOffered { endpoint } = step(
             relay,
             e,
-            sink,
-            Op::DirectConnect {
-                peer_device_id: source.stamp.device_id(),
-                secret: key,
-                endpoint,
+            source,
+            Op::PublicDirectListen {
+                peer_device_id: sink.stamp.device_id(),
+                source_address: source_address.clone(),
+                destination_address: destination_address.clone(),
+                secret: key.clone(),
             },
         )
-        .await?,
-        size,
-    )?;
+        .await?
+        else {
+            anyhow::bail!("public direct route unavailable")
+        };
+        // Source offer must match the actual authenticated socket peer;
+        // no dial to a different claimed IP or arbitrary hostname.
+        ensure!(
+            endpoint.valid() && endpoint.address == source_address,
+            "public direct endpoint mismatch"
+        );
+        Op::PublicDirectConnect {
+            peer_device_id: source.stamp.device_id(),
+            source_address,
+            destination_address,
+            secret: key,
+            endpoint,
+        }
+    } else {
+        let Res::DirectOffered { endpoint } = step(
+            relay,
+            e,
+            source,
+            Op::DirectListen {
+                peer_device_id: sink.stamp.device_id(),
+                secret: key.clone(),
+            },
+        )
+        .await?
+        else {
+            anyhow::bail!("direct route unavailable")
+        };
+        ensure!(endpoint.valid(), "invalid direct endpoint");
+        Op::DirectConnect {
+            peer_device_id: source.stamp.device_id(),
+            secret: key,
+            endpoint,
+        }
+    };
+    let _ = direct_state(step(relay, e, sink, op).await?, size)?;
     let mut progressed = Instant::now();
-    let mut last = 0;
+    let mut last = offset;
     loop {
         let (a, b) = tokio::join!(
             step(relay, e, source, Op::DirectStatus),
@@ -1090,6 +1378,7 @@ async fn attempt_direct(
                 && !matches!(sb, DirectStatus::Failed | DirectStatus::Cancelled),
             "direct path unavailable"
         );
+        ensure!(ob >= offset, "direct destination offset regressed");
         if ob > last {
             last = ob;
             progressed = Instant::now();
@@ -1173,7 +1462,7 @@ async fn copy_worker(
     let mut hash = Sha256::new();
     if source_ep.direct && sink_ep.direct && size > 0 {
         e.state.lock().unwrap().transport = "direct";
-        if attempt_direct(relay, e, source_ep, sink_ep, size)
+        if attempt_direct(relay, e, source_ep, sink_ep, size, offset, None)
             .await
             .is_ok()
         {
@@ -1189,6 +1478,27 @@ async fn copy_worker(
         offset = abort_direct(relay, e, source_ep, sink_ep, size, &sha).await?;
         e.state.lock().unwrap().transport = "relay_fallback";
         e.progress(offset);
+        // LAN is always preferred. A second, independently authorized routed
+        // attempt is only available for both exact observed socket peers.
+        // The prior attempt has confirmed terminal cleanup on both sides.
+        if let Some(pair) = public_pair(source_ep, sink_ep) {
+            if offset < size {
+                e.state.lock().unwrap().transport = "public_direct";
+                if attempt_direct(relay, e, source_ep, sink_ep, size, offset, Some(pair))
+                    .await
+                    .is_ok()
+                {
+                    finish(relay, e, source_ep, size, &sha, false).await?;
+                    finish(relay, e, sink_ep, size, &sha, true).await?;
+                    let _ = e.finish_native();
+                    e.phase("completed");
+                    return Ok(());
+                }
+                offset = abort_direct(relay, e, source_ep, sink_ep, size, &sha).await?;
+                e.state.lock().unwrap().transport = "relay_fallback";
+                e.progress(offset);
+            }
+        }
     }
     let start_offset = offset;
     let mut pending = if offset < size {
@@ -1379,7 +1689,7 @@ pub(super) fn tools() -> Vec<Tool> {
         ),
         tool(
             "file_transfer_status",
-            "Inspect only a transfer created by this exact OAuth account and grant family.",
+            "Inspect only a transfer created by this exact OAuth account and grant family. On failure read the safe failure code and recovery hint: check a requested missing parent with authorized get_file_info; ask the user before create_directory or retrying. Never automatically create a directory or overwrite a file.",
             json!({"transferId":{"type":"string"}}),
             vec!["transferId"],
         ),
@@ -1790,6 +2100,13 @@ async fn http_upload(
             } else {
                 "failed"
             };
+            if state.phase == "failed" {
+                state.failure = Some(if no_space {
+                    "insufficient_free_scratch_space"
+                } else {
+                    "upload_failed"
+                });
+            }
         }
         return http_error(if no_space {
             StatusCode::INSUFFICIENT_STORAGE
@@ -1976,6 +2293,99 @@ mod tests {
         let props = &upload["inputSchema"]["properties"]["file"];
         assert_eq!(props["required"], json!(["download_url", "file_id"]));
         assert_eq!(props["properties"].as_object().unwrap().len(), 4);
+    }
+    #[test]
+    fn public_negotiation_only_uses_actual_socket_global_ip() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+            HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
+        );
+        h.insert("cf-connecting-ip", HeaderValue::from_static("8.8.8.8"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("8.8.8.8"));
+        assert!(observed_public_direct_ip(&h, None).is_none());
+        for denied in [
+            "127.0.0.1",
+            "172.19.0.2",
+            "10.0.0.1",
+            "169.254.1.2",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "192.0.2.1",
+        ] {
+            assert!(observed_public_direct_ip(&h, Some(denied.parse().unwrap())).is_none());
+        }
+        let observed: IpAddr = "11.42.0.2".parse().unwrap();
+        assert_eq!(
+            observed_public_direct_ip(&h, Some(observed)),
+            Some(observed)
+        );
+        h.append(
+            PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+            HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
+        );
+        assert!(observed_public_direct_ip(&h, Some(observed)).is_none());
+    }
+    #[test]
+    fn terminal_diagnostics_use_only_typed_codes_and_never_guess_commit() {
+        use FileTransferErrorCode as Code;
+        use NativeTransferStage as Stage;
+        for (stage, code, expected) in [
+            (Stage::SourceOpen, Code::NotFound, "source_path_not_found"),
+            (
+                Stage::DestinationOpen,
+                Code::NotFound,
+                "destination_path_not_found",
+            ),
+            (
+                Stage::DestinationOpen,
+                Code::IoFailure,
+                "destination_unavailable",
+            ),
+            (Stage::SourceOpen, Code::IoFailure, "source_unavailable"),
+            (
+                Stage::SourceRead,
+                Code::PermissionDenied,
+                "source_permission_denied",
+            ),
+            (
+                Stage::DestinationWrite,
+                Code::PermissionDenied,
+                "destination_permission_denied",
+            ),
+            (
+                Stage::DestinationOpen,
+                Code::PendingConflict,
+                "destination_conflict_or_exists",
+            ),
+            (
+                Stage::SourceFinish,
+                Code::HashMismatch,
+                "integrity_mismatch",
+            ),
+            (Stage::Control, Code::LimitExceeded, "peer_capacity_limit"),
+        ] {
+            let error = native_failure(stage, code);
+            assert_eq!(
+                safe_terminal_failure(&error, "failed", true),
+                Some(expected)
+            );
+            assert_eq!(
+                safe_terminal_failure(&error, "commit_uncertain", true),
+                Some("commit_uncertain")
+            );
+            assert_eq!(safe_terminal_failure(&error, "cancelled", true), None);
+        }
+        let untrusted = anyhow::anyhow!("private path /tmp/secret?token=123");
+        assert_eq!(
+            safe_terminal_failure(&untrusted, "failed", true),
+            Some("transfer_failed")
+        );
+        assert_eq!(
+            safe_terminal_failure(&untrusted, "failed", false),
+            Some("transfer_authority_or_peer_unavailable")
+        );
     }
     #[test]
     fn cancel_closes_download_even_with_stalled_http_handle() {

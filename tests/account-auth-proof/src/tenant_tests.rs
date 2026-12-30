@@ -735,7 +735,6 @@ async fn actual_locked_tenant_stores_scope_every_mutation_and_reset() {
             Some(digest(&a_cookie)),
             now + 3,
             now + 3 + 604800,
-            64
         )
         .unwrap()
     );
@@ -759,10 +758,22 @@ async fn actual_locked_tenant_stores_scope_every_mutation_and_reset() {
             .unwrap()
     );
     assert!(
-        auth.prune_tenant_browser_sessions(&[99u8; 32], now + 4, 64)
+        auth.prune_tenant_browser_sessions(&[99u8; 32], now + 4)
             .is_err()
     );
-    assert!(auth.prune_tenant_browser_sessions(&sb, now + 4, 64).is_ok());
+    assert!(auth.prune_tenant_browser_sessions(&sb, now + 4).is_ok());
+    // The next session is scoped to the same actual Google principal and
+    // exact CSRF. The old product count limit is not authorization.
+    for _ in 0..20 {
+        let raw = secret();
+        let csrf = secret();
+        assert!(auth.insert_tenant_browser_session(bid,&digest(&raw),&sb,&csrf,None,now+4,now+604800).unwrap());
+    }
+    let near = now+604800-10;
+    let p = auth.browser_principal(&b_cookie,near).unwrap().unwrap();
+    assert_eq!(auth.renew_browser_session(&b_cookie,&p,near).unwrap(),Some((near+604800,true)));
+    assert_eq!(auth.renew_browser_session(&b_cookie,&p,near).unwrap(),Some((near+604800,false)));
+    assert_eq!(auth.renew_browser_session(&b_cookie,&p,near+604800).unwrap(),None);
     println!(
         "PASS local sessions, explicit nonmerging identity link, Google cookie scope+rotation"
     );

@@ -4,7 +4,7 @@ The DEBUG agent permits the trusted test CA and localhost direct TLS only in
 this fixture; release binaries retain normal private-LAN restrictions.
 """
 import hashlib,io,json,os,pathlib,re,secrets,select,shutil,ssl,statistics,subprocess,tempfile,threading,time,urllib.error,urllib.request,uuid,zipfile
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_pid=None,label='SQLite',same_account_other=None,privacy_inspect=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     native=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     native_hash=hashlib.sha256(native.read_bytes()).hexdigest()
@@ -33,6 +33,26 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             assert s['phase'] not in ('failed','cancelled','commit_uncertain'), 'transfer entered failure phase: '+s['phase']
             time.sleep(.05)
         raise AssertionError('transfer phase timeout')
+    def await_failure(token,id,expected,timeout=60):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            state=status(token,id)
+            if state['phase'] in ('failed','commit_uncertain'):
+                assert state['failure'] in expected,(state['phase'],state['failure'],expected)
+                assert state['phase']!='commit_uncertain' or state['failure']=='commit_uncertain'
+                return state
+            assert state['phase'] not in ('cancelled','ready','completed')
+            time.sleep(.05)
+        raise AssertionError('expected native transfer failure timeout')
+    def rejected_path(device,path,missing_code,download=False):
+        if download:
+            transfer=tool(A2,'download_device_file',{'deviceId':device,'path':str(path)})
+        else:
+            transfer=tool(A2,'prepare_file_upload',{'deviceId':device,'path':str(path)})
+            assert http(transfer['upload_url'],{'Authorization':transfer['authorization_header'],'Content-Type':'application/octet-stream'},b'test')[0]==202
+        state=await_failure(A2,transfer['transfer_id'],missing_code)
+        assert state['phase']=='failed' and str(path) not in json.dumps(state)
+        return state
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs):return None
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_cert)),NoRedirect())
@@ -113,6 +133,60 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             a,ap=make(root/'a','source',ah,bh)
             d,dp=make(root/'d','destination',ah,bh)
             b,bp=make(root/'b','foreign',bh,ah)
+            # Exact new resource-streaming negotiated on an actual signed
+            # native transport. No extra tool names or bearer/cursor authority.
+            def complete_native(token,name,args):
+                out=rpc(token,'tools/call',{'name':name,'arguments':args})
+                deadline=time.monotonic()+20
+                while (out.get('structuredContent') or {}).get('status') in ('pending','executing','deferred'):
+                    assert time.monotonic()<deadline
+                    out=rpc(token,'tools/call',{'name':'get_tool_result','arguments':{'call_id':out['structuredContent']['call_id']}})
+                    time.sleep(.05)
+                if (out.get('structuredContent') or {}).get('status')=='completed':
+                    return out['structuredContent']['result']
+                return out
+            # Actual owned deferred command, not a seeded result.
+            if privacy_inspect:
+                marker='synthetic-call-payload-never-durable-c71f'
+                late=rpc(A2,'tools/call',{'name':'start_process','arguments':{'deviceId':a,'command':'sleep 1; printf %s '+marker,'timeout_ms':2000}})
+                cid=(late.get('structuredContent') or {}).get('call_id')
+                assert cid;uuid.UUID(cid)
+                until=time.monotonic()+20
+                completed=late
+                while (completed.get('structuredContent') or {}).get('status') in ('pending','executing','deferred'):
+                    assert time.monotonic()<until
+                    time.sleep(.04)
+                    completed=rpc(A2,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                returned=completed['structuredContent']
+                assert returned['status']=='completed' and returned['result_availability']=='available' and marker in json.dumps(returned['result'])
+                assert same_account_other
+                denied=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                missing=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':str(uuid.uuid4())}})
+                assert denied.get('isError',False) and denied['content']==missing['content']
+                denied=rpc(Btoken,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
+                assert denied.get('isError',False) and marker not in json.dumps(denied)
+                privacy_inspect(cid,marker,label)
+                check('actual deferred result is available only to its exact OAuth family; durable SQL and audit contain no payload',True)
+            listing={row['id']:row for row in tool(A2,'list_devices',{})}
+            assert listing[a].get('resource_streaming') is True and listing[d].get('resource_streaming') is True
+            sample=root/'a'/'stream.txt';sample_text='abc123中文\n'*12000;sample.write_text(sample_text,encoding='utf-8')
+            arg={'deviceId':a,'path':str(sample),'streaming':True,'byteLength':16384}
+            page=complete_native(A2,'read_file',arg)
+            assert not page.get('isError',False) and page['structuredContent']['byteOffset']==0
+            collected=[page['content'][1]['text']]
+            cursor=page['structuredContent']['nextCursor'];assert cursor
+            assert complete_native(Btoken,'read_file',arg|{'cursor':cursor}).get('isError',False)
+            assert complete_native(A2,'read_file',arg|{'deviceId':d,'cursor':cursor}).get('isError',False)
+            retry=None
+            while cursor:
+                page=complete_native(A2,'read_file',arg|{'cursor':cursor})
+                assert not page.get('isError',False)
+                if retry is None:
+                    retry=complete_native(A2,'read_file',arg|{'cursor':cursor})
+                    assert retry==page
+                collected.append(page['content'][1]['text'])
+                cursor=page['structuredContent']['nextCursor']
+            check('actual negotiated streaming text is byte-identical, retry stable, cursor foreign-account/device denied', ''.join(collected)==sample_text and page['structuredContent']['isComplete'])
             # Enrollment capacity is resource-backed, not a fixed per-account
             # or per-device waiting-upload count. These grants reserve only
             # bounded metadata; cancelling them never starts native work.
@@ -182,14 +256,38 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             st,zipped_back,_=http(zip_dl['download_url'],{'Cookie':A})
             check('tiny ZIP generic MCP bridge byte-identical SHA and authenticated resource link',st==200 and zipped_back==zipped and file_hash(zip_path)==zip_sha)
             tool(A2,'cancel_file_transfer',{'transferId':zip_dl['transfer_id']})
+            # Real native path failures, with no raw local path in status.
+            missing_dest=root/'d'/'missing-parent'/'not-created.bin'
+            missing_source=root/'d'/'missing-source.bin'
+            recovery=rejected_path(d,missing_dest,{'destination_path_not_found'})
+            assert 'get_file_info' in recovery['failure_recovery'] and 'create_directory only after explicit approval' in recovery['failure_recovery']
+            rejected_path(d,missing_source,{'source_path_not_found'},download=True)
+            assert not missing_dest.parent.exists() and not missing_source.exists()
+            private=root/'d'/'private-denied';private.mkdir(mode=0o700)
+            hidden_source=private/'secret.bin';hidden_source.write_bytes(b'secret synthetic')
+            private.chmod(0)
+            try:
+                rejected_path(d,private/'blocked.bin',{'destination_permission_denied'})
+                rejected_path(d,hidden_source,{'source_permission_denied'},download=True)
+            finally:private.chmod(0o700)
+            check('actual new native missing parent/source and OS denied permission give safe useful failure codes',
+                  not (private/'blocked.bin').exists() and hidden_source.read_bytes()==b'secret synthetic')
+            # The separate normal user-approved MCP path check/create is not
+            # an automatic write performed by the failed transfer.
+            missing_info=complete_native(A2,'get_file_info',{'deviceId':d,'path':str(missing_dest.parent)})
+            assert missing_info.get('isError',False) and not missing_dest.parent.exists()
+            created=complete_native(A2,'create_directory',{'deviceId':d,'path':str(missing_dest.parent)})
+            assert not created.get('isError',False) and missing_dest.parent.is_dir()
+            retry=tool(A2,'upload_attachment',{'deviceId':d,'path':str(missing_dest),'file':{'file_id':'file_public_synthetic_retry','download_url':fixture_url}})
+            retried=await_phase(A2,retry['transfer_id'],'completed')
+            check('no auto mkdir; authorized native create_directory then attachment retry commits exact bytes',
+                  missing_dest.read_bytes()==b'v0.4.1\n' and retried['sha256']==hashlib.sha256(b'v0.4.1\n').hexdigest())
             # Default no-clobber is independently enforced by actual native sink.
             conflict=tool(A2,'prepare_file_upload',{'deviceId':d,'path':str(target)})
             assert http(conflict['upload_url'],{'Authorization':conflict['authorization_header'],'Content-Type':'application/octet-stream'},b'cannot overwrite')[0]==202
-            deadline=time.monotonic()+30
-            while status(A2,conflict['transfer_id'])['phase'] not in ('failed','commit_uncertain'):
-                assert time.monotonic()<deadline
-                time.sleep(.05)
-            check('native no-clobber rejects default duplicate destination atomically',file_hash(target)==expected)
+            rejected=await_failure(A2,conflict['transfer_id'],{'destination_conflict_or_exists'})
+            check('native no-clobber rejects default duplicate destination with truthful safe diagnostic and atomic preservation',
+                  file_hash(target)==expected and str(target) not in json.dumps(rejected))
             source=root/'a'/'source.bin';source.write_bytes(data)
             copied=root/'d'/'copy.bin'
             def ping_sample():
@@ -258,10 +356,23 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
             legacy_path=os.environ.get('AIC_FILE_TRANSFER_V1_AGENT')
             if legacy_path:
                 legacy,lp=make(root/'v1','legacy-capacity',ah,bh,binary=pathlib.Path(legacy_path).resolve())
+                legacy_file=root/'v1'/'old-read.txt';legacy_file.write_text('legacy unchanged')
+                assert 'resource_streaming' not in {row['id']:row for row in tool(A2,'list_devices',{})}[legacy]
+                denied=complete_native(A2,'read_file',{'deviceId':legacy,'path':str(legacy_file),'streaming':True})
+                ordinary=complete_native(A2,'read_file',{'deviceId':legacy,'path':str(legacy_file)})
+                check('actual old native peer denies new streaming arguments before dispatch while ordinary read works',
+                      denied.get('isError',False) and 'does not support resource streaming' in json.dumps(denied) and
+                      not ordinary.get('isError',False) and 'legacy unchanged' in json.dumps(ordinary))
                 mixed_target=root/'v1'/'mixed.bin'
                 mixed=tool(A2,'copy_device_file',{'sourceDeviceId':a,'sourcePath':str(source),'destinationDeviceId':legacy,'destinationPath':str(mixed_target)})
                 done=await_phase(A2,mixed['transfer_id'],'completed')
                 check('actual mixed v2 and v1 transfer preserves legacy 1GiB wire capability',done['capacity']=='legacy_v1' and done['max_bytes']==1024**3 and done['sha256']==expected==file_hash(mixed_target))
+                old_destination=root/'v1'/'missing-parent'/'not-created.bin'
+                old_source=root/'v1'/'missing-source.bin'
+                rejected_path(legacy,old_destination,{'destination_unavailable'})
+                rejected_path(legacy,old_source,{'source_unavailable'},download=True)
+                check('actual immutable old peer reports useful generic unavailable instead of guessing missing path',
+                      not old_destination.parent.exists() and not old_source.exists())
                 cap=tool(A2,'prepare_file_upload',{'deviceId':legacy,'path':str(root/'v1'/'too-large.bin')})
                 check('legacy peer above 1GiB refused before upload',cap['max_bytes']==1024**3 and http(cap['upload_url'],{'Authorization':cap['authorization_header'],'Content-Type':'application/octet-stream','Content-Range':f'bytes 0-0/{1024**3+1}'},b'x')[0]==400)
                 tool(A2,'cancel_file_transfer',{'transferId':cap['transfer_id']})

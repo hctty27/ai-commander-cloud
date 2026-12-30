@@ -7,7 +7,7 @@ import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 import { mountAccountViews } from './account-view';
 import { mountAuthorizedClients } from './authorized-clients';
-import { readAuthorizedClients } from './authorized-clients-contract';
+import { readAuthorizedClientPage } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
 import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle } from './account-http';
 const zh={
@@ -35,6 +35,8 @@ const zh={
   "Sign out": "退出登录",
   "Checking sign-in status…": "正在检查登录状态…",
   "Try again": "重试",
+  "Previous page": "上一页",
+  "Next page": "下一页",
   "Show credential": "显示凭据",
   "Enter your credential": "请输入凭据",
   "Device": "设备",
@@ -120,6 +122,7 @@ const zh={
   "Help": "帮助",
   "Online": "在线",
   "Offline": "离线",
+  "Offline · Reconnecting": "离线 · 重连中",
   "Version not reported": "版本未上报",
   "Device-reported {version} · {channel}": "设备自报 {version} · {channel}",
   "Preview": "预览版",
@@ -139,6 +142,7 @@ const zh={
   "Update": "更新",
   "Update {name} to {version}? Remote access will pause while the device restarts.": "将 {name} 更新至 {version}？设备端程序重启时，远程连接会短暂中断。",
   "Update requested. Check the version after reconnection.": "已请求更新，设备重新连接后请核对版本。",
+  "Device has active tasks. Wait and manually retry the update.": "设备有任务正在执行，请等待任务结束后手动更新。",
   "Update unavailable. Refresh the device list.": "更新已不可用，请刷新设备列表。",
   "Update status unknown. Check the device before retrying.": "更新结果未确认，请先核对设备状态。",
   "Rename device": "重命名设备",
@@ -156,7 +160,7 @@ const zh={
   "Revoke": "撤销授权",
   "Disconnect device": "断开设备连接",
   "Revoke device access": "撤销设备授权",
-  "Stop remote access to {name}?": "确定停止对 {name} 的远程访问？",
+  "Stop remote access to {name}? Running tasks will be interrupted.": "确定停止对 {name} 的远程访问？正在运行的任务将被中断。",
   "Revoke access for {name}? A new pairing will be required.": "确定撤销 {name} 的访问权限？此设备需要重新配对。",
   "Device rejected disconnect": "设备拒绝断开连接",
   "Disconnect requested": "已请求断开连接",
@@ -213,8 +217,26 @@ function showError(error){if(error instanceof StaleSession)return;message(error 
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
 let sessionEpoch=0, sessionController=new AbortController(),authInitController=null,signoutPending=false;
+let sessionRenewAt=Infinity,renewInFlight=false;
+function scheduleSessionRenewal(seconds){sessionRenewAt=Number.isSafeInteger(seconds)&&seconds>=0&&seconds<=604800?Date.now()+seconds*1000:Infinity}
+async function maybeRenewSession(){
+ if(document.hidden||mode!=='oidc'||!csrf||renewInFlight||Date.now()<sessionRenewAt)return;
+ const epoch=sessionEpoch;renewInFlight=true;
+ // Ordinary active user interaction renews only the currently signed-in
+ // browser credential, never a background poll or a remote OAuth grant.
+ sessionRenewAt=Date.now()+60000;
+ try{
+   const response=await fetch('/admin/session/renew',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'X-AIC-CSRF':csrf},signal:sessionController.signal});
+   ensureSession(epoch);
+   if(response.ok){const value=await response.json();ensureSession(epoch);scheduleSessionRenewal(value.session_renew_after)}
+ }catch(e){/* retain the original valid session; existing refresh handles auth failure */}
+ finally{if(epoch===sessionEpoch)renewInFlight=false}
+}
+document.addEventListener('pointerdown',()=>void maybeRenewSession(),{passive:true});
+document.addEventListener('keydown',()=>void maybeRenewSession());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void maybeRenewSession()});
 let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
-let authorizedClientRows=[],authorizedClientRevision=0;
+let authorizedClientRows=[],authorizedClientRevision=0,authorizedClientNavigation={previous:null,next:null};
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
 function ensureSession(epoch){if(epoch!==sessionEpoch)throw new StaleSession()}
 function combineSignal(outer){
@@ -250,7 +272,9 @@ async function request(path,method='GET',body,signal,epoch=sessionEpoch){
    try{data=await res.json()}catch{ensureSession(epoch);throw new UiError('Unexpected response')}
    ensureSession(epoch);
  }catch(error){ensureSession(epoch);throw error}finally{linked.cleanup()}
- if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();throw new UiError('Request failed: {status}',{status:res.status})}
+ if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();
+  if(path==='/device/update'&&res.status===409&&data?.error==='update_busy')throw new UiError('Device has active tasks. Wait and manually retry the update.',{status:409});
+  throw new UiError('Request failed: {status}',{status:res.status})}
  return data
 }
 // Checked against the published GitHub release; updated only after a new
@@ -320,7 +344,8 @@ async function deviceAction(kind,d){
     message('Update requested. Check the version after reconnection.');
    }catch(error){
     ensureSession(epoch);
-    message(error instanceof UiError && [404,409].includes(error.values?.status)?
+    message(error instanceof UiError && error.key==='Device has active tasks. Wait and manually retry the update.'?
+     error.key:error instanceof UiError && [404,409].includes(error.values?.status)?
      'Update unavailable. Refresh the device list.':'Update status unknown. Check the device before retrying.',true);
    }
    await refresh(undefined,epoch);
@@ -377,20 +402,38 @@ async function refresh(signal,epoch=sessionEpoch){
  }
  if(revision!==groupRevision)return;devices=d;renderDevices()
 }
-async function refreshAuthorizedClients(epoch=sessionEpoch){
+async function refreshAuthorizedClients(epoch=sessionEpoch,query={}){
  ensureSession(epoch);
  if(!loggedIn()||!accountCapabilities.authorizedClients)return;
  const revision=++authorizedClientRevision,controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),12000);
  authorizedClientView.update(authorizedClientRows,'loading',epoch);
  try{
-   const result=readAuthorizedClients(await request('/account/clients','GET',undefined,controller.signal,epoch));
+   const suffix=new URLSearchParams(query).toString();
+   const result=readAuthorizedClientPage(await request('/account/clients'+(suffix?'?'+suffix:''),'GET',undefined,controller.signal,epoch));
    ensureSession(epoch);
    if(revision!==authorizedClientRevision)return;
-   authorizedClientRows=result;authorizedClientView.update(result,'ready',epoch);
+   authorizedClientRows=result.rows;authorizedClientNavigation={previous:result.previous,next:result.next};authorizedClientView.update(result.rows,'ready',epoch,authorizedClientNavigation);
  }catch(e){
    if(epoch!==sessionEpoch||revision!==authorizedClientRevision)return;
    authorizedClientRows=[];authorizedClientView.update([],'error',epoch);
  }finally{clearTimeout(deadline)}
+}
+async function pageAuthorizedClients(direction,cursor){
+ return refreshAuthorizedClients(sessionEpoch,{[direction==='previous'?'before_client':'after_client']:cursor});
+}
+async function pageAuthorizedFamilies(client,direction,cursor){
+ const epoch=sessionEpoch,revision=authorizedClientRevision;
+ if(!loggedIn()||!authorizedClientRows.some(row=>row.client_id===client.client_id))return;
+ const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),12000);
+ try{
+   const query=new URLSearchParams({client:client.client_id,[direction==='previous'?'before_family':'after_family']:cursor});
+   const result=readAuthorizedClientPage(await request('/account/clients?'+query,'GET',undefined,controller.signal,epoch));
+   ensureSession(epoch);if(revision!==authorizedClientRevision)return;
+   if(result.rows.length!==1||result.rows[0].client_id!==client.client_id){await refreshAuthorizedClients(epoch);return}
+   authorizedClientRows=authorizedClientRows.map(row=>row.client_id===client.client_id?result.rows[0]:row);
+   authorizedClientView.update(authorizedClientRows,'ready',epoch,authorizedClientNavigation);
+ }catch(e){if(epoch===sessionEpoch&&revision===authorizedClientRevision)showError(e)}
+ finally{clearTimeout(deadline)}
 }
 async function revokeAuthorizedClient(client){
  const epoch=sessionEpoch;
@@ -421,9 +464,9 @@ async function extendAuthorizedClient(client,family,days){
  finally{clearTimeout(deadline);if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch)}
 }
 function invalidateSession(){
- sessionController.abort();sessionController=new AbortController();sessionEpoch++;
+ sessionController.abort();sessionController=new AbortController();sessionEpoch++;sessionRenewAt=Infinity;renewInFlight=false;
  owner='';csrf='';devices=[];groupingEnabled=false;groupsAvailable=false;groupRows=emptyGroups();++groupRevision;accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
- authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
+ authorizedClientRows=[];authorizedClientNavigation={previous:null,next:null};++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
  accountViews.setIdentity(null);deviceView.update([],locale,emptyGroups(),false,sessionEpoch);pairView.setLocalizedInstallers(false);pairView.reset();
@@ -537,12 +580,14 @@ async function initAuth(){
      }else if(session.authenticated){
        if(typeof session.csrf!=='string'||!session.csrf)throw new UiError('Unexpected response');
        csrf=session.csrf;
+       scheduleSessionRenewal(session.session_renew_after);
        if(accountCapabilities.enabled&&accountFlow.consent){
          // The server resumes consent; this never approves or redirects to a client.
          location.assign('/authorize/resume?consent_id='+encodeURIComponent(accountFlow.consent));
          return
        }
        await enterDashboard(controller.signal,epoch);
+       void maybeRenewSession();
      }else {syncSignIn();$('signin').hidden=false}
    }else if(mode==='local'){
      syncSignIn();$('signin').hidden=false;
@@ -596,7 +641,7 @@ const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  error=>error instanceof StaleSession?'':t(error instanceof UiError?error.key:'Request failed. Please try again.',error instanceof UiError?error.values:{}),
  ()=>{});
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
-const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient);
+const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient,pageAuthorizedClients,pageAuthorizedFamilies);
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);

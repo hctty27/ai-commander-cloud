@@ -2,8 +2,9 @@
 //! supplies a path, command, package URL, version, or signing key.
 use super::*;
 use ai_commander_protocol::official_update::{
-    ReleasePlatform, StableVersion, UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, UpdateIntent,
-    VerifiedRelease, parse_update_frame, verify_release,
+    ReleasePlatform, StableVersion, UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION, UPDATE_HEADER,
+    UPDATE_VERSION, UpdateFrame, UpdateIntent, UpdateOutcome, VerifiedRelease, parse_update_frame,
+    verify_release,
 };
 
 // The public key is pinned at build time in the shared protocol crate.
@@ -26,19 +27,32 @@ pub(super) fn negotiated(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(UPDATE_HEADER).iter();
     values.next().and_then(|v| v.to_str().ok()) == Some(UPDATE_VERSION) && values.next().is_none()
 }
+pub(super) fn busy_negotiated(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(UPDATE_BUSY_HEADER).iter();
+    negotiated(headers)
+        && values.next().and_then(|v| v.to_str().ok()) == Some(UPDATE_BUSY_VERSION)
+        && values.next().is_none()
+}
 
 #[derive(Clone)]
 pub(super) struct Offer {
     id: Uuid,
     release: VerifiedRelease,
     platform: ReleasePlatform,
+    busy: bool,
     tx: mpsc::Sender<RequestUpdate>,
+}
+#[derive(Clone, Copy)]
+enum RequestDisposition {
+    Requested,
+    Rejected,
+    Busy,
 }
 
 pub(super) struct RequestUpdate {
     offer: Offer,
     headers: HeaderMap,
-    done: oneshot::Sender<bool>,
+    done: oneshot::Sender<RequestDisposition>,
 }
 
 fn eligible(
@@ -114,11 +128,14 @@ pub(super) struct ConnectionUpdates {
     tx: mpsc::Sender<RequestUpdate>,
     last_candidate: Option<String>,
     consumed: Option<String>,
+    inflight: Option<Uuid>,
+    busy: bool,
     offer: Option<Offer>,
 }
 
 pub(super) fn offer(
     enabled: bool,
+    busy: bool,
     current: Option<&str>,
     platform: Option<DevicePlatform>,
     tx: mpsc::Sender<RequestUpdate>,
@@ -141,6 +158,8 @@ pub(super) fn offer(
         tx,
         last_candidate: None,
         consumed: None,
+        inflight: None,
+        busy,
         offer: None,
     })
 }
@@ -164,7 +183,13 @@ impl ConnectionUpdates {
         }
         live_release(self.platform, component, self.current)
     }
+    pub(super) fn in_flight(&self) -> bool {
+        self.inflight.is_some()
+    }
     fn refresh(&mut self) {
+        if self.in_flight() {
+            return;
+        }
         let Some(release) = self.candidate() else {
             self.offer = None;
             self.last_candidate = None;
@@ -182,6 +207,7 @@ impl ConnectionUpdates {
                 id: Uuid::new_v4(),
                 release,
                 platform: self.platform,
+                busy: self.busy,
                 tx: self.tx.clone(),
             })
         };
@@ -191,6 +217,9 @@ impl ConnectionUpdates {
         self.offer.as_ref().and_then(Offer::summary)
     }
     fn take_current(&mut self, id: Uuid) -> Option<Offer> {
+        if self.in_flight() {
+            return None;
+        }
         self.refresh();
         let target = self.offer.as_ref()?;
         if target.id != id || target.summary().is_none() {
@@ -198,7 +227,24 @@ impl ConnectionUpdates {
         }
         let offer = self.offer.take()?;
         self.consumed = Some(offer.release.manifest_sha256().to_owned());
+        self.inflight = Some(offer.id);
         Some(offer)
+    }
+    // Only the exact current attempt may clear inflight. A confirmed busy
+    // refusal is not a commit and permits a fresh *manual* offer ID.
+    fn finish_current(&mut self, offer: &Offer, busy: bool) -> Option<()> {
+        if self.inflight != Some(offer.id)
+            || self.consumed.as_deref() != Some(offer.release.manifest_sha256())
+        {
+            return None;
+        }
+        self.inflight = None;
+        self.last_candidate = None;
+        if busy {
+            self.consumed = None;
+        }
+        self.refresh();
+        Some(())
     }
 }
 
@@ -241,35 +287,58 @@ pub(super) async fn request(
         return status(StatusCode::NOT_FOUND, "update unavailable");
     };
     let (done, rx) = oneshot::channel();
-    let result = s.with_current_runtime(&stamp, |i| {
-        let id = selection.device_id;
-        let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
-        // Re-evaluate the current signed candidate at the confirmation
-        // boundary. A superseded offer ID cannot authorize a new release.
-        // An already accepted Offer is independent of future pointer changes.
-        let offer = conn.update.as_mut()?.take_current(selection.offer_id)?;
-        let version = offer.release.version().canonical();
-        let tx = offer.tx.clone();
-        audit_for(i, scope, Some(id), "device_update", None, "requested");
-        if !i.healthy {
-            return None;
-        }
-        tx.try_send(RequestUpdate {
-            offer,
-            headers,
-            done,
+    // The transfer registry already acquires issuer->relay while
+    // admitting new work. Keep the same order; no network await and no
+    // inner->registry acquisition. Existing queued calls are also busy.
+    let result = s
+        .file_transfers
+        .with_device_activity(selection.device_id, |transfer_busy| {
+            s.with_current_runtime(&stamp, |i| {
+                let id = selection.device_id;
+                let call_busy = i
+                    .calls
+                    .values()
+                    .any(|call| call.scope == scope && call.device == id && !call.terminal());
+                let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
+                // Re-evaluate the current signed candidate at the confirmation
+                // boundary. A superseded offer ID cannot authorize a new release.
+                // An already accepted Offer is independent of future pointer changes.
+                let offer = conn.update.as_mut()?.take_current(selection.offer_id)?;
+                let version = offer.release.version().canonical();
+                if transfer_busy || call_busy {
+                    conn.update.as_mut()?.finish_current(&offer, true)?;
+                    audit_for(i, scope, Some(id), "device_update", None, "busy");
+                    return Some((version, false));
+                }
+                let tx = offer.tx.clone();
+                audit_for(i, scope, Some(id), "device_update", None, "requested");
+                if !i.healthy {
+                    return None;
+                }
+                tx.try_send(RequestUpdate {
+                    offer,
+                    headers,
+                    done,
+                })
+                .ok()?;
+                Some((version, true))
+            })
         })
-        .ok()?;
-        Some(version)
-    });
-    let Some(version) = result else {
+        .flatten();
+    let Some((version, started)) = result else {
         return status(StatusCode::CONFLICT, "update unavailable");
     };
+    if !started {
+        return status(StatusCode::CONFLICT, "update_busy");
+    }
     // A sent commit is not an installation success. Only a subsequent
     // authenticated connection can report the new running version.
     match tokio::time::timeout(Duration::from_secs(85), rx).await {
-        Ok(Ok(false)) => status(StatusCode::CONFLICT, "update declined"),
-        Ok(Ok(true)) => private_json(json!({"status":"requested","version":version})),
+        Ok(Ok(RequestDisposition::Busy)) => status(StatusCode::CONFLICT, "update_busy"),
+        Ok(Ok(RequestDisposition::Rejected)) => status(StatusCode::CONFLICT, "update declined"),
+        Ok(Ok(RequestDisposition::Requested)) => {
+            private_json(json!({"status":"requested","version":version}))
+        }
         _ => status(StatusCode::BAD_GATEWAY, "update not confirmed"),
     }
 }
@@ -290,6 +359,60 @@ async fn response(socket: &mut WebSocket) -> Option<UpdateFrame> {
     }
 }
 
+fn settle(
+    s: &Relay,
+    stamp: &FullRuntimeStamp,
+    scope: Scope,
+    offer: &Offer,
+    busy: bool,
+    audit_outcome: Option<&str>,
+) -> Option<()> {
+    s.with_current_runtime(stamp, |i| {
+        i.devices
+            .get_mut(&stamp.device_id())?
+            .conn
+            .as_mut()?
+            .update
+            .as_mut()?
+            .finish_current(offer, busy)?;
+        if let Some(outcome) = audit_outcome {
+            audit_for(
+                i,
+                scope,
+                Some(stamp.device_id()),
+                "device_update",
+                None,
+                outcome,
+            );
+        }
+        i.healthy.then_some(())
+    })
+}
+enum CommitResponse {
+    Closed,
+    Frame(UpdateFrame),
+    Invalid,
+}
+async fn response_after_commit(socket: &mut WebSocket) -> CommitResponse {
+    loop {
+        match socket.next().await {
+            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => return CommitResponse::Closed,
+            Some(Ok(Message::Text(text))) => {
+                return match parse_update_frame(text.as_bytes()) {
+                    Ok(frame) => CommitResponse::Frame(frame),
+                    Err(_) => CommitResponse::Invalid,
+                };
+            }
+            Some(Ok(Message::Pong(_))) => (),
+            Some(Ok(Message::Ping(p))) => {
+                if socket.send(Message::Pong(p)).await.is_err() {
+                    return CommitResponse::Invalid;
+                }
+            }
+            _ => return CommitResponse::Invalid,
+        }
+    }
+}
 // An interrupted exchange terminates the connection. No stale control
 // message can subsequently be interpreted as a tool response.
 pub(super) async fn exchange(
@@ -339,21 +462,18 @@ pub(super) async fn exchange(
         } if echoed == intent => archive_sha256,
         UpdateFrame::Final {
             intent: echoed,
-            outcome: ai_commander_protocol::official_update::UpdateOutcome::Rejected,
+            outcome: UpdateOutcome::Busy,
+        } if offer.busy && echoed == intent && authorized() => {
+            settle(s, stamp, scope, &offer, true, Some("busy"))?;
+            let _ = done.send(RequestDisposition::Busy);
+            return Some(());
+        }
+        UpdateFrame::Final {
+            intent: echoed,
+            outcome: UpdateOutcome::Rejected,
         } if echoed == intent => {
-            // An explicit negative reply does not damage the tool session.
-            s.with_current_runtime(stamp, |i| {
-                audit_for(
-                    i,
-                    scope,
-                    Some(stamp.device_id()),
-                    "device_update",
-                    None,
-                    "rejected",
-                );
-                Some(())
-            })?;
-            let _ = done.send(false);
+            settle(s, stamp, scope, &offer, false, Some("rejected"))?;
+            let _ = done.send(RequestDisposition::Rejected);
             return Some(());
         }
         _ => return None,
@@ -367,11 +487,75 @@ pub(super) async fn exchange(
     send(
         socket,
         UpdateFrame::Commit {
-            intent,
+            intent: intent.clone(),
             archive_sha256,
         },
     )
     .await?;
-    let _ = done.send(true);
-    Some(())
+    if !offer.busy {
+        // Exact backwards-compatible legacy handoff behavior.
+        settle(s, stamp, scope, &offer, false, None)?;
+        let _ = done.send(RequestDisposition::Requested);
+        return Some(());
+    }
+    // Busy-capable peers can refuse even after Prepare. Own the socket
+    // until the exact Final or handoff close, never expose a late control
+    // frame as a tool result. The outer bounded timeout closes the old
+    // generation and leaves the update outcome uncertain.
+    match response_after_commit(socket).await {
+        CommitResponse::Frame(UpdateFrame::Final {
+            intent: echoed,
+            outcome: UpdateOutcome::Busy,
+        }) if echoed == intent && authorized() => {
+            settle(s, stamp, scope, &offer, true, Some("busy"))?;
+            let _ = done.send(RequestDisposition::Busy);
+            Some(())
+        }
+        CommitResponse::Frame(UpdateFrame::Final {
+            intent: echoed,
+            outcome: UpdateOutcome::Rejected,
+        }) if echoed == intent => {
+            settle(s, stamp, scope, &offer, false, Some("rejected"))?;
+            let _ = done.send(RequestDisposition::Rejected);
+            Some(())
+        }
+        CommitResponse::Closed => {
+            // A closed verified handoff is only a requested update, not
+            // installation success. The subsequent version is authoritative.
+            let _ = done.send(RequestDisposition::Requested);
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn busy_requires_exact_singleton_legacy_and_new_capabilities() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            UPDATE_BUSY_HEADER,
+            HeaderValue::from_static(UPDATE_BUSY_VERSION),
+        );
+        assert!(!busy_negotiated(&headers));
+        headers.insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+        assert!(busy_negotiated(&headers));
+        headers.append(
+            UPDATE_BUSY_HEADER,
+            HeaderValue::from_static(UPDATE_BUSY_VERSION),
+        );
+        assert!(!busy_negotiated(&headers));
+        headers.insert(UPDATE_BUSY_HEADER, HeaderValue::from_static("unknown"));
+        assert!(!busy_negotiated(&headers));
+        headers.insert(
+            UPDATE_BUSY_HEADER,
+            HeaderValue::from_static(UPDATE_BUSY_VERSION),
+        );
+        headers.append(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+        assert!(!busy_negotiated(&headers));
+    }
 }

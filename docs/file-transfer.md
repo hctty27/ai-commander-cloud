@@ -29,9 +29,34 @@ grant additional OS permissions and do not serve a public file repository.
   pipeline). If direct fails, both native peers must acknowledge abort/cleanup
   and the exact staged offset before relay fallback. No NAT traversal promise,
   and no retry after an unknown commit outcome.
+  With compatible current Agents and actual accepted TLS socket evidence,
+  a separate one-time public-direct attempt is possible after confirmed LAN
+  cleanup. Cloud uses only the observed source and destination global IPs,
+  never an address supplied by the MCP caller, DNS, or forwarded IP headers.
+  The source must actually own the observed global IP on its WSS interface;
+  the destination may make an outbound-only connection from its real private
+  interface through NAT, provided the observed public egress is unchanged.
+  The source listener checks the exact destination peer; the destination
+  pins the source's ephemeral TLS identity, and both authenticate the
+  one-transfer secret and exact device/transfer identities. A proxy/tunnel that
+  hides peer IPs (including the current production tunnel) safely retains
+  LAN/relay fallback; no inbound firewall, UPnP, NAT traversal or global
+  reachability is promised. A failed public attempt must also confirm exact
+  staged offset and terminal cleanup before relay resumes.
 
 `file_transfer_status` reports phase, staged bytes, size, digest and transport
-without file contents. `cancel_file_transfer` invalidates the transfer and
+without file contents. A failed transfer reports a safe, operation-specific
+`failure` code and, where appropriate, a recovery hint rather than native
+paths, raw errors, or credentials. `destination_path_not_found` means a
+required path or directory was not found when preparing the destination.
+Use normal authorized `get_file_info` to check the requested parent; if
+confirmed absent, explain it and ask the user before calling `create_directory`.
+Only after permission and successful creation should the caller retry the
+original transfer. Expired attachment references need a fresh user attachment.
+Older Agents may only report `destination_unavailable` instead of a precise
+cause. `commit_uncertain` never guarantees whether publication happened:
+inspect the destination before doing anything else; do not blindly retry.
+`cancel_file_transfer` invalidates the transfer and
 uncommitted data. Each HTTP request is capped at 32 MiB (below Cloudflare Free/Pro's
 published 100 MB maximum for proxied requests; a zone may configure less).
 For larger files or resume, send successive contiguous HTTP

@@ -81,18 +81,37 @@ struct CodeStore {
     entries: HashMap<Hash, Grant>,
     days: HashMap<Hash, u32>,
     next_days: Option<u32>,
+    tenant: bool,
+    resources: HashMap<Hash, crate::resources::MemoryReservation>,
+}
+impl CodeStore {
+    fn prune_metadata(&mut self) {
+        self.days.retain(|h, _| self.entries.contains_key(h));
+        self.resources.retain(|h, _| self.entries.contains_key(h));
+    }
 }
 impl Authorizer for CodeStore {
     fn authorize(&mut self, mut grant: Grant) -> Result<String, ()> {
         let now = Utc::now();
         self.entries.retain(|_, g| g.until > now);
-        self.days.retain(|h, _| self.entries.contains_key(h));
-        if self.entries.len() >= MAX {
+        self.prune_metadata();
+        if !self.tenant && self.entries.len() >= MAX {
             return Err(());
         }
         grant.until = now + Duration::minutes(5);
         let code = secret();
         let h = digest(&code);
+        if self.tenant {
+            let metadata = crate::resources::METADATA_BYTES.saturating_add(
+                (grant.owner_id.len() + grant.client_id.len() + grant.redirect_uri.as_str().len())
+                    as u64
+                    * 2,
+            );
+            let budget = crate::resources::global_memory_budget()
+                .reserve(metadata)
+                .map_err(|_| ())?;
+            self.resources.insert(h, budget);
+        }
         let days = self
             .next_days
             .take()
@@ -105,6 +124,7 @@ impl Authorizer for CodeStore {
     fn extract(&mut self, code: &str) -> Result<Option<Grant>, ()> {
         let h = digest(code);
         self.days.remove(&h);
+        self.resources.remove(&h);
         Ok(self.entries.remove(&h).filter(|g| g.until > Utc::now()))
     }
 }
@@ -118,6 +138,7 @@ struct TokenStore {
     refresh: HashMap<Hash, Stored>,
     spent: HashMap<Hash, Stored>,
     db: Option<Arc<Mutex<AuthDb>>>,
+    tenant_template: Option<Grant>,
     healthy: bool,
     next_family_days: Option<u32>,
 }
@@ -128,6 +149,7 @@ impl Default for TokenStore {
             refresh: HashMap::new(),
             spent: HashMap::new(),
             db: None,
+            tenant_template: None,
             healthy: true,
             next_family_days: None,
         }
@@ -135,19 +157,47 @@ impl Default for TokenStore {
 }
 impl TokenStore {
     fn persistent(
-        db: AuthDb,
+        mut db: AuthDb,
         template: Grant,
         clients: &HashMap<String, RegisteredClient>,
+        dcr: bool,
+        https_redirects: &[String],
+        cimd: Option<&CimdPolicy>,
     ) -> Result<Self> {
         let mut s = Self::default();
-        let records: Vec<(SavedToken, Option<String>)> = if db.tenant_ready().is_some() {
-            db.load_tenant(MAX)?
-                .into_iter()
-                .map(|row| (row.token, Some(row.oauth_subject)))
-                .collect()
-        } else {
-            db.load(MAX)?.into_iter().map(|row| (row, None)).collect()
-        };
+        if db.tenant_ready().is_some() {
+            db.initialize_token_sql()?;
+            let mut after = None;
+            loop {
+                let page = db.tenant_token_page(after)?;
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().map(|r| r.token.hash);
+                for row in &page {
+                    let t = &row.token;
+                    ensure!(
+                        chrono::DateTime::from_timestamp(t.expires, 0).is_some(),
+                        "invalid OAuth expiry"
+                    );
+                    let id = t.client_id.as_deref().context("missing token client")?;
+                    let client =
+                        tenant_client_record(&db, clients, id, dcr, https_redirects, cimd)?
+                            .context("missing durable OAuth client")?;
+                    ensure!(
+                        t.redirect
+                            .as_ref()
+                            .is_some_and(|u| client.redirects.contains(u)),
+                        "stored OAuth grant client mismatch"
+                    );
+                }
+            }
+            s.tenant_template = Some(template);
+            s.db = Some(Arc::new(Mutex::new(db)));
+            return Ok(s);
+        }
+        let records: Vec<(SavedToken, Option<String>)> =
+            db.load(MAX)?.into_iter().map(|row| (row, None)).collect();
         for (record, subject) in records {
             let until = chrono::DateTime::from_timestamp(record.expires, 0)
                 .context("invalid OAuth expiry")?;
@@ -208,12 +258,125 @@ impl TokenStore {
         s.prune();
         Ok(s)
     }
+    fn sql_tenant(&self) -> bool {
+        self.tenant_template.is_some()
+    }
+    fn stored_sql(&self, row: &TenantSavedToken) -> Result<Stored> {
+        let mut grant = self
+            .tenant_template
+            .as_ref()
+            .context("tenant OAuth store unavailable")?
+            .clone();
+        grant.owner_id = row.oauth_subject.clone();
+        grant.client_id = row
+            .token
+            .client_id
+            .clone()
+            .context("missing token client")?;
+        grant.redirect_uri = row
+            .token
+            .redirect
+            .as_ref()
+            .context("missing token callback")?
+            .parse()?;
+        grant.until = chrono::DateTime::from_timestamp(row.token.expires, 0)
+            .context("invalid token expiry")?;
+        Ok(Stored {
+            grant,
+            family: row.token.family,
+        })
+    }
+    fn sql_row(db: &AuthDb, kind: u8, hash: Hash, stored: &Stored) -> Result<TenantSavedToken> {
+        let account_id = db
+            .resolve_oauth_subject(&stored.grant.owner_id)?
+            .context("unmapped OAuth subject")?;
+        Ok(TenantSavedToken {
+            token: SavedToken {
+                kind,
+                hash,
+                family: stored.family,
+                expires: stored.grant.until.timestamp(),
+                client_id: Some(stored.grant.client_id.clone()),
+                redirect: Some(stored.grant.redirect_uri.to_string()),
+            },
+            account_id,
+            oauth_subject: stored.grant.owner_id.clone(),
+        })
+    }
+    fn get_stored(&self, hash: &Hash, kind: u8) -> Result<Option<Stored>, ()> {
+        if !self.healthy {
+            return Err(());
+        }
+        if self.sql_tenant() {
+            let db = self.db.as_ref().ok_or(())?.lock().map_err(|_| ())?;
+            let row = db
+                .tenant_token(hash, Utc::now().timestamp())
+                .map_err(|_| ())?;
+            return row
+                .filter(|r| r.token.kind == kind)
+                .map(|r| self.stored_sql(&r).map_err(|_| ()))
+                .transpose();
+        }
+        Ok(match kind {
+            0 => self.access.get(hash),
+            1 => self.refresh.get(hash),
+            2 => self.spent.get(hash),
+            _ => None,
+        }
+        .filter(|v| v.grant.until > Utc::now())
+        .cloned())
+    }
+    fn sql_mint_pair(
+        &self,
+        mut grant: Grant,
+        family: Uuid,
+        expires: chrono::DateTime<Utc>,
+        old: Option<TenantSavedToken>,
+    ) -> Result<IssuedToken, ()> {
+        if expires <= Utc::now() {
+            return Err(());
+        }
+        let access = secret();
+        let refresh = secret();
+        grant.until = (Utc::now() + Duration::seconds(ACCESS_SECONDS)).min(expires);
+        let until = grant.until;
+        let access_stored = Stored {
+            grant: grant.clone(),
+            family,
+        };
+        grant.until = expires;
+        let refresh_stored = Stored { grant, family };
+        let mut db = self.db.as_ref().ok_or(())?.lock().map_err(|_| ())?;
+        let access_row = Self::sql_row(&db, 0, digest(&access), &access_stored).map_err(|_| ())?;
+        let refresh_row =
+            Self::sql_row(&db, 1, digest(&refresh), &refresh_stored).map_err(|_| ())?;
+        let now = Utc::now().timestamp();
+        let committed = match old {
+            Some(old) => db.rotate_pair_sql(&old, &access_row, &refresh_row, now, None),
+            None => db.issue_pair_sql(&access_row, &refresh_row, now, None),
+        }
+        .map_err(|_| ())?;
+        if !committed {
+            return Err(());
+        }
+        Ok(IssuedToken {
+            token: access,
+            refresh: Some(refresh),
+            until,
+            token_type: TokenType::Bearer,
+        })
+    }
     fn persist(&mut self) -> Result<(), ()> {
         if !self.healthy {
             return Err(());
         }
         if self.db.is_none() {
             return Ok(());
+        }
+        // Tenant mode is SQL authority; never rewrite its durable table from
+        // the legacy fixture maps.
+        if self.sql_tenant() {
+            return Err(());
         }
         let mut rows = Vec::new();
         for (kind, map) in [(0, &self.access), (1, &self.refresh)] {
@@ -296,6 +459,16 @@ impl TokenStore {
         if !self.healthy {
             return Err(());
         }
+        if self.sql_tenant() {
+            return self
+                .db
+                .as_ref()
+                .ok_or(())?
+                .lock()
+                .map_err(|_| ())?
+                .revoke_token_sql(&digest(token), client, Utc::now().timestamp(), true)
+                .map_err(|_| ());
+        }
         self.prune();
         if let Some((family, subject)) = self
             .spent
@@ -313,6 +486,17 @@ impl TokenStore {
     fn revoke(&mut self, token: &str, client: &str) -> Result<(), ()> {
         if !self.healthy {
             return Err(());
+        }
+        if self.sql_tenant() {
+            return self
+                .db
+                .as_ref()
+                .ok_or(())?
+                .lock()
+                .map_err(|_| ())?
+                .revoke_token_sql(&digest(token), client, Utc::now().timestamp(), false)
+                .map(|_| ())
+                .map_err(|_| ());
         }
         let h = digest(token);
         let family = self
@@ -339,7 +523,7 @@ impl TokenStore {
         if !self.healthy {
             return Err(());
         }
-        let Some(selected) = self.refresh.get(&hash).cloned() else {
+        let Some(selected) = self.get_stored(&hash, 1)? else {
             return Ok(None);
         };
         let now = Utc::now();
@@ -354,6 +538,17 @@ impl TokenStore {
         let expires = chrono::DateTime::from_timestamp(expires.timestamp(), 0).ok_or(())?;
         if expires.timestamp() <= expected_expiry {
             return Ok(None);
+        }
+        if self.sql_tenant() {
+            let changed = self
+                .db
+                .as_ref()
+                .ok_or(())?
+                .lock()
+                .map_err(|_| ())?
+                .extend_family_sql(&hash, expected_expiry, expires.timestamp(), now.timestamp())
+                .map_err(|_| ())?;
+            return Ok(changed.then_some(expires.timestamp()));
         }
         // Preserve replay defense for all spent hashes, but never extend the
         // existing short-lived access token.
@@ -414,17 +609,43 @@ impl Issuer for TokenStore {
             .take()
             .unwrap_or(DEFAULT_FAMILY_DAYS)
             .clamp(MIN_FAMILY_DAYS, MAX_FAMILY_DAYS);
-        let result = self.mint(
-            grant,
-            Uuid::new_v4(),
-            Utc::now() + Duration::days(i64::from(days)),
-        );
+        let expiry = Utc::now() + Duration::days(i64::from(days));
+        if self.sql_tenant() {
+            return self.sql_mint_pair(grant, Uuid::new_v4(), expiry, None);
+        }
+        let result = self.mint(grant, Uuid::new_v4(), expiry);
         self.persist()?;
         result
     }
     fn refresh(&mut self, refresh: &str, grant: Grant) -> Result<RefreshedToken, ()> {
         if !self.healthy {
             return Err(());
+        }
+        if self.sql_tenant() {
+            let row = self
+                .db
+                .as_ref()
+                .ok_or(())?
+                .lock()
+                .map_err(|_| ())?
+                .tenant_token(&digest(refresh), Utc::now().timestamp())
+                .map_err(|_| ())?
+                .filter(|r| r.token.kind == 1)
+                .ok_or(())?;
+            let old = self.stored_sql(&row).map_err(|_| ())?;
+            if old.grant.client_id != grant.client_id
+                || old.grant.owner_id != grant.owner_id
+                || old.grant.redirect_uri != grant.redirect_uri
+            {
+                return Err(());
+            }
+            let next = self.sql_mint_pair(grant, old.family, old.grant.until, Some(row))?;
+            return Ok(RefreshedToken {
+                token: next.token,
+                refresh: next.refresh,
+                until: next.until,
+                token_type: next.token_type,
+            });
         }
         self.prune();
         let h = digest(refresh);
@@ -453,21 +674,13 @@ impl Issuer for TokenStore {
         if !self.healthy {
             return Err(());
         }
-        Ok(self
-            .access
-            .get(&digest(token))
-            .filter(|v| v.grant.until > Utc::now())
-            .map(|v| v.grant.clone()))
+        Ok(self.get_stored(&digest(token), 0)?.map(|v| v.grant))
     }
     fn recover_refresh<'a>(&'a self, token: &'a str) -> Result<Option<Grant>, ()> {
         if !self.healthy {
             return Err(());
         }
-        Ok(self
-            .refresh
-            .get(&digest(token))
-            .filter(|v| v.grant.until > Utc::now())
-            .map(|v| v.grant.clone()))
+        Ok(self.get_stored(&digest(token), 1)?.map(|v| v.grant))
     }
 }
 #[derive(Clone)]
@@ -480,6 +693,7 @@ struct Pending {
     // Set only by a verified browser session on first authenticated consent
     // rendering. Another account/session cannot take over that consent.
     tenant_consent: Option<TenantConsentBinding>,
+    _resources: Option<Arc<crate::resources::MemoryReservation>>,
 }
 #[derive(Clone, Eq, PartialEq)]
 struct TenantConsentBinding {
@@ -612,6 +826,31 @@ fn registered(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Client::public(&c.id, exact[0].clone(), SCOPE.parse()?)
         .with_additional_redirect_uris(exact.into_iter().skip(1).collect()))
+}
+fn tenant_client_record(
+    db: &AuthDb,
+    configured: &HashMap<String, RegisteredClient>,
+    id: &str,
+    dcr: bool,
+    https_redirects: &[String],
+    cimd: Option<&CimdPolicy>,
+) -> Result<Option<RegisteredClient>> {
+    if let Some(client) = configured.get(id) {
+        return Ok(Some(client.clone()));
+    }
+    let Some(client) = db.registered_client(id)? else {
+        return Ok(None);
+    };
+    ensure!(
+        if urlsafe(&client.id) {
+            dcr
+        } else {
+            cimd.is_some_and(|p| p.allows(&client.id))
+        },
+        "registered dynamic client policy changed"
+    );
+    registered(&client, https_redirects, cimd)?;
+    Ok(Some(client))
 }
 impl AuthorizationServer {
     pub fn from_env() -> Result<Self> {
@@ -766,24 +1005,57 @@ impl AuthorizationServer {
                     Some(db) => db,
                     None => AuthDb::open(std::path::Path::new(&path), &identity)?,
                 };
-                for record in db.load_clients(MAX_CLIENTS - 1)? {
-                    ensure!(
-                        if urlsafe(&record.id) {
-                            dcr
-                        } else {
-                            cimd.as_ref().is_some_and(|p| p.allows(&record.id))
-                        },
-                        "registered dynamic clients require explicitly enabled registration policy"
-                    );
-                    let c = registered(&record, &https_redirects, cimd.as_ref())?;
-                    ensure!(
-                        !clients.contains_key(&record.id),
-                        "duplicate registered client ID"
-                    );
-                    registrar.register_client(c);
-                    clients.insert(record.id.clone(), record);
+                if requested_tenant {
+                    let mut after = None;
+                    loop {
+                        let page = db.tenant_client_records_page(after.as_deref())?;
+                        if page.is_empty() {
+                            break;
+                        }
+                        after = page.last().map(|c| c.id.clone());
+                        for record in page {
+                            ensure!(
+                                if urlsafe(&record.id) {
+                                    dcr
+                                } else {
+                                    cimd.as_ref().is_some_and(|p| p.allows(&record.id))
+                                },
+                                "registered dynamic clients require explicitly enabled policy"
+                            );
+                            registered(&record, &https_redirects, cimd.as_ref())?;
+                            ensure!(
+                                !clients.contains_key(&record.id),
+                                "duplicate registered client ID"
+                            );
+                        }
+                    }
+                } else {
+                    for record in db.load_clients(MAX_CLIENTS - 1)? {
+                        ensure!(
+                            if urlsafe(&record.id) {
+                                dcr
+                            } else {
+                                cimd.as_ref().is_some_and(|p| p.allows(&record.id))
+                            },
+                            "registered dynamic clients require explicitly enabled registration policy"
+                        );
+                        let c = registered(&record, &https_redirects, cimd.as_ref())?;
+                        ensure!(
+                            !clients.contains_key(&record.id),
+                            "duplicate registered client ID"
+                        );
+                        registrar.register_client(c);
+                        clients.insert(record.id.clone(), record);
+                    }
                 }
-                TokenStore::persistent(db, template, &clients)?
+                TokenStore::persistent(
+                    db,
+                    template,
+                    &clients,
+                    dcr,
+                    &https_redirects,
+                    cimd.as_ref(),
+                )?
             }
             None if named.is_none() => TokenStore::default(),
             None => anyhow::bail!("named HTTPS requires persistent OAuth database"),
@@ -800,7 +1072,10 @@ impl AuthorizationServer {
             digest(&format!("Basic {}", STANDARD.encode(format!("{id}:{key}"))));
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
-                codes: Default::default(),
+                codes: CodeStore {
+                    tenant: tenant_mode,
+                    ..Default::default()
+                },
                 tokens,
                 pending: Default::default(),
                 registrar,
@@ -868,6 +1143,39 @@ impl AuthorizationServer {
         }
         let auth = self.browser_auth(h)?;
         bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf()))).then_some(auth.principal)
+    }
+    // Explicit same-origin browser action only. Keep the original credential
+    // and CSRF/OAuth consent binding, and never resurrect expired/reset rows.
+    pub(crate) fn renew_browser_session(&self, h: &HeaderMap) -> Option<(i64, Option<String>)> {
+        if !same_origin(self, h) {
+            return None;
+        }
+        let mut values = h.get_all("x-aic-csrf").iter();
+        let csrf = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        let i = self.inner.lock().ok()?;
+        let auth = self.browser_auth_locked(&i, h)?;
+        if !bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf()))) {
+            return None;
+        }
+        let now = Utc::now().timestamp();
+        let db = i.tokens.db.as_ref()?;
+        let (expires, changed) = db
+            .lock()
+            .ok()?
+            .renew_browser_session(&auth.raw, &auth.principal, now)
+            .ok()??;
+        let renew_after = (expires - now - 86400).max(0);
+        let cookie = changed.then(|| {
+            crate::account_http::renew_browser_cookie(
+                auth.principal.is_local(),
+                &auth.raw,
+                (expires - now) as u32,
+            )
+        });
+        Some((renew_after, cookie))
     }
     fn browser_auth(&self, h: &HeaderMap) -> Option<BrowserAuth> {
         let i = self.inner.lock().ok()?;
@@ -1042,6 +1350,7 @@ impl AuthorizationServer {
         i.codes
             .entries
             .retain(|_, v| !subjects.contains(&v.owner_id));
+        i.codes.prune_metadata();
         i.pending.retain(|_, p| {
             p.tenant_consent
                 .as_ref()
@@ -1071,12 +1380,84 @@ impl AuthorizationServer {
         );
         self.combined_router(relay, oauth)
     }
+    fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
+        tenant_client_record(
+            db,
+            &i.clients,
+            id,
+            self.dcr,
+            &self.https_redirects,
+            self.cimd.as_ref(),
+        )
+    }
+    fn client_locked(&self, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
+        if !self.tenant_mode {
+            return Ok(i.clients.get(id).cloned());
+        }
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        self.client_with_db(&db, i, id)
+    }
+    fn client_capacity_reached(&self, i: &Inner) -> Result<bool> {
+        Ok(!self.tenant_mode && i.clients.len() >= MAX_CLIENTS)
+    }
+    fn request_registrar(&self, i: &Inner, id: &str) -> Result<Option<ClientMap>> {
+        if !self.tenant_mode {
+            return Ok(None);
+        }
+        let client = self
+            .client_locked(i, id)?
+            .context("missing OAuth registration")?;
+        let mut registrar = ClientMap::new();
+        registrar.register_client(registered(
+            &client,
+            &self.https_redirects,
+            self.cimd.as_ref(),
+        )?);
+        Ok(Some(registrar))
+    }
     fn pairing_clients_locked(
         &self,
         i: &Inner,
         account: Option<AccountId>,
     ) -> Result<Vec<PairingClient>> {
         ensure!(i.tokens.healthy, "authorization storage unavailable");
+        if let Some(account) = account {
+            let db = i
+                .tokens
+                .db
+                .as_ref()
+                .context("tenant issuer database missing")?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tenant issuer database unavailable"))?;
+            let mut eligible: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+            for (id, redirect) in db.tenant_live_bindings(account, Utc::now().timestamp())? {
+                if self
+                    .client_with_db(&db, i, &id)?
+                    .is_some_and(|c| c.redirects.contains(&redirect))
+                {
+                    eligible.entry(id).or_default().insert(redirect);
+                }
+            }
+            let mut clients = Vec::new();
+            for (id, redirects) in eligible {
+                let client = self
+                    .client_with_db(&db, i, &id)?
+                    .context("missing active OAuth client")?;
+                clients.push(PairingClient {
+                    client_id: id,
+                    client_name_unverified: client.name,
+                    active_redirect_uris: redirects.into_iter().collect(),
+                });
+            }
+            clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            return Ok(clients);
+        }
         let db = if account.is_some() {
             let db = i
                 .tokens
@@ -1157,49 +1538,14 @@ impl AuthorizationServer {
     }
     // Browser-only opaque identifier: not a token or raw grant-family UUID.
     fn family_selector(family: Uuid) -> String {
-        STANDARD.encode(digest(&format!("aic-account-family-v1:{family}")))
+        crate::oauth_db::sql_family_selector(family)
     }
 
-    fn account_refresh_families_locked(
-        &self,
-        i: &Inner,
-        account: AccountId,
-    ) -> Result<Vec<(Hash, Stored)>> {
-        let db = i.tokens.db.as_ref().context("tenant store unavailable")?;
-        let db = db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
-        let now = Utc::now();
-        let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (hash, stored) in &i.tokens.refresh {
-            let g = &stored.grant;
-            if g.until <= now
-                || g.scope.to_string() != SCOPE
-                || db.resolve_oauth_subject(&g.owner_id)? != Some(account)
-                || !i
-                    .clients
-                    .get(&g.client_id)
-                    .is_some_and(|c| c.redirects.contains(&g.redirect_uri.to_string()))
-            {
-                continue;
-            }
-            ensure!(
-                seen.insert(stored.family),
-                "duplicate active refresh family"
-            );
-            result.push((*hash, stored.clone()));
-        }
-        result.sort_by_key(|(_, s)| (s.grant.until, s.family));
-        Ok(result)
-    }
-
-    // Browser-only active OAuth authorization list. There is no durable
-    // authorization issuance timestamp in the historical grant schema.
-    pub(crate) fn account_authorized_clients(
+    pub(crate) fn account_authorized_client_page(
         &self,
         h: &HeaderMap,
-    ) -> Result<Option<Vec<serde_json::Value>>> {
+        query: &crate::account_http::ClientPageQuery,
+    ) -> Result<Option<serde_json::Value>> {
         let i = self
             .inner
             .lock()
@@ -1211,39 +1557,71 @@ impl AuthorizationServer {
         let Some(auth) = self.browser_auth_locked(&i, h) else {
             return Ok(None);
         };
-        let clients = self.pairing_clients_locked(&i, Some(auth.principal.account_id()))?;
-        let families = self.account_refresh_families_locked(&i, auth.principal.account_id())?;
-        Ok(Some(
-            clients
+        let account = auth.principal.account_id();
+        let now = Utc::now().timestamp();
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let (ids, previous, next) = if let Some(client) = query.client.as_ref() {
+            (vec![client.clone()], None, None)
+        } else {
+            db.tenant_client_page(
+                account,
+                now,
+                query.after_client.as_deref(),
+                query.before_client.as_deref(),
+            )?
+        };
+        let mut rows = Vec::new();
+        for id in ids {
+            let Some(client) = self.client_with_db(&db, &i, &id)? else {
+                continue;
+            };
+            let callbacks: Vec<_> = db
+                .tenant_client_redirects(account, &id, now)?
                 .into_iter()
-                .map(|c| {
-                    let active: Vec<_> = families
-                        .iter()
-                        .filter(|(_, stored)| stored.grant.client_id == c.client_id)
-                        .map(|(_, stored)| {
-                            json!({
-                                "id": Self::family_selector(stored.family),
-                                "redirect_uri": stored.grant.redirect_uri.to_string(),
-                                "expires_at": stored.grant.until.timestamp()
-                            })
-                        })
-                        .collect();
-                    let expires_at = families
-                        .iter()
-                        .filter(|(_, stored)| stored.grant.client_id == c.client_id)
-                        .map(|(_, stored)| stored.grant.until.timestamp())
-                        .max();
-                    json!({
-                        "client_id": c.client_id,
-                        "client_name_unverified": c.client_name_unverified,
-                        "active_redirect_uris": c.active_redirect_uris,
-                        "authorized_at": null,
-                        "expires_at": expires_at,
-                        "grant_families": active
-                    })
-                })
-                .collect(),
-        ))
+                .filter(|uri| client.redirects.contains(uri))
+                .collect();
+            if callbacks.is_empty() {
+                continue;
+            }
+            let (families, count, expiry, first, last) = db.tenant_family_page(
+                account,
+                &id,
+                now,
+                query.after_family.as_deref(),
+                query.before_family.as_deref(),
+            )?;
+            let mut grants = Vec::new();
+            for row in families {
+                let stored = i.tokens.stored_sql(&row)?;
+                ensure!(
+                    callbacks.contains(&stored.grant.redirect_uri.to_string()),
+                    "invalid current OAuth callback"
+                );
+                grants.push(json!({"id":Self::family_selector(stored.family),"redirect_uri":stored.grant.redirect_uri.to_string(),"expires_at":stored.grant.until.timestamp()}));
+            }
+            let visible = grants.len();
+            let mut row = json!({"client_id":id,"client_name_unverified":client.name,"active_redirect_uris":callbacks,"authorized_at":null,"expires_at":expiry,"grant_families":grants});
+            if count > visible || first.is_some() || last.is_some() {
+                row["grant_family_count"] = json!(count);
+                row["grant_families_previous"] = json!(first);
+                row["grant_families_next"] = json!(last);
+            }
+            rows.push(row);
+        }
+        let mut result = json!({"clients":rows});
+        if let Some(previous) = previous {
+            result["previous_client"] = json!(previous);
+        }
+        if let Some(next) = next {
+            result["next_client"] = json!(next);
+        }
+        Ok(Some(result))
     }
 
     // The exact active refresh family is revalidated under the same issuer
@@ -1283,15 +1661,34 @@ impl AuthorizationServer {
         {
             return Ok(Some(None));
         }
-        let families = self.account_refresh_families_locked(&i, auth.principal.account_id())?;
-        let Some((hash, selected)) = families.into_iter().find(|(_, v)| {
-            v.grant.client_id == client
-                && Self::family_selector(v.family) == selector
-                && v.grant.until.timestamp() == expected_expiry
-        }) else {
-            return Ok(Some(None));
+        let hash = {
+            let db = i
+                .tokens
+                .db
+                .as_ref()
+                .context("tenant store unavailable")?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+            let Some(row) = db.tenant_refresh_by_selector(
+                auth.principal.account_id(),
+                client,
+                selector,
+                Utc::now().timestamp(),
+            )?
+            else {
+                return Ok(Some(None));
+            };
+            let stored = i.tokens.stored_sql(&row)?;
+            if stored.grant.until.timestamp() != expected_expiry
+                || Self::family_selector(stored.family) != selector
+                || !self
+                    .client_with_db(&db, &i, client)?
+                    .is_some_and(|c| c.redirects.contains(&stored.grant.redirect_uri.to_string()))
+            {
+                return Ok(Some(None));
+            }
+            row.token.hash
         };
-        let _ = selected; // selection above is exact; TokenStore revalidates the live hash.
         let expiry = i
             .tokens
             .extend_refresh_family(hash, expected_expiry, days)
@@ -1328,54 +1725,64 @@ impl AuthorizationServer {
             return Ok(None);
         }
         let account = auth.principal.account_id();
-        if !crate::device_binding::valid_client_id(client)
-            || !self
-                .pairing_clients_locked(&i, Some(account))?
-                .iter()
-                .any(|c| c.client_id == client)
-        {
+        if !crate::device_binding::valid_client_id(client) {
+            return Ok(Some(false));
+        }
+        let eligible = {
+            let db = i
+                .tokens
+                .db
+                .as_ref()
+                .context("tenant store unavailable")?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+            match self.client_with_db(&db, &i, client)? {
+                Some(c) => db
+                    .tenant_client_redirects(account, client, Utc::now().timestamp())?
+                    .iter()
+                    .any(|uri| c.redirects.contains(uri)),
+                None => false,
+            }
+        };
+        if !eligible {
             return Ok(Some(false));
         }
         let db = i.tokens.db.clone().context("tenant store unavailable")?;
-        let subjects = (|| -> Result<std::collections::HashSet<String>> {
-            let db = db
+        // Resolve only current outstanding authorization codes (short-lived
+        // memory authority); durable active grants are revoked by account+client
+        // in one indexed SQL mutation, spent replay markers remain.
+        let outcome = (|| -> Result<std::collections::HashSet<String>> {
+            let mut db = db
                 .lock()
                 .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
             let mut subjects = std::collections::HashSet::new();
-            for grant in i
-                .tokens
-                .access
-                .values()
-                .chain(i.tokens.refresh.values())
-                .map(|v| &v.grant)
-                .chain(i.codes.entries.values())
-                .filter(|g| g.client_id == client)
-            {
-                let owner = db
+            for grant in i.codes.entries.values().filter(|g| g.client_id == client) {
+                if db
                     .resolve_oauth_subject(&grant.owner_id)?
-                    .context("unmapped OAuth grant")?;
-                if owner == account {
+                    .context("unmapped OAuth grant")?
+                    == account
+                {
                     subjects.insert(grant.owner_id.clone());
                 }
             }
+            ensure!(
+                db.revoke_account_client_sql(account, client)? > 0,
+                "tenant grant authority unavailable"
+            );
             Ok(subjects)
         })();
-        let subjects = match subjects {
-            Ok(v) if !v.is_empty() => v,
-            _ => {
+        let subjects = match outcome {
+            Ok(v) => v,
+            Err(e) => {
                 i.tokens.healthy = false;
-                anyhow::bail!("tenant grant authority unavailable");
+                return Err(e);
             }
         };
-        let matches =
-            |grant: &Grant| grant.client_id == client && subjects.contains(&grant.owner_id);
-        i.tokens.access.retain(|_, v| !matches(&v.grant));
-        i.tokens.refresh.retain(|_, v| !matches(&v.grant));
-        // Keep spent hashes for replay defense, but remove any approved
-        // unredeemed code and this account's outstanding consent for the client.
         let codes = &mut i.codes;
-        codes.entries.retain(|_, g| !matches(g));
-        codes.days.retain(|h, _| codes.entries.contains_key(h));
+        codes
+            .entries
+            .retain(|_, g| !(g.client_id == client && subjects.contains(&g.owner_id)));
+        codes.prune_metadata();
         i.pending.retain(|_, p| {
             p.client_id != client
                 || !p
@@ -1383,9 +1790,6 @@ impl AuthorizationServer {
                     .as_ref()
                     .is_some_and(|b| b.account == account)
         });
-        i.tokens
-            .persist()
-            .map_err(|_| anyhow::anyhow!("tenant grant revocation unavailable"))?;
         Ok(Some(true))
     }
 
@@ -1399,11 +1803,34 @@ impl AuthorizationServer {
         f: impl FnOnce(&PairingClient) -> R,
     ) -> Result<Option<R>> {
         let i = self.inner.lock().unwrap();
-        let eligible = self.pairing_clients_locked(&i, Some(account))?;
-        Ok(eligible
-            .iter()
-            .find(|c| c.client_id == exact_client_id)
-            .map(f))
+        if !i.tokens.healthy {
+            return Ok(None);
+        }
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let Some(client) = self.client_with_db(&db, &i, exact_client_id)? else {
+            return Ok(None);
+        };
+        let redirects: Vec<_> = db
+            .tenant_client_redirects(account, exact_client_id, Utc::now().timestamp())?
+            .into_iter()
+            .filter(|uri| client.redirects.contains(uri))
+            .collect();
+        if redirects.is_empty() {
+            return Ok(None);
+        }
+        let client = PairingClient {
+            client_id: client.id,
+            client_name_unverified: client.name,
+            active_redirect_uris: redirects,
+        };
+        drop(db);
+        Ok(Some(f(&client)))
     }
 
     pub(crate) fn with_pairing_client_fixture<R>(
@@ -1666,8 +2093,15 @@ async fn register_client(
         return error(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
     };
     let mut i = s.inner.lock().unwrap();
-    if i.clients.len() >= MAX_CLIENTS {
-        return error(StatusCode::TOO_MANY_REQUESTS, "registration_capacity");
+    match s.client_capacity_reached(&i) {
+        Ok(true) => return error(StatusCode::TOO_MANY_REQUESTS, "registration_capacity"),
+        Ok(false) => {}
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
     }
     if !i.tokens.healthy {
         return error(
@@ -1676,26 +2110,62 @@ async fn register_client(
         );
     }
     if let Some(db) = &i.tokens.db {
-        if db.lock().unwrap().save_client(&client).is_err() {
+        let db = db.lock().unwrap();
+        if s.tenant_mode {
+            match db.save_tenant_client_limited(&client, Utc::now().timestamp()) {
+                Ok(true) => {}
+                Ok(false) => return registration_retry(),
+                Err(_) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
+                }
+            }
+        } else if db.save_client(&client).is_err() {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "authorization_storage_unavailable",
             );
         }
     }
-    i.registrar.register_client(registration);
-    i.clients.insert(client.id.clone(), client.clone());
+    if !s.tenant_mode {
+        i.registrar.register_client(registration);
+        i.clients.insert(client.id.clone(), client.clone());
+    }
     response(
         StatusCode::CREATED,
         json!({"client_id":client.id,"client_id_issued_at":client.issued,"client_name":client.name,"redirect_uris":client.redirects,"application_type":client.application_type,"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"],"scope":SCOPE}),
     )
 }
 
+fn registration_retry() -> Response {
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "registration_temporarily_limited",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    response
+}
 fn invalidate_client(s: &AuthorizationServer, id: &str) -> std::result::Result<(), ()> {
     let mut i = s.inner.lock().unwrap();
     i.pending.retain(|_, p| p.client_id != id);
     i.codes.entries.retain(|_, g| g.client_id != id);
+    i.codes.prune_metadata();
     let tokens = &mut i.tokens;
+    if tokens.sql_tenant() {
+        tokens
+            .db
+            .as_ref()
+            .ok_or(())?
+            .lock()
+            .map_err(|_| ())?
+            .revoke_registered_client_sql(id)
+            .map_err(|_| ())?;
+        return Ok(());
+    }
     let old = tokens.access.len() + tokens.refresh.len();
     tokens.access.retain(|_, v| v.grant.client_id != id);
     tokens.refresh.retain(|_, v| v.grant.client_id != id);
@@ -1733,7 +2203,12 @@ async fn ensure_cimd_client(
         }
     };
     let mut i = s.inner.lock().unwrap();
-    if let Some(existing) = i.clients.get(id) {
+    if let Some(existing) = s.client_locked(&i, id).map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        )
+    })? {
         if existing.name == record.name
             && existing.redirects == record.redirects
             && existing.application_type == record.application_type
@@ -1751,7 +2226,12 @@ async fn ensure_cimd_client(
         }
         return Err(error(StatusCode::BAD_REQUEST, "invalid_client"));
     }
-    if i.clients.len() >= MAX_CLIENTS {
+    if s.client_capacity_reached(&i).map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        )
+    })? {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
             "registration_capacity",
@@ -1766,15 +2246,31 @@ async fn ensure_cimd_client(
     let client = registered(&record, &s.https_redirects, Some(policy))
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_client"))?;
     if let Some(db) = &i.tokens.db {
-        db.lock().unwrap().save_client(&record).map_err(|_| {
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "authorization_storage_unavailable",
-            )
-        })?;
+        let db = db.lock().unwrap();
+        if s.tenant_mode {
+            match db.save_tenant_client_limited(&record, Utc::now().timestamp()) {
+                Ok(true) => {}
+                Ok(false) => return Err(registration_retry()),
+                Err(_) => {
+                    return Err(error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    ));
+                }
+            }
+        } else {
+            db.save_client(&record).map_err(|_| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                )
+            })?;
+        }
     }
-    i.registrar.register_client(client);
-    i.clients.insert(id.into(), record);
+    if !s.tenant_mode {
+        i.registrar.register_client(client);
+        i.clients.insert(id.into(), record);
+    }
     Ok(())
 }
 async fn prepare_consent(
@@ -1834,19 +2330,40 @@ async fn prepare_consent(
         return r;
     }
     let mut i = s.inner.lock().unwrap();
-    let Some(client) = i
-        .clients
-        .get(getp(&p, "client_id"))
-        .filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
-        .cloned()
+    let client = match s.client_locked(&i, getp(&p, "client_id")) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
+    };
+    let Some(client) = client.filter(|c| c.redirects.iter().any(|r| r == getp(&p, "redirect_uri")))
     else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let redirect = getp(&p, "redirect_uri").to_owned();
     i.pending.retain(|_, p| p.deadline > Instant::now());
-    if i.pending.len() >= MAX {
+    if !s.tenant_mode && i.pending.len() >= MAX {
         return error(StatusCode::TOO_MANY_REQUESTS, "capacity");
     }
+    let resources = if s.tenant_mode {
+        let estimate = crate::resources::METADATA_BYTES.saturating_add(
+            (query.len() + client.id.len() + client.name.len() + redirect.len()) as u64 * 2,
+        );
+        match crate::resources::global_memory_budget().reserve(estimate) {
+            Ok(v) => Some(Arc::new(v)),
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_temporarily_unavailable",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let id = secret();
     i.pending.insert(
         digest(&id),
@@ -1857,6 +2374,7 @@ async fn prepare_consent(
             query,
             deadline: Instant::now() + StdDuration::from_secs(300),
             tenant_consent: None,
+            _resources: resources,
         },
     );
     drop(i);
@@ -2358,9 +2876,19 @@ async fn decide_inner(
         }
         s.owner_subject.clone()
     };
+    let local_registrar = match s.request_registrar(&i, &pending.client_id) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
+    };
     let Inner {
         registrar, codes, ..
     } = &mut *i;
+    let registrar = local_registrar.as_ref().unwrap_or(&*registrar);
     codes.next_days = Some(grant_days);
     let solicitor = FnSolicitor(move |_: &mut OAuthRequest, _: Solicitation<'_>| {
         if p.allow {
@@ -2489,14 +3017,16 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
     } else if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
         return r;
     }
-    let Some(client) = s
-        .inner
-        .lock()
-        .unwrap()
-        .clients
-        .get(getp(&p, "client_id"))
-        .cloned()
-    else {
+    let client = match s.client_locked(&s.inner.lock().unwrap(), getp(&p, "client_id")) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
+    };
+    let Some(client) = client else {
         return error(
             StatusCode::BAD_REQUEST,
             if compatibility {
@@ -2568,12 +3098,22 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let mut i = s.inner.lock().unwrap();
+    let local_registrar = match s.request_registrar(&i, &client.id) {
+        Ok(v) => v,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
+    };
     let Inner {
         registrar,
         codes,
         tokens,
         ..
     } = &mut *i;
+    let registrar = local_registrar.as_ref().unwrap_or(&*registrar);
     if !tokens.healthy {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2586,10 +3126,26 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
             // A live refresh or tracked spent refresh must already be bound to
             // this exact registered client, owner grant, scope and approved
             // callback. A spent match proceeds to existing replay revocation.
-            if tokens
-                .refresh
-                .get(&hash)
-                .or_else(|| tokens.spent.get(&hash))
+            let stored = match tokens.get_stored(&hash, 1) {
+                Ok(Some(v)) => Some(v),
+                Ok(None) => match tokens.get_stored(&hash, 2) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "authorization_storage_unavailable",
+                        );
+                    }
+                },
+                Err(_) => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
+                }
+            };
+            if stored
+                .as_ref()
                 .is_none_or(|stored| !compatible_refresh_grant(&s, &client, stored))
             {
                 return error(StatusCode::BAD_REQUEST, "invalid_grant");
@@ -2608,11 +3164,16 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         // Public clients are not confidentially authenticated by the library.
         // Enforce the request's client identifier before the library flow,
         // rather than relying on the recovered grant to identify the requester.
-        if tokens
-            .refresh
-            .get(&digest(getp(&p, "refresh_token")))
-            .is_none_or(|v| v.grant.client_id != client.id || v.grant.until <= Utc::now())
-        {
+        let live = match tokens.get_stored(&digest(getp(&p, "refresh_token")), 1) {
+            Ok(v) => v,
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                );
+            }
+        };
+        if live.is_none_or(|v| v.grant.client_id != client.id || v.grant.until <= Utc::now()) {
             return error(StatusCode::BAD_REQUEST, "invalid_grant");
         }
         let ep = Generic {
@@ -2730,8 +3291,15 @@ async fn revoke(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes)
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let mut i = s.inner.lock().unwrap();
-    if !i.clients.contains_key(getp(&p, "client_id")) {
-        return error(StatusCode::BAD_REQUEST, "invalid_client");
+    match s.client_locked(&i, getp(&p, "client_id")) {
+        Ok(Some(_)) => {}
+        Ok(None) => return error(StatusCode::BAD_REQUEST, "invalid_client"),
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
+        }
     }
     if i.tokens
         .revoke(getp(&p, "token"), getp(&p, "client_id"))

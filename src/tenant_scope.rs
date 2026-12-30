@@ -18,6 +18,7 @@ pub(crate) struct BrowserPrincipal {
     account: AccountId,
     csrf: String,
     local: bool,
+    expires: i64,
 }
 impl BrowserPrincipal {
     pub(crate) fn account_id(&self) -> AccountId {
@@ -25,6 +26,9 @@ impl BrowserPrincipal {
     }
     pub(crate) fn csrf(&self) -> &str {
         &self.csrf
+    }
+    pub(crate) fn expires(&self) -> i64 {
+        self.expires
     }
     pub(crate) fn is_local(&self) -> bool {
         self.local
@@ -51,11 +55,12 @@ pub(crate) fn local_browser(
     now: i64,
 ) -> Result<Option<BrowserPrincipal>> {
     ready.verify_auth(auth)?;
-    let store = AccountStore::open(auth)?;
+    let store = AccountStore::initialized(auth);
     Ok(store.session(token, now)?.map(|s| BrowserPrincipal {
         account: s.account(),
         csrf: s.csrf().to_owned(),
         local: true,
+        expires: s.expires(),
     }))
 }
 // The old cookie is a distinct credential format. It belongs only to the
@@ -70,19 +75,19 @@ pub(crate) fn google_browser(
     if !canonical_device_secret(token) {
         return Ok(None);
     }
-    let row: Option<(String, String)> = auth
+    let row: Option<(String, String, i64)> = auth
         .query_row(
             "
-    SELECT s.account_id,s.csrf FROM browser_sessions s
+    SELECT s.account_id,s.csrf,s.expires FROM browser_sessions s
     JOIN tenant_auth_migration m ON m.id=1
     JOIN local_accounts a ON a.id=s.account_id
     WHERE s.hash=?1 AND s.binding=m.legacy_session_binding AND s.expires>?2
     ",
             params![digest(token).as_slice(), now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    row.map(|(id, csrf)| -> Result<_> {
+    row.map(|(id, csrf, expires)| -> Result<_> {
         ensure!(
             canonical_device_secret(&csrf),
             "invalid stored browser CSRF"
@@ -91,6 +96,7 @@ pub(crate) fn google_browser(
             account: AccountId::from_db(&id)?,
             csrf,
             local: false,
+            expires,
         })
     })
     .transpose()

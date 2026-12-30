@@ -1,6 +1,7 @@
 mod account_auth;
 mod account_http;
 mod account_mail;
+mod call_results;
 pub mod calls;
 mod cimd;
 pub mod db;
@@ -12,6 +13,8 @@ pub mod oauth_issuer;
 pub mod oauth_resource;
 mod oidc_login;
 pub mod relay;
+#[path = "file_transfer_resources.rs"]
+mod resources;
 mod storage;
 pub mod support;
 mod tenant_migration;

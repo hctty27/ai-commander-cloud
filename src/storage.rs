@@ -307,7 +307,30 @@ mod postgres_tests {
             Db::open_tenant_prepare_backend(no_sqlite, &prepared, &legacy, Some(&cfg))?;
         let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
+        crate::oauth_db::exercise_sql_tokens(
+            &mut auth,
+            ready.legacy_account(),
+            legacy.oauth_subject,
+        )?;
         let owner = ready.legacy_account();
+        let raw = crate::wire::secret();
+        let csrf = crate::wire::secret();
+        let binding = legacy.session_binding;
+        let hash = crate::wire::digest(&raw);
+        assert!(
+            auth.insert_tenant_browser_session(owner, &hash, binding, &csrf, None, 1000, 1600)?
+        );
+        let principal = auth.browser_principal(&raw, 1500)?.unwrap();
+        assert_eq!(
+            auth.renew_browser_session(&raw, &principal, 1500)?,
+            Some((1500 + 604800, true))
+        );
+        assert_eq!(
+            auth.renew_browser_session(&raw, &principal, 1500)?,
+            Some((1500 + 604800, false))
+        );
+        assert!(auth.revoke_tenant_browser_session(owner, &hash, binding, &csrf, 1501)?);
+        assert_eq!(auth.renew_browser_session(&raw, &principal, 1501)?, None);
         let other = AccountId::new();
         let device = Uuid::new_v4();
         let token = [9; 32];
@@ -345,11 +368,11 @@ mod postgres_tests {
         assert!(relay.tenant_active_calls()?.is_empty());
         assert!(relay.tenant_call(other, call.id)?.is_none());
         assert!(relay.tenant_results(other)?.is_empty());
-        // Exercise the real PostgreSQL JSON ordering, terminal prune transaction
-        // and account predicate at the production retention limit.
+        // Exercise the real PostgreSQL JSON ordering, terminal history preservation
+        // and account predicate across the former count limit.
         let mut oldest = None;
         let mut newest = None;
-        for n in 1..=crate::calls::MAX_RESULTS_PER_ACCOUNT {
+        for n in 1..=512 {
             let mut row = crate::calls::RecordedCall::new(Uuid::new_v4(), device, "ping".into());
             row.created = n as u64;
             assert!(relay.tenant_insert_call(owner, &row)?);
@@ -359,13 +382,13 @@ mod postgres_tests {
             oldest.get_or_insert(row.id);
             newest = Some(row.id);
         }
-        assert!(relay.tenant_call(owner, oldest.unwrap())?.is_none());
+        assert!(relay.tenant_call(owner, oldest.unwrap())?.is_some());
         assert!(relay.tenant_call(owner, newest.unwrap())?.is_some());
         assert!(relay.tenant_call(other, newest.unwrap())?.is_none());
         assert!(relay.tenant_call(owner, call.id)?.is_some());
         assert_eq!(
-            relay.tenant_results(owner)?.len(),
-            crate::calls::MAX_RESULTS_PER_ACCOUNT
+            relay.tenant_result_counts(owner, device, None)?,
+            vec![("completed".into(), 513)]
         );
         assert!(relay.tenant_active_calls()?.is_empty());
         drop(relay);
@@ -377,8 +400,17 @@ mod postgres_tests {
         let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
         relay.set_tenant_ready(&ready)?;
         assert_eq!(ready.legacy_account(), owner);
-        let summaries = relay.tenant_results(owner)?;
-        assert_eq!(summaries.len(), crate::calls::MAX_RESULTS_PER_ACCOUNT);
+        let mut before = None;
+        let mut summaries = Vec::new();
+        loop {
+            let page = relay.tenant_results_page(owner, before, false)?;
+            if page.is_empty() {
+                break;
+            }
+            before = page.last().map(|row| (row.created, row.id));
+            summaries.extend(page);
+        }
+        assert_eq!(summaries.len(), 513);
         assert!(summaries.iter().all(|row| row.result.is_none()));
         assert!(
             summaries
@@ -388,6 +420,34 @@ mod postgres_tests {
         assert_eq!(
             relay.tenant_call(owner, call.id)?.unwrap().result,
             call.result
+        );
+        // New metadata-only rows must not admit payloads or allow the
+        // originating family to change. All old result rows remain readable.
+        let fresh_id = Uuid::new_v4();
+        let mut fresh = crate::calls::RecordedCall::new(fresh_id, device, "read_file".into());
+        let origin = crate::calls::CallOrigin {
+            family: Uuid::new_v4(),
+            client_id_digest: [41; 32],
+        };
+        fresh.ephemeral_result = true;
+        fresh.origin = Some(origin.clone());
+        assert!(relay.tenant_insert_call(owner, &fresh)?);
+        fresh.status = "completed".into();
+        fresh.finish_metadata(Some(42));
+        fresh.result = Some(serde_json::json!("synthetic-private-pg-payload-58"));
+        assert!(relay.tenant_save_call(owner, &fresh).is_err());
+        fresh.result = None;
+        fresh.origin.as_mut().unwrap().family = Uuid::new_v4();
+        assert!(relay.tenant_save_call(owner, &fresh).is_err());
+        fresh.origin = Some(origin.clone());
+        relay.tenant_save_call(owner, &fresh)?;
+        assert_eq!(
+            relay.tenant_result_counts_for(owner, device, None, Some(&origin))?,
+            vec![("completed".into(), 514)]
+        );
+        assert_eq!(
+            relay.tenant_result_counts(owner, device, None)?,
+            vec![("completed".into(), 513)]
         );
         assert_eq!(
             relay.tenant_devices()?[0].1.alias.as_deref(),
@@ -407,6 +467,15 @@ mod postgres_tests {
         // Direct database constraints must also reject reparenting and
         // unowned rows; an application-level check alone is not sufficient.
         let c = Connection::postgres(&cfg, Schema::Relay)?;
+        let raw: String = c.query_row(
+            "SELECT record_json FROM remote_calls WHERE id=?1",
+            [fresh_id.to_string()],
+            |r| r.get(0),
+        )?;
+        assert!(!raw.contains("synthetic-private-pg-payload-58"));
+        let metadata: serde_json::Value = serde_json::from_str(&raw)?;
+        assert!(metadata["result"].is_null() && metadata["ephemeral_result"] == true);
+        assert_eq!(metadata["duration_ms"], 42);
         assert!(
             c.execute(
                 "UPDATE devices SET account_id=?1 WHERE id=?2",

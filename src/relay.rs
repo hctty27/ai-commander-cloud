@@ -4,10 +4,16 @@ mod dashboard_assets;
 mod device_group_http;
 #[path = "release_channel.rs"]
 mod release_channel;
+#[path = "runtime_family.rs"]
+mod runtime_family;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
-use crate::calls::{MAX_ACTIVE_CALLS, MAX_ACTIVE_PER_ACCOUNT, RecordedCall};
+use crate::call_results::{MAX_RESULT_BYTES, PreparedResult, ResultAuthority, ResultCache};
+use crate::calls::{CallOrigin, RecordedCall};
+use crate::resources::{METADATA_BYTES, MemoryReservation, global_memory_budget};
+#[path = "call_scheduler.rs"]
+mod call_scheduler;
 use crate::db::{Db, DevicePlatform};
 use crate::support::Support;
 use crate::{
@@ -24,10 +30,10 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::Request,
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -51,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -73,12 +80,14 @@ enum Scope {
 struct Access {
     scope: Scope,
     client: Option<String>,
+    grant: Option<crate::oauth_issuer::TransferGrant>,
 }
 impl Access {
     fn fixture(client: Option<&str>) -> Self {
         Self {
             scope: Scope::Fixture,
             client: client.map(str::to_owned),
+            grant: None,
         }
     }
     fn client_id(&self) -> Option<&str> {
@@ -110,6 +119,14 @@ pub struct Relay {
     oauth: Option<crate::oauth_resource::OAuthResource>,
     pairing_issuer: Option<crate::oauth_issuer::AuthorizationServer>,
     file_transfers: Arc<file_transfer::TransferStore>,
+    call_scheduler: Arc<call_scheduler::FairCalls>,
+    result_cache: Arc<ResultCache>,
+    runtime_families: Arc<runtime_family::Registry>,
+}
+struct CallResources {
+    _memory: MemoryReservation,
+    _disk: Option<crate::resources::DiskReservation>,
+    started: Instant,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -119,6 +136,7 @@ struct Inner {
     audit: HashMap<Scope, VecDeque<Audit>>,
     // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
+    call_resources: HashMap<Uuid, Arc<CallResources>>,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
     db: Option<Db>,
@@ -140,17 +158,6 @@ impl Inner {
                 .tenant_db()?
                 .tenant_call(account, id)?
                 .map(|record| OwnedCall { scope, record })),
-        }
-    }
-    fn result_summaries(&self, scope: Scope) -> Result<Vec<OwnedCall>> {
-        match scope {
-            Scope::Fixture => Ok(Vec::new()),
-            Scope::Tenant(account) => Ok(self
-                .tenant_db()?
-                .tenant_results(account)?
-                .into_iter()
-                .map(|record| OwnedCall { scope, record })
-                .collect()),
         }
     }
 }
@@ -255,7 +262,11 @@ struct Connection {
     queue: mpsc::Sender<Dispatch>,
     transfer_queue: Option<mpsc::Sender<file_transfer::TransferDispatch>>,
     transfer_direct: bool,
+    // Ephemeral authenticated socket observation, not a self-reported IP.
+    transfer_public_ip: Option<IpAddr>,
     transfer_extended: bool,
+    resource_streaming: bool,
+    family_runtime: bool,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -265,10 +276,20 @@ enum ConnectionStop {
     Revoked,
     Shutdown,
 }
+#[derive(Debug)]
+enum DispatchReply {
+    Result(Value),
+    Interrupted,
+}
+impl From<Value> for DispatchReply {
+    fn from(value: Value) -> Self {
+        Self::Result(value)
+    }
+}
 struct Dispatch {
     access: Access,
     job: Job,
-    reply: oneshot::Sender<Value>,
+    reply: oneshot::Sender<DispatchReply>,
 }
 // Only the independently tested native file, owned terminal and guarded
 // search kernel contract is routable. URL/document worker/config/history/system process
@@ -431,12 +452,16 @@ impl Relay {
             oauth: None,
             pairing_issuer: None,
             file_transfers: Arc::new(file_transfer::TransferStore::default()),
+            call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
+            result_cache: Arc::new(ResultCache::default()),
+            runtime_families: Arc::new(runtime_family::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
                 full_handshake_slots: HashMap::new(),
                 audit: HashMap::new(),
                 calls: HashMap::new(),
+                call_resources: HashMap::new(),
                 reviews: HashMap::new(),
                 support: HashMap::new(),
                 db: None,
@@ -528,15 +553,21 @@ impl Relay {
                 }
             }
             if s.tenant {
-                for (account, mut call) in db.tenant_active_calls()? {
-                    ensure!(
-                        i.devices
-                            .get(&call.device)
-                            .is_some_and(|d| d.scope == Scope::Tenant(account)),
-                        "call tenant/device mismatch"
-                    );
-                    call.interrupt();
-                    db.tenant_save_call(account, &call)?;
+                loop {
+                    let batch = db.tenant_active_calls()?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (account, mut call) in batch {
+                        ensure!(
+                            i.devices
+                                .get(&call.device)
+                                .is_some_and(|d| d.scope == Scope::Tenant(account)),
+                            "call tenant/device mismatch"
+                        );
+                        call.interrupt();
+                        db.tenant_save_call(account, &call)?;
+                    }
                 }
             } else {
                 for mut record in db.calls()? {
@@ -812,6 +843,7 @@ impl Relay {
                 get(release_channel::linux_metadata).head(reject_install_head),
             )
             .route("/admin/session", get(admin_session_status))
+            .route("/admin/session/renew", post(admin_session_renew))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(oauth_metadata),
@@ -942,7 +974,7 @@ impl Relay {
                 }
             }
         }
-        json!(
+        let mut result = json!(
             i.devices
                 .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)
@@ -983,7 +1015,11 @@ impl Relay {
                     row
                 })
                 .collect::<Vec<_>>()
-        )
+        );
+        drop(i);
+        self.runtime_families
+            .annotate(self, &mut result, scope, None);
+        result
     }
     fn list_mcp_scoped(&self, access: &Access) -> Value {
         let i = self.inner.lock().unwrap();
@@ -1002,7 +1038,7 @@ impl Relay {
                 latest.entry(id).or_insert(entry);
             }
         }
-        json!(
+        let mut result = json!(
             i.devices
                 .iter()
                 .filter(|(_, d)| !d.revoked && d.allows(access))
@@ -1020,10 +1056,21 @@ impl Relay {
                     if let Some(platform) = d.platform {
                         row["platform"] = json!(platform.as_str());
                     }
+                    if d.wire_ready()
+                        && d.conn
+                            .as_ref()
+                            .is_some_and(|c| c.runtime.is_some() && c.resource_streaming)
+                    {
+                        row["resource_streaming"] = json!(true);
+                    }
                     row
                 })
                 .collect::<Vec<_>>()
-        )
+        );
+        drop(i);
+        self.runtime_families
+            .annotate(self, &mut result, access.scope, Some(access));
+        result
     }
     #[cfg(test)]
     fn list(&self) -> Value {
@@ -1113,22 +1160,48 @@ impl Relay {
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
         // access, not monthly, all-time, per-user billing or token usage.
-        let history = i.result_summaries(access.scope);
-        let available = i.healthy && history.is_ok();
-        let history = history.unwrap_or_default();
-        for call in i.calls.values().chain(&history).filter(|call| {
-            i.devices.get(&call.device).is_some_and(|d| {
-                !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
-            })
+        let mut available = i.healthy;
+        let slot = |status: &str| match status {
+            "pending" => 0,
+            "executing" => 1,
+            "completed" => 2,
+            "failed" => 3,
+            "interrupted" => 4,
+            _ => 5,
+        };
+        for call in i.calls.values().filter(|call| {
+            Self::origin_matches(call, access)
+                && i.devices.get(&call.device).is_some_and(|d| {
+                    !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
+                })
         }) {
-            counts[match call.status.as_str() {
-                "pending" => 0,
-                "executing" => 1,
-                "completed" => 2,
-                "failed" => 3,
-                "interrupted" => 4,
-                _ => 5,
-            }] += 1;
+            counts[slot(&call.status)] += 1;
+        }
+        if let Scope::Tenant(account) = access.scope {
+            for (id, d) in i
+                .devices
+                .iter()
+                .filter(|(_, d)| !d.revoked && d.wire_ready() && d.allows(access))
+            {
+                match i.tenant_db().and_then(|db| {
+                    db.tenant_result_counts_for(
+                        account,
+                        *id,
+                        d.binding_stamp().as_ref(),
+                        access.grant.as_ref().map(CallOrigin::from_grant).as_ref(),
+                    )
+                }) {
+                    Ok(rows) => {
+                        for (status, count) in rows {
+                            counts[slot(&status)] = counts[slot(&status)].saturating_add(count);
+                        }
+                    }
+                    Err(_) => {
+                        available = false;
+                        break;
+                    }
+                }
+            }
         }
         let total: usize = counts.iter().sum();
         let usage = if available {
@@ -1275,12 +1348,80 @@ impl Relay {
         }
         if matches!(c.scope, Scope::Tenant(_)) && c.terminal() {
             i.calls.remove(&c.id);
+            i.call_resources.remove(&c.id);
         } else {
             i.calls.insert(c.id, c);
         }
         true
     }
+    fn origin_matches(call: &OwnedCall, access: &Access) -> bool {
+        if !call.ephemeral_result {
+            return true; // Existing records keep their original scope.
+        }
+        match (&call.origin, &access.grant) {
+            (Some(origin), Some(grant)) => {
+                access.scope == Scope::Tenant(grant.account)
+                    && access.client_id() == Some(grant.client_id.as_str())
+                    && origin == &CallOrigin::from_grant(grant)
+            }
+            // Browser-owner control calls may record status only; remote
+            // MCP always has an exact authenticated live OAuth family.
+            (None, None) => access.client_id().is_none(),
+            _ => false,
+        }
+    }
+    fn result_authority(call: &OwnedCall) -> Option<ResultAuthority> {
+        let Scope::Tenant(account) = call.scope else {
+            return None;
+        };
+        Some(ResultAuthority {
+            account,
+            origin: call.origin.clone()?,
+            device: call.device,
+            binding: call.binding_stamp.clone(),
+        })
+    }
     fn call_result_scoped(&self, id: Uuid, access: &Access) -> Value {
+        if self.tenant && access.grant.is_some() {
+            let authorize = || {
+                self.with_current_access(access, |i| Self::authorized_call(i, id, access, true))
+                    .unwrap_or_else(|| Err(fail("unknown or expired call_id")))
+            };
+            let mut call = match authorize() {
+                Ok(call) => call,
+                Err(error) => return error,
+            };
+            if !call.ephemeral_result || !call.terminal() {
+                return call.as_tool_result();
+            }
+            let Some(authority) = Self::result_authority(&call) else {
+                return call.as_tool_result();
+            };
+            let Some(data) = self.result_cache.lookup(id, &authority) else {
+                return call.as_tool_result();
+            };
+            // Scratch/cache read is never under the global relay or issuer
+            // lock. Recheck exact current authorization before delivery.
+            let Some(value) = data.read() else {
+                return call.as_tool_result();
+            };
+            return self
+                .with_current_access(access, |i| {
+                    call = match Self::authorized_call(i, id, access, true) {
+                        Ok(call) => call,
+                        Err(error) => return error,
+                    };
+                    if Self::result_authority(&call).as_ref() == Some(&authority)
+                        && call.ephemeral_result
+                        && call.terminal()
+                        && self.result_cache.touch(id, &authority, &data)
+                    {
+                        call.result = Some(value);
+                    }
+                    call.as_tool_result()
+                })
+                .unwrap_or_else(|| fail("unknown or expired call_id"));
+        }
         if let Some(client) = access.client_id() {
             if let Ok(Some(result)) = self.with_pairing_client_scoped(access.scope, client, |_| {
                 Self::call_result_inner(&self.inner.lock().unwrap(), id, access, true)
@@ -1291,27 +1432,46 @@ impl Relay {
         Self::call_result_inner(&self.inner.lock().unwrap(), id, access, false)
     }
     fn call_result_inner(i: &Inner, id: Uuid, access: &Access, bound_authorized: bool) -> Value {
+        match Self::authorized_call(i, id, access, bound_authorized) {
+            Ok(call) => call.as_tool_result(),
+            Err(error) => error,
+        }
+    }
+    fn authorized_call(
+        i: &Inner,
+        id: Uuid,
+        access: &Access,
+        bound_authorized: bool,
+    ) -> std::result::Result<OwnedCall, Value> {
         let c = match i.call(access.scope, id) {
             Ok(Some(c)) => c,
-            Ok(None) => return fail("unknown or expired call_id"),
-            Err(_) => return fail("call storage unavailable; do not retry the operation"),
+            Ok(None) => return Err(fail("unknown or expired call_id")),
+            Err(_) => return Err(fail("call storage unavailable; do not retry the operation")),
         };
         let Some(d) = i.devices.get(&c.device).filter(|d| d.scope == access.scope) else {
-            return fail("unknown or expired call_id");
+            return Err(fail("unknown or expired call_id"));
         };
         if (d.binding.is_some() && (!bound_authorized || !i.healthy))
             || !d.wire_ready()
             || !d.allows(access)
             || !d.call_binding_matches(&c)
+            || !Self::origin_matches(&c, access)
         {
-            return fail("unknown or expired call_id");
+            return Err(fail("unknown or expired call_id"));
         }
         if d.revoked {
-            return fail("device has been revoked");
+            return Err(fail("device has been revoked"));
         }
-        c.as_tool_result()
+        Ok(c)
     }
     fn recent_deferred_scoped(&self, limit: usize, access: &Access) -> Value {
+        if self.tenant && access.grant.is_some() {
+            return self
+                .with_current_access(access, |i| {
+                    Self::recent_deferred_inner(i, limit, access, true)
+                })
+                .unwrap_or_else(|| fail("call authorization unavailable"));
+        }
         if let Some(client) = access.client_id() {
             if let Some(result) = self
                 .with_pairing_client_scoped(access.scope, client, |_| {
@@ -1331,27 +1491,58 @@ impl Relay {
         access: &Access,
         bound_authorized: bool,
     ) -> Value {
-        let Ok(history) = i.result_summaries(access.scope) else {
-            return fail("call storage unavailable");
+        let limit = limit.clamp(1, 50);
+        let allowed = |r: &OwnedCall| {
+            r.scope == access.scope
+                && Self::origin_matches(r, access)
+                && r.deferred
+                && i.devices.get(&r.device).is_some_and(|d| {
+                    !d.revoked
+                        && (d.binding.is_none() || (bound_authorized && i.healthy))
+                        && d.wire_ready()
+                        && d.allows(access)
+                        && d.call_binding_matches(r)
+                })
         };
-        let mut rows = i
-            .calls
-            .values()
-            .chain(&history)
-            .filter(|r| {
-                r.scope == access.scope
-                    && r.deferred
-                    && i.devices.get(&r.device).is_some_and(|d| {
-                        !d.revoked
-                            && (d.binding.is_none() || (bound_authorized && i.healthy))
-                            && d.wire_ready()
-                            && d.allows(access)
-                            && d.call_binding_matches(r)
-                    })
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
-        rows.truncate(limit.clamp(1, 50));
+        // Keep only the requested technical page in memory even during a
+        // large live queue. Historical pages are ordered in the database.
+        let mut rows = Vec::with_capacity(limit + 1);
+        for r in i.calls.values().filter(|r| allowed(r)) {
+            rows.push(r.clone());
+            rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+            rows.truncate(limit);
+        }
+        if let Scope::Tenant(account) = access.scope {
+            let mut before = None;
+            let mut found = 0;
+            while found < limit {
+                let Ok(page) = i
+                    .tenant_db()
+                    .and_then(|db| db.tenant_results_page(account, before, true))
+                else {
+                    return fail("call storage unavailable");
+                };
+                if page.is_empty() {
+                    break;
+                }
+                before = page.last().map(|r| (r.created, r.id));
+                for record in page {
+                    let r = OwnedCall {
+                        scope: access.scope,
+                        record,
+                    };
+                    if allowed(&r) {
+                        rows.push(r);
+                        found += 1;
+                        if found == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+            rows.truncate(limit);
+        }
         ok(json!(rows.into_iter().map(|r| r.overview()).collect::<Vec<_>>()).to_string())
     }
     #[cfg(test)]
@@ -1422,7 +1613,18 @@ impl Relay {
         match access.scope {
             Scope::Fixture if !self.tenant => Some(f(&mut self.inner.lock().unwrap())),
             Scope::Tenant(_) if self.tenant => {
-                if let Some(client) = access.client_id() {
+                if let Some(grant) = access.grant.as_ref() {
+                    if access.scope != Scope::Tenant(grant.account)
+                        || access.client_id() != Some(grant.client_id.as_str())
+                    {
+                        return None;
+                    }
+                    self.pairing_issuer
+                        .as_ref()?
+                        .with_transfer_grant(grant, || f(&mut self.inner.lock().unwrap()))
+                        .ok()
+                        .flatten()
+                } else if let Some(client) = access.client_id() {
                     self.with_pairing_client_scoped(access.scope, client, |_| {
                         f(&mut self.inner.lock().unwrap())
                     })
@@ -1449,19 +1651,20 @@ impl Relay {
         id: Uuid,
         access: &Access,
     ) -> bool {
-        self.with_current_runtime(stamp, |i| {
-            if !i
-                .devices
-                .get(&stamp.device_id())
-                .is_some_and(|d| d.allows(access))
+        let mark = |i: &mut Inner| {
+            if !Self::runtime_caller_current(i, stamp, access)
                 || i.calls.get(&id).is_none_or(|c| c.scope != access.scope)
             {
-                return None;
+                return false;
             }
             Self::mark_executing_inner(i, stamp.device_id(), stamp.session_generation(), id)
-                .then_some(())
-        })
-        .is_some()
+        };
+        if self.tenant {
+            self.with_current_access(access, mark).unwrap_or(false)
+        } else {
+            self.with_current_runtime(stamp, |i| Some(mark(i)))
+                .unwrap_or(false)
+        }
     }
     #[cfg(test)]
     fn mark_executing(&self, device: Uuid, generation: Uuid, id: Uuid) -> bool {
@@ -1612,6 +1815,13 @@ impl Relay {
                 );
                 return Err(fail("device not paired, revoked or offline"));
             };
+            if crate::local_tool_catalog::requires_resource_streaming(&tool, &job.args)
+                && (c.runtime.is_none() || !c.resource_streaming)
+            {
+                return Err(fail(
+                    "selected device does not support resource streaming; update the Agent",
+                ));
+            }
             // Runtime transport has its own fixed capability set and no
             // legacy review authority or owner-shutdown Job.
             if c.scope != access.scope {
@@ -1624,6 +1834,12 @@ impl Relay {
             }
             if c.runtime != snapshot {
                 return Err(fail("device connection changed; nothing ran"));
+            }
+            if c.update
+                .as_ref()
+                .is_some_and(web_update::ConnectionUpdates::in_flight)
+            {
+                return Err(fail("device update pending; call was not dispatched"));
             }
             // Legacy persistent tool history has no grant epoch yet. Full-runtime
             // OS-user devices keep strictly per-connection in-memory history scoped
@@ -1649,18 +1865,34 @@ impl Relay {
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
             if let Scope::Tenant(account) = scope {
-                if i.calls.len() >= MAX_ACTIVE_CALLS
-                    || i.calls.values().filter(|r| r.scope == scope).count()
-                        >= MAX_ACTIVE_PER_ACCOUNT
-                {
-                    return Err(fail("remote queue capacity reached"));
-                }
+                record.ephemeral_result = true;
+                record.origin = access.grant.as_ref().map(CallOrigin::from_grant);
+                let estimated = serde_json::to_vec(&job.args)
+                    .ok()
+                    .and_then(|v| (v.len() as u64).checked_mul(2))
+                    .and_then(|bytes| bytes.checked_add(METADATA_BYTES));
+                let Some(reservation) =
+                    estimated.and_then(|bytes| global_memory_budget().reserve(bytes).ok())
+                else {
+                    return Err(fail("host memory pressure; call was not dispatched"));
+                };
+                let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
+                    return Err(fail("database disk pressure; call was not dispatched"));
+                };
                 match i
                     .tenant_db()
                     .and_then(|db| db.tenant_insert_call(account, &record))
                 {
                     Ok(true) => {
                         i.calls.insert(id, OwnedCall { scope, record });
+                        i.call_resources.insert(
+                            id,
+                            Arc::new(CallResources {
+                                _memory: reservation,
+                                _disk: disk,
+                                started: Instant::now(),
+                            }),
+                        );
                     }
                     Ok(false) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {
@@ -1691,8 +1923,18 @@ impl Relay {
             Ok(c)
         };
         let prepared = if let Some(stamp) = snapshot.as_ref() {
-            self.with_current_runtime(stamp, |i| Some(prepare(i)))
-                .unwrap_or_else(|| Err(fail("device runtime authorization unavailable")))
+            let checked = |i: &mut Inner| {
+                if !Self::runtime_caller_current(i, stamp, &access) {
+                    return None;
+                }
+                Some(prepare(i))
+            };
+            let result = if self.tenant {
+                self.with_current_access(&access, checked).flatten()
+            } else {
+                self.with_current_runtime(stamp, checked)
+            };
+            result.unwrap_or_else(|| Err(fail("device runtime authorization unavailable")))
         } else {
             self.with_current_access(&access, prepare)
                 .unwrap_or_else(|| Err(fail("device authorization unavailable")))
@@ -1704,7 +1946,9 @@ impl Relay {
         let relay = self.clone();
         let (final_tx, mut final_rx) = oneshot::channel();
         let actor = access.clone();
+        let resources = self.inner.lock().unwrap().call_resources.get(&id).cloned();
         tokio::spawn(async move {
+            let _resources = resources;
             let result = relay.run_call(device, tool, job, c, actor).await;
             let _ = final_tx.send(result);
         });
@@ -1740,7 +1984,15 @@ impl Relay {
                     result
                 };
                 if let Some(stamp) = snapshot.as_ref() {
-                    self.with_current_runtime(stamp, |i| Some(defer(i))).unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
+                    let checked = |i: &mut Inner| {
+                        Self::runtime_caller_current(i, stamp, &access).then(|| defer(i))
+                    };
+                    let done = if self.tenant {
+                        self.with_current_access(&access, checked).flatten()
+                    } else {
+                        self.with_current_runtime(stamp, checked)
+                    };
+                    done.unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
                 } else {
                     self.with_current_access(&access, defer).unwrap_or_else(|| {
                         fail(
@@ -1748,6 +2000,89 @@ impl Relay {
                         )
                     })
                 }
+            }
+        }
+    }
+    fn runtime_caller_current(i: &Inner, stamp: &FullRuntimeStamp, access: &Access) -> bool {
+        i.healthy
+            && i.devices.get(&stamp.device_id()).is_some_and(|d| {
+                !d.revoked
+                    && d.wire_ready()
+                    && d.allows(access)
+                    && d.binding.as_ref().and_then(|b| b.access_grant()).as_ref()
+                        == Some(stamp.access_grant())
+                    && d.conn.as_ref().is_some_and(|c| {
+                        c.scope == access.scope
+                            && c.generation == stamp.session_generation()
+                            && c.runtime.as_ref() == Some(stamp)
+                    })
+            })
+    }
+    fn queued_call_current(
+        &self,
+        device: Uuid,
+        c: &Connection,
+        access: &Access,
+        owner_shutdown: bool,
+    ) -> bool {
+        self.with_current_access(access, |i| {
+            if let Some(stamp) = c.runtime.as_ref() {
+                Self::runtime_caller_current(i, stamp, access)
+            } else {
+                i.healthy
+                    && i.devices.get(&device).is_some_and(|d| {
+                        !d.revoked
+                            && d.wire_ready()
+                            && (d.allows(access) || owner_shutdown)
+                            && d.conn.as_ref().is_some_and(|current| {
+                                current.generation == c.generation && current.scope == access.scope
+                            })
+                    })
+            }
+        }) == Some(true)
+    }
+    async fn run_tenant_call(
+        &self,
+        device: Uuid,
+        job: Job,
+        c: &Connection,
+        access: &Access,
+        account: AccountId,
+    ) -> std::result::Result<(DispatchReply, MemoryReservation), ()> {
+        let owner_shutdown = job.tool == "shutdown" && access.client_id().is_none();
+        let current = || self.queued_call_current(device, c, access, owner_shutdown);
+        let mut permit = std::pin::pin!(c.queue.reserve());
+        let permit = loop {
+            if !current() {
+                return Err(());
+            }
+            tokio::select! {
+                result = &mut permit => break result.map_err(|_| ())?,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
+        };
+        let working = self
+            .call_scheduler
+            .acquire(account, job.id, current)
+            .await
+            .map_err(|_| ())?;
+        if !current() {
+            return Err(());
+        }
+        let (tx, mut rx) = oneshot::channel();
+        permit.send(Dispatch {
+            access: access.clone(),
+            job,
+            reply: tx,
+        });
+        // Native exchange owns its execution/transport timeout. Queue waiting
+        // does not consume it. A revoked/disconnected job is never replayed.
+        loop {
+            tokio::select! {
+                result = &mut rx => return result.map(|value| (value, working)).map_err(|_| ()),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if !current() { return Err(()); }
+                },
             }
         }
     }
@@ -1760,50 +2095,84 @@ impl Relay {
         access: Access,
     ) -> Value {
         let id = job.id;
-        let (tx, rx) = oneshot::channel();
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
-            if c.runtime
-                .as_ref()
-                .is_some_and(|stamp| self.with_current_runtime(stamp, |_| Some(())).is_none())
-            {
-                return Err(());
-            }
-            if c.scope != access.scope
-                || (c.runtime.is_none()
-                    && self.with_current_access(&access, |i| {
-                        i.devices.get(&device).is_some_and(|d| {
-                            d.scope == access.scope
-                                && !d.revoked
-                                && d.conn.as_ref().is_some_and(|current| {
-                                    current.generation == c.generation
-                                        && current.scope == access.scope
-                                })
-                        })
-                    }) != Some(true))
-            {
-                return Err(());
-            }
-            c.queue
-                .send(Dispatch {
-                    access: access.clone(),
-                    job,
-                    reply: tx,
-                })
+        let mut retained_memory = None;
+        let result = if let Scope::Tenant(account) = access.scope {
+            self.run_tenant_call(device, job, &c, &access, account)
                 .await
-                .map_err(|_| ())?;
-            rx.await.map_err(|_| ())
-        })
-        .await;
-        let result = match result {
-            Ok(Ok(v)) => v,
+                .map(|(value, memory)| {
+                    retained_memory = Some(memory);
+                    value
+                })
+        } else {
+            let (tx, rx) = oneshot::channel();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                if c.runtime
+                    .as_ref()
+                    .is_some_and(|stamp| self.with_current_runtime(stamp, |_| Some(())).is_none())
+                {
+                    return Err(());
+                }
+                if c.scope != access.scope
+                    || (c.runtime.is_none()
+                        && self.with_current_access(&access, |i| {
+                            i.devices.get(&device).is_some_and(|d| {
+                                d.scope == access.scope
+                                    && !d.revoked
+                                    && d.conn.as_ref().is_some_and(|current| {
+                                        current.generation == c.generation
+                                            && current.scope == access.scope
+                                    })
+                            })
+                        }) != Some(true))
+                {
+                    return Err(());
+                }
+                c.queue
+                    .send(Dispatch {
+                        access: access.clone(),
+                        job,
+                        reply: tx,
+                    })
+                    .await
+                    .map_err(|_| ())?;
+                rx.await.map_err(|_| ())
+            })
+            .await
+            .map_err(|_| ())
+            .and_then(|r| r)
+        };
+        let _retained_memory = retained_memory;
+        let interrupted = c.family_runtime && !matches!(&result, Ok(DispatchReply::Result(_)));
+        let mut result = match result {
+            Ok(DispatchReply::Result(v)) => v,
             _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
+        };
+        let mut encoded = serde_json::to_vec(&result).ok();
+        if encoded
+            .as_ref()
+            .is_none_or(|bytes| bytes.len() > MAX_RESULT_BYTES)
+        {
+            result = fail("result exceeds protocol response bound; command was not repeated");
+            encoded = serde_json::to_vec(&result).ok();
+        }
+        // This memory/scratch work is outside global relay and issuer locks.
+        // It is only installed after the exact current authority and durable
+        // completion transaction both succeed. Its absence does not fail
+        // an already-executed task or change its immediate result.
+        let mut prepared = if self.tenant && access.grant.is_some() {
+            encoded.and_then(PreparedResult::stage)
+        } else {
+            None
         };
         if let Some(stamp) = c.runtime.as_ref() {
             // Never persist or return a runtime reply after selected client
             // authorization/generation changes. The generic uncertain result
             // carries no peer output even when side effects already occurred.
             let mut value = Some(result);
-            if let Some(done) = self.with_current_runtime(stamp, |i| {
+            let finish = |i: &mut Inner| {
+                if !Self::runtime_caller_current(i, stamp, &access) {
+                    return None;
+                }
                 Some(Self::finish_call(
                     i,
                     device,
@@ -1812,8 +2181,17 @@ impl Relay {
                     &c,
                     value.take().unwrap(),
                     true,
+                    interrupted,
+                    prepared.take(),
+                    &self.result_cache,
                 ))
-            }) {
+            };
+            let done = if self.tenant {
+                self.with_current_access(&access, finish).flatten()
+            } else {
+                self.with_current_runtime(stamp, finish)
+            };
+            if let Some(done) = done {
                 return done;
             }
             let mut i = self.inner.lock().unwrap();
@@ -1825,11 +2203,25 @@ impl Relay {
                 &c,
                 fail("runtime authorization changed"),
                 false,
+                interrupted,
+                None,
+                &self.result_cache,
             );
         }
         let mut value = Some(result);
         if let Some(done) = self.with_current_access(&access, |i| {
-            Self::finish_call(i, device, &tool, id, &c, value.take().unwrap(), true)
+            Self::finish_call(
+                i,
+                device,
+                &tool,
+                id,
+                &c,
+                value.take().unwrap(),
+                true,
+                interrupted,
+                prepared.take(),
+                &self.result_cache,
+            )
         }) {
             return done;
         }
@@ -1841,6 +2233,9 @@ impl Relay {
             &c,
             fail("device authorization changed"),
             false,
+            interrupted,
+            None,
+            &self.result_cache,
         )
     }
     fn finish_call(
@@ -1851,6 +2246,9 @@ impl Relay {
         c: &Connection,
         result: Value,
         authorization_current: bool,
+        interrupted: bool,
+        prepared: Option<PreparedResult>,
+        result_cache: &Arc<ResultCache>,
     ) -> Value {
         let Some(mut record) = i.calls.get(&id).filter(|r| r.scope == c.scope).cloned() else {
             return fail("call record unavailable");
@@ -1874,27 +2272,46 @@ impl Relay {
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
-        let encoded = serde_json::to_vec(&result)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        let result = if encoded <= 1024 * 1024 {
-            result
-        } else {
-            fail("result exceeds preview retention bound; command was not repeated")
-        };
-        record.status = if result["isError"] == true {
+        let interrupted = c.family_runtime && (interrupted || !still || !authorization_current);
+        let outcome_unknown = interrupted && record.status == "executing";
+        record.status = if interrupted {
+            "interrupted".into()
+        } else if result["isError"] == true {
             "failed".into()
         } else {
             "completed".into()
         };
-        record.result = Some(result.clone());
+        record.outcome_uncertain = outcome_unknown;
+
+        let cache_authority = if record.ephemeral_result && still && authorization_current {
+            Self::result_authority(&record)
+        } else {
+            None
+        };
+        if record.ephemeral_result {
+            record.result = None;
+            let duration = i
+                .call_resources
+                .get(&id)
+                .map(|r| u64::try_from(r.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            record.finish_metadata(duration);
+        } else {
+            record.result = Some(result.clone());
+        }
         let saved = Self::remember(i, record);
+        if saved {
+            if let (Some(authority), Some(data)) = (cache_authority, prepared) {
+                result_cache.insert(id, authority, data);
+            }
+        }
         audit(
             i,
             Some(device),
             "tool_call",
             Some(tool),
-            if saved && result["isError"] != true {
+            if saved && interrupted {
+                "interrupted"
+            } else if saved && result["isError"] != true {
                 "completed"
             } else {
                 "failed"
@@ -2367,6 +2784,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
             Some(p) => {
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
+                "session_renew_after":(p.expires()-chrono::Utc::now().timestamp()-86400).max(0),
                 "authorized_clients":true,"device_groups":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
@@ -2392,6 +2810,33 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
         Json(value),
     )
         .into_response()
+}
+async fn admin_session_renew(State(s): State<Relay>, h: HeaderMap) -> Response {
+    let Some((renew_after, cookie)) = s
+        .pairing_issuer
+        .as_ref()
+        .filter(|_| s.tenant)
+        .and_then(|issuer| issuer.renew_browser_session(&h))
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error":"invalid_session"})),
+        )
+            .into_response();
+    };
+    let mut response = (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"session_renew_after":renew_after})),
+    )
+        .into_response();
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            axum::http::HeaderValue::from_str(&cookie).expect("validated session cookie"),
+        );
+    }
+    response
 }
 fn pair_visible(pair: &Pending, scope: Scope, code: &str) -> bool {
     pair.user_code == code
@@ -2582,6 +3027,7 @@ async fn disconnect_device(
             Access {
                 scope,
                 client: None,
+                grant: None,
             },
             true,
         )
@@ -2618,7 +3064,7 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
         if s.owner(req.headers()) || s.known_device_token(req.headers()) || browser_token {
             return oauth.invalid();
         }
-        let access = if s.tenant {
+        let mut access = if s.tenant {
             if !oauth.tenant_enabled() {
                 return oauth.invalid();
             }
@@ -2626,6 +3072,7 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                 Ok(principal) => Access {
                     scope: Scope::Tenant(principal.account_id()),
                     client: Some(principal.client_id().to_owned()),
+                    grant: None,
                 },
                 Err(response) => return response,
             }
@@ -2637,6 +3084,7 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                 Ok(client) => Access {
                     scope: Scope::Fixture,
                     client,
+                    grant: None,
                 },
                 Err(response) => return response,
             }
@@ -2654,10 +3102,12 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                     .ok()
                     .flatten()
             });
-            if let Some(grant) = caller {
-                req.extensions_mut()
-                    .insert(file_transfer::TransferCaller(grant));
-            }
+            let Some(grant) = caller else {
+                return oauth.invalid();
+            };
+            access.grant = Some(grant.clone());
+            req.extensions_mut()
+                .insert(file_transfer::TransferCaller(grant));
         }
         req.extensions_mut().insert(AuthenticatedClient(access));
         return next.run(req).await;
@@ -3276,6 +3726,7 @@ async fn review_decision(
             Access {
                 scope,
                 client: None,
+                grant: None,
             },
             false,
         )
@@ -3289,6 +3740,7 @@ async fn review_decision(
             Access {
                 scope,
                 client: None,
+                grant: None,
             },
             false,
         )
@@ -3602,9 +4054,13 @@ async fn full_runtime_handshake(
     release_version: Option<String>,
     platform: Option<DevicePlatform>,
     updates: bool,
+    update_busy: bool,
     transfers: bool,
     direct: bool,
+    public_ip: Option<IpAddr>,
     extended: bool,
+    resource_streaming: bool,
+    family_runtime: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -3794,11 +4250,31 @@ async fn full_runtime_handshake(
     if !runtime_frame_send(&mut socket, deadline, &ready_ack).await {
         return;
     }
+    // Resume only after the actual ReadyAck and before publishing a new
+    // routable generation. No token, job arguments or output are retained.
+    let families = if family_runtime {
+        match runtime_family::resume(&s, &mut socket, &stamp, &token_hash).await {
+            Ok(session) => Some(session),
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+                return;
+            }
+        }
+    } else {
+        s.runtime_families.forget(id);
+        None
+    };
     let (tx, rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
     let (transfer_tx, transfer_rx) = mpsc::channel(2);
-    let update = web_update::offer(updates, release_version.as_deref(), platform, update_tx);
+    let update = web_update::offer(
+        updates,
+        update_busy,
+        release_version.as_deref(),
+        platform,
+        update_tx,
+    );
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
@@ -3821,7 +4297,10 @@ async fn full_runtime_handshake(
             queue: tx,
             transfer_queue: transfers.then_some(transfer_tx),
             transfer_direct: direct,
+            transfer_public_ip: public_ip,
             transfer_extended: extended,
+            resource_streaming,
+            family_runtime,
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -3849,11 +4328,17 @@ async fn full_runtime_handshake(
         stop_rx,
         update_rx,
         transfer_rx,
+        families,
     )
     .await;
 }
 
-async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+async fn agent(
+    State(s): State<Relay>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    h: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
     let Some(token) = bearer(&h) else {
         return status(StatusCode::UNAUTHORIZED, "device token required");
     };
@@ -3932,13 +4417,27 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         }
         let transfers = s.tenant && file_transfer::negotiated(&h);
         let direct = transfers && file_transfer::direct_negotiated(&h);
+        // Never infer socket evidence from forwarded/client-IP headers. Only
+        // the TLS acceptor supplies this extension, and the ReadyAck installs
+        // it into this exact authenticated generation.
+        let public_ip = direct
+            .then(|| file_transfer::observed_public_direct_ip(&h, peer.map(|p| p.0.0.ip())))
+            .flatten();
         let extended = transfers && file_transfer::capacity_negotiated(&h);
         let updates = web_update::negotiated(&h);
+        let update_busy = web_update::busy_negotiated(&h);
+        let resource_streaming = s.tenant && exact_resource_streaming(&h);
+        let family_runtime = s.tenant && runtime_family::negotiated(&h);
+        let frame_max = if family_runtime {
+            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
+        } else {
+            FULL_RUNTIME_MAX_FRAME
+        };
         let mut response = ws
             // Application handshake frames still have their strict 8KiB
             // cap. The negotiated runtime result transport is bounded at 2MiB.
-            .max_message_size(FULL_RUNTIME_MAX_FRAME)
-            .max_frame_size(FULL_RUNTIME_MAX_FRAME)
+            .max_message_size(frame_max)
+            .max_frame_size(frame_max)
             .on_upgrade(move |socket| {
                 full_runtime_handshake(
                     s,
@@ -3947,13 +4446,42 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                     release_version,
                     platform,
                     updates,
+                    update_busy,
                     transfers,
                     direct,
+                    public_ip,
                     extended,
+                    resource_streaming,
+                    family_runtime,
                     socket,
                 )
             });
-        file_transfer::advertise(&mut response, transfers, direct, extended);
+        file_transfer::advertise(
+            &mut response,
+            transfers,
+            direct,
+            extended,
+            public_ip.is_some(),
+        );
+        if family_runtime {
+            runtime_family::advertise(&mut response);
+        }
+        if update_busy {
+            response.headers_mut().insert(
+                ai_commander_protocol::official_update::UPDATE_BUSY_HEADER,
+                axum::http::HeaderValue::from_static(
+                    ai_commander_protocol::official_update::UPDATE_BUSY_VERSION,
+                ),
+            );
+        }
+        if resource_streaming {
+            response.headers_mut().insert(
+                crate::local_tool_catalog::RESOURCE_STREAMING_HEADER,
+                axum::http::HeaderValue::from_static(
+                    crate::local_tool_catalog::RESOURCE_STREAMING_VERSION,
+                ),
+            );
+        }
         return response;
     }
     if wire == AgentWire::Verify {
@@ -3974,6 +4502,14 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
     }
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| agent_conn(s, id, scope, sha, socket, release_version, platform))
+}
+fn exact_resource_streaming(h: &HeaderMap) -> bool {
+    let mut values = h
+        .get_all(crate::local_tool_catalog::RESOURCE_STREAMING_HEADER)
+        .iter();
+    values.next().and_then(|v| v.to_str().ok())
+        == Some(crate::local_tool_catalog::RESOURCE_STREAMING_VERSION)
+        && values.next().is_none()
 }
 fn authenticated_platform_claim(h: &HeaderMap) -> Option<DevicePlatform> {
     let mut values = h.get_all("x-aic-platform").iter();
@@ -4066,7 +4602,10 @@ async fn agent_conn(
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_public_ip: None,
                         transfer_extended: false,
+                        resource_streaming: false,
+                        family_runtime: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -4116,7 +4655,7 @@ async fn agent_conn(
                 if dispatch.reply.is_closed(){continue;}
                 let expected=dispatch.job.id;
                 let shutdown=dispatch.job.tool=="shutdown";
-                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(fail("call no longer authorized"));continue;}
+                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(fail("call no longer authorized").into());continue;}
                 let result=tokio::select! {
                     biased;
                     _=stop_rx.changed()=>None,
@@ -4126,7 +4665,7 @@ async fn agent_conn(
                     Some(r) if r.id==expected=>{
                         last_heard=Instant::now();
                         let stopping=shutdown && r.result["isError"]!=true;
-                        let _=dispatch.reply.send(r.result);
+                        let _=dispatch.reply.send(r.result.into());
                         if stopping {
                             // Wait for run_call to persist the result and set
                             // Shutdown (or for concurrent revocation). Never
@@ -4135,7 +4674,7 @@ async fn agent_conn(
                             break;
                         }
                     }
-                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}
+                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked").into());break;}
                 }
             }
         }
@@ -4165,6 +4704,7 @@ async fn full_runtime_conn(
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
+    mut families: Option<runtime_family::Session>,
 ) {
     let id = stamp.device_id();
     let generation = stamp.session_generation();
@@ -4172,6 +4712,7 @@ async fn full_runtime_conn(
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
+    let mut recoverable = false;
     loop {
         tokio::select! {
             biased;
@@ -4180,8 +4721,11 @@ async fn full_runtime_conn(
                 Some(Ok(Message::Pong(_))) => last_heard = Instant::now(),
                 Some(Ok(Message::Ping(p))) => {
                     last_heard = Instant::now();
-                    if socket.send(Message::Pong(p)).await.is_err() { break; }
+                    if socket.send(Message::Pong(p)).await.is_err() { recoverable=true; break; }
                 }
+                Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
+                None | Some(Err(_)) => { recoverable=true; break; }
+                Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
                 _ => break,
             },
             _ = heartbeat.tick() => {
@@ -4189,16 +4733,20 @@ async fn full_runtime_conn(
                     authorization_lost = true;
                     break;
                 }
-                if last_heard.elapsed() > Duration::from_secs(20)
-                    || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
+                if last_heard.elapsed() > Duration::from_secs(20) { recoverable=true; break; }
+                if let Some(session)=families.as_mut() {
+                    if let Err(error)=session.maintain(&s,&mut socket,&stamp).await { recoverable=runtime_family::transport_lost(&error); break; }
+                }
+                if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
                 prefer_transfer=false;
-                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx).await{
+                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(), &mut recoverable).await{
                     Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
                 }
             },
             Some(update) = update_rx.recv() => {
+                if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => None,
@@ -4216,11 +4764,18 @@ async fn full_runtime_conn(
                 // A runtime job is freshly constructed from the authenticated
                 // connection stamp, never parsed from caller authority fields.
                 if dispatch.access.scope!=scope || dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
-                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime"));
+                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime").into());
                     continue;
                 }
+                let family_lease = if let Some(session)=families.as_mut() {
+                    match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
+                        Ok(Some(lease))=>Some(lease),
+                        Ok(None)=>{ let _=dispatch.reply.send(fail("runtime family unavailable or capacity exhausted; nothing ran").into()); continue; }
+                        Err(error)=>{ recoverable=runtime_family::transport_lost(&error); let _=dispatch.reply.send(fail("runtime family handshake interrupted; nothing ran").into()); break; }
+                    }
+                } else { None };
                 if !s.mark_runtime_executing_scoped(&stamp, expected, &dispatch.access) {
-                    let _ = dispatch.reply.send(fail("call no longer authorized"));
+                    let _ = dispatch.reply.send(fail("call no longer authorized").into());
                     if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                         authorization_lost = true;
                         break;
@@ -4236,13 +4791,28 @@ async fn full_runtime_conn(
                     args: dispatch.job.args,
                 };
                 if transcript.check_job(&job).is_err() {
-                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran"));
+                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran").into());
                     break;
                 }
-                let reply = tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => None,
-                    r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
+                let reply = if let (Some(session),Some(lease))=(families.as_mut(),family_lease) {
+                    let outcome=tokio::select! {
+                        biased;
+                        _=stop_rx.changed()=>None,
+                        r=tokio::time::timeout(Duration::from_secs(8),session.job(&s,&stamp,&mut socket,lease,job))=>Some(r),
+                    };
+                    match outcome {
+                        Some(Ok(Ok(runtime_family::JobResponse::Reply(reply))))=>Some(reply),
+                        Some(Ok(Ok(runtime_family::JobResponse::Unavailable)))=>{let _=dispatch.reply.send(DispatchReply::Interrupted);continue;}
+                        Some(Ok(Err(ref error)))=>{recoverable=runtime_family::transport_lost(error);None}
+                        Some(Err(_))=>{recoverable=true;None}
+                        None=>None,
+                    }
+                }else{
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => None,
+                        r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
+                    }
                 };
                 match reply {
                     Some(r) if stamp.matches_reply(expected, &r) => {
@@ -4252,13 +4822,14 @@ async fn full_runtime_conn(
                         // worker separately checks again while persisting.
                         if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                             authorization_lost = true;
-                            let _ = dispatch.reply.send(fail("device runtime authorization changed; execution outcome uncertain; not retried"));
+                            let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("device runtime authorization changed; execution outcome uncertain; not retried").into()});
                             break;
                         }
-                        let _ = dispatch.reply.send(r.result);
+                        let _ = dispatch.reply.send(r.result.into());
                     }
                     _ => {
-                        let _ = dispatch.reply.send(fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried"));
+                        if recoverable && let (Some(session),Some(lease))=(families.as_mut(),family_lease) { session.discard_uncertain(lease); }
+                        let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried").into()});
                         break;
                     }
                 }
@@ -4267,6 +4838,12 @@ async fn full_runtime_conn(
     }
     transcript.abort();
     let terminal = *stop_rx.borrow();
+    recoverable &= families.is_some();
+    if recoverable && terminal == ConnectionStop::Running && !authorization_lost {
+        if let Some(session) = families.take() {
+            s.runtime_families.retain(&s, &stamp, session);
+        }
+    }
     match terminal {
         ConnectionStop::Revoked => {
             send_agent_close(&mut socket, CLOSE_REVOKED, "device revoked").await
@@ -4276,6 +4853,8 @@ async fn full_runtime_conn(
         }
         ConnectionStop::Running if authorization_lost => {
             send_agent_close(&mut socket, CLOSE_REVOKED, "runtime authorization changed").await
+        }
+        ConnectionStop::Running if recoverable => { /* Drop failed transport, do not send intentional close. */
         }
         ConnectionStop::Running => {
             let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
@@ -4415,13 +4994,15 @@ fn list_tools() -> Vec<Tool> {
             .iter()
             .find(|spec| spec.name == name)
             .expect("verified shared tool catalog");
+        let mut schema =
+            json!({"type":"object","properties":spec.remote_properties(),"required":spec.required});
+        if name == "read_multiple_files" {
+            schema["allOf"] = json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}]);
+        }
         Tool::new(
             spec.name.to_owned(),
             spec.remote_description.to_owned(),
-            json!({"type":"object","properties":spec.remote_properties(),"required":spec.required})
-                .as_object()
-                .unwrap()
-                .clone(),
+            schema.as_object().unwrap().clone(),
         )
         .with_annotations(rmcp::model::ToolAnnotations::from_raw(
             None,
@@ -4524,13 +5105,13 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "list_remote_tool_calls",
-            "List recent remote calls that continued in the background",
+            "List recent deferred remote call metadata that continued in the background",
             json!({"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec![],
         ),
         tool(
             "get_tool_result",
-            "Read the status or result of a running call_id; never retry the original side-effecting call",
+            "Read the exact call_id status or available short-lived result. An expired or unavailable result is not permission to automatically repeat the original operation.",
             json!({"call_id":{"type":"string"}}),
             vec!["call_id"],
         ),
@@ -4804,13 +5385,13 @@ fn legacy_remote_tool_schema() -> Vec<Tool> {
         ),
         tool(
             "list_remote_tool_calls",
-            "List recent remote calls that continued in the background",
+            "List recent deferred remote call metadata that continued in the background",
             json!({"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec![],
         ),
         tool(
             "get_tool_result",
-            "Read the status or result of a running call_id; never retry the original side-effecting call",
+            "Read the exact call_id status or available short-lived result. An expired or unavailable result is not permission to automatically repeat the original operation.",
             json!({"call_id":{"type":"string"}}),
             vec!["call_id"],
         ),
@@ -4856,6 +5437,61 @@ fn shared_catalog_preserves_exact_remote_schema() {
             .contains("unique device_name")
     );
     changed["description"] = previous["description"].clone();
+    let catalog = crate::local_tool_catalog::native_tool_catalog();
+    // Only these explicitly negotiated additions may differ from the old
+    // remote schema; every legacy property, annotation and required field
+    // must remain exactly the same.
+    for (name, fields) in [
+        (
+            "read_file",
+            &["streaming", "cursor", "byteOffset", "byteLength", "cancel"][..],
+        ),
+        (
+            "list_directory",
+            &["streaming", "cursor", "length", "cancel"][..],
+        ),
+        ("read_multiple_files", &["offset", "length"][..]),
+        ("start_search", &["streaming"][..]),
+        ("get_more_search_results", &["ackOffset"][..]),
+        ("read_process_output", &["absoluteOffset"][..]),
+    ] {
+        let tool = current
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let previous = old
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let spec = catalog.iter().find(|t| t.name == name).unwrap();
+        let props = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+        for field in fields {
+            let expected = spec
+                .remote_properties()
+                .get(*field)
+                .cloned()
+                .expect("negotiated property must exist");
+            assert_eq!(props.remove(*field), Some(expected));
+            assert!(previous["inputSchema"]["properties"].get(*field).is_none());
+        }
+        if matches!(name, "read_file" | "list_directory" | "read_multiple_files") {
+            assert_eq!(tool["description"], spec.remote_description);
+            assert!(spec.remote_description.contains("capable devices"));
+            tool["description"] = previous["description"].clone();
+        }
+        if name == "read_multiple_files" {
+            assert_eq!(
+                tool["inputSchema"].as_object_mut().unwrap().remove("allOf"),
+                Some(
+                    json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}])
+                )
+            );
+        }
+    }
     assert_eq!(current, old);
 }
 // Presentation-only advice for a closed set of ordinary read-tool typos.
@@ -4896,7 +5532,13 @@ fn read_argument_advisory(tool: &str, args: &Value) -> Option<Value> {
     ];
     let mut ignored = Vec::new();
     for key in args.as_object()?.keys() {
-        if key == "deviceId" || supported.contains(&key.as_str()) {
+        if key == "deviceId"
+            || supported.contains(&key.as_str())
+            || crate::local_tool_catalog::requires_resource_streaming(
+                tool,
+                &json!({(key):Value::Null}),
+            )
+        {
             continue;
         }
         if ignored.len() >= 8
@@ -6497,7 +7139,10 @@ mod dormant_client_binding_tests {
                         queue: tx,
                         transfer_queue: None,
                         transfer_direct: false,
+                        transfer_public_ip: None,
                         transfer_extended: false,
+                        resource_streaming: false,
+                        family_runtime: false,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
@@ -6703,7 +7348,10 @@ mod stale_wire_pending_tests {
                             queue,
                             transfer_queue: None,
                             transfer_direct: false,
+                            transfer_public_ip: None,
                             transfer_extended: false,
+                            resource_streaming: false,
+                            family_runtime: false,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),

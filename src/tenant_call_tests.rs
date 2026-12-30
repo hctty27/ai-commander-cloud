@@ -69,6 +69,7 @@ fn seed(db: &Db, store: &Store, count: usize) -> Result<(Access, Uuid, Uuid)> {
         Access {
             scope: Scope::Tenant(owner),
             client: None,
+            grant: None,
         },
         device,
         first,
@@ -89,7 +90,10 @@ fn connect(relay: &Relay, device: Uuid) -> (Uuid, mpsc::Receiver<Dispatch>) {
         queue,
         transfer_queue: None,
         transfer_direct: false,
+        transfer_public_ip: None,
         transfer_extended: false,
+        resource_streaming: false,
+        family_runtime: false,
         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
         stop: watch::channel(ConnectionStop::Running).0,
     });
@@ -123,7 +127,9 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         relay.call_result_scoped(id, &b),
         relay.call_result_scoped(Uuid::new_v4(), &b)
     );
-    work.reply.send(ok("done")).unwrap();
+    work.reply
+        .send(ok("synthetic-sensitive-result-never-durable-42").into())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !relay.inner.lock().unwrap().calls.is_empty() {
             tokio::task::yield_now().await;
@@ -137,12 +143,20 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
         let mut i = relay.inner.lock().unwrap();
         let mut completed = i.call(a.scope, id)?.unwrap();
         assert_eq!(completed.status, "completed");
+        assert!(completed.ephemeral_result && completed.result.is_none());
         let result = completed.result.clone();
         completed.deferred = true;
         assert!(Relay::remember(&mut i, completed));
         assert!(i.calls.is_empty());
         assert_eq!(i.call(a.scope, id)?.unwrap().result, result);
     }
+    let raw: String = store.sql()?.query_row(
+        "SELECT record_json FROM remote_calls WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert!(!raw.contains("synthetic-sensitive-result-never-durable-42"));
+    assert!(serde_json::from_str::<Value>(&raw)?["result"].is_null());
     let duplicate = ReviewAuthorization { id, generation };
     let denied = relay
         .dispatch_inner_scoped(
@@ -173,10 +187,13 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
             ok("retained")
         );
     }
+    let metadata = relay.call_result_scoped(id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
     assert_eq!(
-        relay.call_result_scoped(id, &a)["structuredContent"]["result"],
-        ok("done")
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
     );
+    assert!(metadata["structuredContent"]["result"].is_null());
     assert_eq!(
         relay.call_result_scoped(id, &b),
         relay.call_result_scoped(Uuid::new_v4(), &b)
@@ -201,6 +218,72 @@ async fn completed_history_does_not_block_dispatch_or_restart() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn same_database_history_projection_cost_and_older_rows() -> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (a, device, first) = seed(&db, &store, 512)?;
+    let Scope::Tenant(account) = a.scope else {
+        unreachable!()
+    };
+    let sql = store.sql()?;
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let mut previous_bytes = 0;
+    let mut current_bytes = 0;
+    for _ in 0..25 {
+        // Reference SQL from v0.4.2: materialize and deserialize every
+        // retained summary (the old 512-row count cap), then count.
+        let started = Instant::now();
+        let legacy: Vec<RecordedCall> = sql
+            .prepare(
+                "SELECT json_remove(c.record_json,'$.result'),c.id,c.device_id,c.created,c.status
+            FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+            WHERE c.account_id=?1 AND c.status IN ('completed','failed','interrupted')
+            ORDER BY c.created DESC,c.id DESC LIMIT ?2",
+            )?
+            .query_map(params![account.db(), 512usize], |r| {
+                Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)
+            })?
+            .collect::<Result<_>>()?;
+        assert_eq!(
+            legacy.iter().filter(|c| c.status == "completed").count(),
+            512
+        );
+        old.push(started.elapsed().as_micros());
+        previous_bytes = serde_json::to_vec(&legacy)?.len();
+        let started = Instant::now();
+        let counts = db.tenant_result_counts(account, device, None)?;
+        assert_eq!(counts, vec![("completed".into(), 512)]);
+        new.push(started.elapsed().as_micros());
+        current_bytes = serde_json::to_vec(&counts)?.len();
+    }
+    old.sort();
+    new.sort();
+    eprintln!(
+        "PERF same SQLite 512 summaries vs aggregate: p50_us={}=>{} p95_us={}=>{} result_metadata_bytes={}=>{} (not RSS)",
+        old[12], new[12], old[23], new[23], previous_bytes, current_bytes
+    );
+    assert!(current_bytes < previous_bytes);
+    // Exact original ID survives additional history; no count deletion.
+    for n in 0..256 {
+        let mut c = RecordedCall::new(Uuid::new_v4(), device, "ping".into());
+        c.created = 2000 + n;
+        assert!(db.tenant_insert_call(account, &c)?);
+        c.status = "completed".into();
+        c.result = Some(ok("new"));
+        db.tenant_save_call(account, &c)?;
+    }
+    assert_eq!(
+        db.tenant_result_counts(account, device, None)?,
+        vec![("completed".into(), 768)]
+    );
+    assert_eq!(
+        db.tenant_call(account, first)?.unwrap().result,
+        Some(ok("retained"))
+    );
+    Ok(())
+}
 #[test]
 fn stale_or_inconsistent_result_is_not_exposed() -> Result<()> {
     let store = Store::new()?;
@@ -242,46 +325,105 @@ fn stale_or_inconsistent_result_is_not_exposed() -> Result<()> {
 }
 
 #[tokio::test]
-async fn tenant_and_global_live_limits_reject_before_enqueue() -> Result<()> {
+async fn large_live_metadata_count_is_not_an_artificial_quota() -> Result<()> {
     let store = Store::new()?;
     let db = store.open()?;
     let (a, device, first) = seed(&db, &store, 1)?;
     let relay = Relay::persistent_tenant(db)?;
-    let (_, mut rx) = connect(&relay, device);
-    for global in [false, true] {
-        {
-            let mut i = relay.inner.lock().unwrap();
-            i.calls.clear();
-            for n in 0..if global { 8192 } else { 512 } {
-                let scope = if global {
-                    Scope::Tenant(AccountId::new())
-                } else {
-                    a.scope
-                };
-                let mut record = RecordedCall::new(Uuid::new_v4(), device, "ping".into());
-                if n % 2 == 0 {
-                    record.status = "executing".into();
-                }
-                i.calls.insert(record.id, OwnedCall { scope, record });
-            }
+    let (generation, mut rx) = connect(&relay, device);
+    {
+        let mut i = relay.inner.lock().unwrap();
+        // This is synthetic metadata, not a real admission bypass: prove
+        // the previous numeric quota no longer decides admission.
+        for _ in 0..8192 {
+            let record = RecordedCall::new(Uuid::new_v4(), device, "ping".into());
+            i.calls.insert(
+                record.id,
+                OwnedCall {
+                    scope: a.scope,
+                    record,
+                },
+            );
         }
-        assert_eq!(
-            relay
-                .dispatch_mcp_scoped(device, "ping".into(), json!({}), &a)
-                .await,
-            fail("remote queue capacity reached")
-        );
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            relay.call_result_scoped(first, &a)["structuredContent"]["result"],
-            ok("retained")
-        );
     }
+    let response = relay
+        .dispatch_mcp_scoped(device, "ping".into(), json!({}), &a)
+        .await;
+    let work = rx.try_recv()?;
+    assert_eq!(response["structuredContent"]["call_id"], json!(work.job.id));
+    assert!(relay.mark_executing_scoped(device, generation, work.job.id, &a));
+    let id = work.job.id;
+    work.reply.send(ok("done").into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while relay.inner.lock().unwrap().calls.contains_key(&id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        relay.call_result_scoped(first, &a)["structuredContent"]["result"],
+        ok("retained")
+    );
+    let metadata = relay.call_result_scoped(id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
+    assert_eq!(
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
+    );
+    assert!(metadata["structuredContent"]["result"].is_null());
+    assert!(relay.inner.lock().unwrap().call_resources.is_empty());
+    Ok(())
+}
+#[tokio::test]
+async fn queue_delay_does_not_consume_native_execution_deadline() -> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (a, device, _) = seed(&db, &store, 1)?;
+    let relay = Relay::persistent_tenant(db)?;
+    let (generation, mut rx) = connect(&relay, device);
+    let first = relay
+        .dispatch_mcp_scoped(device, "ping".into(), json!({}), &a)
+        .await;
+    let second = relay
+        .dispatch_mcp_scoped(device, "ping".into(), json!({}), &a)
+        .await;
+    let first_id: Uuid = serde_json::from_value(first["structuredContent"]["call_id"].clone())?;
+    let second_id: Uuid = serde_json::from_value(second["structuredContent"]["call_id"].clone())?;
+    // Advance past the old fixed 10 s through the actual scheduler; no
+    // simulated native execution here, both jobs still in the queue.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        relay.call_result_scoped(second_id, &a)["structuredContent"]["status"],
+        "pending"
+    );
+    let work = rx.try_recv()?;
+    assert_eq!(work.job.id, first_id);
+    assert!(relay.mark_executing_scoped(device, generation, first_id, &a));
+    work.reply.send(ok("one").into()).unwrap();
+    let work = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await?
+        .unwrap();
+    assert_eq!(work.job.id, second_id);
+    assert!(relay.mark_executing_scoped(device, generation, second_id, &a));
+    work.reply.send(ok("two").into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !relay.inner.lock().unwrap().calls.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let metadata = relay.call_result_scoped(second_id, &a);
+    assert_eq!(metadata["structuredContent"]["status"], "completed");
+    assert_eq!(
+        metadata["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
+    );
+    assert!(metadata["structuredContent"]["result"].is_null());
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_prune_rolls_back_and_restart_interrupts_without_replay() -> Result<()> {
+async fn failed_completion_write_and_restart_interrupts_without_replay() -> Result<()> {
     let store = Store::new()?;
     let db = store.open()?;
     let (a, device, first) = seed(&db, &store, 512)?;
@@ -298,11 +440,14 @@ async fn failed_prune_rolls_back_and_restart_interrupts_without_replay() -> Resu
     running.status = "executing".into();
     db.tenant_save_call(owner, &running)?;
     let sql = store.sql()?;
-    sql.execute_batch("CREATE TRIGGER deny_prune BEFORE DELETE ON remote_calls BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
+    sql.execute_batch("CREATE TRIGGER deny_prune BEFORE UPDATE ON remote_calls BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
     assert!(Relay::persistent_tenant(db).is_err());
     let db = store.open()?;
     assert_eq!(db.tenant_active_calls()?.len(), 2);
-    assert_eq!(db.tenant_results(owner)?.len(), 512);
+    assert_eq!(
+        db.tenant_result_counts(owner, device, None)?,
+        vec![("completed".into(), 512)]
+    );
     sql.execute_batch("DROP TRIGGER deny_prune")?;
     let relay = Relay::persistent_tenant(db)?;
     assert!(relay.inner.lock().unwrap().calls.is_empty());
@@ -325,7 +470,7 @@ async fn failed_prune_rolls_back_and_restart_interrupts_without_replay() -> Resu
             [owner.db()],
             |r| r.get::<_, i64>(0)
         )?,
-        512
+        514
     );
     let (_, mut rx) = connect(&relay, device);
     sql.execute_batch("CREATE TRIGGER deny_insert BEFORE INSERT ON remote_calls BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
@@ -338,5 +483,130 @@ async fn failed_prune_rolls_back_and_restart_interrupts_without_replay() -> Resu
     assert!(!relay.inner.lock().unwrap().healthy);
     assert!(rx.try_recv().is_err());
     assert_eq!(audit_rows(&relay.inner.lock().unwrap(), a.scope)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_result_delivered_without_persisting_and_restart_interrupts_new_rows()
+-> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (access, device, _) = seed(&db, &store, 1)?;
+    let Scope::Tenant(account) = access.scope else {
+        unreachable!()
+    };
+    let relay = Relay::persistent_tenant(db)?;
+    let (generation, mut rx) = connect(&relay, device);
+    let marker = "synthetic-immediate-payload-privacy-632";
+    let (reply, id) = tokio::join!(
+        relay.dispatch_mcp_scoped(device, "ping".into(), json!({}), &access),
+        async {
+            let work = rx.recv().await.unwrap();
+            assert!(relay.mark_executing_scoped(device, generation, work.job.id, &access));
+            let id = work.job.id;
+            work.reply.send(ok(marker).into()).unwrap();
+            id
+        }
+    );
+    assert_eq!(reply, ok(marker));
+    let sql = store.sql()?;
+    let raw: String = sql.query_row(
+        "SELECT record_json FROM remote_calls WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert!(!raw.contains(marker));
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw)?["ephemeral_result"],
+        true
+    );
+    let pending = Uuid::new_v4();
+    let mut record = RecordedCall::new(pending, device, "ping".into());
+    record.ephemeral_result = true;
+    let mut i = relay.inner.lock().unwrap();
+    assert!(i.tenant_db()?.tenant_insert_call(account, &record)?);
+    record.status = "executing".into();
+    i.tenant_db()?.tenant_save_call(account, &record)?;
+    drop(i);
+    drop(relay);
+    let restored = Relay::persistent_tenant(store.open()?)?;
+    let interrupted = restored.call_result_scoped(pending, &access);
+    assert_eq!(interrupted["structuredContent"]["status"], "interrupted");
+    assert!(interrupted["structuredContent"]["result"].is_null());
+    assert!(
+        interrupted
+            .to_string()
+            .contains("Do not automatically retry")
+    );
+    let old = restored.call_result_scoped(id, &access);
+    assert_eq!(old["structuredContent"]["status"], "completed");
+    assert_eq!(
+        old["structuredContent"]["result_availability"],
+        "expired_or_unavailable"
+    );
+    assert!(old["structuredContent"]["result"].is_null());
+    Ok(())
+}
+
+#[test]
+fn same_database_metadata_only_completion_write_cost() -> Result<()> {
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (access, device, _) = seed(&db, &store, 1)?;
+    let Scope::Tenant(account) = access.scope else {
+        unreachable!()
+    };
+    let payload = ok("x".repeat(256 * 1024));
+    let sql = store.sql()?;
+    let mut previous = Vec::new();
+    let mut current = Vec::new();
+    let mut previous_bytes = 0i64;
+    let mut current_bytes = 0i64;
+    for n in 0..24 {
+        for metadata in if n % 2 == 0 {
+            [false, true]
+        } else {
+            [true, false]
+        } {
+            let mut c = RecordedCall::new(Uuid::new_v4(), device, "read_file".into());
+            c.ephemeral_result = metadata;
+            assert!(db.tenant_insert_call(account, &c)?);
+            c.status = "completed".into();
+            if metadata {
+                c.finish_metadata(Some(42));
+            } else {
+                c.result = Some(payload.clone());
+            }
+            let now = Instant::now();
+            db.tenant_save_call(account, &c)?;
+            let micros = now.elapsed().as_micros();
+            let length = sql.query_row(
+                "SELECT length(record_json) FROM remote_calls WHERE id=?1",
+                [c.id.to_string()],
+                |r| r.get::<_, i64>(0),
+            )?;
+            if metadata {
+                current.push(micros);
+                current_bytes += length;
+            } else {
+                previous.push(micros);
+                previous_bytes += length;
+            }
+        }
+    }
+    previous.sort_unstable();
+    current.sort_unstable();
+    let old = (
+        previous[previous.len() / 2],
+        previous[(previous.len() * 95 / 100).min(previous.len() - 1)],
+    );
+    let new = (
+        current[current.len() / 2],
+        current[(current.len() * 95 / 100).min(current.len() - 1)],
+    );
+    assert!(current_bytes < previous_bytes / 100);
+    println!(
+        "PERF SQLite completion SQL/serialization 24 paired samples 256KiB synthetic outputs: old P50/P95 us={old:?} metadata-only={new:?}; actual durable record bytes old={previous_bytes} new={current_bytes}"
+    );
     Ok(())
 }
