@@ -203,6 +203,25 @@ impl NamedServer {
             "AIC_AUTH_DCR_LOCAL_PREVIEW",
             "AIC_AUTH_DCR_HTTPS_REDIRECTS",
         ])?;
+        // Reject fixture controls before loading TLS, database or OIDC
+        // credentials. Even false/empty values are not production config.
+        if !fixture {
+            absent(&[
+                "AIC_TEST_SHARED_SPACE",
+                "AIC_TEST_SHARED_CLUSTER",
+                "AIC_TEST_SHARED_CLUSTER_TRACE",
+                "AIC_TEST_SHARED_HTTP",
+                "AIC_TEST_ROOT_SHARED",
+                "AIC_TEST_SHARED_OLD_AGENT",
+                "AIC_TEST_CLUSTER_SHARED_ONLY",
+                "AIC_TEST_CLUSTER_MODE",
+                "AIC_TEST_CLUSTER_CONTROL_SOCKET",
+                "AIC_TEST_NATS_ENDPOINT",
+                "AIC_TEST_NATS_USER",
+                "AIC_TEST_NATS_PASSWORD",
+                "AIC_TEST_NATS_CA",
+            ])?;
+        }
         let loopback_proxy = match std::env::var("AIC_NAMED_LOOPBACK_PROXY") {
             Ok(v) => {
                 ensure!(v == "1", "invalid named loopback proxy setting");
@@ -368,16 +387,6 @@ impl NamedServer {
             "AIC_CLUSTER_PEER_CA",
             "AIC_CLUSTER_CONTROL_SOCKET",
         ];
-        if !fixture {
-            absent(&[
-                "AIC_TEST_CLUSTER_MODE",
-                "AIC_TEST_CLUSTER_CONTROL_SOCKET",
-                "AIC_TEST_NATS_ENDPOINT",
-                "AIC_TEST_NATS_USER",
-                "AIC_TEST_NATS_PASSWORD",
-                "AIC_TEST_NATS_CA",
-            ])?;
-        }
         let (cluster, cluster_control, cluster_peer_ca) = match std::env::var("AIC_CLUSTER_MODE") {
             Ok(mode) => {
                 validate_production_cluster(

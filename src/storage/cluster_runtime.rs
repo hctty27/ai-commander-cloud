@@ -2,7 +2,9 @@
 //! It owns the node heartbeat and per-device leases independently of socket
 //! traffic, so a long file/terminal operation cannot starve its route renewal.
 pub(crate) use super::broker::{InboundForward, InboundHttp};
-pub(crate) use super::transfer::{CopyEndpoint, CopySink};
+pub(crate) use super::transfer::{
+    CopyEndpoint, CopyPairAuthority, CopySharedSelector, CopySink, ExactCopyEndpoint,
+};
 use super::{
     LEASE_SECONDS, PostgresConfig, Route,
     actor::Actor,
@@ -500,6 +502,20 @@ impl Runtime {
             .await
     }
 
+    pub(crate) async fn register_transfer_for_owner(
+        &self,
+        id: Uuid,
+        grant: crate::oauth_issuer::TransferGrant,
+        owner: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_transfer_for_owner(id, &grant, owner, device, route))
+            .await
+    }
+
     pub(crate) async fn transfer_owner(
         &self,
         id: Uuid,
@@ -584,6 +600,70 @@ impl Runtime {
         self.peer_data
             .get()
             .ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
+            .forward_copy(addr, request, guard)
+            .await
+    }
+
+    pub(crate) async fn register_shared_copy_parent(
+        &self,
+        pair: CopyPairAuthority,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_shared_copy_parent(pair, &grant))
+            .await
+    }
+
+    pub(crate) async fn register_shared_copy_sink(
+        &self,
+        pair: CopyPairAuthority,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_shared_copy_sink(pair, &grant))
+            .await
+    }
+
+    pub(crate) async fn shared_copy_sink_current(
+        &self,
+        pair: CopyPairAuthority,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.shared_copy_sink_current(pair, &grant))
+            .await
+    }
+
+    pub(crate) async fn forward_shared_copy_data(
+        &self,
+        pair: CopyPairAuthority,
+        grant: crate::oauth_issuer::TransferGrant,
+        request: axum::http::Request<axum::body::Body>,
+        guard: Guard,
+    ) -> Result<axum::http::Response<axum::body::Body>> {
+        let prefix = format!("/file-transfer/internal-copy/{}/", pair.child);
+        let op = request
+            .uri()
+            .path()
+            .strip_prefix(&prefix)
+            .context("shared copy route identity mismatch")?;
+        ensure!(
+            matches!(op, "data" | "finish" | "abort"),
+            "invalid shared copy data operation"
+        );
+        let cleanup = op == "abort";
+        let addr = self
+            .controller
+            .actor()
+            .call(move |r| r.shared_copy_data_endpoint(pair, &grant, cleanup))
+            .await?
+            .context("shared copy destination unavailable")?;
+        self.peer_data
+            .get()
+            .context("cluster data plane unavailable")?
             .forward_copy(addr, request, guard)
             .await
     }

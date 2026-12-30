@@ -171,6 +171,20 @@ impl Connection {
     pub(crate) fn unchecked_immediate_transaction(&self) -> Result<Transaction<'_>> {
         self.begin(true)
     }
+    /// Cluster runtime fences hold explicit row locks through a synchronous
+    /// enqueue/publication. READ COMMITTED ensures a waiting SELECT FOR SHARE
+    /// sees a committed revocation instead of using a stale snapshot.
+    pub(crate) fn cluster_authority_transaction(&self) -> Result<Option<Transaction<'_>>> {
+        if !self.is_shared_cluster() {
+            return Ok(None);
+        }
+        self.execute_batch("BEGIN ISOLATION LEVEL READ COMMITTED")?;
+        Ok(Some(Transaction {
+            conn: self,
+            finished: false,
+        }))
+    }
+
     fn begin(&self, immediate: bool) -> Result<Transaction<'_>> {
         match self {
             Self::Sqlite(c) => c.execute_batch(if immediate {
@@ -329,6 +343,7 @@ mod postgres_tests {
             ready.legacy_account(),
             legacy.oauth_subject,
         )?;
+        auth.exercise_shared_spaces()?;
         let owner = ready.legacy_account();
         let period = crate::usage::Period {
             start: 1000,

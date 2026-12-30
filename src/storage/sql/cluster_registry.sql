@@ -107,3 +107,40 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transfer_sinks (
     retired_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS cluster_transfer_sinks_node ON aic_cluster.transfer_sinks(node_id);
+
+-- Shared cross-node copy metadata is additive; legacy owned transfer rows
+-- retain their meaning. Actor remains transfer_routes.account_id. Physical
+-- owners and exact consent epochs are captured separately before source I/O.
+CREATE TABLE IF NOT EXISTS aic_cluster.transfer_copy_bindings (
+    parent_id TEXT PRIMARY KEY REFERENCES aic_cluster.transfer_routes(id) ON DELETE CASCADE,
+    child_id TEXT UNIQUE NOT NULL,
+    source_owner TEXT NOT NULL REFERENCES aic_auth.local_accounts(id),
+    destination_owner TEXT NOT NULL REFERENCES aic_auth.local_accounts(id),
+    source_device TEXT NOT NULL REFERENCES aic_relay.devices(id),
+    destination_device TEXT NOT NULL REFERENCES aic_relay.devices(id),
+    destination_node TEXT NOT NULL REFERENCES aic_cluster.nodes(id),
+    destination_generation TEXT NOT NULL,
+    destination_fence BIGINT NOT NULL CHECK(destination_fence>0),
+    pair_digest TEXT NOT NULL CHECK(length(pair_digest)=64),
+    source_space TEXT,
+    source_member_epoch TEXT,
+    source_share_epoch TEXT,
+    source_receipt_id TEXT,
+    source_consent_digest TEXT,
+    destination_space TEXT,
+    destination_member_epoch TEXT,
+    destination_share_epoch TEXT,
+    destination_receipt_id TEXT,
+    destination_consent_digest TEXT,
+    CHECK(source_device<>destination_device),
+    CHECK(parent_id<>child_id),
+    CHECK(source_space IS NOT NULL OR destination_space IS NOT NULL),
+    CHECK((source_space IS NULL AND source_member_epoch IS NULL AND source_share_epoch IS NULL
+            AND source_receipt_id IS NULL AND source_consent_digest IS NULL)
+        OR (source_space IS NOT NULL AND source_member_epoch IS NOT NULL AND source_share_epoch IS NOT NULL
+            AND source_receipt_id IS NOT NULL AND source_consent_digest IS NOT NULL AND length(source_consent_digest)=64)),
+    CHECK((destination_space IS NULL AND destination_member_epoch IS NULL AND destination_share_epoch IS NULL
+            AND destination_receipt_id IS NULL AND destination_consent_digest IS NULL)
+        OR (destination_space IS NOT NULL AND destination_member_epoch IS NOT NULL AND destination_share_epoch IS NOT NULL
+            AND destination_receipt_id IS NOT NULL AND destination_consent_digest IS NOT NULL AND length(destination_consent_digest)=64))
+);

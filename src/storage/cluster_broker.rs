@@ -58,6 +58,27 @@ pub(crate) struct InboundForward {
     pub(crate) request: ForwardRequest,
 }
 
+fn trace_forward_failure(request: &ForwardRequest, stage: &'static str) {
+    // Only disposable debug cluster fixtures may emit routing metadata.
+    // Never emit tool args, bearer/digest, response payload or credentials.
+    if cfg!(debug_assertions)
+        && std::env::var("AIC_NAMED_HTTPS_MODE").ok().as_deref() == Some("fixture")
+        && std::env::var("AIC_TEST_SHARED_CLUSTER_TRACE")
+            .ok()
+            .as_deref()
+            == Some("1")
+    {
+        eprintln!(
+            "AIC_SYNTHETIC_CLUSTER_FORWARD stage={stage} request={} from={} to={} generation={} fence={}",
+            request.id,
+            request.from,
+            request.route.node,
+            request.route.generation,
+            request.route.fence
+        );
+    }
+}
+
 impl Broker {
     // No embedded credentials or unverified cleartext broker. Use a dedicated
     // operator-provisioned NATS account with scoped publish/subscribe ACLs.
@@ -132,11 +153,14 @@ impl Broker {
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
-        ensure!(
-            self.connected() && request.from == self.node,
-            "cluster source unavailable"
-        );
-        request.validate(request.route.node)?;
+        if !self.connected() || request.from != self.node {
+            trace_forward_failure(request, "source_unavailable");
+            anyhow::bail!("cluster source unavailable");
+        }
+        request.validate(request.route.node).map_err(|e| {
+            trace_forward_failure(request, "invalid_request");
+            e
+        })?;
         let body = serde_json::to_vec(request)?;
         ensure!(
             body.len() <= MAX_FORWARD_BYTES,
@@ -149,6 +173,7 @@ impl Broker {
             .request(forward_subject(request.route.node), body.into())
             .await
             .map_err(|_| {
+                trace_forward_failure(request, "nats_timeout_or_transport");
                 anyhow::anyhow!(
                     "cluster forwarded call outcome uncertain; do not retry automatically"
                 )
@@ -157,9 +182,14 @@ impl Broker {
             response.payload.len() <= MAX_FORWARD_BYTES,
             "forwarded reply too large"
         );
-        let reply: ForwardReply = serde_json::from_slice(&response.payload)
-            .map_err(|_| anyhow::anyhow!("invalid forwarded reply; outcome uncertain"))?;
-        reply.into_result(request)
+        let reply: ForwardReply = serde_json::from_slice(&response.payload).map_err(|_| {
+            trace_forward_failure(request, "invalid_reply_encoding");
+            anyhow::anyhow!("invalid forwarded reply; outcome uncertain")
+        })?;
+        reply.into_result(request).map_err(|e| {
+            trace_forward_failure(request, "reply_exact_identity_mismatch");
+            e
+        })
     }
 
     pub(crate) fn decode_forward(&self, message: async_nats::Message) -> Option<InboundForward> {
@@ -173,7 +203,10 @@ impl Broker {
             return None;
         }
         let request: ForwardRequest = serde_json::from_slice(&message.payload).ok()?;
-        request.validate(self.node).ok()?;
+        if request.validate(self.node).is_err() {
+            trace_forward_failure(&request, "receiver_exact_request_invalid");
+            return None;
+        }
         Some(InboundForward { reply, request })
     }
 

@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, header};
 use openidconnect::{
     AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
-    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
     core::{CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata},
 };
 use std::{
@@ -352,15 +352,22 @@ impl OidcLogin {
         link: Option<LinkFlow>,
     ) -> Result<(String, String, Hash)> {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (url, state, nonce) = self
+        let request = self
             .client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
                 Nonce::new_random,
             )
-            .set_pkce_challenge(challenge)
-            .url();
+            .set_pkce_challenge(challenge);
+        // Request email only to establish an explicit verified invitation
+        // target. It is never used to resolve or link account identities.
+        let request = if self.session_db.is_some() {
+            request.add_scope(Scope::new("email".into()))
+        } else {
+            request
+        };
+        let (url, state, nonce) = request.url();
         let browser = secret();
         let mut i = self.inner.lock().unwrap();
         i.flows.retain(|_, f| f.deadline > Instant::now());
@@ -449,6 +456,13 @@ impl OidcLogin {
             ensure!(actual == *expected, "access token hash mismatch")
         }
         let subject = claims.subject().as_str();
+        let verified_email = if claims.email_verified() == Some(true) {
+            claims
+                .email()
+                .and_then(|email| crate::account_auth::EmailAddress::parse(email.as_str()).ok())
+        } else {
+            None
+        };
         let tenant_account = if let Some(db) = &self.session_db {
             let mut db = db
                 .lock()
@@ -481,6 +495,13 @@ impl OidcLogin {
                         db.link_oidc_account(&principal, &self.provider_issuer, subject)?,
                         "identity already linked or unavailable"
                     );
+                    db.record_shared_space_oidc_mail(
+                        link.account,
+                        &self.provider_issuer,
+                        subject,
+                        verified_email.as_ref(),
+                        claims.issue_time().timestamp(),
+                    )?;
                     return Ok(("__account_link__".into(), self.clear_flow_cookie()));
                 }
                 // Never silently change an authenticated local email account
@@ -505,6 +526,13 @@ impl OidcLogin {
                         );
                     }
                 }
+                db.record_shared_space_oidc_mail(
+                    account,
+                    &self.provider_issuer,
+                    subject,
+                    verified_email.as_ref(),
+                    claims.issue_time().timestamp(),
+                )?;
                 Some(account)
             } else {
                 ensure!(

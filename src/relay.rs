@@ -6,8 +6,17 @@ mod device_group_http;
 mod release_channel;
 #[path = "runtime_family.rs"]
 mod runtime_family;
+#[path = "shared_device_http.rs"]
+mod shared_device_http;
+#[path = "shared_runtime.rs"]
+mod shared_runtime;
 #[path = "web_channel.rs"]
 pub(crate) mod web_channel;
+/// Account router mode hint; the device routes and wire use the actual Relay.
+pub(crate) fn shared_device_sharing_available() -> bool {
+    shared_runtime::enabled()
+        && (!shared_runtime::configured_cluster() || shared_runtime::cluster_enabled(true))
+}
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
@@ -128,6 +137,7 @@ pub struct Relay {
     result_cache: Arc<ResultCache>,
     runtime_families: Arc<runtime_family::Registry>,
     cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
+    shared_results: Arc<shared_runtime::results::Registry>,
 }
 struct CallResources {
     _memory: MemoryReservation,
@@ -359,8 +369,10 @@ struct Connection {
     // Ephemeral authenticated socket observation, not a self-reported IP.
     transfer_public_ip: Option<IpAddr>,
     transfer_extended: bool,
+    transfer_shared: bool,
     resource_streaming: bool,
     family_runtime: bool,
+    shared: Option<shared_runtime::SharedConnection>,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -569,6 +581,7 @@ impl Relay {
             result_cache: Arc::new(ResultCache::default()),
             runtime_families: Arc::new(runtime_family::Registry::default()),
             cluster: None,
+            shared_results: Arc::new(shared_runtime::results::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -633,7 +646,10 @@ impl Relay {
 
     pub(crate) fn cluster_retained_payloads(&self) -> (Option<usize>, Option<usize>) {
         (
-            self.result_cache.live_count(),
+            self.result_cache
+                .live_count()
+                .zip(self.shared_results.live_count())
+                .map(|(owned, shared)| owned.saturating_add(shared)),
             self.file_transfers.live_count(),
         )
     }
@@ -1060,6 +1076,7 @@ impl Relay {
             .route("/device/disconnect", post(disconnect_device))
             .route("/device/rename", post(rename_device))
             .merge(device_group_http::routes())
+            .merge(shared_device_http::routes())
             .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))
@@ -2348,6 +2365,96 @@ impl Relay {
         if access.scope != Scope::Tenant(grant.account) || access.grant.as_ref() != Some(&grant) {
             return fail("authenticated file transfer family required");
         }
+        if name == "copy_device_file" && shared_runtime::cluster::enabled(self) {
+            let Some(device) = file_transfer::target_device(name, &args) else {
+                return fail("invalid copy source");
+            };
+            let Some(space) = file_transfer::copy_source_space(&args) else {
+                return fail("invalid shared space selector");
+            };
+            let Some((selector, proof)) =
+                file_transfer::cluster_copy_selector(self, &grant, device, space).await
+            else {
+                return fail("copy source unavailable or ambiguous");
+            };
+            let route = selector.endpoint.route;
+            let Some(credential) = access.forward_digest else {
+                return fail("cluster file transfer authorization unavailable");
+            };
+            if route.node == cluster.node() {
+                return file_transfer::call_identified(
+                    self,
+                    grant,
+                    name,
+                    args,
+                    Some((Uuid::new_v4(), route)),
+                    Some(credential),
+                    proof,
+                )
+                .await;
+            }
+            let request = match proof {
+                Some(proof) => crate::storage::cluster_forward::ForwardRequest::shared(
+                    cluster.node(),
+                    route,
+                    &grant,
+                    credential,
+                    proof,
+                    name.into(),
+                    args,
+                ),
+                None => crate::storage::cluster_forward::ForwardRequest::new(
+                    cluster.node(),
+                    route,
+                    grant.account,
+                    device,
+                    &grant,
+                    credential,
+                    name.into(),
+                    args,
+                ),
+            };
+            let Ok(request) = request else {
+                return fail("copy forwarding unavailable");
+            };
+            return cluster.forward(&request).await.unwrap_or_else(|_| {
+                fail("cluster copy outcome uncertain; do not retry automatically")
+            });
+        }
+        if matches!(
+            name,
+            "prepare_file_upload" | "download_device_file" | "upload_attachment"
+        ) {
+            let Some(device) = file_transfer::target_device(name, &args) else {
+                return fail("invalid transfer device");
+            };
+            let space = match args.get("spaceId") {
+                None => None,
+                Some(v) => {
+                    let Some(id) = v.as_str().and_then(|v| Uuid::parse_str(v).ok()) else {
+                        return fail("invalid shared space selector");
+                    };
+                    Some(id)
+                }
+            };
+            if space.is_some()
+                || cluster
+                    .lookup(grant.account, device)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+            {
+                if shared_runtime::cluster::exact_shared_http_candidate(self, access, device, space)
+                    .await
+                {
+                    return fail(
+                        "Shared HTTP upload/download is not supported in clustered mode; device-to-device copy remains available",
+                    );
+                }
+                return fail("device not paired, revoked or offline");
+            }
+        }
         let status = matches!(name, "file_transfer_status" | "cancel_file_transfer");
         let (device, route) = if status {
             let Some(id) = file_transfer::transfer_id(name, &args) else {
@@ -2415,7 +2522,7 @@ impl Relay {
         };
         // Internal copy control exists only on authenticated node ingress.
         // No public MCP descriptor or ordinary dispatch admits this name.
-        if file_transfer::is_cluster_copy_open(&request.tool) {
+        if request.shared.is_none() && file_transfer::is_cluster_copy_open(&request.tool) {
             return file_transfer::receive_cluster_copy(self, request, grant).await;
         }
         let access = Access {
@@ -2424,6 +2531,30 @@ impl Relay {
             grant: Some(grant),
             forward_digest: None,
         };
+        if request.shared.is_some() {
+            if request.tool == "copy_device_file" {
+                let Some(grant) = access.grant.clone() else {
+                    return fail("shared authorization unavailable");
+                };
+                if !shared_runtime::cluster::enabled(self)
+                    || file_transfer::target_device(&request.tool, &request.args)
+                        != Some(request.device)
+                {
+                    return fail("shared copy unavailable");
+                }
+                return file_transfer::call_identified(
+                    self,
+                    grant,
+                    &request.tool,
+                    request.args.clone(),
+                    Some((request.id, request.route)),
+                    Some(request.credential_digest),
+                    request.shared.clone(),
+                )
+                .await;
+            }
+            return shared_runtime::cluster::receive(self, request, &access).await;
+        }
         if file_transfer::is_tool(&request.tool) {
             let grant = access
                 .grant
@@ -3745,7 +3876,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
                 "session_renew_after":(p.expires()-chrono::Utc::now().timestamp()-86400).max(0),
-                "authorized_clients":true,"device_groups":true,"monthly_usage":true,
+                "authorized_clients":true,"device_groups":true,"monthly_usage":true,"shared_spaces":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
             None => {
@@ -5123,9 +5254,11 @@ async fn full_runtime_handshake(
     direct: bool,
     public_ip: Option<IpAddr>,
     extended: bool,
+    transfer_shared: bool,
     resource_streaming: bool,
     family_runtime: bool,
     idle_handoff: bool,
+    share_runtime: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -5349,6 +5482,7 @@ async fn full_runtime_handshake(
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
     let (transfer_tx, transfer_rx) = mpsc::channel(2);
+    let (shared_tx, shared_rx) = mpsc::channel(2);
     let update = web_update::offer(
         updates,
         update_busy,
@@ -5386,8 +5520,10 @@ async fn full_runtime_handshake(
             transfer_direct: direct,
             transfer_public_ip: public_ip,
             transfer_extended: extended,
+            transfer_shared,
             resource_streaming,
             family_runtime,
+            shared: share_runtime.then(|| shared_runtime::SharedConnection::new(shared_tx)),
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -5422,6 +5558,8 @@ async fn full_runtime_handshake(
         stop_rx,
         update_rx,
         transfer_rx,
+        shared_rx,
+        share_runtime,
         families,
         cluster_lease,
         idle_handoff,
@@ -5545,7 +5683,13 @@ async fn agent(
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
         let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
-        let frame_max = if family_runtime {
+        let share_runtime =
+            shared_runtime::relay_enabled(&s) && family_runtime && shared_runtime::negotiated(&h);
+        let transfer_shared =
+            transfers && extended && share_runtime && file_transfer::shared_negotiated(&h);
+        let frame_max = if share_runtime {
+            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME + 4096
+        } else if family_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
         } else {
             FULL_RUNTIME_MAX_FRAME
@@ -5568,9 +5712,11 @@ async fn agent(
                     direct,
                     public_ip,
                     extended,
+                    transfer_shared,
                     resource_streaming,
                     family_runtime,
                     idle_handoff,
+                    share_runtime,
                     socket,
                 )
             });
@@ -5591,6 +5737,12 @@ async fn agent(
                     ai_commander_protocol::idle_handoff::IDLE_HANDOFF_VERSION,
                 ),
             );
+        }
+        if share_runtime {
+            shared_runtime::advertise(&mut response);
+        }
+        if transfer_shared {
+            file_transfer::advertise_shared(&mut response);
         }
         if update_busy {
             response.headers_mut().insert(
@@ -5740,8 +5892,10 @@ async fn agent_conn(
                         transfer_direct: false,
                         transfer_public_ip: None,
                         transfer_extended: false,
+                        transfer_shared: false,
                         resource_streaming: false,
                         family_runtime: false,
+                        shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -5840,6 +5994,8 @@ async fn full_runtime_conn(
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
+    mut shared_rx: mpsc::Receiver<shared_runtime::SharedCall>,
+    share_runtime: bool,
     mut families: Option<runtime_family::Session>,
     cluster_lease: Option<crate::storage::cluster_runtime::DeviceLease>,
     idle_handoff: bool,
@@ -5856,6 +6012,11 @@ async fn full_runtime_conn(
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
+    let mut share_cursor = 0usize;
+    let mut share_pending = None;
+    let mut shared_session = shared_runtime::Session::default();
+    let mut share_maintenance = tokio::time::interval(Duration::from_secs(1));
+    share_maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recoverable = false;
     loop {
         tokio::select! {
@@ -5890,6 +6051,7 @@ async fn full_runtime_conn(
                         }
                     }
                 },
+                Some(Ok(Message::Text(text))) if share_runtime && shared_session.control_text(text.as_bytes()).ok()==Some(true) => last_heard=Instant::now(),
                 Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
                 None | Some(Err(_)) => { recoverable=true; break; }
                 Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
@@ -5901,12 +6063,18 @@ async fn full_runtime_conn(
                     break;
                 }
                 if last_heard.elapsed() > Duration::from_secs(20) { recoverable=true; break; }
-                if let Some(session)=families.as_mut() {
+                if pending_handoff.is_none() && let Some(session)=families.as_mut() {
                     if let Err(error)=session.maintain(&s,&mut socket,&stamp).await { recoverable=runtime_family::transport_lost(&error); break; }
                 }
-                if idle_handoff && pending_handoff.is_none() && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
+                if share_runtime && pending_handoff.is_none() {
+                    let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
+                    if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() {break;}
+                    if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
+                    if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
+                }
+                if idle_handoff && pending_handoff.is_none() && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() && shared_rx.is_empty() && share_pending.is_none() && !s.shared_results.has_generation(id,generation) {
                     if let Some(cluster) = &s.cluster {
-                        if let Some(handoff_permit) = cluster.idle_handoff_permit().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() {
+                        if let Some(handoff_permit) = cluster.idle_handoff_permit().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() && shared_rx.is_empty() && share_pending.is_none() && !s.shared_results.has_generation(id,generation) {
                             let Some(next) = handoff_sequence.checked_add(1) else { continue; };
                             // Serialize this admission gate with continuation calls.
                             // A call admitted before we take the relay lock
@@ -5914,7 +6082,7 @@ async fn full_runtime_conn(
                             if s.with_current_runtime(&stamp, |i| {
                                 if i.calls.values().any(|call| call.device == id && call.scope == scope && !call.terminal()) { return None; }
                                 let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
-                                if conn.handoff_pending { return None; }
+                                if conn.handoff_pending || !shared_rx.is_empty() || s.shared_results.has_generation(id,generation) { return None; }
                                 conn.handoff_pending = true;
                                 Some(())
                             }).is_none() { continue; }
@@ -5929,14 +6097,23 @@ async fn full_runtime_conn(
                 }
                 if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
+            _ = share_maintenance.tick(), if share_runtime && pending_handoff.is_none() && shared_session.has_entries() => {
+                let Some(session)=families.as_mut() else{break;};
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){break;}
+                if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
+            },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
                 prefer_transfer=false;
-                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(), &mut recoverable).await{
+                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(),share_runtime.then_some(&mut shared_session), &mut recoverable).await{
                     Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
                 }
             },
             Some(update) = update_rx.recv() => {
-                if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
+                if let Some(session)=families.as_mut() {
+                    let ready=if share_runtime {shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await}
+                        else {session.quiesce(&mut socket).await};
+                    if ready.is_err(){break;}
+                }
                 let outcome = tokio::select! {
                     biased;
                     _ = crate::storage::cluster_runtime::wait_for_loss(&mut cluster_loss) => None,
@@ -5947,6 +6124,13 @@ async fn full_runtime_conn(
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }
+            Some(call)=shared_rx.recv(), if share_runtime=>{
+                let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
+                let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
+                if shared_runtime::execute(&s,&mut socket,&stamp,&mut shared_session,call,sequence).await.is_err(){break;}
+                last_heard=Instant::now();
+            },
             msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
                 prefer_transfer=true;
                 let Some(dispatch) = msg else { break; };
@@ -5959,6 +6143,7 @@ async fn full_runtime_conn(
                     continue;
                 }
                 let family_lease = if let Some(session)=families.as_mut() {
+                    if share_runtime && shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() { break; }
                     match session.open(&s,&mut socket,&stamp,&dispatch.access,dispatch.drain_continuation).await {
                         Ok(Some(lease))=>Some(lease),
                         Ok(None)=>{ let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family unavailable or capacity exhausted; nothing ran"))); continue; }
@@ -6033,6 +6218,10 @@ async fn full_runtime_conn(
             }
         }
     }
+    shared_rx.close();
+    while let Ok(call) = shared_rx.try_recv() {
+        shared_runtime::reject_queued(&s, call);
+    }
     transcript.abort();
     let terminal = *stop_rx.borrow();
     recoverable &= families.is_some();
@@ -6057,6 +6246,7 @@ async fn full_runtime_conn(
             let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
         }
     }
+    s.shared_results.purge_generation(id, generation);
     disconnect(&s, id, scope, generation);
     if let Some(lease) = cluster_lease {
         let _ = lease.release().await;
@@ -6115,7 +6305,8 @@ fn disconnect(s: &Relay, id: Uuid, scope: Scope, generation: Uuid) {
 
 #[derive(Clone)]
 struct Mcp(Relay);
-fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
+fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
+    shared_runtime::add_selector_properties(name, &mut props);
     // Client annotations describe behavior, not authority: the relay and
     // agent continue to enforce the same local permissions independently.
     let (read_only, destructive, open_world) = match name {
@@ -6234,6 +6425,7 @@ fn list_tools() -> Vec<Tool> {
             .expect("verified shared tool catalog");
         let mut schema =
             json!({"type":"object","properties":spec.remote_properties(),"required":spec.required});
+        shared_runtime::add_selector_properties(name, &mut schema["properties"]);
         if name == "read_multiple_files" {
             schema["allOf"] = json!([{"if":{"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},"then":{"properties":{"paths":{"maxItems":crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES}}}}]);
         }
@@ -6920,6 +7112,21 @@ impl ServerHandler for Mcp {
     ) -> Result<ListToolsResult, ErrorData> {
         let mut r = ListToolsResult::default();
         r.tools = list_tools();
+        if shared_runtime::relay_enabled(&self.0) {
+            if let Some(entry) = r
+                .tools
+                .iter_mut()
+                .find(|tool| tool.name.as_ref() == "list_devices")
+            {
+                *entry = tool(
+                    "list_devices",
+                    "List this account's own and explicitly shared devices, optionally filtered by shared space.",
+                    json!({"space_id":{"type":"string","description":"Exact shared-space UUID"},
+                           "space_name":{"type":"string","description":"Exact shared-space display name"}}),
+                    vec![],
+                );
+            }
+        }
         if ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -6969,6 +7176,12 @@ impl ServerHandler for Mcp {
                     .0
                     .list_cluster_scoped(access.scope, Some(&access))
                     .await;
+
+                let rows = if self.0.cluster.is_some() {
+                    shared_runtime::cluster::extend_listing(&self.0, &access, rows, &a).await
+                } else {
+                    shared_runtime::extend_listing(&self.0, &access, rows, &a)
+                };
                 let rows = filter_device_groups(rows, &a);
                 if rows["isError"] == true {
                     rows
@@ -6998,7 +7211,18 @@ impl ServerHandler for Mcp {
                 .0
                 .recent_deferred_scoped(a["limit"].as_u64().unwrap_or(20) as usize, &access),
             "get_tool_result" => match a["call_id"].as_str().and_then(|id| id.parse().ok()) {
-                Some(id) => self.0.call_result_cluster(id, &access).await,
+                Some(id) => {
+                    let result = shared_runtime::relay_enabled(&self.0)
+                        .then(|| self.0.shared_results.get(&self.0, &access, id))
+                        .flatten();
+                    match result {
+                        Some(value) => value,
+                        None => match shared_runtime::cluster::result(&self.0, &access, id).await {
+                            Some(value) => value,
+                            None => self.0.call_result_cluster(id, &access).await,
+                        },
+                    }
+                }
                 None => fail("invalid call_id"),
             },
             name if ALL_LOCAL.contains(&name)
@@ -7011,7 +7235,57 @@ impl ServerHandler for Mcp {
                     .0
                     .select_cluster_device(a.get("deviceId"), &access)
                     .await;
-                if let Some(id) = id {
+                // The ordinary selection returns any syntactically valid UUID
+                // so the legacy owner dispatch can issue a uniform denial.
+                // Before that denial, check an exact delegated grant, but only
+                // for a UUID outside the caller's ordinary device authority.
+                let shared_by_id = shared_runtime::relay_enabled(&self.0)
+                    && a.get("deviceId")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .is_some_and(|id| {
+                            !self
+                                .0
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .devices
+                                .get(&id)
+                                .is_some_and(|d| !d.revoked && d.allows(&access))
+                        });
+                let shared_selector = shared_runtime::relay_enabled(&self.0)
+                    && (a.get("space_id").is_some_and(|v| !v.is_null())
+                        || a.get("space_name").is_some_and(|v| !v.is_null()));
+                let delegated = if shared_by_id || shared_selector {
+                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
+                        .await
+                } else {
+                    None
+                };
+                if let Some(value) = delegated {
+                    value
+                } else if shared_selector {
+                    fail("shared device unavailable in the specified space")
+                } else if let Some(id) = id {
+                    if if self.0.cluster.is_some() {
+                        shared_runtime::cluster::conflicts_owned_selection(
+                            &self.0,
+                            &access,
+                            a.get("deviceId"),
+                        )
+                        .await
+                    } else {
+                        shared_runtime::conflicts_owned_selection(
+                            &self.0,
+                            &access,
+                            a.get("deviceId"),
+                        )
+                    } {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            "device selection ambiguous; use exact device ID",
+                        )])
+                        .into());
+                    }
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
                     let mut result = self
@@ -7022,6 +7296,11 @@ impl ServerHandler for Mcp {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
+                } else if let Some(value) =
+                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
+                        .await
+                {
+                    value
                 } else {
                     fail(
                         "deviceId is required when no or multiple devices are online, or the provided ID/name is invalid or ambiguous",
@@ -8427,8 +8706,10 @@ mod dormant_client_binding_tests {
                         transfer_direct: false,
                         transfer_public_ip: None,
                         transfer_extended: false,
+                        transfer_shared: false,
                         resource_streaming: false,
                         family_runtime: false,
+                        shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
@@ -8641,8 +8922,10 @@ mod stale_wire_pending_tests {
                             transfer_direct: false,
                             transfer_public_ip: None,
                             transfer_extended: false,
+                            transfer_shared: false,
                             resource_streaming: false,
                             family_runtime: false,
+                            shared: None,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),

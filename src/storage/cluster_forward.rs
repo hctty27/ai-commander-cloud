@@ -22,6 +22,37 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Immutable delegated authority; the account in ForwardRequest remains
+/// the actual member, never the physical owner.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SharedRouteProof {
+    pub(crate) consent: ai_commander_protocol::shared_space::SharedDeviceConsent,
+    pub(crate) member_epoch: Uuid,
+}
+impl SharedRouteProof {
+    pub(crate) fn from_access(access: &crate::shared_spaces::MemberDeviceAccess) -> Self {
+        Self {
+            consent: access.consent.clone(),
+            member_epoch: access.member_epoch,
+        }
+    }
+    pub(crate) fn owner(&self) -> Result<AccountId> {
+        AccountId::from_db(&self.consent.owner_account_id.to_string())
+    }
+    pub(crate) fn matches(&self, access: &crate::shared_spaces::MemberDeviceAccess) -> bool {
+        self.consent == access.consent
+            && self.member_epoch == access.member_epoch
+            && self.consent.owner_account_id == access.owner.as_uuid()
+    }
+    fn valid(&self, actor: AccountId, device: Uuid) -> bool {
+        self.consent.valid()
+            && self.consent.device_id == device
+            && !self.member_epoch.is_nil()
+            && self.consent.owner_account_id != actor.as_uuid()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ForwardRequest {
@@ -39,6 +70,8 @@ pub(crate) struct ForwardRequest {
     pub(crate) deadline: u64,
     pub(crate) tool: String,
     pub(crate) args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared: Option<SharedRouteProof>,
 }
 
 impl ForwardRequest {
@@ -66,7 +99,33 @@ impl ForwardRequest {
             deadline: now().saturating_add(REQUEST_LIFETIME_SECS),
             tool,
             args,
+            shared: None,
         };
+        request.validate(route.node)?;
+        Ok(request)
+    }
+
+    pub(crate) fn shared(
+        from: Uuid,
+        route: Route,
+        grant: &crate::oauth_issuer::TransferGrant,
+        credential_digest: [u8; 32],
+        proof: SharedRouteProof,
+        tool: String,
+        args: Value,
+    ) -> Result<Self> {
+        let mut request = Self::new(
+            from,
+            route,
+            grant.account,
+            proof.consent.device_id,
+            grant,
+            credential_digest,
+            tool,
+            args,
+        )?;
+        request.version = 2;
+        request.shared = Some(proof);
         request.validate(route.node)?;
         Ok(request)
     }
@@ -74,7 +133,7 @@ impl ForwardRequest {
     pub(crate) fn validate(&self, destination: Uuid) -> Result<AccountId> {
         let time = now();
         ensure!(
-            self.version == 1
+            matches!((self.version, &self.shared), (1, None) | (2, Some(_)))
                 && !destination.is_nil()
                 && !self.id.is_nil()
                 && !self.from.is_nil()
@@ -92,7 +151,14 @@ impl ForwardRequest {
                 && self.deadline <= time.saturating_add(REQUEST_LIFETIME_SECS),
             "invalid or expired forwarded request"
         );
-        AccountId::from_db(&self.account)
+        let actor = AccountId::from_db(&self.account)?;
+        ensure!(
+            self.shared
+                .as_ref()
+                .is_none_or(|proof| proof.valid(actor, self.device)),
+            "invalid delegated forwarding proof"
+        );
+        Ok(actor)
     }
 }
 
@@ -106,6 +172,8 @@ pub(super) struct ForwardReply {
     route: Route,
     device: Uuid,
     result: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedRouteProof>,
 }
 impl ForwardReply {
     pub(super) fn new(request: &ForwardRequest, result: Value) -> Self {
@@ -117,11 +185,13 @@ impl ForwardReply {
             route: request.route,
             device: request.device,
             result,
+            shared: request.shared.clone(),
         }
     }
     pub(super) fn into_result(self, request: &ForwardRequest) -> Result<Value> {
         ensure!(
-            self.version == 1
+            self.version == request.version
+                && self.shared == request.shared
                 && self.id == request.id
                 && self.from == request.route.node
                 && self.to == request.from

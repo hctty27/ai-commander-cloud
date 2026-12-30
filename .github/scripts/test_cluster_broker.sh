@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Only the separately named release-profile job may skip duplicate debug Rust
+# broker unit fixtures. Its actual HTTPS/HAProxy/native checks still run below.
+release_native=false
+case "${1:-}" in
+  "") test "$#" -eq 0 ;;
+  --release-native-fixture)
+    test "$#" -eq 1
+    release_native=true
+    test -n "${AIC_TEST_CLOUD_BIN_DIR:-}"
+    test -x "$AIC_TEST_CLOUD_BIN_DIR/server"
+    test -x "${AIC_SHARED_AGENT_BIN:?release fixture requires exact native binary}"
+    test -x "${AIC_FILE_TRANSFER_AGENT:?release fixture requires exact transfer binary}"
+    ;;
+  *) echo "Unknown broker fixture argument" >&2; exit 2 ;;
+esac
 fixture=$(mktemp -d)
 cid=
 cleanup() {
@@ -43,16 +58,16 @@ export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
 export AIC_TEST_NATS_USER="aicfixture"
 export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
 export AIC_TEST_NATS_CA="$fixture/ca.crt"
-if ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
+if ! "$release_native" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
 fi
-if ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
+if ! "$release_native" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
 fi
 
 # Exercise the complete named HTTPS ingress on two disposable Cloud
 # processes, shared PostgreSQL, authenticated TLS NATS and a real native Agent.
-AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" \
+AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_CLUSTER=1 AIC_SHARED_AGENT_BIN="${AIC_SHARED_AGENT_BIN:-$PWD/target/debug/shared-space-agent}" AIC_FILE_TRANSFER_AGENT="${AIC_FILE_TRANSFER_AGENT:-$PWD/target/debug/file-transfer-agent}" \
   python3 tests/tenant_account_http.py

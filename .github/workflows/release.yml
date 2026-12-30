@@ -192,8 +192,12 @@ jobs:
           PY
           digest="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["cloud_image"])' "$RUNNER_TEMP/dist/release-manifest.json")"
           python3 .github/scripts/cloud_release.py verify --dist "$RUNNER_TEMP/dist" --public-key "$CLOUD_PUBLIC_KEY" --published --image "$digest"
+          notes=(--notes "Independent Cloud release; deploy separately. Existing Agent releases and pairings are unchanged.")
+          if test -f "$GITHUB_WORKSPACE/docs/releases/$tag.md"; then
+            notes=(--notes-file "$GITHUB_WORKSPACE/docs/releases/$tag.md")
+          fi
           cd "$RUNNER_TEMP/dist"
-          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander Cloud $VERSION" --notes "Independent Cloud release; deploy separately. Existing Agent releases and pairings are unchanged." ./*
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander Cloud $VERSION" "${notes[@]}" ./*
           gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false
   mirror-r2:
     needs: [build, publish]

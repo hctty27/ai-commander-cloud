@@ -28,7 +28,7 @@ class PlanTests(unittest.TestCase):
         merge="c"*40
         run={"head_sha":head,"event":"pull_request","head_repository":{"full_name":repo},"pull_requests":[{"number":4,"head":{"sha":head},"base":{"sha":base}}],"status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"id":5,"head_branch":"feature","created_at":"2026-12-30T01:00:00Z"}
         merged={"merged":True,"merge_commit_sha":merge,"number":4,"base":{"ref":"main","sha":base},"head":{"sha":head,"ref":"feature","repo":{"full_name":repo}},"created_at":"2026-12-30T00:00:00Z","merged_at":"2026-12-30T02:00:00Z"}
-        ci=[{"name":n,"status":"completed","conclusion":"success"} for n in ("cloud-linux","frontend")]
+        ci=[{"name":n,"status":"completed","conclusion":"success"} for n in ("cloud-linux","frontend","cloud-release-native")]
         browsers=[{"name":n,"status":"completed","conclusion":"success"} for n in ("integration-dashboard","dashboard-browser (chromium)","dashboard-browser (webkit)")]
         attestation={"name":"plan","status":"completed","conclusion":"success","steps":[{"name":"Source tree same","status":"completed","conclusion":"success"}]}
         selected={"names":ci}
@@ -52,6 +52,9 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(verified(parents=[base]),Evidence())
         self.assertEqual(verified(tree=lambda c:c),Evidence())
         self.assertEqual(verified(paths=[".github/workflows/ci.yml"]),Evidence())
+        ci[2]["conclusion"]="skipped"
+        self.assertEqual(verified(),Evidence(False,True,True))
+        ci[2]["conclusion"]="success"
         ci[0]["conclusion"]="skipped"
         self.assertEqual(verified(),Evidence(False,True,True))
         browsers[2]["conclusion"]="failure"

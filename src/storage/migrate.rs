@@ -89,6 +89,143 @@ const AUTH: &[(&str, &[&str])] = &[
         "local_account_limits",
         &["bucket", "subject", "window", "n", "expires"],
     ),
+    (
+        "shared_spaces",
+        &["id", "owner_account_id", "name", "created", "epoch"],
+    ),
+    (
+        "shared_space_members",
+        &["space_id", "account_id", "joined", "epoch"],
+    ),
+    (
+        "shared_space_invites",
+        &[
+            "token_hash",
+            "space_id",
+            "email",
+            "created",
+            "expires",
+            "consumed",
+            "revoked",
+        ],
+    ),
+    (
+        "shared_space_device_requests",
+        &[
+            "space_id",
+            "device_id",
+            "owner_account_id",
+            "share_epoch",
+            "created",
+            "revoked",
+        ],
+    ),
+    (
+        "shared_space_device_audit",
+        &[
+            "id",
+            "space_id",
+            "device_id",
+            "actor_account_id",
+            "share_epoch",
+            "action",
+            "created",
+        ],
+    ),
+    (
+        "shared_space_device_consents",
+        &["share_epoch", "receipt_id", "receipt_json", "activated"],
+    ),
+    (
+        "shared_space_consent_audit",
+        &[
+            "id",
+            "space_id",
+            "device_id",
+            "actor_account_id",
+            "share_epoch",
+            "action",
+            "created",
+        ],
+    ),
+    (
+        "shared_space_oidc_mail",
+        &["issuer", "subject", "account_id", "email", "verified"],
+    ),
+    (
+        "shared_space_member_revocations",
+        &["space_id", "account_id", "revoked_revision"],
+    ),
+    ("shared_space_invitation_clock", &["space_id", "revision"]),
+    (
+        "shared_space_invitation_order",
+        &["token_hash", "space_id", "revision"],
+    ),
+    (
+        "shared_space_device_revocations",
+        &[
+            "share_epoch",
+            "space_id",
+            "device_id",
+            "owner_account_id",
+            "space_name",
+            "receipt_json",
+            "created",
+        ],
+    ),
+    (
+        "shared_space_member_runtime_revocations",
+        &[
+            "share_epoch",
+            "space_id",
+            "device_id",
+            "owner_account_id",
+            "member_account_id",
+            "member_epoch",
+            "receipt_json",
+            "created",
+        ],
+    ),
+    (
+        "shared_space_revoked_consents",
+        &[
+            "share_epoch",
+            "space_id",
+            "device_id",
+            "owner_account_id",
+            "receipt_json",
+            "revoked",
+        ],
+    ),
+    (
+        "shared_space_runtime_audit",
+        &[
+            "id",
+            "space_id",
+            "device_id",
+            "actor_account_id",
+            "share_epoch",
+            "member_epoch",
+            "lease_id",
+            "call_id",
+            "client_digest",
+            "oauth_family_id",
+            "tool",
+            "outcome",
+            "created",
+        ],
+    ),
+    (
+        "shared_space_audit",
+        &[
+            "id",
+            "space_id",
+            "actor_account_id",
+            "target_account_id",
+            "action",
+            "created",
+        ],
+    ),
 ];
 const RELAY: &[(&str, &[&str])] = &[
     ("relay_identity", &["id", "identity"]),
@@ -224,6 +361,59 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if relay && !actual.iter().any(|v| v.starts_with("account_usage_")) {
         expected.retain(|v| !v.starts_with("account_usage_"));
     }
+    if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
+        expected.retain(|v| !v.starts_with("shared_space"));
+    } else if !relay {
+        if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
+            expected.retain(|v| v != "shared_space_revoked_consents");
+        }
+        if !actual
+            .iter()
+            .any(|v| v == "shared_space_member_runtime_revocations")
+        {
+            expected.retain(|v| v != "shared_space_member_runtime_revocations");
+        }
+        if !actual.iter().any(|v| v == "shared_space_runtime_audit") {
+            expected.retain(|v| v != "shared_space_runtime_audit");
+        }
+        if !actual
+            .iter()
+            .any(|v| v == "shared_space_device_revocations")
+        {
+            expected.retain(|v| v != "shared_space_device_revocations");
+        }
+        if !actual.iter().any(|v| {
+            matches!(
+                v.as_str(),
+                "shared_space_oidc_mail"
+                    | "shared_space_member_revocations"
+                    | "shared_space_invitation_clock"
+                    | "shared_space_invitation_order"
+            )
+        }) {
+            expected.retain(|v| {
+                !matches!(
+                    v.as_str(),
+                    "shared_space_oidc_mail"
+                        | "shared_space_member_revocations"
+                        | "shared_space_invitation_clock"
+                        | "shared_space_invitation_order"
+                )
+            });
+        }
+        if !actual.iter().any(|v| v.starts_with("shared_space_device_")) {
+            expected.retain(|v| {
+                !v.starts_with("shared_space_device_") && v != "shared_space_consent_audit"
+            });
+        } else if !actual
+            .iter()
+            .any(|v| v == "shared_space_device_consents" || v == "shared_space_consent_audit")
+        {
+            expected.retain(|v| {
+                v != "shared_space_device_consents" && v != "shared_space_consent_audit"
+            });
+        }
+    }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
     if relay {
         let invalid:i64=c.query_row("SELECT count(*) FROM sqlite_sequence WHERE name NOT IN ('audit','tenant_system_audit')",[],|r|r.get(0))?;
@@ -249,6 +439,22 @@ fn owned_rows(c: &Connection, auth: bool) -> Result<()> {
         ensure!(
             c.query_row(q, [], |r| r.get::<_, i64>(0))? == 0,
             "unowned SQLite record"
+        );
+    }
+    if auth
+        && c.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_space_oidc_mail'",
+        )?
+        .exists([])?
+    {
+        ensure!(
+            c.query_row(
+                "SELECT count(*) FROM shared_space_oidc_mail p
+                 LEFT JOIN tenant_oidc_identities i ON i.issuer=p.issuer AND i.subject=p.subject AND i.account_id=p.account_id
+                 WHERE i.account_id IS NULL OR p.verified<=0",
+                [], |r| r.get::<_,i64>(0)
+            )? == 0,
+            "OIDC shared invitation proof account mismatch"
         );
     }
     Ok(())
@@ -414,6 +620,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_account_base.sql"),
                 include_str!("sql/tenant_auth_tables.sql"),
                 include_str!("sql/account_schema.sql"),
+                include_str!("sql/shared_spaces.sql"),
                 "DELETE FROM account_credential_schema;",
             ],
             include_str!("sql/tenant_auth_constraints.sql"),
@@ -438,7 +645,8 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     }
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
-            || table.starts_with("account_usage_"))
+            || table.starts_with("account_usage_")
+            || table.starts_with("shared_space"))
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
                 .exists([*table])?

@@ -34,7 +34,8 @@ export function readAccountCapabilities(session:unknown){
     ?{provider:row.account_type,googleLink:row.account_type==='email'&&row.google_link_available===true?'available':'unavailable'}
     :null
   const authorizedClients=row.mode==='oidc'&&row.authenticated===true&&row.authorized_clients===true
-  return {enabled,registration,identity,authorizedClients}
+  const sharedSpaces=row.mode==='oidc'&&row.authenticated===true&&row.shared_spaces===true
+  return {enabled,registration,identity,authorizedClients,sharedSpaces}
 }
 async function jsonPost(path:string,body:Record<string,unknown>,signal:AbortSignal,csrf?:string){
   const headers:Record<string,string>={'Content-Type':'application/json','Accept':'application/json'}

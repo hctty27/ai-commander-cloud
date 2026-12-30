@@ -173,6 +173,22 @@ impl AuthDb {
         self.conn.prepare("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.family=?3 AND t.kind IN(0,1) AND t.expires>?4 ORDER BY t.kind")?
             .query_map(params![account.db(),client,family.to_string(),now],decode)?.collect()
     }
+    /// Used exclusively inside a cluster authorization transaction.
+    pub(crate) fn tenant_family_live_fenced(
+        &self,
+        account: AccountId,
+        client: &str,
+        family: Uuid,
+        now: i64,
+    ) -> Result<Vec<TenantSavedToken>> {
+        if !self.conn.is_shared_cluster() {
+            return self.tenant_family_live(account, client, family, now);
+        }
+        self.checked_tenant()?;
+        self.conn.prepare("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.family=?3 AND t.kind IN(0,1) AND t.expires>?4 ORDER BY t.kind,t.hash FOR SHARE OF t,s")?
+            .query_map(params![account.db(),client,family.to_string(),now],decode)?.collect()
+    }
+
     pub(crate) fn tenant_live_bindings(
         &self,
         account: AccountId,

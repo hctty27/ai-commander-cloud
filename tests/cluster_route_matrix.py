@@ -3,10 +3,12 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
+    if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':env['AIC_TEST_SHARED_SPACE']='1'
+    if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1':env['AIC_TEST_SHARED_CLUSTER_TRACE']='1'
     ah={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
     bh={'Cookie':B,'Origin':issuer,'X-AIC-CSRF':Bcsrf}
     def rpc(request,token,name,args):
@@ -58,10 +60,11 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             check('owner approves native pairing on peer',peer_req('/device/approve',obj={'user_code':code},headers=ah)[0]==200)
             pair.communicate(timeout=20);assert pair.returncode==0
             device=json.loads((prefix/'os-user-pair.json').read_text())['device_id'];uuid.UUID(device)
-            agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            native_log=(root/"native-agent.log").open("wb") if os.environ.get("AIC_TEST_CLUSTER_LOCAL_COPY")=="1" else None
+            agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=native_log or subprocess.DEVNULL,stderr=subprocess.STDOUT if native_log else subprocess.DEVNULL)
             ready(req,device)
             ready(peer_req,device)
-            if gateway:
+            if gateway and control_a is not None:
                 assert replace_node is not None
                 # A fresh native session has no cached user results or
                 # transfer status leases. Exercise both real replacements
@@ -100,6 +103,20 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 roll('rolling B to replacement A','b','a',control_b,control_a)
                 ready(gateway_req,device)
                 check('full A-B-A replacement preserves pairing and same native process',agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before and control_a('status')['connections']==1 and control_b('status')['connections']==0)
+            if os.environ.get("AIC_TEST_CLUSTER_LOCAL_COPY")=="1":
+                from cluster_shared_copy_local import execute as local_copy
+                local_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,gateway,root,device,env,binary,stop)
+                return
+            if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1":
+                if renew_tokens: owner,sibling,foreign,member_sibling=renew_tokens()
+                from cluster_shared_runtime_matrix import execute as shared_runtime
+                def shared_handoff():
+                    roll('shared receipt rolling A to B','a','b',control_a,control_b)
+                    roll('shared receipt rolling B to A','b','a',control_b,control_a)
+                shared_runtime(req,peer_req,rpc,completed,check,ah,bh,foreign,member_sibling,owner,device,prefix,path,marker,env,share_email,
+                               handoff=shared_handoff if gateway else None,agent_pid=agent.pid)
+                if os.environ.get("AIC_TEST_CLUSTER_SHARED_ONLY")=="1":return
+                if renew_tokens: owner,sibling,foreign,member_sibling=renew_tokens()
             # A separate disposable pairing issued by B is polled and
             # approved through A. Original PKCE, tenant and one-time proofs
             # remain mandatory and no device credential is logged.
@@ -247,6 +264,11 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     state=copy_file(req,device,data,other,missing,'failed')
                     check('cross-copy missing parent is explicit and never created',state['failure']=='destination_path_not_found' and not missing.parent.exists())
                     check('internal copy control has no public MCP admission',rpc(req,owner,'_cluster_copy_sink_open',{}).get('isError',False))
+                    if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1":
+                        if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
+                        from cluster_shared_copy_matrix import execute as shared_copy
+                        shared_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,control_a,control_b,gateway,root,device,root,other,second_root,stop)
+                        if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
                 finally:
                     for p in (second_agent,second_pair):
                         if p is not None and p.poll() is None:stop(p)

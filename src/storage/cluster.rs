@@ -76,6 +76,8 @@ impl Registry {
             .map_err(|e| redact_error(e.into()))?;
         tx.batch_execute(include_str!("sql/cluster_registry.sql"))
             .map_err(|e| redact_error(e.into()))?;
+        tx.batch_execute(include_str!("sql/cluster_shared_dispatch.sql"))
+            .map_err(|e| redact_error(e.into()))?;
         // Commit the compatibility check and node insertion under the same
         // migration lock so two concurrently starting epochs cannot race.
         ensure!(!tx.query_one(
