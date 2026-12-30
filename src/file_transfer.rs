@@ -62,8 +62,10 @@ impl ClusterTransferWork {
     fn hold(&self) -> Result<Option<crate::storage::ClusterGuard>> {
         match self {
             Self::Standalone => Ok(None),
-            Self::Active(parent) => parent.continue_with(crate::storage::ClusterWork::Transfer)
-                .map(Some).context("cluster transfer continuation unavailable"),
+            Self::Active(parent) => parent
+                .continue_with(crate::storage::ClusterWork::Transfer)
+                .map(Some)
+                .context("cluster transfer continuation unavailable"),
             Self::Finished => anyhow::bail!("cluster transfer finished"),
         }
     }
@@ -483,13 +485,17 @@ fn all_current(i: &Inner, e: &Entry) -> bool {
 }
 impl Entry {
     fn hold_cluster(&self) -> Result<Option<crate::storage::ClusterGuard>> {
-        self.cluster_work.lock()
+        self.cluster_work
+            .lock()
             .map_err(|_| anyhow::anyhow!("cluster transfer guard unavailable"))?
             .hold()
     }
 
     fn release_cluster(&self) {
-        self.cluster_work.lock().unwrap_or_else(|p| p.into_inner()).release();
+        self.cluster_work
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release();
     }
 
     fn release_cluster_if_terminal(&self) {
@@ -680,8 +686,9 @@ impl Relay {
         );
         let cluster_work = match self.cluster.as_ref() {
             Some(cluster) => ClusterTransferWork::Active(
-                cluster.admit(crate::storage::ClusterWork::Transfer)
-                    .context("cluster draining; new transfer not admitted")?
+                cluster
+                    .admit(crate::storage::ClusterWork::Transfer)
+                    .context("cluster draining; new transfer not admitted")?,
             ),
             None => ClusterTransferWork::Standalone,
         };
@@ -2358,7 +2365,10 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
             match read {
                 Ok(Ok(bytes)) => {
                     e.advance();
-                    Some((Ok(bytes), (r, e, p, offset + count as u64, working, cluster_work)))
+                    Some((
+                        Ok(bytes),
+                        (r, e, p, offset + count as u64, working, cluster_work),
+                    ))
                 }
                 _ => Some((
                     Err(std::io::Error::other("download interrupted")),
@@ -2410,7 +2420,8 @@ mod tests {
         use crate::storage::{ClusterGate, ClusterWork};
         let gate = ClusterGate::new();
         assert!(gate.activate());
-        let mut reservation = ClusterTransferWork::Active(gate.admit(ClusterWork::Transfer).unwrap());
+        let mut reservation =
+            ClusterTransferWork::Active(gate.admit(ClusterWork::Transfer).unwrap());
         let worker = reservation.hold().unwrap().unwrap();
         assert!(gate.begin_drain());
         assert!(gate.admit(ClusterWork::Transfer).is_none());
