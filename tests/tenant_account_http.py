@@ -102,6 +102,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             return r.status,body,r.headers
     base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
     if routed_fixture:base['AIC_TEST_PUBLIC_DIRECT_ROUTED']='1'
+    if os.environ.get('AIC_TEST_SHARED_SPACE')=='1':base['AIC_TEST_SHARED_SPACE']='1'
     if family_proxy:base['AIC_NAMED_LOOPBACK_PROXY']='1'
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
     if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
@@ -492,7 +493,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
                 from tenant_account_browser import check_live_devices
                 browser_check=lambda:check_live_devices(issuer,A,email,password,check)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -610,7 +611,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
 
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email)
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)

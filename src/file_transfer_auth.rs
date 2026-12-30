@@ -56,6 +56,48 @@ impl AuthorizationServer {
             family: stored.family,
         }))
     }
+    /// Single-node delegated authority check. The same issuer/database
+    /// lock serializes exact OAuth family revocation and member mutations,
+    /// then the callback may inspect relay state in issuer->relay order.
+    pub(crate) fn with_shared_runtime_grant<R>(
+        &self,
+        grant: &TransferGrant,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if !self.tenant_mode {
+            return Ok(None);
+        }
+        let i = self.inner.lock().map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        ensure!(i.tokens.healthy,"authorization unavailable");
+        let db = i.tokens.db.as_ref().context("authorization storage unavailable")?
+            .lock().map_err(|_| anyhow::anyhow!("authorization storage unavailable"))?;
+        let rows = db.tenant_family_live(grant.account,&grant.client_id,grant.family,Utc::now().timestamp())?;
+        let mut authorized=false;
+        for row in &rows {
+            if self.transfer_row_valid(&db,&i,&i.tokens.stored_sql(row)?)? {
+                authorized=true;
+                break;
+            }
+        }
+        if !authorized {
+            return Ok(None);
+        }
+        db.with_shared_spaces(f).map(Some)
+    }
+
+    /// Only the exact authenticated native socket/relay call site may use
+    /// this; no browser or MCP principal can approve device-local consent.
+    pub(crate) fn with_shared_device_runtime<R>(
+        &self,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>)->Result<R>,
+    ) -> Result<R> {
+        let i=self.inner.lock().map_err(|_|anyhow::anyhow!("authorization unavailable"))?;
+        ensure!(self.tenant_mode && i.tokens.healthy,"authorization unavailable");
+        let db=i.tokens.db.as_ref().context("authorization storage unavailable")?
+            .lock().map_err(|_|anyhow::anyhow!("authorization storage unavailable"))?;
+        db.with_shared_spaces(f)
+    }
+
     pub(crate) fn with_transfer_grant<R>(
         &self,
         grant: &TransferGrant,

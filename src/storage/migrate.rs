@@ -162,6 +162,21 @@ const AUTH: &[(&str, &[&str])] = &[
         &["token_hash", "space_id", "revision"],
     ),
     (
+        "shared_space_device_revocations",
+        &["share_epoch","space_id","device_id","owner_account_id","space_name","receipt_json","created"],
+    ),
+    (
+        "shared_space_member_runtime_revocations",
+        &["share_epoch","space_id","device_id","owner_account_id","member_account_id","member_epoch","receipt_json","created"],
+    ),
+    (
+        "shared_space_runtime_audit",
+        &[
+            "id","space_id","device_id","actor_account_id","share_epoch","member_epoch",
+            "lease_id","call_id","client_digest","oauth_family_id","tool","outcome","created",
+        ],
+    ),
+    (
         "shared_space_audit",
         &[
             "id",
@@ -310,6 +325,15 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
+        if !actual.iter().any(|v|v=="shared_space_member_runtime_revocations"){
+            expected.retain(|v|v!="shared_space_member_runtime_revocations");
+        }
+        if !actual.iter().any(|v|v=="shared_space_runtime_audit"){
+            expected.retain(|v|v!="shared_space_runtime_audit");
+        }
+        if !actual.iter().any(|v|v=="shared_space_device_revocations"){
+            expected.retain(|v|v!="shared_space_device_revocations");
+        }
         if !actual.iter().any(|v| {
             matches!(
                 v.as_str(),

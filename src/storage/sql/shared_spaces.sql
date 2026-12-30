@@ -103,3 +103,43 @@ CREATE TABLE IF NOT EXISTS shared_space_invitation_order(
     space_id TEXT NOT NULL REFERENCES shared_spaces(id),
     revision BIGINT NOT NULL CHECK(revision>0)
 );
+CREATE TABLE IF NOT EXISTS shared_space_runtime_audit(
+    id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    share_epoch TEXT NOT NULL,
+    member_epoch TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    client_digest TEXT NOT NULL,
+    oauth_family_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('started','completed','denied','interrupted')),
+    created BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_space_runtime_audit_actor ON shared_space_runtime_audit(actor_account_id,created,id);
+CREATE INDEX IF NOT EXISTS shared_space_runtime_audit_space ON shared_space_runtime_audit(space_id,created,id);
+-- Durable revoke outbox survives Cloud reconnects until exact native acknowledgement.
+CREATE TABLE IF NOT EXISTS shared_space_device_revocations(
+    share_epoch TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    space_name TEXT NOT NULL,
+    receipt_json TEXT,
+    created BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_space_device_revocation_owner ON shared_space_device_revocations(owner_account_id,device_id,created);
+CREATE TABLE IF NOT EXISTS shared_space_member_runtime_revocations(
+    share_epoch TEXT NOT NULL,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    member_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    member_epoch TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    created BIGINT NOT NULL,
+    PRIMARY KEY(share_epoch,member_account_id,member_epoch)
+);
+CREATE INDEX IF NOT EXISTS shared_space_member_runtime_revocation_owner ON shared_space_member_runtime_revocations(owner_account_id,device_id,created);

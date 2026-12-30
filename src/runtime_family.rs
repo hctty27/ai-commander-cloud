@@ -620,6 +620,12 @@ impl Session {
     // Before sending a new tool request, verify that actual captured MCP
     // family and device authority still exist. Capacity refusal never sends
     // an unscoped fallback. The caller has not yet marked the tool executing.
+    pub(super) fn allocate_open_sequence(&mut self)->Result<u64>{
+        let sequence=self.open_sequence.checked_add(1).ok_or_else(||anyhow::anyhow!("family open sequence exhausted"))?;
+        self.open_sequence=sequence;
+        Ok(sequence)
+    }
+
     pub(super) async fn open(
         &mut self,
         s: &Relay,
@@ -677,11 +683,7 @@ impl Session {
         let Ok(memory) = global_memory_budget().reserve(METADATA_BYTES) else {
             return Ok(None);
         };
-        let sequence = self
-            .open_sequence
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("family open sequence exhausted"))?;
-        self.open_sequence = sequence;
+        let sequence=self.allocate_open_sequence()?;
         let id = Uuid::new_v4();
         let current = FamilyStamp::from_stamp(stamp);
         let sent = Instant::now();

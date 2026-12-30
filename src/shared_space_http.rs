@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -181,11 +181,38 @@ async fn leave(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPage {
+    before_time:Option<i64>,
+    before_id:Option<Uuid>,
+}
+
+async fn runtime_audit(
+    State(s):State<AuthorizationServer>,
+    h:HeaderMap,
+    Path(space):Path<Uuid>,
+    Query(page):Query<AuditPage>,
+)->Response{
+    let before=match (page.before_time,page.before_id){
+        (None,None)=>None,
+        (Some(time),Some(id)) if time>0&&!id.is_nil()=>Some((time,id)),
+        _=>return reply(StatusCode::BAD_REQUEST,json!({"error":"invalid_audit_cursor"})),
+    };
+    match s.shared_spaces_action(&h,false,|store,actor|store.runtime_audit_recent(space,actor,before)){
+        Ok(Some(Some(rows)))=>reply(StatusCode::OK,json!({"rows":rows})),
+        Ok(Some(None))=>reply(StatusCode::NOT_FOUND,json!({"error":"space_not_found"})),
+        Ok(None)=>reply(StatusCode::FORBIDDEN,json!({"error":"invalid_session"})),
+        Err(_)=>reply(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"shared_space_unavailable"})),
+    }
+}
+
 pub(crate) fn routes() -> Router<AuthorizationServer> {
     Router::new()
         .route("/account/shared-spaces", get(list).post(create))
         .route("/account/shared-spaces/accept", post(accept))
         .route("/account/shared-spaces/{space}/members", get(members))
+        .route("/account/shared-spaces/{space}/audit",get(runtime_audit))
         .route("/account/shared-spaces/{space}/invite", post(invite))
         .route("/account/shared-spaces/{space}/remove", post(remove))
         .route("/account/shared-spaces/{space}/leave", post(leave))

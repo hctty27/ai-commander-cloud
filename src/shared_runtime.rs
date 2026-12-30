@@ -1,0 +1,429 @@
+//! Single-node synthetic shared-runtime proof. The capability stays disabled
+//! in release builds until native local UI, complete tool lifecycle and
+//! clustered revocation/routing have been verified. No legacy fallback.
+use super::*;
+use crate::{
+    oauth_issuer::TransferGrant,
+    shared_spaces::{MemberDeviceAccess, shared_projection},
+};
+use ai_commander_protocol::{
+    runtime_family::{FamilyLeaseBinding, FamilyOperation, FamilyStamp, RuntimeFamilyAuthority,
+        RuntimeFamilyFrame as Frame},
+    shared_space::{SharedConsentFrame, SharedDeviceConsent, SharedFamilyBinding,
+        SharedRuntimeEnvelope, SharedSpaceConsentDecision, SHARED_SPACE_HEADER, SHARED_SPACE_VERSION,
+        parse_shared_consent, parse_shared_runtime},
+};
+use std::collections::BTreeMap;
+use anyhow::Context;
+
+pub(super) fn enabled() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("AIC_NAMED_HTTPS_MODE").ok().as_deref()==Some("fixture")
+        && std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref()==Some("1")
+}
+
+pub(super) fn negotiated(h: &HeaderMap) -> bool {
+    if !enabled() { return false; }
+    let mut values=h.get_all(SHARED_SPACE_HEADER).iter();
+    values.next().and_then(|v|v.to_str().ok())==Some(SHARED_SPACE_VERSION) && values.next().is_none()
+}
+pub(super) fn advertise(response:&mut Response) {
+    response.headers_mut().insert(SHARED_SPACE_HEADER,axum::http::HeaderValue::from_static(SHARED_SPACE_VERSION));
+}
+
+#[derive(Clone)]
+pub(super) struct SharedConnection {
+    pub queue: mpsc::Sender<SharedCall>,
+    receipts: Arc<Mutex<HashMap<Uuid,SharedDeviceConsent>>>,
+}
+impl SharedConnection {
+    pub(super) fn new(queue:mpsc::Sender<SharedCall>) -> Self {
+        Self{queue,receipts:Arc::new(Mutex::new(HashMap::new()))}
+    }
+    fn current(&self,consent:&SharedDeviceConsent)->bool {
+        self.receipts.lock().is_ok_and(|r|r.get(&consent.share_epoch)==Some(consent))
+    }
+}
+
+pub(super) struct SharedCall {
+    pub actor:TransferGrant,
+    pub access:MemberDeviceAccess,
+    pub id:Uuid,
+    pub tool:String,
+    pub args:Value,
+    pub reply:oneshot::Sender<Value>,
+    _memory:MemoryReservation,
+    metered:bool,
+}
+
+struct Selection {
+    access:MemberDeviceAccess,
+    name:String,
+    queue:mpsc::Sender<SharedCall>,
+    stamp:FullRuntimeStamp,
+    platform:Option<DevicePlatform>,
+}
+
+fn exact_device<'a>(
+    i:&'a Inner,
+    owner:AccountId,
+    stamp:&FullRuntimeStamp,
+)->Option<(&'a Device,&'a SharedConnection)> {
+    if !i.healthy {return None;}
+    let device=i.devices.get(&stamp.device_id())?;
+    let conn=device.conn.as_ref()?;
+    let binding=device.binding.as_ref()?;
+    if device.scope!=Scope::Tenant(owner)
+        || device.revoked || !device.wire_ready()
+        || !binding.is_account_wide() || !binding.runtime_activated()
+        || binding.access_grant().as_ref()!=Some(stamp.access_grant())
+        || conn.scope!=device.scope || conn.generation!=stamp.session_generation()
+        || conn.runtime.as_ref()!=Some(stamp)
+        || !conn.family_runtime
+        || !i.tenant_db().ok()?.tenant_owns_live_device(owner,stamp.device_id()).ok()?
+    {return None;}
+    Some((device,conn.shared.as_ref()?))
+}
+
+fn candidate_live(i:&Inner,c:&MemberDeviceAccess)->Option<Selection>{
+    let d=i.devices.get(&c.consent.device_id)?;
+    let stamp=d.conn.as_ref()?.runtime.as_ref()?;
+    let (d,shared)=exact_device(i,c.owner,stamp)?;
+    if !c.consent.matches_device(&FamilyStamp::from_stamp(stamp))
+        || !shared.current(&c.consent)
+        || d.conn.as_ref()?.update.as_ref().is_some_and(web_update::ConnectionUpdates::in_flight)
+    {return None;}
+    Some(Selection{access:c.clone(),name:d.display_name().to_owned(),queue:shared.queue.clone(),
+        stamp:stamp.clone(),platform:d.platform})
+}
+
+fn candidates(s:&Relay,actor:&TransferGrant,device:Option<Uuid>,space:Option<Uuid>)->Result<Vec<Selection>>{
+    let issuer=s.pairing_issuer.as_ref().ok_or_else(||anyhow::anyhow!("shared authorization unavailable"))?;
+    Ok(issuer.with_shared_runtime_grant(actor,|store|{
+        let rows=store.member_device_access(actor.account,device,space)?;
+        let i=s.inner.lock().unwrap();
+        Ok(rows.iter().filter_map(|c|candidate_live(&i,c)).collect())
+    })?.unwrap_or_default())
+}
+
+fn current(s:&Relay,actor:&TransferGrant,access:&MemberDeviceAccess,stamp:&FullRuntimeStamp)->bool{
+    let Some(issuer)=s.pairing_issuer.as_ref() else{return false;};
+    issuer.with_shared_runtime_grant(actor,|store|{
+        if !store.member_device_access(actor.account,Some(stamp.device_id()),Some(access.space.id))?
+            .iter().any(|row|row==access)
+        {return Ok(false);}
+        let i=s.inner.lock().unwrap();
+        Ok(candidate_live(&i,access).is_some_and(|row|row.stamp==*stamp))
+    }).ok().flatten()==Some(true)
+}
+
+pub(super) fn extend_listing(s:&Relay,access:&Access,mut rows:Value,args:&Value)->Value{
+    if !enabled(){return rows;}
+    let Some(actor)=access.grant.as_ref() else{return rows;};
+    let Some(owned)=rows.as_array_mut() else{return rows;};
+    let space=match args.get("space_id").filter(|v|!v.is_null()){
+        Some(v)=>match v.as_str().and_then(|v|Uuid::parse_str(v).ok()){Some(id)=>Some(id),None=>return fail("invalid space_id")},
+        None=>None,
+    };
+    let name=args.get("space_name").and_then(Value::as_str);
+    let owned_labels=match s.pairing_issuer.as_ref().and_then(|issuer|
+        issuer.with_shared_runtime_grant(actor,|store|store.owned_space_labels(actor.account)).ok().flatten()){
+        Some(v)=>v,None=>return fail("shared authorization unavailable"),
+    };
+    for row in owned.iter_mut() {
+        row["ownership"]=json!("owned");
+        let labels=row["id"].as_str().and_then(|v|Uuid::parse_str(v).ok()).and_then(|id|owned_labels.get(&id));
+        let matched:Vec<_>=labels.into_iter().flatten().filter(|label|
+            space.is_none_or(|id|id==label.id)&&name.is_none_or(|v|v.trim()==label.name)).collect();
+        row["shared_spaces"]=json!(matched);
+    }
+    if space.is_some()||name.is_some(){owned.retain(|row|row["shared_spaces"].as_array().is_some_and(|v|!v.is_empty()));}
+    let Ok(candidates)=candidates(s,actor,None,space) else{return fail("shared device authorization unavailable");};
+    let projection=shared_projection(candidates.iter().map(|c|c.access.clone()),name);
+    let info:BTreeMap<_,_>=candidates.into_iter().map(|row|(row.stamp.device_id(),row)).collect();
+    for (id,spaces) in projection {
+        if owned.iter().any(|row|row["id"].as_str()==Some(id.to_string().as_str())){continue;}
+        let Some(row)=info.get(&id)else{continue;};
+        let mut value=json!({"id":id,"device_name":row.name,"status":"online","ownership":"shared",
+            "shared_spaces":spaces,"app_version":Value::Null});
+        if let Some(platform)=row.platform{value["platform"]=json!(platform.as_str());}
+        // Never copy private owner group, pairing, client or connection audit fields.
+        owned.push(value);
+    }
+    rows
+}
+
+pub(super) async fn maybe_call(s:&Relay,access:&Access,device:Option<&Value>,tool:&str,mut args:Value)->Option<Value>{
+    if !enabled(){return None;}
+    let actor=access.grant.as_ref()?;
+    // The first synthetic proof supports an exact device ID; no name/default
+    // fallbacks while general selector and asynchronous ownership are unverified.
+    let id=device?.as_str().and_then(|v|Uuid::parse_str(v).ok())?;
+    let mut rows=match candidates(s,actor,Some(id),None){Ok(v)=>v,Err(_)=>return Some(fail("shared authorization unavailable"))};
+    let Some(row)=rows.drain(..).next() else{return None;};
+    if !matches!(tool,"ping"|"read_file") || !full_runtime_tool(tool,&args)
+        || args.get("streaming").and_then(Value::as_bool)==Some(true)
+        || args.get("isUrl").and_then(Value::as_bool)==Some(true)
+    {return Some(fail("shared runtime synthetic proof supports ordinary local ping/read_file only"));}
+    args.as_object_mut()?.remove("deviceId");
+    let bytes=serde_json::to_vec(&args).ok()?.len() as u64;
+    let memory=match global_memory_budget().reserve(bytes.saturating_mul(2).saturating_add(METADATA_BYTES)){
+        Ok(v)=>v,Err(_)=>return Some(fail("shared request capacity unavailable"))
+    };
+    let call_id=Uuid::new_v4();
+    if !current(s,actor,&row.access,&row.stamp){return Some(fail("shared authorization changed"));}
+    let metered=crate::usage::metered_tool(tool);
+    if metered{
+        let period=match s.usage_period(actor.account){Ok(v)=>v,Err(_)=>return Some(fail("account usage unavailable"))};
+        let reserved={
+            let i=s.inner.lock().unwrap();
+            i.tenant_db().and_then(|db|db.reserve_usage(actor.account,period,call_id))
+        };
+        match reserved{
+            Ok(true)=>{},
+            Ok(false)=>return Some(monthly_limit_error(period.end)),
+            Err(_)=>return Some(fail("account usage unavailable")),
+        }
+    }
+    let (tx,rx)=oneshot::channel();
+    let call=SharedCall{actor:actor.clone(),access:row.access,id:call_id,tool:tool.to_owned(),args,
+        reply:tx,_memory:memory,metered};
+    if row.queue.try_send(call).is_err(){
+        if metered {settle(s,actor.account,call_id,false);}
+        return Some(fail("shared device busy; nothing ran"));
+    }
+    Some(match tokio::time::timeout(Duration::from_secs(20),rx).await{
+        Ok(Ok(value))=>value,
+        _=>fail("shared request interrupted; outcome unknown; not automatically retried"),
+    })
+}
+
+fn settle(s:&Relay,actor:AccountId,id:Uuid,consumed:bool){
+    let mut i=s.inner.lock().unwrap();
+    if i.tenant_db().and_then(|db|db.settle_usage(actor,id,consumed)).is_err(){i.healthy=false;}
+}
+
+pub(super) fn reject_queued(s:&Relay,call:SharedCall){
+    if call.metered{settle(s,call.actor.account,call.id,false);}
+    let _=call.reply.send(fail("shared runtime disconnected; nothing ran"));
+}
+
+fn audit_shared(s:&Relay,call:&SharedCall,lease:Uuid,outcome:&str)->Result<()>{
+    s.pairing_issuer.as_ref().context("shared authorization unavailable")?.with_shared_device_runtime(|store|
+        store.record_runtime_audit(&call.access,call.actor.account,lease,call.id,RuntimeFamilyAuthority::client_digest(&call.actor.client_id),call.actor.family,&call.tool,outcome,chrono::Utc::now().timestamp()))
+}
+
+async fn send_json(socket:&mut WebSocket,value:&impl serde::Serialize)->Result<()> {
+    let raw=serde_json::to_string(value)?;
+    tokio::time::timeout(Duration::from_secs(3),socket.send(Message::Text(raw.into()))).await??;
+    Ok(())
+}
+async fn receive_text(socket:&mut WebSocket)->Result<String>{
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text)))=>return Ok(text.to_string()),
+            Some(Ok(Message::Ping(data)))=>socket.send(Message::Pong(data)).await?,
+            Some(Ok(Message::Pong(_)))=>{},
+            _=>anyhow::bail!("shared runtime transport interrupted"),
+        }
+    }
+}
+
+/// One short probe exchange. The local UI responds pending immediately;
+/// an owner must explicitly confirm the exact ticket before receipt approval.
+pub(super) async fn synchronize(
+    s:&Relay,socket:&mut WebSocket,stamp:&FullRuntimeStamp,owner:AccountId,
+    cursor:&mut usize,
+)->Result<()>{
+    let issuer=s.pairing_issuer.as_ref().context("shared authorization unavailable")?;
+    let current_stamp=FamilyStamp::from_stamp(stamp);
+    let (member_revocations,revocations,probes)=issuer.with_shared_device_runtime(|store|{
+        let i=s.inner.lock().unwrap();
+        if exact_device(&i,owner,stamp).is_none(){return Ok((Vec::new(),Vec::new(),Vec::new()));}
+        Ok((store.native_member_revocations(owner,&current_stamp)?,store.native_revocations(owner,&current_stamp)?,store.native_consent_probes(owner,&current_stamp)?))
+    })?;
+    if let Some(revoke)=member_revocations.first(){
+        let frame=SharedConsentFrame::RevokeMember{consent:revoke.consent.clone(),stamp:current_stamp.clone(),
+            account_id:revoke.member_account,member_epoch:revoke.member_epoch};
+        send_json(socket,&frame).await?;
+        let raw=tokio::time::timeout(Duration::from_secs(3),receive_text(socket)).await??;
+        let reply=parse_shared_consent(raw.as_bytes()).map_err(anyhow::Error::msg)?;
+        ensure!(reply==(SharedConsentFrame::MemberRevoked{consent:revoke.consent.clone(),stamp:current_stamp.clone(),
+            account_id:revoke.member_account,member_epoch:revoke.member_epoch}),"member revocation acknowledgement changed");
+        issuer.with_shared_device_runtime(|store|{
+            let i=s.inner.lock().unwrap();
+            if exact_device(&i,owner,stamp).is_some(){store.acknowledge_native_member_revocation(owner,revoke)?;}
+            Ok(())
+        })?;
+    }
+    if let Some(revoke)=revocations.first(){
+        let frame=if let Some(consent)=revoke.expected.as_ref().filter(|c|revoke.request.matches_consent(c)){
+            SharedConsentFrame::Revoke{consent:consent.clone(),stamp:current_stamp.clone()}
+        }else{
+            SharedConsentFrame::Cancel{request:revoke.request.clone()}
+        };
+        send_json(socket,&frame).await?;
+        let raw=tokio::time::timeout(Duration::from_secs(3),receive_text(socket)).await??;
+        let reply=parse_shared_consent(raw.as_bytes()).map_err(anyhow::Error::msg)?;
+        let matched=match (frame,reply){
+            (SharedConsentFrame::Revoke{consent,..},SharedConsentFrame::Revoked{consent:echoed})=>consent==echoed,
+            (SharedConsentFrame::Cancel{request},SharedConsentFrame::Cancelled{request_id,stamp:echoed})=>request_id==request.request_id&&echoed==current_stamp,
+            _=>false,
+        };
+        ensure!(matched,"shared revocation acknowledgement changed");
+        issuer.with_shared_device_runtime(|store|{
+            let i=s.inner.lock().unwrap();
+            if let Some((_,connection))=exact_device(&i,owner,stamp){
+                connection.receipts.lock().map_err(|_|anyhow::anyhow!("shared receipt state unavailable"))?.remove(&revoke.request.share_epoch);
+                store.acknowledge_native_revocation(owner,&revoke.request)?;
+            }
+            Ok(())
+        })?;
+    }
+    if probes.is_empty(){return Ok(());}
+    // Process at most one pending prompt and one active receipt per turn. This
+    // prevents a large shared-space set from monopolizing the device socket.
+    let pending=probes.iter().find(|p|p.expected.is_none());
+    let active:Vec<_>=probes.iter().filter(|p|p.expected.is_some()).collect();
+    let confirmed=if active.is_empty(){None}else{
+        let row=active[*cursor%active.len()];
+        *cursor=cursor.wrapping_add(1);
+        Some(row)
+    };
+    for probe in [pending,confirmed].into_iter().flatten(){
+        send_json(socket,&SharedConsentFrame::Probe{request:probe.request.clone(),expected:probe.expected.clone()}).await?;
+        let raw=tokio::time::timeout(Duration::from_secs(3),receive_text(socket)).await??;
+        let frame=parse_shared_consent(raw.as_bytes()).map_err(anyhow::Error::msg)?;
+        let SharedConsentFrame::Status{request_id,decision}=frame else{anyhow::bail!("unexpected shared consent response")};
+        ensure!(request_id==probe.request.request_id,"shared consent response identity changed");
+        issuer.with_shared_device_runtime(|store|{
+            let i=s.inner.lock().unwrap();
+            let Some((_,connection))=exact_device(&i,owner,stamp)else{return Ok(())};
+            let mut receipts=connection.receipts.lock().map_err(|_|anyhow::anyhow!("shared receipt state unavailable"))?;
+            match decision.as_ref(){
+                Some(SharedSpaceConsentDecision::Approved{consent,..})=>{
+                    if decision.as_ref().unwrap().matches_request(&probe.request)
+                        && probe.expected.as_ref().is_none_or(|expected|expected==consent)
+                        && store.activate_device_consent(owner,&current_stamp,decision.as_ref().unwrap(),chrono::Utc::now().timestamp())?
+                    {receipts.insert(consent.share_epoch,consent.clone());}
+                }
+                Some(SharedSpaceConsentDecision::Declined{request_id}) if *request_id==probe.request.request_id=>{
+                    store.cancel_device(probe.request.space_id,owner,stamp.device_id(),probe.request.share_epoch,chrono::Utc::now().timestamp())?;
+                    receipts.remove(&probe.request.share_epoch);
+                }
+                Some(SharedSpaceConsentDecision::Revoked{consent}) if probe.request.matches_consent(consent)=>{
+                    store.revoke_local_consent(owner,&current_stamp,consent,chrono::Utc::now().timestamp())?;
+                    receipts.remove(&consent.share_epoch);
+                }
+                None=>{receipts.remove(&probe.request.share_epoch);}
+                _=>anyhow::bail!("shared native receipt mismatch"),
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+async fn send_shared(socket:&mut WebSocket,binding:&SharedFamilyBinding,frame:Frame)->Result<()>{
+    let env=SharedRuntimeEnvelope{shared:binding.clone(),frame};
+    ensure!(env.valid(),"invalid delegated outbound frame");
+    send_json(socket,&env).await
+}
+async fn recv_shared(socket:&mut WebSocket,binding:&SharedFamilyBinding)->Result<Frame>{
+    let raw=receive_text(socket).await?;
+    let env=parse_shared_runtime(raw.as_bytes()).map_err(anyhow::Error::msg)?;
+    ensure!(env.shared==*binding,"delegated frame identity changed");
+    Ok(env.frame)
+}
+
+pub(super) async fn execute(
+    s:&Relay,socket:&mut WebSocket,stamp:&FullRuntimeStamp,call:SharedCall,
+    open_sequence:u64,
+)->Result<()>{
+    let actor=call.actor.account;
+    let id=call.id;
+    let lease_id=Uuid::new_v4();
+    if call.reply.is_closed() || !current(s,&call.actor,&call.access,stamp){
+        reject_queued(s,call);return Ok(());
+    }
+    let binding=SharedFamilyBinding{
+        stamp:FamilyStamp::from_stamp(stamp),
+        consent:call.access.consent.clone(),
+        actor:RuntimeFamilyAuthority{account_id:actor.as_uuid(),client_id_digest:RuntimeFamilyAuthority::client_digest(&call.actor.client_id),oauth_family_id:call.actor.family},
+        member_epoch:call.access.member_epoch,lease_id,
+    };
+    let mut consumed=false;
+    let result:Result<Value>=async{
+        send_shared(socket,&binding,Frame::Open{stamp:binding.stamp.clone(),authority:binding.actor.clone(),
+            lease_id,open_sequence}).await?;
+        let opened=tokio::time::timeout(Duration::from_secs(3),recv_shared(socket,&binding)).await??;
+        let lease=match opened{
+            Frame::Opened{lease,open_sequence:echoed} if echoed==open_sequence=>lease,
+            Frame::OpenRejected{open_sequence:echoed,..} if echoed==open_sequence=>return Ok(fail("shared local consent or capacity unavailable")),
+            _=>anyhow::bail!("unexpected delegated open reply"),
+        };
+        if !current(s,&call.actor,&call.access,stamp){
+            close_lease(socket,&binding,lease,false).await?;
+            return Ok(fail("shared authorization revoked; nothing ran"));
+        }
+        audit_shared(s,&call,lease_id,"started")?;
+        let job=FullRuntimeJob{device_id:stamp.device_id(),access_grant:stamp.access_grant().clone(),
+            session_generation:stamp.session_generation(),id,tool:call.tool.clone(),args:call.args.clone()};
+        send_shared(socket,&binding,Frame::Job{lease:lease.clone(),job_sequence:1,job}).await?;
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(8);
+        let mut check=tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                _=check.tick()=>{
+                    if !current(s,&call.actor,&call.access,stamp){
+                        close_lease(socket,&binding,lease,true).await?;
+                        return Ok(fail("shared authorization revoked; outcome uncertain"));
+                    }
+                }
+                _=tokio::time::sleep_until(deadline)=>{
+                    close_lease(socket,&binding,lease,true).await?;
+                    return Ok(fail("shared invocation interrupted; outcome uncertain"));
+                }
+                frame=recv_shared(socket,&binding)=>{
+                    match frame? {
+                        Frame::Reply{lease:echoed,job_sequence:1,reply} if echoed==lease&&stamp.matches_reply(id,&reply)=>{
+                            consumed=true;
+                            close_lease(socket,&binding,lease,false).await?;
+                            return Ok(if current(s,&call.actor,&call.access,stamp){reply.result}else{fail("shared authorization revoked; output discarded")});
+                        }
+                        Frame::Unavailable{lease:echoed,operation:FamilyOperation::Job,sequence:Some(1)} if echoed==lease=>{
+                            close_lease(socket,&binding,lease,false).await?;
+                            return Ok(fail("shared native invocation unavailable"));
+                        }
+                        _=>anyhow::bail!("unexpected delegated invocation response"),
+                    }
+                }
+            }
+        }
+    }.await;
+    if call.metered{settle(s,actor,id,consumed);}
+    let outcome=if consumed {"completed"}else if result.is_ok(){"denied"}else{"interrupted"};
+    let _=audit_shared(s,&call,lease_id,outcome);
+    match result{
+        Ok(value)=>{let _=call.reply.send(value);Ok(())},
+        Err(error)=>{let _=call.reply.send(fail("shared transport interrupted; outcome uncertain"));Err(error)}
+    }
+}
+
+async fn close_lease(socket:&mut WebSocket,binding:&SharedFamilyBinding,lease:FamilyLeaseBinding,mut pending_job:bool)->Result<()>{
+    send_shared(socket,binding,Frame::Withdraw{lease:lease.clone()}).await?;
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(3);
+    let mut withdrawn=false;
+    while pending_job||!withdrawn{
+        match tokio::time::timeout_at(deadline,recv_shared(socket,binding)).await??{
+            Frame::Withdrawn{lease:echoed} if echoed==lease=>withdrawn=true,
+            Frame::Unavailable{lease:echoed,operation:FamilyOperation::Withdraw,..} if echoed==lease=>withdrawn=true,
+            // Exact late reply/unavailable from revoked foreground work is
+            // discarded, never disclosed or replayed to the caller.
+            Frame::Reply{lease:echoed,job_sequence:1,..} if echoed==lease&&pending_job=>pending_job=false,
+            Frame::Unavailable{lease:echoed,operation:FamilyOperation::Job,sequence:Some(1)} if echoed==lease&&pending_job=>pending_job=false,
+            _=>anyhow::bail!("shared lease cleanup mismatch"),
+        }
+    }
+    Ok(())
+}

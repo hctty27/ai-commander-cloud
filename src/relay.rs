@@ -8,6 +8,8 @@ mod release_channel;
 mod runtime_family;
 #[path = "shared_device_http.rs"]
 mod shared_device_http;
+#[path = "shared_runtime.rs"]
+mod shared_runtime;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
@@ -270,6 +272,7 @@ struct Connection {
     transfer_extended: bool,
     resource_streaming: bool,
     family_runtime: bool,
+    shared: Option<shared_runtime::SharedConnection>,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -4153,6 +4156,7 @@ async fn full_runtime_handshake(
     extended: bool,
     resource_streaming: bool,
     family_runtime: bool,
+    share_runtime: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -4360,6 +4364,7 @@ async fn full_runtime_handshake(
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
     let (update_tx, update_rx) = mpsc::channel(1);
     let (transfer_tx, transfer_rx) = mpsc::channel(2);
+    let (shared_tx,shared_rx)=mpsc::channel(2);
     let update = web_update::offer(
         updates,
         update_busy,
@@ -4393,6 +4398,7 @@ async fn full_runtime_handshake(
             transfer_extended: extended,
             resource_streaming,
             family_runtime,
+            shared: share_runtime.then(||shared_runtime::SharedConnection::new(shared_tx)),
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -4420,6 +4426,8 @@ async fn full_runtime_handshake(
         stop_rx,
         update_rx,
         transfer_rx,
+        shared_rx,
+        share_runtime,
         families,
     )
     .await;
@@ -4520,7 +4528,10 @@ async fn agent(
         let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
-        let frame_max = if family_runtime {
+        let share_runtime=family_runtime&&shared_runtime::negotiated(&h);
+        let frame_max = if share_runtime {
+            ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME+4096
+        } else if family_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME
         } else {
             FULL_RUNTIME_MAX_FRAME
@@ -4545,6 +4556,7 @@ async fn agent(
                     extended,
                     resource_streaming,
                     family_runtime,
+                    share_runtime,
                     socket,
                 )
             });
@@ -4558,6 +4570,7 @@ async fn agent(
         if family_runtime {
             runtime_family::advertise(&mut response);
         }
+        if share_runtime { shared_runtime::advertise(&mut response); }
         if update_busy {
             response.headers_mut().insert(
                 ai_commander_protocol::official_update::UPDATE_BUSY_HEADER,
@@ -4698,6 +4711,7 @@ async fn agent_conn(
                         transfer_extended: false,
                         resource_streaming: false,
                         family_runtime: false,
+                        shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop: stop_tx,
                     });
@@ -4796,6 +4810,8 @@ async fn full_runtime_conn(
     mut stop_rx: watch::Receiver<ConnectionStop>,
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
+    mut shared_rx:mpsc::Receiver<shared_runtime::SharedCall>,
+    share_runtime:bool,
     mut families: Option<runtime_family::Session>,
 ) {
     let id = stamp.device_id();
@@ -4804,6 +4820,7 @@ async fn full_runtime_conn(
     let mut last_heard = Instant::now();
     let mut authorization_lost = false;
     let mut prefer_transfer = true;
+    let mut share_cursor=0usize;
     let mut recoverable = false;
     loop {
         tokio::select! {
@@ -4829,6 +4846,11 @@ async fn full_runtime_conn(
                 if let Some(session)=families.as_mut() {
                     if let Err(error)=session.maintain(&s,&mut socket,&stamp).await { recoverable=runtime_family::transport_lost(&error); break; }
                 }
+                if share_runtime {
+                    let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
+                    if session.quiesce(&mut socket).await.is_err() {break;}
+                    if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor).await.is_err(){break;}
+                }
                 if socket.send(Message::Ping(vec![1].into())).await.is_err() { recoverable=true; break; }
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
@@ -4848,6 +4870,13 @@ async fn full_runtime_conn(
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }
+            Some(call)=shared_rx.recv(), if share_runtime=>{
+                let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
+                if session.quiesce(&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
+                let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
+                if shared_runtime::execute(&s,&mut socket,&stamp,call,sequence).await.is_err(){break;}
+                last_heard=Instant::now();
+            },
             msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
                 prefer_transfer=true;
                 let Some(dispatch) = msg else { break; };
@@ -4928,6 +4957,8 @@ async fn full_runtime_conn(
             }
         }
     }
+    shared_rx.close();
+    while let Ok(call)=shared_rx.try_recv(){shared_runtime::reject_queued(&s,call);}
     transcript.abort();
     let terminal = *stop_rx.borrow();
     recoverable &= families.is_some();
@@ -5802,6 +5833,7 @@ impl ServerHandler for Mcp {
             },
             "list_devices" => {
                 let rows = self.0.list_mcp_scoped(&access);
+                let rows=shared_runtime::extend_listing(&self.0,&access,rows,&a);
                 if rows["isError"] == true {
                     rows
                 } else {
@@ -5849,6 +5881,8 @@ impl ServerHandler for Mcp {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
+                } else if let Some(value)=shared_runtime::maybe_call(&self.0,&access,a.get("deviceId"),name,a.clone()).await {
+                    value
                 } else {
                     fail(
                         "deviceId is required when no or multiple devices are online, or the provided ID/name is invalid or ambiguous",
@@ -7252,6 +7286,7 @@ mod dormant_client_binding_tests {
                         transfer_extended: false,
                         resource_streaming: false,
                         family_runtime: false,
+                        shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
@@ -7462,6 +7497,7 @@ mod stale_wire_pending_tests {
                             transfer_extended: false,
                             resource_streaming: false,
                             family_runtime: false,
+                            shared: None,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),

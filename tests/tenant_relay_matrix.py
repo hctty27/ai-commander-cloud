@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -17,9 +17,11 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
     # unknown or other-account device ID.
     prior_audit_devices=prior_audit_devices or {'A':set(),'B':set()}
     assert set(prior_audit_devices)=={'A','B'} and prior_audit_devices['A'].isdisjoint(prior_audit_devices['B'])
-    native=BIN/'agent'
+    shared_fixture=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
+    native=pathlib.Path(os.environ['AIC_SHARED_AGENT_BIN']) if shared_fixture else BIN/'agent'
     binary_hash=hashlib.sha256(native.read_bytes()).hexdigest()
     env={**{k:v for k,v in os.environ.items() if not k.startswith('AIC_')},'AIC_TLS_CA':str(ca_cert)}
+    if shared_fixture:env['AIC_TEST_SHARED_SPACE']='1'
     def tool(token,name,args=None):
         st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},
                    headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
@@ -372,6 +374,96 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                   req(shares+'/cancel',obj={'device_id':a,'share_epoch':epoch},headers=Aheaders)[0]==404)
             next_epoch=req(shares,headers=Aheaders)[1]['requests'][0]['share_epoch']
             assert req(shares+'/cancel',obj={'device_id':a,'share_epoch':next_epoch},headers=Aheaders)[0]==200
+            if shared_fixture:
+                assert share_email
+                st,private_group,_=req('/device-groups/create',obj={'name':'Owner private fixture group'},headers=Aheaders);assert st==200
+                assert req('/device-groups/assign',obj={'device_id':a,'group_id':private_group['id']},headers=Aheaders)[0]==200
+                # Full native TLS fixture: the actual installed account CLI
+                # generates explicit one-time local confirmation in a PTY.
+                def await_condition(test,seconds=45):
+                    deadline=time.monotonic()+seconds
+                    while time.monotonic()<deadline:
+                        if test():return
+                        time.sleep(.2)
+                    raise AssertionError('shared-space fixture condition not reached')
+                def confirm_local(root):
+                    import pty
+                    prefix=root/'installed'
+                    def pending_visible():
+                        try:return bool(json.loads((prefix/'shared-space-pending.json').read_text()))
+                        except (FileNotFoundError,ValueError):return False
+                    await_condition(pending_visible)
+                    master,slave=pty.openpty()
+                    process=subprocess.Popen([str(prefix/'agent'),'share'],stdin=slave,stdout=slave,stderr=slave,
+                        env={**env,'LC_ALL':'C','LANG':'C'},close_fds=True)
+                    os.close(slave)
+                    try:
+                        buf=b'';deadline=time.monotonic()+8
+                        while b'Type yes' not in buf and b'yes' not in buf:
+                            ready,_,_=select.select([master],[],[],max(0,deadline-time.monotonic()))
+                            assert ready and process.poll() is None
+                            buf+=os.read(master,4096)
+                            assert len(buf)<16000
+                        os.write(master,b'yes\n')
+                        assert process.wait(timeout=8)==0
+                    finally:
+                        if process.poll() is None:process.terminate();process.wait(timeout=5)
+                        os.close(master)
+                def create_share(label):
+                    st,space,_=req('/account/shared-spaces',obj={'name':label},headers=Aheaders);assert st==200
+                    sid=space['id'];path='/account/shared-spaces/'+sid
+                    st,invite,_=req(path+'/invite',obj={'email':share_email},headers=Aheaders);assert st==200 and not invite['sent']
+                    assert req('/account/shared-spaces/accept',obj={'token':invite['token']},headers=Bheaders)[0]==200
+                    st,member,_=req(path+'/members',headers=Aheaders);assert st==200
+                    member_id=member['members'][0]['account_id']
+                    sharepath='/shared-spaces/'+sid+'/device-requests'
+                    st,pending,_=req(sharepath,obj={'device_id':a},headers=Aheaders);assert st==200
+                    return sid,path,sharepath,pending['share_epoch'],member_id
+                first=create_share('Synthetic native share 1')
+                check('sharing still denied before actual local approval',
+                    a not in listing(Btoken) and tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False))
+                confirm_local(ar)
+                await_condition(lambda: a in listing(Btoken))
+                visible=listing(Btoken)[a]
+                check('actual local consent exposes one shared device with exact space and no private owner groups',
+                    visible['ownership']=='shared' and [x['id'] for x in visible['shared_spaces']]==[first[0]] and
+                    'group_id' not in visible and 'group_name' not in visible)
+                result=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
+                st,audit,_=req(first[1]+'/audit',headers=Aheaders);assert st==200
+                check('shared runtime audit records real member/device and outcome without command or output',
+                    any(row['actor_account_id']==first[4] and row['device_id']==a and row['tool']=='read_file' and row['outcome']=='completed'
+                        and set(row)=={'id','actor_account_id','device_id','tool','outcome','created'} for row in audit['rows']))
+                second=create_share('Synthetic native share 2')
+                confirm_local(ar)
+                await_condition(lambda:len(listing(Btoken).get(a,{}).get('shared_spaces',[]))==2)
+                visible=listing(Btoken)
+                check('same device shared through two spaces is listed once',a in visible and
+                    {x['id'] for x in visible[a]['shared_spaces']}=={first[0],second[0]})
+                # Removing one membership does not invalidate sibling space.
+                assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
+                check('exact membership removal preserves independent shared space',
+                    [x['id'] for x in listing(Btoken)[a]['shared_spaces']]==[second[0]] and
+                    sa in message(tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})))
+                assert req(first[1]+'/audit',headers=Bheaders)[0]==404
+                # Owner retracts the remaining share; new access denied immediately.
+                assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':second[3]},headers=Aheaders)[0]==200
+                check('shared device withdrawal removes access without affecting owner or member own device',
+                    a not in listing(Btoken) and b in listing(Btoken) and a in listing(A2) and
+                    tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False) and
+                    sa in message(complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))))
+                def revoked_local():
+                    try:
+                        saved=json.loads((ar/'installed'/'shared-space-receipts.json').read_text())
+                        return all(row['consent']['share_epoch']!=second[3] for row in saved['receipts'])
+                    except (FileNotFoundError,ValueError):return False
+                await_condition(revoked_local)
+                check('exact browser withdrawal reaches protected native receipt store',revoked_local())
+                # Old native receipt cannot approve a newly requested epoch.
+                st,new,_=req(second[2],obj={'device_id':a},headers=Aheaders);assert st==200 and new['share_epoch']!=second[3]
+                check('new share epoch requires new local approval',a not in listing(Btoken))
+                assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':new['share_epoch']},headers=Aheaders)[0]==200
+                assert req('/device-groups/delete',obj={'group_id':private_group['id']},headers=Aheaders)[0]==200
             # Group metadata must not change the actual native identity or MCP scope.
             def gp(action,payload,headers=Aheaders):return req('/device-groups/'+action,obj=payload,headers=headers)[:2]
             def gs(headers=Aheaders):
