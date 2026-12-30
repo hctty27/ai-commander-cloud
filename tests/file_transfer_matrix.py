@@ -168,6 +168,10 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,check,server_p
                     completed=rpc(A2,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
                 returned=completed['structuredContent']
                 assert returned['status']=='completed' and returned['result_availability']=='available' and marker in json.dumps(returned['result'])
+                # The real MCP client must see stdout in the standard text
+                # content, not only inside the structured polling envelope.
+                assert marker in completed['content'][0]['text']
+                check('deferred stdout visible in standard MCP content for text-only clients', True)
                 assert same_account_other
                 denied=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':cid}})
                 missing=rpc(same_account_other,'tools/call',{'name':'get_tool_result','arguments':{'call_id':str(uuid.uuid4())}})

@@ -130,6 +130,97 @@ impl RecordedCall {
                 ));
             }
         }
+        if self.terminal()
+            && let Some(result) = self.result.as_ref()
+        {
+            project_result_content(&mut value, result);
+        }
         value
+    }
+}
+
+
+// Retain the existing structured polling envelope for compatible clients,
+// but expose the actual authorized output in standard MCP content. For
+// plain-text first blocks, include it in the status block as well so even
+// clients that display only the first text block can see the result.
+fn project_result_content(wrapper: &mut Value, result: &Value) {
+    let blocks = result.get("content").and_then(Value::as_array);
+    let outer = wrapper["content"].as_array_mut().expect("status block");
+    if let Some(blocks) = blocks.filter(|blocks| !blocks.is_empty()) {
+        // A legacy or malformed agent response must not invalidate the
+        // polling envelope. Do not synthesize media or trust unknown blocks.
+        if serde_json::from_value::<Vec<rmcp::model::ContentBlock>>(json!(blocks)).is_err() {
+            outer.push(json!({
+                "type":"text",
+                "text":"Output content is not a supported MCP block; see structuredContent.result."
+            }));
+            return;
+        }
+        let first = &blocks[0];
+        let plain = first.as_object().is_some_and(|fields| fields.len() == 2)
+            && first["type"] == "text";
+        if plain
+            && let Some(text) = first["text"].as_str()
+        {
+            let status = outer[0]["text"].as_str().unwrap_or_default();
+            outer[0]["text"] = json!(format!("{status}\n\n{text}"));
+            outer.extend(blocks.iter().skip(1).cloned());
+        } else {
+            outer.extend(blocks.iter().cloned());
+        }
+    } else if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        let status = outer[0]["text"].as_str().unwrap_or_default();
+        outer[0]["text"] = json!(format!("{status}\n\n{structured}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_text_is_visible_in_standard_content_and_preserves_envelope() {
+        let mut call = RecordedCall::new(Uuid::new_v4(), Uuid::new_v4(), "read_file".into());
+        call.ephemeral_result = true;
+        call.status = "completed".into();
+        let native = json!({"content":[{"type":"text","text":"fixture output"}],
+                            "structuredContent":{"value":42}});
+        call.result = Some(native.clone());
+        let result = call.as_tool_result();
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("fixture output"));
+        assert_eq!(result["structuredContent"]["result"], native);
+        assert_eq!(result["structuredContent"]["result_availability"], "available");
+        assert_eq!(result["structuredContent"]["call_id"], json!(call.id));
+        assert!(serde_json::from_value::<rmcp::model::CallToolResult>(result).is_ok());
+        call.status = "executing".into();
+        assert!(!call.as_tool_result()["content"].to_string().contains("fixture output"));
+        call.status = "completed".into();
+        call.result = None;
+        let unavailable = call.as_tool_result();
+        assert_eq!(unavailable["structuredContent"]["result_availability"], "expired_or_unavailable");
+        assert!(!unavailable["content"].to_string().contains("fixture output"));
+    }
+
+    #[test]
+    fn deferred_errors_structured_only_and_rich_blocks_remain_readable() {
+        let mut call = RecordedCall::new(Uuid::new_v4(), Uuid::new_v4(), "ping".into());
+        call.status = "failed".into();
+        let failed = fail("fixture error");
+        call.result = Some(failed.clone());
+        let value = call.as_tool_result();
+        assert!(value["content"][0]["text"].as_str().unwrap().contains("fixture error"));
+        assert_eq!(value["structuredContent"]["result"], failed);
+        call.status = "completed".into();
+        call.result = Some(json!({"content":[],"structuredContent":{"pid":42}}));
+        assert!(call.as_tool_result()["content"][0]["text"].as_str().unwrap().contains("\"pid\":42"));
+        let rich = json!({"content":[{"type":"image","data":"YQ==","mimeType":"image/png"},
+                                    {"type":"text","text":"caption"}]});
+        call.result = Some(rich.clone());
+        let value = call.as_tool_result();
+        assert_eq!(value["content"][1], rich["content"][0]);
+        assert_eq!(value["content"][2], rich["content"][1]);
+        assert_eq!(value["structuredContent"]["result"], rich);
+        assert!(serde_json::from_value::<rmcp::model::CallToolResult>(value).is_ok());
     }
 }
