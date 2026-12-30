@@ -52,3 +52,5 @@ code{font-family:"DejaVu Sans Mono","Liberation Mono",Consolas,Menlo,"Segoe UI",
 @media(max-width:767px),(pointer:coarse){dialog .modal-surface button,#pair-open,#verify-device,#pair-approve,#pair-cancel,#device-action-confirm,#device-action-cancel{min-height:44px}dialog .modal-body input,dialog .modal-body select,dialog .modal-body textarea{font-size:16px}}
 
 @media(max-width:767px),(pointer:coarse){.toast .icon-btn{min-width:44px;min-height:44px}}
+
+@media(pointer:coarse){#theme-trigger,#language-trigger{min-width:44px;min-height:44px}}
