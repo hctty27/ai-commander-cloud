@@ -556,7 +556,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 primary,sibling=introspect(Btoken),introspect(same_member_family)
                 assert primary['active'] and sibling['active'] and same_member_family!=Btoken
                 assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -684,7 +684,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 primary,sibling=introspect(Btoken),introspect(same_member_family)
                 assert primary['active'] and sibling['active'] and same_member_family!=Btoken
                 assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)
