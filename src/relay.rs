@@ -1167,11 +1167,16 @@ impl Relay {
         matching.next().is_none().then_some(device.id)
     }
     fn with_group_metadata(&self, scope: Scope, mut result: Value) -> Value {
-        let Some(rows) = result.as_array_mut() else { return result; };
+        let Some(rows) = result.as_array_mut() else {
+            return result;
+        };
         let groups = match scope {
             Scope::Tenant(account) => {
                 let i = self.inner.lock().unwrap();
-                match i.tenant_db().and_then(|db| db.device_group_projection(account)) {
+                match i
+                    .tenant_db()
+                    .and_then(|db| db.device_group_projection(account))
+                {
                     Ok(groups) => groups,
                     Err(_) => return fail("device group metadata unavailable"),
                 }
@@ -1179,7 +1184,9 @@ impl Relay {
             Scope::Fixture => HashMap::new(),
         };
         for row in rows {
-            let group = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+            let group = row["id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
                 .and_then(|id| groups.get(&id));
             row["group_id"] = json!(group.map(|(id, _)| id));
             row["group_name"] = json!(group.map(|(_, name)| name));
@@ -5918,7 +5925,9 @@ fn group_filter_properties() -> Value {
 }
 
 fn filter_device_groups(mut rows: Value, args: &Value) -> Value {
-    if !rows.is_array() { return rows; }
+    if !rows.is_array() {
+        return rows;
+    }
     let id = match args.get("group_id") {
         None => None,
         Some(value) => match value.as_str().and_then(|raw| Uuid::parse_str(raw).ok()) {
@@ -5934,8 +5943,13 @@ fn filter_device_groups(mut rows: Value, args: &Value) -> Value {
         },
     };
     rows.as_array_mut().unwrap().retain(|row| {
-        id.as_ref().is_none_or(|id| row["group_id"].as_str() == Some(id.as_str()))
-            && name.as_ref().is_none_or(|key| row["group_name"].as_str().is_some_and(|name| name.to_lowercase() == *key))
+        id.as_ref()
+            .is_none_or(|id| row["group_id"].as_str() == Some(id.as_str()))
+            && name.as_ref().is_none_or(|key| {
+                row["group_name"]
+                    .as_str()
+                    .is_some_and(|name| name.to_lowercase() == *key)
+            })
     });
     rows
 }
@@ -6403,7 +6417,10 @@ fn shared_catalog_preserves_exact_remote_schema() {
             .contains("unique device_name")
     );
     changed["description"] = previous["description"].clone();
-    assert_eq!(changed["inputSchema"]["properties"], group_filter_properties());
+    assert_eq!(
+        changed["inputSchema"]["properties"],
+        group_filter_properties()
+    );
     changed["inputSchema"]["properties"] = previous["inputSchema"]["properties"].clone();
     let catalog = crate::local_tool_catalog::native_tool_catalog();
     // Only these explicitly negotiated additions may differ from the old

@@ -380,7 +380,10 @@ mod postgres_tests {
         assert!(!relay.assign_device_group(other, device, Some(foreign))?);
         assert!(relay.assign_device_group(owner, device, Some(group))?);
         assert_eq!(relay.device_groups(owner)?.memberships[0].group_id, group);
-        assert_eq!(relay.device_group_projection(owner)?.get(&device), Some(&(group, "Work".into())));
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&device),
+            Some(&(group, "Work".into()))
+        );
         assert!(relay.device_group_projection(other)?.is_empty());
         // A second runtime cannot claim the same persistent store.
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
@@ -670,7 +673,10 @@ mod postgres_tests {
         let group = Uuid::new_v4();
         assert!(relay.create_device_group(owner, group, "工作电脑", "工作电脑")?);
         assert!(relay.assign_device_group(owner, id, Some(group))?);
-        assert_eq!(relay.device_group_projection(owner)?.get(&id), Some(&(group, "工作电脑".into())));
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&id),
+            Some(&(group, "工作电脑".into()))
+        );
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"

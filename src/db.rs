@@ -881,16 +881,27 @@ impl Db {
     // One account-scoped join for the MCP device-list projection; no group
     // name or membership is an authorization input.
     pub(crate) fn device_group_projection(
-        &self, account: AccountId,
+        &self,
+        account: AccountId,
     ) -> Result<std::collections::HashMap<Uuid, (Uuid, String)>> {
         self.checked_tenant()?;
         let mut result = std::collections::HashMap::new();
-        for row in self.conn.prepare(
-            "SELECT m.device_id,g.id,g.name FROM device_group_members m
+        for row in self
+            .conn
+            .prepare(
+                "SELECT m.device_id,g.id,g.name FROM device_group_members m
              JOIN device_groups g ON g.id=m.group_id AND g.account_id=m.account_id
              JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0
-             WHERE m.account_id=?1"
-        )?.query_map([account.db()], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))? {
+             WHERE m.account_id=?1",
+            )?
+            .query_map([account.db()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+        {
             let (device, group, name) = row?;
             result.insert(Uuid::parse_str(&device)?, (Uuid::parse_str(&group)?, name));
         }
