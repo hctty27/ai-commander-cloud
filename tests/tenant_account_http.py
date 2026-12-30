@@ -543,6 +543,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         onlyB=b['client_id']
         onlyToken,onlyRefresh=exchange(B,onlyB)
         only_identity=introspect(onlyToken)
+        if os.environ.get('AIC_TEST_SHARED_OLD_AGENT')=='1':
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and not os.environ.get('AIC_TEST_PG_URL')
+            from shared_old_agent_matrix import execute as old_execute
+            old_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,onlyToken,email,check)
+            raise SystemExit(0)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
