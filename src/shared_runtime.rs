@@ -58,7 +58,7 @@ impl SharedConnection {
             receipts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-    fn current(&self, consent: &SharedDeviceConsent) -> bool {
+    pub(super) fn current(&self, consent: &SharedDeviceConsent) -> bool {
         self.receipts
             .lock()
             .is_ok_and(|r| r.get(&consent.share_epoch) == Some(consent))
@@ -84,7 +84,7 @@ struct Selection {
     platform: Option<DevicePlatform>,
 }
 
-fn exact_device<'a>(
+pub(super) fn exact_device<'a>(
     i: &'a Inner,
     owner: AccountId,
     stamp: &FullRuntimeStamp,

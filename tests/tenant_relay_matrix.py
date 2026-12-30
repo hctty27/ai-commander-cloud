@@ -495,6 +495,52 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     [x['id'] for x in filtered_name[0]['shared_spaces']]==[second[0]])
                 check('ambiguous multiple-space handle request requires exact space selector',
                     tool(Btoken,'list_sessions',{'deviceId':a}).get('isError',False))
+                # Actual relay copy on independent native endpoints. Use small
+                # synthetic binary and exact selected spaces, not real devices.
+                source_a=ar/'shared-copy-source.bin';source_b=br/'owned-copy-source.bin'
+                source_a.write_bytes(os.urandom(2*1024*1024+71));source_b.write_bytes(os.urandom(1024*1024+17))
+                def copy_args(src_id,src,dst_id,dst,src_space=None,dst_space=None):
+                    args={'sourceDeviceId':src_id,'sourcePath':str(src),'destinationDeviceId':dst_id,'destinationPath':str(dst)}
+                    if src_space:args['sourceSpaceId']=src_space
+                    if dst_space:args['destinationSpaceId']=dst_space
+                    return args
+                def shared_copy(args,src,dst):
+                    result=tool(Btoken,'copy_device_file',args)
+                    assert not result.get('isError',False),'delegated copy refused'
+                    transfer=json.loads(message(result));tid=transfer['transfer_id']
+                    assert tool(A2,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                    if other_member_token:
+                        assert tool(other_member_token,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                    deadline=time.monotonic()+40
+                    while time.monotonic()<deadline:
+                        status=tool(Btoken,'file_transfer_status',{'transferId':tid})
+                        assert not status.get('isError',False),'exact delegated status failed'
+                        status=json.loads(message(status))
+                        if status['phase']=='completed':
+                            assert status['transport']=='relay' and dst.read_bytes()==src.read_bytes()
+                            assert status['sha256']==hashlib.sha256(src.read_bytes()).hexdigest()
+                            return tid
+                        assert status['phase'] not in ('failed','cancelled','interrupted'),status['phase']
+                        time.sleep(.1)
+                    raise AssertionError('delegated copy did not finish')
+                check('ambiguous delegated source is rejected without side effect',
+                    tool(Btoken,'copy_device_file',copy_args(a,source_a,b,br/'ambiguous-copy.bin')).get('isError',False) and not (br/'ambiguous-copy.bin').exists())
+                copy_out=br/'shared-to-owned.bin'
+                outbound=shared_copy(copy_args(a,source_a,b,copy_out,src_space=first[0]),source_a,copy_out)
+                check('actual shared to owned binary relay copy verified SHA and exact actor',copy_out.exists())
+                copy_in=ar/'owned-to-shared.bin'
+                shared_copy(copy_args(b,source_b,a,copy_in,dst_space=second[0]),source_b,copy_in)
+                check('actual owned to shared binary relay copy verified SHA',copy_in.exists())
+                c,cr,sc,cp,rc=create('C-shared-copy',Aheaders,Bheaders,A2)
+                st,additional,_=req(second[2],obj={'device_id':c},headers=Aheaders);assert st==200
+                confirm_local(cr);await_condition(lambda:c in listing(Btoken))
+                copy_double=cr/'shared-double.bin'
+                shared_copy(copy_args(a,source_a,c,copy_double,first[0],second[0]),source_a,copy_double)
+                check('actual two independently shared devices relay copy verified SHA',copy_double.exists())
+                assert req(second[2]+'/cancel',obj={'device_id':c,'share_epoch':additional['share_epoch']},headers=Aheaders)[0]==200
+                assert req('/device/revoke',obj={'device_id':c},headers=Aheaders)[0]==200
+                cp.terminate();cp.wait(timeout=10)
+                await_condition(lambda:c not in listing(Btoken))
                 second_pid=good(second[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
                 check('same actor can retain independent native handle namespaces for two spaces',
                     first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
