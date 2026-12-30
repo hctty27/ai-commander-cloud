@@ -5,7 +5,11 @@ use crate::oauth_issuer::TransferGrant;
 
 impl Registry {
     pub(crate) fn register_transfer(
-        &mut self, id: Uuid, grant: &TransferGrant, device: Uuid, route: Route,
+        &mut self,
+        id: Uuid,
+        grant: &TransferGrant,
+        device: Uuid,
+        route: Route,
     ) -> Result<bool> {
         if id.is_nil() || route.node != self.node || grant.family.is_nil() {
             return Ok(false);
@@ -26,7 +30,9 @@ impl Registry {
     }
 
     pub(crate) fn transfer_owner(
-        &mut self, id: Uuid, grant: &TransferGrant,
+        &mut self,
+        id: Uuid,
+        grant: &TransferGrant,
     ) -> Result<Option<(Uuid, Route)>> {
         let row = self.client.query_opt(
             "SELECT r.device_id,r.node_id,r.generation,r.fence FROM aic_cluster.transfer_routes r
@@ -40,19 +46,27 @@ impl Registry {
             let device: String = row.get(0);
             let node: String = row.get(1);
             let generation: String = row.get(2);
-            Ok((Uuid::parse_str(&device)?, Route {
-                node: Uuid::parse_str(&node)?, generation: Uuid::parse_str(&generation)?,
-                fence: row.get(3),
-            }))
-        }).transpose()
+            Ok((
+                Uuid::parse_str(&device)?,
+                Route {
+                    node: Uuid::parse_str(&node)?,
+                    generation: Uuid::parse_str(&generation)?,
+                    fence: row.get(3),
+                },
+            ))
+        })
+        .transpose()
     }
 
     pub(crate) fn retire_transfer(&mut self, id: Uuid) -> Result<bool> {
-        let changed = self.client.execute(
-            "UPDATE aic_cluster.transfer_routes SET retired_at=clock_timestamp()
+        let changed = self
+            .client
+            .execute(
+                "UPDATE aic_cluster.transfer_routes SET retired_at=clock_timestamp()
              WHERE id=$1 AND node_id=$2 AND retired_at IS NULL",
-            &[&id.to_string(), &self.node.to_string()],
-        ).map_err(|e| redact_error(e.into()))?;
+                &[&id.to_string(), &self.node.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
     }
 

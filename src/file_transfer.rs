@@ -680,25 +680,42 @@ impl Relay {
     ) -> Result<(Arc<Entry>, String)> {
         let id = forwarded.map_or_else(Uuid::new_v4, |(id, _)| id);
         let cluster_work = if let Some(cluster) = self.cluster.as_ref() {
-            let guard = cluster.admit(crate::storage::ClusterWork::Transfer)
+            let guard = cluster
+                .admit(crate::storage::ClusterWork::Transfer)
                 .context("cluster draining; new transfer not admitted")?;
             let primary = endpoints.first().context("missing transfer endpoint")?;
-            let route = primary.cluster_route.context("missing cluster device route")?;
-            ensure!(forwarded.is_none_or(|(_, expected)| expected == route),
-                "forwarded transfer route changed");
+            let route = primary
+                .cluster_route
+                .context("missing cluster device route")?;
+            ensure!(
+                forwarded.is_none_or(|(_, expected)| expected == route),
+                "forwarded transfer route changed"
+            );
             for endpoint in &endpoints {
-                ensure!(endpoint.cluster_route.is_some_and(|r| r.node == cluster.node())
-                    && cluster.lookup(grant.account, endpoint.stamp.device_id()).await? == endpoint.cluster_route,
-                    "transfer device route changed or belongs to a different coordinator");
+                ensure!(
+                    endpoint
+                        .cluster_route
+                        .is_some_and(|r| r.node == cluster.node())
+                        && cluster
+                            .lookup(grant.account, endpoint.stamp.device_id())
+                            .await?
+                            == endpoint.cluster_route,
+                    "transfer device route changed or belongs to a different coordinator"
+                );
             }
-            ensure!(cluster.register_transfer(id, grant.clone(), primary.stamp.device_id(), route).await?,
-                "transfer route unavailable or duplicate");
+            ensure!(
+                cluster
+                    .register_transfer(id, grant.clone(), primary.stamp.device_id(), route)
+                    .await?,
+                "transfer route unavailable or duplicate"
+            );
             ClusterTransferWork::Active(guard)
         } else {
             ensure!(forwarded.is_none(), "forwarded transfer requires cluster");
             ClusterTransferWork::Standalone
         };
-        let result = self.reserve_transfer_local(id, grant, endpoints, phase, filename, cluster_work);
+        let result =
+            self.reserve_transfer_local(id, grant, endpoints, phase, filename, cluster_work);
         if result.is_err() {
             if let Some(cluster) = self.cluster.as_ref() {
                 let _ = cluster.retire_transfer(id).await;
@@ -1862,18 +1879,27 @@ pub(super) fn tools() -> Vec<Tool> {
 pub(super) fn target_device(name: &str, args: &Value) -> Option<Uuid> {
     match name {
         "copy_device_file" => exact_id(args, "sourceDeviceId"),
-        "upload_attachment" | "prepare_file_upload" | "download_device_file" => exact_id(args, "deviceId"),
+        "upload_attachment" | "prepare_file_upload" | "download_device_file" => {
+            exact_id(args, "deviceId")
+        }
         _ => None,
     }
 }
 pub(super) fn transfer_id(name: &str, args: &Value) -> Option<Uuid> {
-    if matches!(name, "file_transfer_status" | "cancel_file_transfer") && fields(args, &["transferId"]) {
+    if matches!(name, "file_transfer_status" | "cancel_file_transfer")
+        && fields(args, &["transferId"])
+    {
         exact_id(args, "transferId")
-    } else { None }
+    } else {
+        None
+    }
 }
 
 pub(super) async fn call(
-    relay: &Relay, grant: TransferGrant, name: &str, a: Value,
+    relay: &Relay,
+    grant: TransferGrant,
+    name: &str,
+    a: Value,
     forwarded: Option<(Uuid, crate::storage::ClusterRoute)>,
 ) -> Value {
     let Some(origin) = https_origin(relay).map(str::to_owned) else {
@@ -1987,13 +2013,16 @@ pub(super) async fn call(
         else {
             return fail("invalid native paths");
         };
-        let (e, _) = match relay.reserve_transfer(
-            grant,
-            vec![source, dest],
-            "preparing",
-            "download.bin".into(),
-            forwarded,
-        ).await {
+        let (e, _) = match relay
+            .reserve_transfer(
+                grant,
+                vec![source, dest],
+                "preparing",
+                "download.bin".into(),
+                forwarded,
+            )
+            .await
+        {
             Ok(v) => v,
             Err(error) => return reserve_error(error),
         };
@@ -2050,11 +2079,19 @@ pub(super) async fn call(
             else {
                 return fail(&attachment::provider_rejection(raw_url));
             };
-            let (e, _) =
-                match relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into(), forwarded).await {
-                    Ok(v) => v,
-                    Err(error) => return reserve_error(error),
-                };
+            let (e, _) = match relay
+                .reserve_transfer(
+                    grant,
+                    vec![ep],
+                    "receiving",
+                    "download.bin".into(),
+                    forwarded,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(error) => return reserve_error(error),
+            };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
@@ -2075,13 +2112,16 @@ pub(super) async fn call(
             if !fields(&a, &["deviceId", "path", "overwrite"]) {
                 return fail("invalid upload arguments");
             }
-            let (e, key) = match relay.reserve_transfer(
-                grant,
-                vec![ep],
-                "waiting_upload",
-                "download.bin".into(),
-                forwarded,
-            ).await {
+            let (e, key) = match relay
+                .reserve_transfer(
+                    grant,
+                    vec![ep],
+                    "waiting_upload",
+                    "download.bin".into(),
+                    forwarded,
+                )
+                .await
+            {
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };
@@ -2103,7 +2143,10 @@ pub(super) async fn call(
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or("download.bin")),
             );
-            let (e, key) = match relay.reserve_transfer(grant, vec![ep], "preparing", filename, forwarded).await {
+            let (e, key) = match relay
+                .reserve_transfer(grant, vec![ep], "preparing", filename, forwarded)
+                .await
+            {
                 Ok(v) => v,
                 Err(error) => return reserve_error(error),
             };

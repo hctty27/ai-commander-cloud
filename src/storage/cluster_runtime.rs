@@ -107,7 +107,10 @@ impl Runtime {
                     .await
                     .retain(|_, flow| Instant::now() < flow.deadline);
                 let _ = heartbeat_controller.actor().call(|r| r.prune_flows()).await;
-                let _ = heartbeat_controller.actor().call(|r| r.prune_transfers()).await;
+                let _ = heartbeat_controller
+                    .actor()
+                    .call(|r| r.prune_transfers())
+                    .await;
             }
         });
         Ok(Self {
@@ -323,16 +326,35 @@ impl Runtime {
             .await
     }
 
-    pub(crate) async fn register_transfer(&self, id: Uuid, grant: crate::oauth_issuer::TransferGrant, device: Uuid, route: Route) -> Result<bool> {
-        self.controller.actor().call(move |r| r.register_transfer(id, &grant, device, route)).await
+    pub(crate) async fn register_transfer(
+        &self,
+        id: Uuid,
+        grant: crate::oauth_issuer::TransferGrant,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_transfer(id, &grant, device, route))
+            .await
     }
 
-    pub(crate) async fn transfer_owner(&self, id: Uuid, grant: crate::oauth_issuer::TransferGrant) -> Result<Option<(Uuid, Route)>> {
-        self.controller.actor().call(move |r| r.transfer_owner(id, &grant)).await
+    pub(crate) async fn transfer_owner(
+        &self,
+        id: Uuid,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<Option<(Uuid, Route)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.transfer_owner(id, &grant))
+            .await
     }
 
     pub(crate) async fn retire_transfer(&self, id: Uuid) -> Result<bool> {
-        self.controller.actor().call(move |r| r.retire_transfer(id)).await
+        self.controller
+            .actor()
+            .call(move |r| r.retire_transfer(id))
+            .await
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
@@ -621,10 +643,22 @@ mod tests {
             serde_json::json!({}),
         )?;
         let transfer_id = Uuid::new_v4();
-        assert!(a.register_transfer(transfer_id, grant.clone(), device, lease.route()).await?);
-        assert!(!a.register_transfer(transfer_id, grant.clone(), device, lease.route()).await?);
-        assert!(!b.register_transfer(transfer_id, grant.clone(), device, lease.route()).await?);
-        assert_eq!(b.transfer_owner(transfer_id, grant.clone()).await?, Some((device, lease.route())));
+        assert!(
+            a.register_transfer(transfer_id, grant.clone(), device, lease.route())
+                .await?
+        );
+        assert!(
+            !a.register_transfer(transfer_id, grant.clone(), device, lease.route())
+                .await?
+        );
+        assert!(
+            !b.register_transfer(transfer_id, grant.clone(), device, lease.route())
+                .await?
+        );
+        assert_eq!(
+            b.transfer_owner(transfer_id, grant.clone()).await?,
+            Some((device, lease.route()))
+        );
         let mut foreign = grant.clone();
         foreign.family = Uuid::new_v4();
         assert!(b.transfer_owner(transfer_id, foreign).await?.is_none());
@@ -730,9 +764,16 @@ mod tests {
         lease.release().await?;
         // A terminal status remains on the exact transfer coordinator even
         // after the actual device route is retired.
-        assert_eq!(b.transfer_owner(transfer_id, grant.clone()).await?, Some((device, old)));
+        assert_eq!(
+            b.transfer_owner(transfer_id, grant.clone()).await?,
+            Some((device, old))
+        );
         assert!(a.retire_transfer(transfer_id).await?);
-        assert!(b.transfer_owner(transfer_id, grant.clone()).await?.is_none());
+        assert!(
+            b.transfer_owner(transfer_id, grant.clone())
+                .await?
+                .is_none()
+        );
         // Route retirement alone must not allow shutdown of a running handler.
         assert!(!a.finish_drain(b.node()).await?);
         drop(handler);
