@@ -447,5 +447,4 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0], seen[1], "retry uses exact same id and payload");
     }
-
 }
