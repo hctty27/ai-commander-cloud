@@ -424,10 +424,17 @@ pub(super) async fn maybe_call(
             Err(_) => return Some(fail("account usage unavailable")),
         }
     }
-    let entry = match s.shared_results.create(call_id, actor.clone(), row.access.clone(), row.stamp.clone()) {
+    let entry = match s.shared_results.create(
+        call_id,
+        actor.clone(),
+        row.access.clone(),
+        row.stamp.clone(),
+    ) {
         Ok(entry) => entry,
         Err(_) => {
-            if metered { settle(s, actor.account, call_id, false); }
+            if metered {
+                settle(s, actor.account, call_id, false);
+            }
             return Some(fail("shared result capacity unavailable; nothing ran"));
         }
     };
@@ -465,11 +472,15 @@ pub(super) fn reject_queued(s: &Relay, call: SharedCall) {
     if call.metered {
         settle(s, call.actor.account, call.id, false);
     }
-    s.shared_results.finish(s, &call.result, Completion {
-        value: fail("shared runtime disconnected; nothing ran"),
-        outcome: Outcome::Denied,
-        uncertain: false,
-    });
+    s.shared_results.finish(
+        s,
+        &call.result,
+        Completion {
+            value: fail("shared runtime disconnected; nothing ran"),
+            outcome: Outcome::Denied,
+            uncertain: false,
+        },
+    );
 }
 
 fn audit_record(
@@ -526,29 +537,56 @@ async fn poll_local_revoke(
     owner: AccountId,
 ) -> Result<()> {
     let current_stamp = FamilyStamp::from_stamp(stamp);
-    send_json(socket, &SharedConsentFrame::LocalRevokePoll { stamp: current_stamp.clone() }).await?;
+    send_json(
+        socket,
+        &SharedConsentFrame::LocalRevokePoll {
+            stamp: current_stamp.clone(),
+        },
+    )
+    .await?;
     let raw = tokio::time::timeout(Duration::from_secs(3), receive_text(socket)).await??;
     let frame = parse_shared_consent(raw.as_bytes()).map_err(anyhow::Error::msg)?;
     match frame {
         SharedConsentFrame::LocalRevokeNone { stamp: echoed } if echoed == current_stamp => Ok(()),
-        SharedConsentFrame::LocalRevoke { consent, stamp: echoed }
-            if echoed == current_stamp && consent.owner_account_id == owner.as_uuid() => {
-            let issuer = s.pairing_issuer.as_ref().context("shared authorization unavailable")?;
+        SharedConsentFrame::LocalRevoke {
+            consent,
+            stamp: echoed,
+        } if echoed == current_stamp && consent.owner_account_id == owner.as_uuid() => {
+            let issuer = s
+                .pairing_issuer
+                .as_ref()
+                .context("shared authorization unavailable")?;
             let acknowledged = issuer.with_shared_device_runtime(|store| {
                 let i = s.inner.lock().unwrap();
                 let Some((_, connection)) = exact_device(&i, owner, stamp) else {
                     return Ok(false);
                 };
-                let accepted = store.revoke_local_consent(owner, &current_stamp, &consent, chrono::Utc::now().timestamp())?;
+                let accepted = store.revoke_local_consent(
+                    owner,
+                    &current_stamp,
+                    &consent,
+                    chrono::Utc::now().timestamp(),
+                )?;
                 if accepted {
-                    connection.receipts.lock().map_err(|_| anyhow::anyhow!("shared receipt state unavailable"))?
+                    connection
+                        .receipts
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("shared receipt state unavailable"))?
                         .remove(&consent.share_epoch);
                 }
                 Ok(accepted)
             })?;
             if acknowledged {
-                s.shared_results.purge_share(consent.space_id, consent.share_epoch);
-                send_json(socket, &SharedConsentFrame::LocalRevokeAck { consent, stamp: current_stamp }).await?;
+                s.shared_results
+                    .purge_share(consent.space_id, consent.share_epoch);
+                send_json(
+                    socket,
+                    &SharedConsentFrame::LocalRevokeAck {
+                        consent,
+                        stamp: current_stamp,
+                    },
+                )
+                .await?;
             }
             Ok(())
         }
@@ -607,8 +645,9 @@ pub(super) async fn synchronize(
             let i = s.inner.lock().unwrap();
             if exact_device(&i, owner, stamp).is_some() {
                 store.acknowledge_native_member_revocation(owner, revoke)?;
-                let member=AccountId::from_db(&revoke.member_account.to_string())?;
-                s.shared_results.purge_member(revoke.consent.space_id,member,revoke.member_epoch);
+                let member = AccountId::from_db(&revoke.member_account.to_string())?;
+                s.shared_results
+                    .purge_member(revoke.consent.space_id, member, revoke.member_epoch);
             }
             Ok(())
         })?;
@@ -655,7 +694,8 @@ pub(super) async fn synchronize(
                     .map_err(|_| anyhow::anyhow!("shared receipt state unavailable"))?
                     .remove(&revoke.request.share_epoch);
                 store.acknowledge_native_revocation(owner, &revoke.request)?;
-                s.shared_results.purge_share(revoke.request.space_id,revoke.request.share_epoch);
+                s.shared_results
+                    .purge_share(revoke.request.space_id, revoke.request.share_epoch);
             }
             Ok(())
         })?;
@@ -983,7 +1023,8 @@ async fn send_authorized(
             admit()?;
             Ok(true)
         }
-    })?.unwrap_or(false);
+    })?
+    .unwrap_or(false);
     if admitted {
         tokio::time::timeout(Duration::from_secs(3), socket.flush()).await??;
     }
@@ -1098,9 +1139,7 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let actor = call.actor.account;
     let id = call.id;
-    if !s.shared_results.is_pending(&call.result)
-        || !current(s, &call.actor, &call.access, stamp)
-    {
+    if !s.shared_results.is_pending(&call.result) || !current(s, &call.actor, &call.access, stamp) {
         reject_queued(s, call);
         return Ok(());
     }
@@ -1114,11 +1153,15 @@ pub(super) async fn execute(
             if call.metered {
                 settle(s, actor, id, false);
             }
-            s.shared_results.finish(s, &call.result, Completion {
-                value: fail("shared local consent or capacity unavailable"),
-                outcome: Outcome::Denied,
-                uncertain: false,
-            });
+            s.shared_results.finish(
+                s,
+                &call.result,
+                Completion {
+                    value: fail("shared local consent or capacity unavailable"),
+                    outcome: Outcome::Denied,
+                    uncertain: false,
+                },
+            );
             return Ok(());
         }
         Err(error) => {
@@ -1201,13 +1244,18 @@ pub(super) async fn execute(
         Ok(value) if consumed && matches!(outcome, "completed" | "failed") => {
             // The audit fence precedes the independent fenced memory registry
             // publication; polling never reads ordinary owner call results.
-            let audited = with_current_shared(s, &call.actor, &call.access, stamp, false, |store| {
-                audit_record(store, &call, lease_id, outcome)
-            });
+            let audited =
+                with_current_shared(s, &call.actor, &call.access, stamp, false, |store| {
+                    audit_record(store, &call, lease_id, outcome)
+                });
             if matches!(&audited, Ok(Some(()))) && retain {
                 let delivery = Completion {
                     value,
-                    outcome: if outcome == "completed" { Outcome::Completed } else { Outcome::Failed },
+                    outcome: if outcome == "completed" {
+                        Outcome::Completed
+                    } else {
+                        Outcome::Failed
+                    },
                     uncertain: false,
                 };
                 let published = s.shared_results.finish(s, &call.result, delivery);
@@ -1235,18 +1283,28 @@ pub(super) async fn execute(
                 "interrupted" => Outcome::Interrupted,
                 _ => Outcome::Denied,
             };
-            s.shared_results.finish(s, &call.result, Completion {
-                value, outcome: status, uncertain: matches!(status, Outcome::Interrupted | Outcome::Revoked),
-            });
+            s.shared_results.finish(
+                s,
+                &call.result,
+                Completion {
+                    value,
+                    outcome: status,
+                    uncertain: matches!(status, Outcome::Interrupted | Outcome::Revoked),
+                },
+            );
             Ok(())
         }
         Err(error) => {
             let _ = audit_shared(s, &call, lease_id, "interrupted");
-            s.shared_results.finish(s, &call.result, Completion {
-                value: fail("shared transport interrupted; outcome uncertain"),
-                outcome: Outcome::Interrupted,
-                uncertain: true,
-            });
+            s.shared_results.finish(
+                s,
+                &call.result,
+                Completion {
+                    value: fail("shared transport interrupted; outcome uncertain"),
+                    outcome: Outcome::Interrupted,
+                    uncertain: true,
+                },
+            );
             Err(error)
         }
     }

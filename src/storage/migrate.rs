@@ -188,7 +188,14 @@ const AUTH: &[(&str, &[&str])] = &[
     ),
     (
         "shared_space_revoked_consents",
-        &["share_epoch", "space_id", "device_id", "owner_account_id", "receipt_json", "revoked"],
+        &[
+            "share_epoch",
+            "space_id",
+            "device_id",
+            "owner_account_id",
+            "receipt_json",
+            "revoked",
+        ],
     ),
     (
         "shared_space_runtime_audit",

@@ -5895,7 +5895,9 @@ impl ServerHandler for Mcp {
                 .recent_deferred_scoped(a["limit"].as_u64().unwrap_or(20) as usize, &access),
             "get_tool_result" => match a["call_id"].as_str().and_then(|id| id.parse().ok()) {
                 Some(id) => {
-                    let result = shared_runtime::enabled().then(|| self.0.shared_results.get(&self.0, &access, id)).flatten();
+                    let result = shared_runtime::enabled()
+                        .then(|| self.0.shared_results.get(&self.0, &access, id))
+                        .flatten();
                     result.unwrap_or_else(|| self.0.call_result_scoped(id, &access))
                 }
                 None => fail("invalid call_id"),

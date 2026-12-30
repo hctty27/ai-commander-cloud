@@ -833,11 +833,13 @@ impl<'a> SharedSpaces<'a> {
         }
         let tx = self.conn.unchecked_immediate_transaction()?;
         let epoch = consent.share_epoch.to_string();
-        let existing: Option<String> = tx.query_row(
-            "SELECT receipt_json FROM shared_space_revoked_consents WHERE share_epoch=?1",
-            [&epoch],
-            |r| r.get(0),
-        ).optional()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT receipt_json FROM shared_space_revoked_consents WHERE share_epoch=?1",
+                [&epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(existing) = existing {
             if serde_json::from_str::<SharedDeviceConsent>(&existing)? != *consent {
                 return Ok(false);
@@ -855,13 +857,18 @@ impl<'a> SharedSpaces<'a> {
             tx.commit()?;
             return Ok(true);
         }
-        let current_json: Option<String> = tx.query_row(
-            "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
-            [&epoch],
-            |r| r.get(0),
-        ).optional()?;
+        let current_json: Option<String> = tx
+            .query_row(
+                "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
+                [&epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
         if current_json.as_ref().is_some_and(|raw| {
-            serde_json::from_str::<SharedDeviceConsent>(raw).ok().as_ref() != Some(consent)
+            serde_json::from_str::<SharedDeviceConsent>(raw)
+                .ok()
+                .as_ref()
+                != Some(consent)
         }) {
             return Ok(false);
         }
@@ -896,7 +903,13 @@ impl<'a> SharedSpaces<'a> {
             "UPDATE shared_space_device_requests SET revoked=?1
              WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
                AND share_epoch=?5 AND revoked IS NULL",
-            params![now,consent.space_id.to_string(),consent.device_id.to_string(),owner.db(),epoch],
+            params![
+                now,
+                consent.space_id.to_string(),
+                consent.device_id.to_string(),
+                owner.db(),
+                epoch
+            ],
         )?;
         tx.execute(
             "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",

@@ -218,7 +218,9 @@ impl Registry {
                 && !access.member_epoch.is_nil()
                 && access.space.id == access.consent.space_id
                 && access.owner.as_uuid() == access.consent.owner_account_id
-                && access.consent.matches_device(&FamilyStamp::from_stamp(&stamp)),
+                && access
+                    .consent
+                    .matches_device(&FamilyStamp::from_stamp(&stamp)),
             "invalid delegated call identity"
         );
         let handle = tokio::runtime::Handle::try_current()?;
@@ -239,7 +241,10 @@ impl Registry {
             _metadata: metadata,
         });
         {
-            let mut rows = self.rows.lock().map_err(|_| anyhow::anyhow!("shared results unavailable"))?;
+            let mut rows = self
+                .rows
+                .lock()
+                .map_err(|_| anyhow::anyhow!("shared results unavailable"))?;
             ensure!(!rows.contains_key(&id), "duplicate delegated call");
             rows.insert(id, entry.clone());
         }
@@ -256,12 +261,10 @@ impl Registry {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let deadline = match (weak.upgrade(), exact.upgrade()) {
-                    (Some(registry), Some(current)) => {
-                        match registry.deadline_or_purge(&current) {
-                            Some(deadline) => deadline,
-                            None => return,
-                        }
-                    }
+                    (Some(registry), Some(current)) => match registry.deadline_or_purge(&current) {
+                        Some(deadline) => deadline,
+                        None => return,
+                    },
                     _ => return,
                 };
                 tokio::select! {
@@ -312,11 +315,17 @@ impl Registry {
         entry: &Arc<Entry>,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let rows = self.rows.lock().map_err(|_| anyhow::anyhow!("shared results unavailable"))?;
+        let rows = self
+            .rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("shared results unavailable"))?;
         if !rows.get(&entry.id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
             return Ok(None);
         }
-        let state = entry.state.lock().map_err(|_| anyhow::anyhow!("shared result unavailable"))?;
+        let state = entry
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("shared result unavailable"))?;
         if !matches!(&*state, State::Pending { deadline } if *deadline > Instant::now()) {
             return Ok(None);
         }
@@ -376,15 +385,18 @@ impl Registry {
             return false;
         }
         let data = if !completion.uncertain
-            && matches!(completion.outcome, Outcome::Completed | Outcome::Failed | Outcome::Denied)
-        {
+            && matches!(
+                completion.outcome,
+                Outcome::Completed | Outcome::Failed | Outcome::Denied
+            ) {
             Payload::stage(&completion.value)
         } else {
             None
         };
-        let published = with_current_shared(s, &entry.actor, &entry.access, &entry.stamp, false, |_| {
-            Ok(self.publish(entry, completion.outcome, completion.uncertain, data))
-        });
+        let published =
+            with_current_shared(s, &entry.actor, &entry.access, &entry.stamp, false, |_| {
+                Ok(self.publish(entry, completion.outcome, completion.uncertain, data))
+            });
         match published {
             Ok(Some(true)) => true,
             Ok(Some(false)) => false, // another terminal outcome/expiry won
@@ -403,7 +415,9 @@ impl Registry {
             let snapshot = self.snapshot(entry)?;
             let (value, pending, _read_memory) = render(entry, &snapshot, raw);
             match with_current_shared(s, &entry.actor, &entry.access, &entry.stamp, false, |_| {
-                Ok(self.snapshot(entry).is_some_and(|current| snapshot.same(&current)))
+                Ok(self
+                    .snapshot(entry)
+                    .is_some_and(|current| snapshot.same(&current)))
             }) {
                 Ok(Some(true)) => return Some((value, pending)),
                 Ok(Some(false)) => continue,
@@ -431,7 +445,10 @@ impl Registry {
                 Some(_) => {}
                 None => return fail(UNKNOWN),
             }
-            if tokio::time::timeout_at(deadline, &mut notified).await.is_err() {
+            if tokio::time::timeout_at(deadline, &mut notified)
+                .await
+                .is_err()
+            {
                 return match self.project(s, entry, true) {
                     Some((value, pending)) => {
                         if !pending {
@@ -471,10 +488,19 @@ impl Registry {
         old - rows.len()
     }
     pub(in crate::relay) fn purge_generation(&self, device: Uuid, generation: Uuid) -> usize {
-        self.purge_where(|e| e.stamp.device_id() == device && e.stamp.session_generation() == generation)
+        self.purge_where(|e| {
+            e.stamp.device_id() == device && e.stamp.session_generation() == generation
+        })
     }
-    pub(in crate::relay) fn purge_member(&self, space: Uuid, actor: AccountId, epoch: Uuid) -> usize {
-        self.purge_where(|e| e.access.space.id == space && e.actor.account == actor && e.access.member_epoch == epoch)
+    pub(in crate::relay) fn purge_member(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        epoch: Uuid,
+    ) -> usize {
+        self.purge_where(|e| {
+            e.access.space.id == space && e.actor.account == actor && e.access.member_epoch == epoch
+        })
     }
     pub(in crate::relay) fn purge_share(&self, space: Uuid, epoch: Uuid) -> usize {
         self.purge_where(|e| e.access.space.id == space && e.access.consent.share_epoch == epoch)
@@ -484,14 +510,18 @@ impl Registry {
     }
 }
 
-fn render(entry: &Entry, snapshot: &Snapshot, raw: bool) -> (Value, bool, Option<MemoryReservation>) {
+fn render(
+    entry: &Entry,
+    snapshot: &Snapshot,
+    raw: bool,
+) -> (Value, bool, Option<MemoryReservation>) {
     match snapshot {
-        Snapshot::Pending => (
-            wrapper(entry, "pending", false, None),
-            true,
-            None,
-        ),
-        Snapshot::Ready { outcome, uncertain, data } => {
+        Snapshot::Pending => (wrapper(entry, "pending", false, None), true, None),
+        Snapshot::Ready {
+            outcome,
+            uncertain,
+            data,
+        } => {
             let retained = data.as_ref().and_then(|p| p.read());
             let (result, memory) = match retained {
                 Some((value, memory)) => (Some(value), Some(memory)),
@@ -543,7 +573,9 @@ fn wrapper(entry: &Entry, status: &str, uncertain: bool, result: Option<Value>) 
         if let Some(structured) = value.get("structuredContent").filter(|v| !v.is_null()) {
             let rendered = structured.to_string();
             if !native.is_some_and(|blocks| {
-                blocks.iter().any(|block| plain_text(block) == Some(rendered.as_str()))
+                blocks
+                    .iter()
+                    .any(|block| plain_text(block) == Some(rendered.as_str()))
             }) {
                 text.push_str("\n\nStructured result: ");
                 text.push_str(&rendered);
@@ -581,30 +613,61 @@ fn wrapper(entry: &Entry, status: &str, uncertain: bool, result: Option<Value>) 
 mod tests {
     use super::*;
     use crate::shared_spaces::SharedSpaceLabel;
-    use ai_commander_protocol::wire::{AccessGrant, AccessMode, FullRuntimeContract, FullRuntimeFrame, FullRuntimeTranscript};
+    use ai_commander_protocol::wire::{
+        AccessGrant, AccessMode, FullRuntimeContract, FullRuntimeFrame, FullRuntimeTranscript,
+    };
 
     fn fixture() -> (TransferGrant, MemberDeviceAccess, FullRuntimeStamp) {
         let device_id = Uuid::new_v4();
         let owner = AccountId::new();
-        let access_grant = AccessGrant::new(AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 1, "a".repeat(64)).unwrap();
+        let access_grant = AccessGrant::new(
+            AccessMode::FullCurrentAccountV1,
+            Uuid::new_v4(),
+            1,
+            "a".repeat(64),
+        )
+        .unwrap();
         let client_nonce = ai_commander_protocol::wire::secret();
         let execution_contract = FullRuntimeContract::OsUserNativeV1;
         let mut transcript = FullRuntimeTranscript::begin(&FullRuntimeFrame::Hello {
-            device_id, access_grant: access_grant.clone(), client_nonce: client_nonce.clone(), execution_contract,
-        }).unwrap();
-        transcript.observe(&FullRuntimeFrame::Challenge {
-            device_id, access_grant: access_grant.clone(), client_nonce,
-            execution_contract, server_nonce: ai_commander_protocol::wire::secret(), session_generation: Uuid::new_v4(),
-        }).unwrap();
+            device_id,
+            access_grant: access_grant.clone(),
+            client_nonce: client_nonce.clone(),
+            execution_contract,
+        })
+        .unwrap();
+        transcript
+            .observe(&FullRuntimeFrame::Challenge {
+                device_id,
+                access_grant: access_grant.clone(),
+                client_nonce,
+                execution_contract,
+                server_nonce: ai_commander_protocol::wire::secret(),
+                session_generation: Uuid::new_v4(),
+            })
+            .unwrap();
         let stamp = transcript.challenge_stamp().unwrap();
-        let actor = TransferGrant { account: AccountId::new(), client_id: "synthetic".into(), family: Uuid::new_v4() };
-        let space = SharedSpaceLabel { id: Uuid::new_v4(), name: "synthetic".into() };
+        let actor = TransferGrant {
+            account: AccountId::new(),
+            client_id: "synthetic".into(),
+            family: Uuid::new_v4(),
+        };
+        let space = SharedSpaceLabel {
+            id: Uuid::new_v4(),
+            name: "synthetic".into(),
+        };
         let access = MemberDeviceAccess {
             consent: SharedDeviceConsent {
-                device_id, access_grant, owner_account_id: owner.as_uuid(), space_id: space.id,
-                share_epoch: Uuid::new_v4(), local_consent_id: Uuid::new_v4(),
+                device_id,
+                access_grant,
+                owner_account_id: owner.as_uuid(),
+                space_id: space.id,
+                share_epoch: Uuid::new_v4(),
+                local_consent_id: Uuid::new_v4(),
             },
-            space, owner, member_epoch: Uuid::new_v4(),
+            space,
+            owner,
+            member_epoch: Uuid::new_v4(),
         };
         (actor, access, stamp)
     }
@@ -622,36 +685,56 @@ mod tests {
     async fn immutable_terminal_and_exact_purge_never_cross_sibling() {
         let registry = Arc::new(Registry::default());
         let (actor, share, stamp) = fixture();
-        let first = registry.create(Uuid::new_v4(), actor.clone(), share.clone(), stamp.clone()).unwrap();
+        let first = registry
+            .create(Uuid::new_v4(), actor.clone(), share.clone(), stamp.clone())
+            .unwrap();
         let mut other = share.clone();
         other.space.id = Uuid::new_v4();
         other.consent.space_id = other.space.id;
         other.consent.share_epoch = Uuid::new_v4();
         other.consent.local_consent_id = Uuid::new_v4();
         other.member_epoch = Uuid::new_v4();
-        let sibling = registry.create(Uuid::new_v4(), actor.clone(), other, stamp.clone()).unwrap();
+        let sibling = registry
+            .create(Uuid::new_v4(), actor.clone(), other, stamp.clone())
+            .unwrap();
         let mut foreign = actor.clone();
         foreign.family = Uuid::new_v4();
         assert!(!first.matches_access(&Access {
-            scope: Scope::Tenant(foreign.account), client: Some(foreign.client_id.clone()), grant: Some(foreign),
+            scope: Scope::Tenant(foreign.account),
+            client: Some(foreign.client_id.clone()),
+            grant: Some(foreign),
         }));
         assert!(first.matches_access(&Access {
-            scope: Scope::Tenant(actor.account), client: Some(actor.client_id.clone()), grant: Some(actor.clone()),
+            scope: Scope::Tenant(actor.account),
+            client: Some(actor.client_id.clone()),
+            grant: Some(actor.clone()),
         }));
-        let payload = Payload::stage(&json!({"content":[{"type":"text","text":"synthetic"}]})).unwrap();
+        let payload =
+            Payload::stage(&json!({"content":[{"type":"text","text":"synthetic"}]})).unwrap();
         assert!(registry.publish(&first, Outcome::Completed, false, Some(payload)));
         assert!(!registry.publish(&first, Outcome::Failed, true, None));
         let snapshot = registry.snapshot(&first).unwrap();
         let (result, pending, _memory) = render(&first, &snapshot, false);
         assert!(!pending);
         assert_eq!(result["structuredContent"]["status"], "completed");
-        assert!(result["content"][0]["text"].as_str().unwrap().contains("synthetic"));
-        assert_eq!(registry.purge_member(share.space.id, actor.account, share.member_epoch), 1);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic")
+        );
+        assert_eq!(
+            registry.purge_member(share.space.id, actor.account, share.member_epoch),
+            1
+        );
         assert!(registry.snapshot(&first).is_none());
         assert!(matches!(*first.state.lock().unwrap(), State::Removed));
         assert!(!registry.publish(&first, Outcome::Completed, false, None));
         assert!(registry.is_pending(&sibling));
-        assert_eq!(registry.purge_generation(stamp.device_id(), stamp.session_generation()), 1);
+        assert_eq!(
+            registry.purge_generation(stamp.device_id(), stamp.session_generation()),
+            1
+        );
         assert!(!registry.is_pending(&sibling));
     }
 
@@ -659,14 +742,23 @@ mod tests {
     async fn expired_pending_and_ready_are_not_published_or_replayed() {
         let registry = Arc::new(Registry::default());
         let (actor, share, stamp) = fixture();
-        let first = registry.create(Uuid::new_v4(), actor.clone(), share.clone(), stamp.clone()).unwrap();
-        *first.state.lock().unwrap() = State::Pending { deadline: Instant::now() };
+        let first = registry
+            .create(Uuid::new_v4(), actor.clone(), share.clone(), stamp.clone())
+            .unwrap();
+        *first.state.lock().unwrap() = State::Pending {
+            deadline: Instant::now(),
+        };
         assert!(!registry.is_pending(&first));
         assert!(!registry.publish(&first, Outcome::Completed, false, None));
         assert!(registry.deadline_or_purge(&first).is_none());
-        let second = registry.create(Uuid::new_v4(), actor, share, stamp).unwrap();
+        let second = registry
+            .create(Uuid::new_v4(), actor, share, stamp)
+            .unwrap();
         *second.state.lock().unwrap() = State::Ready {
-            deadline: Instant::now(), outcome: Outcome::Completed, uncertain: false, data: None,
+            deadline: Instant::now(),
+            outcome: Outcome::Completed,
+            uncertain: false,
+            data: None,
         };
         assert!(registry.snapshot(&second).is_none());
         assert!(registry.deadline_or_purge(&second).is_none());
