@@ -671,7 +671,9 @@ impl Entry {
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        if self.delegated() {
+            self.cancel_notify.notify_waiters();
+        }
         self.cancel_notify.notify_one();
     }
     fn deadline(&self) -> Instant {
@@ -976,7 +978,10 @@ impl Relay {
                 // is pending. Owned transfers retain their original timer.
                 let shared_http = expiring.delegated()
                     && expiring.endpoints.len() == 1
-                    && expiring.state.lock().is_ok_and(|state| state.active() || state.phase == "ready");
+                    && expiring
+                        .state
+                        .lock()
+                        .is_ok_and(|state| state.active() || state.phase == "ready");
                 let wake = if shared_http {
                     expiring
                         .deadline()

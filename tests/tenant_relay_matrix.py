@@ -627,6 +627,21 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('sibling shared space download and primary owner scope survive exact revoke',
                     transfer_http(du,dh|{'Range':'bytes=0-511'})[:2]==(206,data[:512]) and a in listing(A2) and b in listing(Btoken))
                 assert req(http_space[2]+'/cancel',obj={'device_id':a,'share_epoch':http_space[3]},headers=Aheaders)[0]==200
+                # A device share withdrawal (not membership removal) must
+                # revoke exactly its staged bytes and ready range as well.
+                device_http=create_share('Synthetic HTTP device withdrawal')
+                confirm_local(ar);await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
+                pending_device_path=ar/'shared-http-device-withdrawn.bin'
+                pending_device=shared_transfer('prepare_file_upload',pending_device_path,device_http[0])
+                device_headers=http_headers(pending_device)|{'Content-Type':'application/octet-stream'}
+                assert transfer_http(pending_device['upload_url'],device_headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'},data[:half])[0]==202
+                device_dl=shared_transfer('download_device_file',upload_target,device_http[0]);transfer_phase(device_dl,'ready')
+                assert req(device_http[2]+'/cancel',obj={'device_id':a,'share_epoch':device_http[3]},headers=Aheaders)[0]==200
+                check('device share withdrawal prevents HTTP range continuation and native commit',
+                    transfer_http(pending_device['upload_url'],device_headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])[0]==404 and not pending_device_path.exists() and
+                    transfer_http(device_dl['download_url'],http_headers(device_dl)|{'Range':'bytes=0-255'})[0]==404)
+                check('independent sibling range stays readable after device share withdrawal',
+                    transfer_http(du,dh|{'Range':'bytes=512-1023'})[:2]==(206,data[512:1024]) and a in listing(A2))
                 # Keep the provider's public-only security policy; fixture
                 # traffic never reaches a real URL or a private network.
                 check('shared attachment provider path still refuses private URL without creating any file',
