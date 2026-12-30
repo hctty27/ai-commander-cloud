@@ -11,6 +11,7 @@ import secrets
 import shutil
 import ssl
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid
@@ -21,7 +22,8 @@ CHUNK = 1024 * 1024
 def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             rpc, check, *, a_device, a_root, b_device, b_root, main,
             sibling_space, create_space, add_device, remove_member, listing,
-            usage, wait, http_connections, pg_probe=None, new_http_family=None):
+            usage, wait, http_connections, pg_probe=None, new_http_family=None,
+            mixed_copy=None, old_cloud_peer=None):
     assert os.environ.get('AIC_TEST_SHARED_HTTP') == '1'
     assert member_sibling and len(http_connections) == 2
     origin = urllib.parse.urlsplit(issuer)
@@ -181,6 +183,137 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             and row['tool'] == operation and row['outcome'] == 'completed'
             and set(row) == {'id', 'actor_account_id', 'device_id', 'tool', 'outcome', 'created'}
             for row in data['rows'])
+
+    # Model the exact legacy v0.5.0 registry writer, not a running old
+    # Cloud process. Its INSERT and private endpoint publication omit the
+    # additive column; validate SQL compatibility on real PostgreSQL and
+    # exercise new native routes on both real TLS Cloud nodes. The old row
+    # owns no device/transient/transfer routes and cannot forward any data.
+    assert mixed_copy is not None
+    legacy = str(uuid.uuid4())
+    legacy_source = a_root / 'cluster-legacy-metadata-proof.txt'
+    legacy_payload = b'synthetic rolling mixed-version availability proof'
+    legacy_source.write_bytes(legacy_payload)
+    legacy_target = a_root / 'cluster-legacy-metadata-denied.bin'
+    def legacy_live(expected):
+        assert query(f"SELECT phase||':'||shared_http_v1::text FROM aic_cluster.nodes "
+                     f"WHERE id='{legacy}' AND expires_at>clock_timestamp()") == expected + ':false'
+    def renew_legacy():
+        assert query(f"UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()+INTERVAL '30 seconds' "
+                     f"WHERE id='{legacy}' AND phase IN ('starting','ready','draining') "
+                     "AND expires_at>clock_timestamp() RETURNING id") == legacy
+    def refuse_mixed(expected):
+        renew_legacy(); legacy_live(expected)
+        before = usage()['used']
+        assert usage()['reserved'] == 0
+        count = query('SELECT count(*) FROM aic_cluster.transfer_http_bindings')
+        for node in (0, 1):
+            for name, path in (('prepare_file_upload', legacy_target), ('download_device_file', legacy_source)):
+                result = actor_tool(node, name, {'deviceId': a_device, 'path': str(path), 'spaceId': main[0]})
+                assert result.get('isError', False) and 'cluster nodes are updating' in result['content'][0]['text']
+        legacy_live(expected)
+        check('legacy registry '+expected+' blocks shared HTTP grants on both real ingress nodes without reservation or mutation',
+              not legacy_target.exists() and usage()['used'] == before and usage()['reserved'] == 0
+              and query('SELECT count(*) FROM aic_cluster.transfer_http_bindings') == count)
+    legacy_stop=threading.Event(); heartbeat_errors=[]; heartbeat=None
+    def heartbeat_legacy():
+        while not legacy_stop.wait(5):
+            try:renew_legacy()
+            except Exception as exc:
+                heartbeat_errors.append(type(exc).__name__)
+                return
+    try:
+        assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch) "
+                     f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1) RETURNING id") == legacy
+        heartbeat=threading.Thread(target=heartbeat_legacy,daemon=True);heartbeat.start()
+        refuse_mixed('starting')
+        # Old exact publication shape, synthetic non-routable fixture peer.
+        assert query(f"UPDATE aic_cluster.nodes SET http_endpoint='127.0.0.1:65534' WHERE id='{legacy}' "
+                     "AND phase='starting' AND http_endpoint IS NULL RETURNING id") == legacy
+        assert query(f"UPDATE aic_cluster.nodes SET phase='ready' WHERE id='{legacy}' AND phase='starting' "
+                     "AND expires_at>clock_timestamp() RETURNING id") == legacy
+        refuse_mixed('ready')
+        renew_legacy()
+        # Existing personal raw data still traverses the opposite actual TLS
+        # peer, with only the existing personal transfer capability header.
+        result = actor_tool(1, 'download_device_file', {'deviceId': a_device, 'path': str(legacy_source)}, owner)
+        assert not result.get('isError', False)
+        personal = json.loads(result['content'][0]['text'])
+        phase(personal, 'ready', 0, owner)
+        code, body, _ = http(1, personal, False, [('Authorization', personal['authorization_header'])])
+        legacy_live('ready')
+        check('mixed legacy registry preserves actual personal cross-node raw download',
+              code == 200 and body == legacy_payload)
+        renew_legacy()
+        mixed_copy()
+        legacy_live('ready')
+        renew_legacy()
+        assert query(f"UPDATE aic_cluster.nodes SET phase='draining' WHERE id='{legacy}' "
+                     "AND phase IN ('ready','draining') AND expires_at>clock_timestamp() RETURNING id") == legacy
+        refuse_mixed('draining')
+        legacy_stop.set();heartbeat.join(timeout=20)
+        assert not heartbeat.is_alive() and not heartbeat_errors
+        # No owned routes exist on this synthetic incarnation; exact old
+        # stop update is safe. No deletion or expiry spoof of real nodes.
+        assert query(f"SELECT count(*) FROM aic_cluster.device_routes WHERE node_id='{legacy}'") == '0'
+        assert query(f"UPDATE aic_cluster.nodes SET phase='stopped',expires_at=clock_timestamp() WHERE id='{legacy}' "
+                     "AND phase='draining' AND expires_at>clock_timestamp() RETURNING id") == legacy
+        check('legacy metadata retired; following actual raw grants prove new-only admission resumes',
+              query(f"SELECT phase FROM aic_cluster.nodes WHERE id='{legacy}'") == 'stopped')
+    finally:
+        legacy_stop.set()
+        if heartbeat is not None:heartbeat.join(timeout=20)
+        # Test failure cannot leave a synthetic live node blocking unrelated
+        # fixture cleanup. Never mutate a real node row.
+        query(f"UPDATE aic_cluster.nodes SET phase='stopped',expires_at=clock_timestamp() WHERE id='{legacy}'")
+
+    if old_cloud_peer is not None:
+        # A real published v0.5.0 process joins the new schema and same TLS
+        # NATS cluster. A pre-existing new grant must not disclose data via
+        # an older ingress which does not forward the second header.
+        existing = grant(1,a_device,legacy_source,'download_device_file',main[0])
+        phase(existing,'ready',0)
+        wait(lambda: usage()['reserved']==0)
+        with old_cloud_peer() as (old_req,old_connection,old_id):
+            uuid.UUID(old_id)
+            assert query(f"SELECT phase||':'||shared_http_v1::text FROM aic_cluster.nodes WHERE id='{old_id}' "
+                         "AND expires_at>clock_timestamp() AND http_endpoint IS NOT NULL") == 'ready:false'
+            before=usage()['used']; count=query('SELECT count(*) FROM aic_cluster.transfer_http_bindings')
+            for ingress in requests:
+                for name,path in (('prepare_file_upload',legacy_target),('download_device_file',legacy_source)):
+                    result=rpc(ingress,member,name,{'deviceId':a_device,'path':str(path),'spaceId':main[0]})
+                    assert result.get('isError',False) and 'cluster nodes are updating' in result['content'][0]['text']
+            old_result=rpc(old_req,member,'prepare_file_upload',{'deviceId':a_device,'path':str(legacy_target),'spaceId':main[0]})
+            assert old_result.get('isError',False) and 'not supported in clustered mode' in old_result['content'][0]['text']
+            check('actual signed v0.5.0 peer denies new shared raw grants throughout mixed cluster without target mutation',
+                  not legacy_target.exists() and usage()['used']==before and usage()['reserved']==0
+                  and query('SELECT count(*) FROM aic_cluster.transfer_http_bindings')==count)
+            # Old ingress must not disclose the previously admitted data even
+            # with both headers: old proxy sends only the legacy bearer.
+            old_conn=old_connection(origin.hostname,origin.port,context=tls,timeout=15)
+            try:
+                old_conn.request('GET',data_path(existing),headers=dict(headers(existing)))
+                response=old_conn.getresponse();body=response.read(65536)
+                assert response.status in (401,403,404) and legacy_payload not in body
+            finally:old_conn.close()
+            check('actual old Cloud ingress cannot expose a new shared dual-header transfer',True)
+            # Personal download over the actual old ingress retains the old
+            # one-header path and exact bytes; existing shared D2D works too.
+            result=rpc(old_req,owner,'download_device_file',{'deviceId':a_device,'path':str(legacy_source)})
+            assert not result.get('isError',False)
+            personal=json.loads(result['content'][0]['text']);phase(personal,'ready',0,owner)
+            old_conn=old_connection(origin.hostname,origin.port,context=tls,timeout=15)
+            try:
+                old_conn.request('GET',data_path(personal),headers={'Authorization':personal['authorization_header']})
+                response=old_conn.getresponse();assert response.status==200 and response.read(65536)==legacy_payload
+            finally:old_conn.close()
+            check('actual legacy ingress preserves personal raw download',True)
+            mixed_copy(old_req,'actual')
+        check('actual v0.5.0 peer sealed by its own operator before new grants resume',
+              query(f"SELECT phase FROM aic_cluster.nodes WHERE id='{old_id}'")=='stopped')
+        # The previously admitted download was never replayed or mutated.
+        # Cancel exact lease after old peer retires, then new actual grants.
+        actor_tool(0,'cancel_file_transfer',{'transferId':existing['transfer_id']})
 
     # Both nodes host distinct real native devices. A has two consent epochs;
     # omitting spaceId MUST be denied, not guessed by the ingress.

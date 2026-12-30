@@ -3,7 +3,7 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None,http_connections=None,new_http_family=None):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None,http_connections=None,new_http_family=None,old_cloud_peer=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -270,7 +270,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
                         from cluster_shared_copy_matrix import execute as shared_copy
                         shared_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,control_a,control_b,gateway,root,device,root,other,second_root,stop,
-                                    member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens)
+                                    member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens,old_cloud_peer=old_cloud_peer)
                         if renew_tokens:owner,sibling,foreign,member_sibling=renew_tokens()
                 finally:
                     for p in (second_agent,second_pair):

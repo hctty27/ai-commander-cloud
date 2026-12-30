@@ -72,6 +72,8 @@ fi
 export AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_CLUSTER=1 AIC_TEST_SHARED_HTTP=1
 export AIC_SHARED_AGENT_BIN="${AIC_SHARED_AGENT_BIN:-$PWD/target/debug/shared-space-agent}" AIC_FILE_TRANSFER_AGENT="${AIC_FILE_TRANSFER_AGENT:-$PWD/target/debug/file-transfer-agent}"
 if "$release_native"; then
+  python3 .github/scripts/stage_test_old_cloud.py "$fixture/old-cloud"
+  export AIC_TEST_OLD_CLOUD_BIN="$fixture/old-cloud"
   # Provider fixture uses actual public-IP classification and TLS, but only
   # isolated synthetic namespace endpoints are reachable from this child.
   bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
