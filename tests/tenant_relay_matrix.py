@@ -533,6 +533,104 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 copy_in=ar/'owned-to-shared.bin'
                 shared_copy(copy_args(b,source_b,a,copy_in,dst_space=second[0]),source_b,copy_in)
                 check('actual owned to shared binary relay copy verified SHA',copy_in.exists())
+                # Real shared HTTPS bytes are delivered only with both the
+                # same exact OAuth family and one-file capability. Browser
+                # login and separate family (even on the same account) fail.
+                import http.client,urllib.parse
+                class SharedNoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self,*args,**kwargs):return None
+                tls=ssl.create_default_context(cafile=ca_cert)
+                opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=tls),SharedNoRedirect())
+                def transfer_http(url,headers,data=None):
+                    assert url.startswith(issuer+'/file-transfer/')
+                    try: response=opener.open(urllib.request.Request(url,headers=headers,data=data),timeout=25)
+                    except urllib.error.HTTPError as error:response=error
+                    with response:return response.status,response.read(),response.headers
+                def http_headers(grant,token=Btoken):
+                    assert grant['authorization_scheme']=='Bearer' and grant['transfer_capability_header']=='X-AIC-Transfer-Capability'
+                    assert 'authorization_header' not in grant
+                    return {'Authorization':'Bearer '+token,'X-AIC-Transfer-Capability':grant['transfer_capability']}
+                def shared_transfer(name,path,space,token=Btoken):
+                    result=tool(token,name,{'deviceId':a,'path':str(path),'spaceId':space})
+                    assert not result.get('isError',False),'shared HTTPS transfer refused'
+                    return json.loads(message(result))
+                def transfer_phase(grant,phase):
+                    deadline=time.monotonic()+40
+                    while time.monotonic()<deadline:
+                        result=tool(Btoken,'file_transfer_status',{'transferId':grant['transfer_id']})
+                        assert not result.get('isError',False),'shared HTTPS status refused'
+                        status=json.loads(message(result))
+                        if status['phase']==phase:return status
+                        assert status['phase'] not in ('failed','cancelled','interrupted','completed','ready'),status['phase']
+                        time.sleep(.1)
+                    raise AssertionError('shared transfer phase timeout')
+                data=source_a.read_bytes()
+                upload_target=ar/'shared-http-upload.bin'
+                bad=tool(Btoken,'prepare_file_upload',{'deviceId':a,'path':str(upload_target)})
+                check('shared HTTP upload denies ambiguous space without changing target',bad.get('isError',False) and not upload_target.exists())
+                up=shared_transfer('prepare_file_upload',upload_target,first[0])
+                url=up['upload_url'];headers=http_headers(up)|{'Content-Type':'application/octet-stream'}
+                cap=up['transfer_capability']
+                check('shared HTTP upload denies capability-only, bearer-only, owner cookies and foreign actors',
+                    transfer_http(url,{'Authorization':'AICTransfer '+cap,'Content-Type':'application/octet-stream'},b'x')[0]==404 and
+                    transfer_http(url,{'Authorization':'Bearer '+Btoken,'Content-Type':'application/octet-stream'},b'x')[0]==404 and
+                    transfer_http(url,{'Cookie':B,'X-AIC-Transfer-Capability':cap,'Content-Type':'application/octet-stream'},b'x')[0]==404 and
+                    transfer_http(url,http_headers(up,A2)|{'Content-Type':'application/octet-stream'},b'x')[0]==404 and
+                    (not other_member_token or transfer_http(url,http_headers(up,other_member_token)|{'Content-Type':'application/octet-stream'},b'x')[0]==404))
+                half=len(data)//2
+                st,body,_=transfer_http(url,headers|{'Content-Range':f'bytes 0-{half-1}/{len(data)}'},data[:half])
+                assert st==202 and json.loads(body)['offset']==half and not upload_target.exists()
+                assert transfer_http(url,headers|{'Content-Range':f'bytes 0-0/{len(data)}'},b'x')[0]==409
+                assert transfer_http(url,headers|{'Content-Range':f'bytes {half}-{len(data)-1}/{len(data)}'},data[half:])[0]==202
+                state=transfer_phase(up,'completed')
+                check('shared member HTTP resumable upload commits native destination bytes exactly once',
+                    upload_target.read_bytes()==data and state['sha256']==hashlib.sha256(data).hexdigest())
+                dl=shared_transfer('download_device_file',upload_target,second[0]);transfer_phase(dl,'ready')
+                du=dl['download_url'];dh=http_headers(dl)
+                st,body,rh=transfer_http(du,dh|{'Range':'bytes=100-299'})
+                check('shared member HTTP download range contains exactly selected bytes',
+                    st==206 and body==data[100:300] and rh['Content-Range']==f'bytes 100-299/{len(data)}')
+                check('shared HTTP download denies capability-only, bearer-only, owner cookies and foreign families without bytes',
+                    all(status==404 and body!=data[100:300] for status,body,_ in (transfer_http(du,h|{'Range':'bytes=100-299'}) for h in [
+                        {'Authorization':'AICTransfer '+dl['transfer_capability']},{'Authorization':'Bearer '+Btoken},
+                        {'Cookie':B,'X-AIC-Transfer-Capability':dl['transfer_capability']},http_headers(dl,A2),
+                        *([http_headers(dl,other_member_token)] if other_member_token else [])])))
+                # Ready download and stalled upload under a third sharing
+                # epoch. Revoke while the HTTP request is waiting for bytes.
+                http_space=create_share('Synthetic HTTP revoke')
+                confirm_local(ar);await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
+                pending_path=ar/'shared-http-revoked.bin'
+                pending=shared_transfer('prepare_file_upload',pending_path,http_space[0])
+                ready_dl=shared_transfer('download_device_file',upload_target,http_space[0]);transfer_phase(ready_dl,'ready')
+                u=urllib.parse.urlsplit(pending['upload_url'])
+                conn=http.client.HTTPSConnection(u.hostname,u.port,context=tls,timeout=10)
+                try:
+                    conn.putrequest('POST',u.path)
+                    for k,v in (http_headers(pending)|{'Content-Type':'application/octet-stream','Content-Length':str(len(data)),'Content-Range':f'bytes 0-{len(data)-1}/{len(data)}'}).items():conn.putheader(k,v)
+                    conn.endheaders();conn.send(data[:half])
+                    def got_partial_upload():
+                        result=tool(Btoken,'file_transfer_status',{'transferId':pending['transfer_id']})
+                        return not result.get('isError',False) and json.loads(message(result)).get('bytes_transferred',0)>0
+                    await_condition(got_partial_upload)
+                    assert req(http_space[1]+'/remove',obj={'account_id':http_space[4]},headers=Aheaders)[0]==200
+                    try:
+                        conn.send(data[half:]);response=conn.getresponse()
+                        assert response.status!=202
+                        response.read()
+                    except (OSError,http.client.HTTPException):pass
+                finally:conn.close()
+                check('shared membership revocation cancels stalled HTTP upload and prevents native commit',
+                    not pending_path.exists() and transfer_http(pending['upload_url'],http_headers(pending)|{'Content-Type':'application/octet-stream'},data)[0]==404)
+                check('revoked space cannot retrieve previously ready shared bytes or status',
+                    transfer_http(ready_dl['download_url'],http_headers(ready_dl)|{'Range':'bytes=0-255'})[0]==404 and
+                    tool(Btoken,'file_transfer_status',{'transferId':ready_dl['transfer_id']}).get('isError',False))
+                check('sibling shared space download and primary owner scope survive exact revoke',
+                    transfer_http(du,dh|{'Range':'bytes=0-511'})[:2]==(206,data[:512]) and a in listing(A2) and b in listing(Btoken))
+                assert req(http_space[2]+'/cancel',obj={'device_id':a,'share_epoch':http_space[3]},headers=Aheaders)[0]==200
+                # Keep the provider's public-only security policy; fixture
+                # traffic never reaches a real URL or a private network.
+                check('shared attachment provider path still refuses private URL without creating any file',
+                    tool(Btoken,'upload_attachment',{'deviceId':a,'spaceId':first[0],'path':str(pending_path),'file':{'file_id':'fixture','download_url':'https://127.0.0.1/private'}}).get('isError',False) and not pending_path.exists())
                 c,cr,sc,cp,rc=create('C-shared-copy',Aheaders,Bheaders,A2)
                 st,additional,_=req(second[2],obj={'device_id':c},headers=Aheaders);assert st==200
                 confirm_local(cr);await_condition(lambda:c in listing(Btoken))

@@ -671,6 +671,7 @@ impl Entry {
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
         self.cancel_notify.notify_one();
     }
     fn deadline(&self) -> Instant {
@@ -801,6 +802,36 @@ impl Relay {
             .with_transfer_grant(grant, || {
                 let i = self.inner.lock().ok()?;
                 scoped_endpoint(&i, grant, id).map(|v| v.0)
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+    /// The one-endpoint shared HTTP path uses the same exact native role,
+    /// receipt, member epoch and physical device generation as relay copy.
+    fn http_transfer_endpoint(
+        &self,
+        grant: &TransferGrant,
+        device: Uuid,
+        space: Option<Uuid>,
+        role: FileTransferRole,
+    ) -> Option<Endpoint> {
+        if space.is_none() {
+            if let Some(ep) = self.transfer_endpoint(grant, device) {
+                return Some(ep);
+            }
+        }
+        if !shared_runtime::enabled() {
+            return None;
+        }
+        self.pairing_issuer
+            .as_ref()?
+            .with_shared_runtime_grant(grant, |store| {
+                let i = self
+                    .inner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+                resolve_endpoint(&i, store, grant, device, space, role)
             })
             .ok()
             .flatten()
@@ -940,8 +971,22 @@ impl Relay {
         let meter = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(expiring.deadline())).await;
-                if expiring.deadline() <= Instant::now() {
+                // Shared HTTP bodies and anonymous spools must be cancelled even
+                // when the caller is stalled, no next chunk arrives, or DNS/GET
+                // is pending. Owned transfers retain their original timer.
+                let shared_http = expiring.delegated()
+                    && expiring.endpoints.len() == 1
+                    && expiring.state.lock().is_ok_and(|state| state.active() || state.phase == "ready");
+                let wake = if shared_http {
+                    expiring
+                        .deadline()
+                        .min(Instant::now() + Duration::from_millis(250))
+                } else {
+                    expiring.deadline()
+                };
+                tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+                if expiring.deadline() <= Instant::now() || (shared_http && !expiring.live(&meter))
+                {
                     break;
                 }
             }
@@ -1652,9 +1697,11 @@ fn audit_transfer(relay: &Relay, e: &Entry, outcome: &str) {
                         binding_id,
                     } = &ep.authority
                     {
-                        let tool = match role {
-                            FileTransferRole::Source => "copy_device_file.source",
-                            FileTransferRole::Destination => "copy_device_file.destination",
+                        let tool = match (e.endpoints.len(), role) {
+                            (1, FileTransferRole::Source) => "file_transfer.http_download",
+                            (1, FileTransferRole::Destination) => "file_transfer.http_upload",
+                            (_, FileTransferRole::Source) => "copy_device_file.source",
+                            (_, FileTransferRole::Destination) => "copy_device_file.destination",
                         };
                         store.record_runtime_audit(
                             access,
@@ -2154,10 +2201,24 @@ async fn download_worker(relay: &Relay, e: &Arc<Entry>, source: String) -> Resul
         e.finish_native() && e.live(relay),
         "transfer authority changed"
     );
-    let mut s = e.state.lock().unwrap();
-    s.spool = Some(Arc::new(Mutex::new(Some(spool))));
-    s.phase = "ready";
-    e.ready_capability();
+    if e.delegated() {
+        // Publish the anonymous download spool under the same exact
+        // membership and presence fence; removal cannot race publication.
+        e.with_authority(relay, false, |_| {
+            ensure!(e.not_cancelled(), "transfer authority changed");
+            let mut s = e.state.lock().unwrap();
+            s.spool = Some(Arc::new(Mutex::new(Some(spool))));
+            s.phase = "ready";
+            e.ready_capability();
+            Ok(())
+        })?
+        .context("transfer authority changed")?;
+    } else {
+        let mut s = e.state.lock().unwrap();
+        s.spool = Some(Arc::new(Mutex::new(Some(spool))));
+        s.phase = "ready";
+        e.ready_capability();
+    }
     Ok(())
 }
 fn exact_id(a: &Value, key: &str) -> Option<Uuid> {
@@ -2217,10 +2278,19 @@ fn props_path() -> Value {
     json!({"type":"string","description":"Absolute native path on selected device"})
 }
 pub(super) fn tools() -> Vec<Tool> {
+    let mut upload_props = json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false},"file":{"type":"object","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"],"additionalProperties":false}});
+    let mut prepare_props = json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false}});
+    let mut download_props = json!({"deviceId":{"type":"string"},"path":props_path(),"filename":{"type":"string"}});
+    if shared_runtime::enabled() {
+        let selector = json!({"type":"string","description":"Exact UUID from shared_spaces; required when multiple shared spaces grant access"});
+        upload_props["spaceId"] = selector.clone();
+        prepare_props["spaceId"] = selector.clone();
+        download_props["spaceId"] = selector;
+    }
     let mut upload = tool(
         "upload_attachment",
         "Transfer a user-selected ChatGPT file to an authorized device. Existing destination is never overwritten.",
-        json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false},"file":{"type":"object","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"],"additionalProperties":false}}),
+        upload_props,
         vec!["deviceId", "path", "file"],
     );
     // Ensure OpenAI file input metadata is serialized as the descriptor's
@@ -2238,13 +2308,13 @@ pub(super) fn tools() -> Vec<Tool> {
         tool(
             "prepare_file_upload",
             "Prepare a short-lived one-file HTTPS upload grant for a local MCP client; call file_transfer_status afterwards.",
-            json!({"deviceId":{"type":"string"},"path":props_path(),"overwrite":{"type":"boolean","default":false}}),
+            prepare_props,
             vec!["deviceId", "path"],
         ),
         tool(
             "download_device_file",
-            "Prepare a short-lived authenticated HTTPS download link for a file. Use file_transfer_status until ready; link requires current account login, or the returned one-file HTTP capability.",
-            json!({"deviceId":{"type":"string"},"path":props_path(),"filename":{"type":"string"}}),
+            "Prepare a short-lived authenticated HTTPS download. Use file_transfer_status until ready. Shared files require both the exact requester OAuth family and transfer capability; browser login alone is never sufficient.",
+            download_props,
             vec!["deviceId", "path"],
         ),
         tool(
@@ -2298,14 +2368,36 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 .with_authority(relay, false, |_| {
                     if name == "cancel_file_transfer" {
                         let mut state = e.state.lock().unwrap();
-                        if state.active() {
+                        if state.phase == "ready" {
                             e.cancel();
-                            if state.phase != "finishing" {
+                            state.clear_download();
+                            state.phase = "cancelled";
+                        } else if state.active() {
+                            e.cancel();
+                            state.upload_spool = None;
+                            state.upload_target = None;
+                            if matches!(state.phase, "waiting_upload" | "receiving") {
+                                state.phase = "cancelled";
+                            } else if state.phase != "finishing" {
                                 state.phase = "cancelling";
                             }
                         }
                     }
-                    let status = e.status();
+                    let mut status = e.status();
+                    if status["phase"] == "ready"
+                        && e.endpoints.len() == 1
+                        && name == "file_transfer_status"
+                        && e.not_cancelled()
+                    {
+                        status["download_url"] =
+                            json!(format!("{origin}/file-transfer/download/{id}"));
+                        status["authorization_scheme"] = json!("Bearer");
+                        if let Some(key) = e.renew_ready() {
+                            status["transfer_capability"] = json!(key);
+                            status["transfer_capability_header"] = json!("X-AIC-Transfer-Capability");
+                            status["expires_in_seconds"] = json!(IDLE_LEASE.as_secs());
+                        }
+                    }
                     if status["phase"] == "queued"
                         && name == "file_transfer_status"
                         && e.not_cancelled()
@@ -2316,6 +2408,9 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                 })
                 .ok()
                 .flatten();
+            if e.cancelled.load(Ordering::Acquire) && !e.usage_started.load(Ordering::Acquire) {
+                settle_transfer_usage(relay, &e, false);
+            }
             return status
                 .map(result)
                 .unwrap_or_else(|| fail("transfer unavailable"));
@@ -2469,7 +2564,21 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         });
         return result(status);
     }
-    let Some(ep) = exact_id(&a, "deviceId").and_then(|id| relay.transfer_endpoint(&grant, id))
+    let space = match a.get("spaceId") {
+        Some(_) if shared_runtime::enabled() => match exact_id(&a, "spaceId") {
+            Some(id) => Some(id),
+            None => return fail("invalid shared space selector"),
+        },
+        Some(_) => return fail("shared transfer unavailable"),
+        None => None,
+    };
+    let role = if name == "download_device_file" {
+        FileTransferRole::Source
+    } else {
+        FileTransferRole::Destination
+    };
+    let Some(ep) = exact_id(&a, "deviceId")
+        .and_then(|id| relay.http_transfer_endpoint(&grant, id, space, role))
     else {
         return fail("device does not support this transfer");
     };
@@ -2478,7 +2587,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
     };
     match name {
         "upload_attachment" => {
-            if !fields(&a, &["deviceId", "path", "overwrite", "file"]) {
+            if !fields(&a, &["deviceId", "path", "overwrite", "file", "spaceId"]) {
                 return fail("invalid attachment arguments");
             }
             let Some(file) = a
@@ -2519,13 +2628,21 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
-                    let spool = attachment::fetch(
+                    let fetch = attachment::fetch(
                         &url,
                         entry.max_bytes(),
                         || entry.live(&r),
                         |n| entry.progress(n),
-                    )
-                    .await?;
+                    );
+                    let spool = if entry.delegated() {
+                        tokio::select! {
+                            biased;
+                            _ = entry.cancel_notify.notified() => anyhow::bail!("upload cancelled"),
+                            result = fetch => result?,
+                        }
+                    } else {
+                        fetch.await?
+                    };
                     install_spool(&r, &entry, spool, path, overwrite).await
                 })
                 .await
@@ -2533,7 +2650,7 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             result(e.status())
         }
         "prepare_file_upload" => {
-            if !fields(&a, &["deviceId", "path", "overwrite"]) {
+            if !fields(&a, &["deviceId", "path", "overwrite", "spaceId"]) {
                 return fail("invalid upload arguments");
             }
             let (e, key) = match relay.reserve_transfer(
@@ -2550,12 +2667,12 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             let mut s = e.state.lock().unwrap();
             s.upload_target = Some((path, overwrite));
             drop(s);
-            result(
-                json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"}),
-            )
+            let mut response = json!({"transfer_id":e.id,"phase":"waiting_upload","upload_url":format!("{origin}/file-transfer/upload/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"max_request_bytes":HTTP_REQUEST_MAX,"method":"POST","content_type":"application/octet-stream"});
+            describe_http_authority(&e, &mut response, &key);
+            result(response)
         }
         "download_device_file" => {
-            if !fields(&a, &["deviceId", "path", "filename"]) {
+            if !fields(&a, &["deviceId", "path", "filename", "spaceId"]) {
                 return fail("invalid download arguments");
             }
             let filename = safe_name(
@@ -2571,11 +2688,95 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), download_worker(&r, &entry, path)).await
             });
-            result(
-                json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"authorization_header":format!("AICTransfer {key}"),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"note":"Wait for ready, then use authenticated browser or exact HTTP authorization header."}),
-            )
+            let mut response = json!({"transfer_id":e.id,"phase":"preparing","download_url":format!("{origin}/file-transfer/download/{}",e.id),"expires_in_seconds":IDLE_LEASE.as_secs(),"max_bytes":e.max_bytes(),"note":if e.delegated() {"Wait for ready, then provide exact requester OAuth Bearer and separate transfer capability."} else {"Wait for ready, then use authenticated browser or exact HTTP authorization header."}});
+            describe_http_authority(&e, &mut response, &key);
+            result(response)
         }
         _ => fail("file transfer operation unavailable"),
+    }
+}
+fn describe_http_authority(e: &Entry, response: &mut Value, key: &str) {
+    if e.delegated() {
+        response["authorization_scheme"] = json!("Bearer");
+        response["transfer_capability_header"] = json!("X-AIC-Transfer-Capability");
+        response["transfer_capability"] = json!(key);
+    } else {
+        response["authorization_header"] = json!(format!("AICTransfer {key}"));
+    }
+}
+/// The OAuth bearer and per-entry capability are separate. A browser session,
+/// a transfer URL alone, an owner token or a sibling grant cannot fetch the
+/// member's anonymous bytes. Never serialize the bearer or accept it in a URL.
+struct HttpAuthority {
+    bearer: Option<String>,
+}
+impl HttpAuthority {
+    async fn capture(relay: &Relay, e: &Entry, h: &HeaderMap, download: bool) -> Option<Self> {
+        if !e.delegated() {
+            return ((download && relay.admin_get(h) == Some(Scope::Tenant(e.grant.account)))
+                || entry_capability(e, h))
+                .then_some(Self { bearer: None });
+        }
+        if !shared_runtime::enabled() || e.endpoints.len() != 1 {
+            return None;
+        }
+        let role_matches = match &e.endpoints[0].authority {
+            EndpointAuthority::Delegated { role, .. } => match role {
+                FileTransferRole::Source => download,
+                FileTransferRole::Destination => !download,
+            },
+            EndpointAuthority::Owned => false,
+        };
+        if !role_matches {
+            return None;
+        }
+        let mut caps = h.get_all("x-aic-transfer-capability").iter();
+        let key = caps.next()?.to_str().ok()?;
+        if caps.next().is_some()
+            || !crate::wire::canonical_device_secret(key)
+            || !e.capability.lock().ok()?.matches(key, Instant::now())
+        {
+            return None;
+        }
+        let token = bearer(h)?;
+        let principal = relay
+            .oauth
+            .as_ref()?
+            .authorize_tenant(Some(token))
+            .await
+            .ok()?;
+        if principal.account_id() != e.grant.account || principal.client_id() != e.grant.client_id {
+            return None;
+        }
+        let this = Self {
+            bearer: Some(token.to_owned()),
+        };
+        this.current(relay, e).then_some(this)
+    }
+    fn current(&self, relay: &Relay, e: &Entry) -> bool {
+        if let Some(token) = &self.bearer {
+            // The same local issuer that authorized MCP validates the exact
+            // access-token row on each chunk, in addition to the family and
+            // shared device receipt/epoch/generation fence below. No HTTP
+            // introspection network request per chunk or bearer in storage.
+            if relay
+                .pairing_issuer
+                .as_ref()
+                .and_then(|issuer| {
+                    issuer
+                        .capture_transfer_grant(e.grant.account, &e.grant.client_id, token)
+                        .ok()
+                        .flatten()
+                })
+                .as_ref()
+                != Some(&e.grant)
+            {
+                return false;
+            }
+        } else if e.delegated() {
+            return false;
+        }
+        e.live(relay)
     }
 }
 fn entry_capability(e: &Entry, h: &HeaderMap) -> bool {
@@ -2657,12 +2858,15 @@ async fn http_upload(
     h: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(e) = relay
-        .transfer_entry(id)
-        .filter(|e| entry_capability(e, &h) && e.live(&relay))
-    else {
+    let Some(e) = relay.transfer_entry(id) else {
         return http_error(StatusCode::NOT_FOUND);
     };
+    let Some(http) = HttpAuthority::capture(&relay, &e, &h, false).await else {
+        return http_error(StatusCode::NOT_FOUND);
+    };
+    if !http.current(&relay, &e) {
+        return http_error(StatusCode::NOT_FOUND);
+    }
     if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("application/octet-stream")
     {
         return http_error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -2718,7 +2922,7 @@ async fn http_upload(
     let mut stream = body.into_data_stream();
     let receive = async {
         loop {
-            ensure!(e.live(&relay), "transfer authority changed");
+            ensure!(http.current(&relay, &e), "transfer authority changed");
             let next = tokio::select! {
                 biased;
                 _ = e.cancel_notify.notified() => anyhow::bail!("upload cancelled"),
@@ -2726,18 +2930,18 @@ async fn http_upload(
             };
             let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|_| anyhow::anyhow!("upload interrupted"))?;
-            ensure!(e.live(&relay), "transfer authority changed");
+            ensure!(http.current(&relay, &e), "transfer authority changed");
             ensure!(spool.size.checked_add(chunk.len() as u64).is_some_and(|n| n <= limit), "upload exceeds declared range");
             spool.append(&chunk)?;
             e.progress(spool.size);
         }
         ensure!(range.is_none() && length.is_none() || spool.size == limit, "truncated upload");
-        ensure!(e.live(&relay), "transfer authority changed");
+        ensure!(http.current(&relay, &e), "transfer authority changed");
         Ok::<(), anyhow::Error>(())
     }.await;
     if let Err(error) = receive {
         let no_space = error.is::<ScratchSpaceUnavailable>();
-        let resumable = spool.rollback(checkpoint).is_ok() && e.live(&relay);
+        let resumable = spool.rollback(checkpoint).is_ok() && http.current(&relay, &e);
         let mut state = e.state.lock().unwrap();
         if resumable && !e.cancelled.load(Ordering::Acquire) {
             state.upload_spool = Some(spool);
@@ -2768,6 +2972,10 @@ async fn http_upload(
         e.touch_upload();
     }
     let complete = total.is_none_or(|n| n == received);
+    if !http.current(&relay, &e) {
+        // The locally held spool drops without native dispatch.
+        return http_error(StatusCode::NOT_FOUND);
+    }
     let target = {
         let mut state = e.state.lock().unwrap();
         if e.cancelled.load(Ordering::Acquire) || e.deadline() <= Instant::now() {
@@ -2803,12 +3011,15 @@ async fn http_upload(
     )
 }
 async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: HeaderMap) -> Response {
-    let Some(e) = relay.transfer_entry(id).filter(|e| {
-        (relay.admin_get(&h) == Some(Scope::Tenant(e.grant.account)) || entry_capability(e, &h))
-            && e.live(&relay)
-    }) else {
+    let Some(e) = relay.transfer_entry(id) else {
         return http_error(StatusCode::NOT_FOUND);
     };
+    let Some(http) = HttpAuthority::capture(&relay, &e, &h, true).await else {
+        return http_error(StatusCode::NOT_FOUND);
+    };
+    if !http.current(&relay, &e) {
+        return http_error(StatusCode::NOT_FOUND);
+    }
     let (spool, name) = {
         let s = e.state.lock().unwrap();
         if s.phase != "ready" {
@@ -2838,15 +3049,15 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
         return http_error(StatusCode::SERVICE_UNAVAILABLE);
     };
     let stream = futures_util::stream::unfold(
-        (relay, e, spool, start, working),
-        move |(r, e, p, offset, working)| async move {
+        (relay, e, spool, start, working, http),
+        move |(r, e, p, offset, working, http)| async move {
             if offset >= end {
                 return None;
             }
-            if !e.live(&r) {
+            if !http.current(&r, &e) {
                 return Some((
                     Err::<bytes::Bytes, _>(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, http),
                 ));
             }
             let count = (end - offset).min(CHUNK as u64) as usize;
@@ -2863,20 +3074,20 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
                 Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
             })
             .await;
-            if !e.live(&r) {
+            if !http.current(&r, &e) {
                 return Some((
                     Err(std::io::Error::other("authorization changed")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, http),
                 ));
             }
             match read {
                 Ok(Ok(bytes)) => {
                     e.advance();
-                    Some((Ok(bytes), (r, e, p, offset + count as u64, working)))
+                    Some((Ok(bytes), (r, e, p, offset + count as u64, working, http)))
                 }
                 _ => Some((
                     Err(std::io::Error::other("download interrupted")),
-                    (r, e, p, u64::MAX, working),
+                    (r, e, p, u64::MAX, working, http),
                 )),
             }
         },
