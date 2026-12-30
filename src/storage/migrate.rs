@@ -156,10 +156,7 @@ const AUTH: &[(&str, &[&str])] = &[
         "shared_space_member_revocations",
         &["space_id", "account_id", "revoked_revision"],
     ),
-    (
-        "shared_space_invitation_clock",
-        &["space_id", "revision"],
-    ),
+    ("shared_space_invitation_clock", &["space_id", "revision"]),
     (
         "shared_space_invitation_order",
         &["token_hash", "space_id", "revision"],
@@ -313,13 +310,36 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
-        if !actual.iter().any(|v| matches!(v.as_str(), "shared_space_oidc_mail" | "shared_space_member_revocations" | "shared_space_invitation_clock" | "shared_space_invitation_order")) {
-            expected.retain(|v| !matches!(v.as_str(), "shared_space_oidc_mail" | "shared_space_member_revocations" | "shared_space_invitation_clock" | "shared_space_invitation_order"));
+        if !actual.iter().any(|v| {
+            matches!(
+                v.as_str(),
+                "shared_space_oidc_mail"
+                    | "shared_space_member_revocations"
+                    | "shared_space_invitation_clock"
+                    | "shared_space_invitation_order"
+            )
+        }) {
+            expected.retain(|v| {
+                !matches!(
+                    v.as_str(),
+                    "shared_space_oidc_mail"
+                        | "shared_space_member_revocations"
+                        | "shared_space_invitation_clock"
+                        | "shared_space_invitation_order"
+                )
+            });
         }
         if !actual.iter().any(|v| v.starts_with("shared_space_device_")) {
-            expected.retain(|v| !v.starts_with("shared_space_device_") && v != "shared_space_consent_audit");
-        } else if !actual.iter().any(|v| v == "shared_space_device_consents" || v == "shared_space_consent_audit") {
-            expected.retain(|v| v != "shared_space_device_consents" && v != "shared_space_consent_audit");
+            expected.retain(|v| {
+                !v.starts_with("shared_space_device_") && v != "shared_space_consent_audit"
+            });
+        } else if !actual
+            .iter()
+            .any(|v| v == "shared_space_device_consents" || v == "shared_space_consent_audit")
+        {
+            expected.retain(|v| {
+                v != "shared_space_device_consents" && v != "shared_space_consent_audit"
+            });
         }
     }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
@@ -349,7 +369,12 @@ fn owned_rows(c: &Connection, auth: bool) -> Result<()> {
             "unowned SQLite record"
         );
     }
-    if auth && c.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_space_oidc_mail'")?.exists([])? {
+    if auth
+        && c.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_space_oidc_mail'",
+        )?
+        .exists([])?
+    {
         ensure!(
             c.query_row(
                 "SELECT count(*) FROM shared_space_oidc_mail p

@@ -646,11 +646,14 @@ impl<'a> SharedSpaces<'a> {
              ON CONFLICT(space_id) DO NOTHING",
             [space.to_string()],
         )?;
-        ensure!(conn.execute(
-            "UPDATE shared_space_invitation_clock SET revision=revision+1
+        ensure!(
+            conn.execute(
+                "UPDATE shared_space_invitation_clock SET revision=revision+1
              WHERE space_id=?1 AND revision<9223372036854775807",
-            [space.to_string()],
-        )? == 1, "shared space invitation revision exhausted");
+                [space.to_string()],
+            )? == 1,
+            "shared space invitation revision exhausted"
+        );
         conn.query_row(
             "SELECT revision FROM shared_space_invitation_clock WHERE space_id=?1",
             [space.to_string()],
@@ -658,11 +661,7 @@ impl<'a> SharedSpaces<'a> {
         )
     }
 
-    fn record_member_removal(
-        conn: &Connection,
-        space: Uuid,
-        member: AccountId,
-    ) -> Result<()> {
+    fn record_member_removal(conn: &Connection, space: Uuid, member: AccountId) -> Result<()> {
         let revision = Self::next_invitation_revision(conn, space)?;
         conn.execute(
             "INSERT INTO shared_space_member_revocations(space_id,account_id,revoked_revision)
@@ -693,12 +692,17 @@ impl<'a> SharedSpaces<'a> {
         )?;
         ensure!(known, "OIDC proof does not match an exact linked account");
         ensure!(now > 0, "invalid signed OIDC claim issue time");
-        let previous: Option<String> = tx.query_row(
-            "SELECT account_id FROM shared_space_oidc_mail WHERE issuer=?1 AND subject=?2",
-            params![issuer,subject],
-            |r| r.get(0),
-        ).optional()?;
-        ensure!(previous.as_deref().is_none_or(|id| id == account.db()), "OIDC proof account conflict");
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM shared_space_oidc_mail WHERE issuer=?1 AND subject=?2",
+                params![issuer, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            previous.as_deref().is_none_or(|id| id == account.db()),
+            "OIDC proof account conflict"
+        );
         // Persist a NULL tombstone for missing or unverified email. An older
         // signed callback cannot overwrite a newer claim. Different claims
         // at the same signed issue time fail closed until a newer token.
@@ -926,20 +930,33 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
         "INSERT INTO tenant_oidc_identities(issuer,subject,account_id) VALUES(?1,?2,?3)",
         params![provider, &subject, foreign.db()],
     )?;
-    let google_mail = EmailAddress::parse(&format!("google-{}@example.invalid",Uuid::new_v4()))?;
+    let google_mail = EmailAddress::parse(&format!("google-{}@example.invalid", Uuid::new_v4()))?;
     let proof_space = store.create(member, "Google-only invitation", 30)?;
-    let proof = store.invite(proof_space, member, &google_mail, 30)?.unwrap();
+    let proof = store
+        .invite(proof_space, member, &google_mail, 30)?
+        .unwrap();
     assert!(store.accept(foreign, &proof, 31)?.is_none());
-    assert!(store.record_oidc_mail(member, provider, &subject, Some(&google_mail), 31).is_err());
+    assert!(
+        store
+            .record_oidc_mail(member, provider, &subject, Some(&google_mail), 31)
+            .is_err()
+    );
     store.record_oidc_mail(foreign, provider, &subject, Some(&google_mail), 31)?;
     assert_eq!(store.accept(foreign, &proof, 31)?, Some(proof_space));
-    let old_proof = store.invite(proof_space, member, &google_mail, 32)?.unwrap();
+    let old_proof = store
+        .invite(proof_space, member, &google_mail, 32)?
+        .unwrap();
     store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 32)?;
     assert!(store.remove(proof_space, member, foreign, 32)?);
     store.record_oidc_mail(foreign, provider, &subject, Some(&google_mail), 33)?;
     assert!(store.accept(foreign, &old_proof, 33)?.is_none());
-    let renewed_proof = store.invite(proof_space, member, &google_mail, 32)?.unwrap();
-    assert_eq!(store.accept(foreign, &renewed_proof, 32)?, Some(proof_space));
+    let renewed_proof = store
+        .invite(proof_space, member, &google_mail, 32)?
+        .unwrap();
+    assert_eq!(
+        store.accept(foreign, &renewed_proof, 32)?,
+        Some(proof_space)
+    );
     let ambiguous = store.invite(space, owner, &mail, 33)?.unwrap();
     store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 34)?;
     assert!(store.accept(member, &ambiguous, 34)?.is_none());

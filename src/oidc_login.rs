@@ -447,7 +447,9 @@ impl OidcLogin {
         }
         let subject = claims.subject().as_str();
         let verified_email = if claims.email_verified() == Some(true) {
-            claims.email().and_then(|email| crate::account_auth::EmailAddress::parse(email.as_str()).ok())
+            claims
+                .email()
+                .and_then(|email| crate::account_auth::EmailAddress::parse(email.as_str()).ok())
         } else {
             None
         };
@@ -483,7 +485,13 @@ impl OidcLogin {
                         db.link_oidc_account(&principal, &self.provider_issuer, subject)?,
                         "identity already linked or unavailable"
                     );
-                    db.record_shared_space_oidc_mail(link.account, &self.provider_issuer, subject, verified_email.as_ref(), claims.issue_time().timestamp())?;
+                    db.record_shared_space_oidc_mail(
+                        link.account,
+                        &self.provider_issuer,
+                        subject,
+                        verified_email.as_ref(),
+                        claims.issue_time().timestamp(),
+                    )?;
                     return Ok(("__account_link__".into(), self.clear_flow_cookie()));
                 }
                 // Never silently change an authenticated local email account
@@ -508,7 +516,13 @@ impl OidcLogin {
                         );
                     }
                 }
-                db.record_shared_space_oidc_mail(account, &self.provider_issuer, subject, verified_email.as_ref(), claims.issue_time().timestamp())?;
+                db.record_shared_space_oidc_mail(
+                    account,
+                    &self.provider_issuer,
+                    subject,
+                    verified_email.as_ref(),
+                    claims.issue_time().timestamp(),
+                )?;
                 Some(account)
             } else {
                 ensure!(
