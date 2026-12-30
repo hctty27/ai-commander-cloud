@@ -465,6 +465,54 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 good(first[0],'write_file',{'path':str(destination),'content':'synthetic delegated write'})
                 check('real shared member file write executes in exact owner OS scope',destination.read_text()=='synthetic delegated write')
                 check('real shared member directory operation returns actual file',destination.name in message(good(first[0],'list_directory',{'path':str(ar)})))
+                # Delegated resource continuation is exact to the negotiated
+                # native family, not merely the same OS device or account.
+                stream_sample=ar/'shared-stream-sample.txt'
+                stream_sample.write_text('shared stream fixture marker\n'*1000)
+                stream_args={'path':str(stream_sample),'streaming':True,'byteLength':4096}
+                stream_first=good(first[0],'read_file',stream_args)['structuredContent']
+                first_cursor=stream_first['nextCursor']
+                check('shared native streamed file first page returns exact cursor and offset',
+                    bool(first_cursor) and stream_first['byteOffset']==0)
+                if other_member_token:
+                    foreign_cursor=unpack_shared(other_member_token,scoped(first[0],'read_file',stream_args|{'cursor':first_cursor},other_member_token))
+                    check('another OAuth client cannot consume shared file cursor',foreign_cursor.get('isError',False))
+                stream_next=good(first[0],'read_file',stream_args|{'cursor':first_cursor})['structuredContent']
+                check('same member and exact space continues streamed native file at next byte offset',
+                    stream_next['byteOffset']==4096 and bool(stream_next['nextCursor']))
+                first_cursor=stream_next['nextCursor']
+
+                stream_search_root=ar/'shared-stream-search'
+                stream_search_root.mkdir()
+                for n in range(3):
+                    (stream_search_root/f'stream-hit-{n}.txt').write_text('synthetic fixture')
+                stream_search=good(first[0],'start_search',{
+                    'path':str(stream_search_root),'pattern':'stream-hit',
+                    'searchType':'files','streaming':True,
+                })['structuredContent']['sessionId']
+                def search_page(space,search,offset=0,token=Btoken):
+                    return good(space,'get_more_search_results',{
+                        'sessionId':search,'offset':offset,'ackOffset':offset,'length':1,
+                    },token)['structuredContent']
+                first_page={}
+                def first_search_ready():
+                    first_page.update(search_page(first[0],stream_search))
+                    return first_page.get('nextOffset',0)>0
+                await_condition(first_search_ready,seconds=10)
+                search_offset=first_page['nextOffset']
+                if other_member_token:
+                    foreign_search=unpack_shared(other_member_token,scoped(first[0],'get_more_search_results',{
+                        'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                    },other_member_token))
+                    check('other OAuth client cannot continue shared streaming search',foreign_search.get('isError',False))
+                next_page={}
+                def next_search_ready():
+                    next_page.update(search_page(first[0],stream_search,search_offset))
+                    return next_page.get('nextOffset',0)>search_offset
+                await_condition(next_search_ready,seconds=10)
+                check('exact shared family acknowledges and continues native streaming search',
+                    next_page['streaming'] is True and next_page['nextOffset']>search_offset)
+                search_offset=next_page['nextOffset']
                 search_id=good(first[0],'start_search',{'path':str(ar),'pattern':'shared-native-write','searchType':'files'})['structuredContent']['sessionId']
                 check('shared search handle persists in exact member family',not scoped(first[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
                 first_pid=good(first[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
@@ -502,6 +550,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('cross-space delegated process and search handles are denied',
                     scoped(second[0],'read_process_output',{'pid':first_pid,'timeout_ms':100}).get('isError',False) and
                     scoped(second[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
+                cross_cursor=unpack_shared(Btoken,scoped(second[0],'read_file',stream_args|{'cursor':first_cursor}))
+                cross_search=unpack_shared(Btoken,scoped(second[0],'get_more_search_results',{
+                    'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                }))
+                check('different shared space cannot consume native cursor or streaming search continuation',
+                    cross_cursor.get('isError',False) and cross_search.get('isError',False))
+                sibling_stream=good(second[0],'read_file',stream_args)['structuredContent']
+                sibling_cursor=sibling_stream['nextCursor']
+                assert sibling_cursor and sibling_cursor!=first_cursor
                 # Remove first membership during a real foreground invocation.
                 # This path is synthetic and only writes a disposable marker.
                 from concurrent.futures import ThreadPoolExecutor
@@ -518,6 +575,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('member removal stops first space background process without sibling impact',
                     not alive(first_pid) and alive(second_pid) and second_pid in owned_pids(second[0]))
 
+                revoked_cursor=unpack_shared(Btoken,scoped(first[0],'read_file',stream_args|{'cursor':first_cursor}))
+                revoked_search=unpack_shared(Btoken,scoped(first[0],'get_more_search_results',{
+                    'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                }))
+                sibling_next=good(second[0],'read_file',stream_args|{'cursor':sibling_cursor})['structuredContent']
+                check('revoking one shared membership denies its streaming handles but preserves sibling cursor',
+                    revoked_cursor.get('isError',False) and revoked_search.get('isError',False)
+                    and sibling_next['byteOffset']==4096 and bool(sibling_next['nextCursor']))
+                sibling_cursor=sibling_next['nextCursor']
                 remaining=listing(Btoken).get(a,{})
                 check('exact membership removal preserves independent shared space listing',
                     [x['id'] for x in remaining.get('shared_spaces',[])]==[second[0]])
@@ -537,6 +603,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     a not in listing(Btoken) and b in listing(Btoken) and a in listing(A2) and
                     tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False) and
                     sa in message(complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))))
+                check('device-share withdrawal denies remaining streaming continuation',
+                    unpack_shared(Btoken,scoped(second[0],'read_file',stream_args|{'cursor':sibling_cursor})).get('isError',False))
                 def revoked_local():
                     try:
                         saved=json.loads((ar/'installed'/'shared-space-receipts.json').read_text())

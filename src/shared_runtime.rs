@@ -82,6 +82,7 @@ struct Selection {
     queue: mpsc::Sender<SharedCall>,
     stamp: FullRuntimeStamp,
     platform: Option<DevicePlatform>,
+    resource_streaming: bool,
 }
 
 fn exact_device<'a>(
@@ -137,6 +138,7 @@ fn candidate_live(i: &Inner, c: &MemberDeviceAccess, admission: bool) -> Option<
         queue: shared.queue.clone(),
         stamp: stamp.clone(),
         platform: d.platform,
+        resource_streaming: d.conn.as_ref()?.resource_streaming,
     })
 }
 
@@ -395,6 +397,16 @@ pub(super) async fn maybe_call(
         || !full_runtime_tool(tool, &args)
     {
         return Some(fail("tool unavailable through shared-device authorization"));
+    }
+    // The flag is an immutable negotiated property of this exact generation.
+    // A member's arguments never negotiate it, and the native family kernel
+    // independently checks the same property on every invocation.
+    if crate::local_tool_catalog::requires_resource_streaming(tool, &args)
+        && !row.resource_streaming
+    {
+        return Some(fail(
+            "selected shared device does not support resource streaming; update the Agent",
+        ));
     }
     let bytes = serde_json::to_vec(&args).ok()?.len() as u64;
     let memory = match global_memory_budget()
