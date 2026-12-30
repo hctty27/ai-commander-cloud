@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, Request, Response, header},
 };
 use bytes::{Bytes, BytesMut};
-use futures_util::{FutureExt, Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -38,14 +38,18 @@ fn require_current(gate: Option<&SharedHttpGate>) -> Result<()> {
     Ok(())
 }
 
-// Hyper often yields very small chunks. Coalesce only frames already ready,
-// bounded to the existing native transfer chunk; never wait to fill a buffer.
-// Every released chunk has a fresh exact authority check, and a stalled peer
-// is interrupted by periodic checks even when no next data frame arrives.
-const AUTHORIZED_CHUNK: usize = 128 * 1024;
+// Hyper/TLS can deliver many small frames. Give the connection pump a short
+// absolute gathering window, bounded by the existing native 1 MiB chunk.
+// No authorization is cached: release each batch only after a fresh exact
+// fence; an idle peer is checked even without another data frame.
+const AUTHORIZED_CHUNK: usize = 1024 * 1024;
+const GATHER_WINDOW: Duration = Duration::from_millis(2);
 const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+// An in-flight request and response may each retain a batch and one input
+// frame, plus HTTP/TLS framing. Input frames larger than a batch are rejected.
+pub(crate) const SHARED_PROXY_WORKING_BYTES: u64 = 5 * AUTHORIZED_CHUNK as u64;
 
-fn gated_data<S, E>(
+pub(crate) fn gated_data<S, E>(
     stream: S,
     gate: SharedHttpGate,
     lifetime: Option<crate::storage::ClusterGuard>,
@@ -60,10 +64,15 @@ where
             if failed {
                 return None;
             }
-            let mut output = BytesMut::with_capacity(AUTHORIZED_CHUNK);
+            let mut output = BytesMut::new();
+            let mut gather_until = None;
             let mut empty_frames = 0usize;
             loop {
                 if !pending.is_empty() {
+                    if gather_until.is_none() {
+                        gather_until = Some(tokio::time::Instant::now() + GATHER_WINDOW);
+                        output.reserve(AUTHORIZED_CHUNK);
+                    }
                     let count = (AUTHORIZED_CHUNK - output.len()).min(pending.len());
                     output.extend_from_slice(&pending.split_to(count));
                     if output.len() == AUTHORIZED_CHUNK {
@@ -86,7 +95,11 @@ where
                         }
                     }
                 } else {
-                    stream.next().now_or_never()
+                    let until = gather_until.expect("nonempty batch has a deadline");
+                    if tokio::time::Instant::now() >= until {
+                        break;
+                    }
+                    tokio::time::timeout_at(until, stream.next()).await.ok()
                 };
                 match next {
                     None => break,
@@ -107,6 +120,12 @@ where
                             }
                         } else {
                             empty_frames = 0;
+                            // The supported HTTP transports produce bounded
+                            // frames. Never retain an oversized input frame.
+                            if bytes.len() > AUTHORIZED_CHUNK {
+                                failed = true;
+                                break;
+                            }
                             pending = bytes;
                         }
                     }
@@ -451,9 +470,10 @@ mod tests {
             Arc::new(move || active.load(Ordering::Acquire))
         };
         let data = gated_data(
-            futures_util::stream::once(async {
-                Ok::<_, io::Error>(Bytes::from(vec![7; AUTHORIZED_CHUNK * 2]))
-            }),
+            futures_util::stream::iter([
+                Ok::<_, io::Error>(Bytes::from(vec![7; AUTHORIZED_CHUNK / 2])),
+                Ok::<_, io::Error>(Bytes::from(vec![7; AUTHORIZED_CHUNK])),
+            ]),
             gate.clone(),
             None,
         );
@@ -480,6 +500,91 @@ mod tests {
         );
         assert!(result.unwrap().unwrap().is_err());
         assert!(stalled.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_proxy_gathers_yielding_frames_without_waiting_for_slow_input() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let checks = Arc::new(AtomicUsize::new(0));
+        let gate: SharedHttpGate = {
+            let checks = checks.clone();
+            Arc::new(move || {
+                checks.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+        };
+        let input = futures_util::stream::iter(0..64).then(|_| async {
+            // A connection pump yields between frames, rather than exposing
+            // all 64 in a single synchronous poll.
+            tokio::task::yield_now().await;
+            Ok::<_, io::Error>(Bytes::from_static(&[7; 4096]))
+        });
+        let data = gated_data(input, gate.clone(), None);
+        futures_util::pin_mut!(data);
+        let mut count = 0;
+        while let Some(part) = data.next().await {
+            count += part.unwrap().len();
+        }
+        assert_eq!(count, 64 * 4096);
+        assert!(checks.load(Ordering::Relaxed) < 64, "no microbatching");
+
+        let later = Arc::new(AtomicBool::new(false));
+        let input =
+            futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"a")) })
+                .chain(futures_util::stream::once({
+                    let later = later.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        later.store(true, Ordering::Release);
+                        Ok::<_, io::Error>(Bytes::from_static(b"b"))
+                    }
+                }));
+        let data = gated_data(input, gate, None);
+        futures_util::pin_mut!(data);
+        assert_eq!(data.next().await.unwrap().unwrap(), b"a"[..]);
+        assert!(
+            !later.load(Ordering::Acquire),
+            "waited past gather deadline"
+        );
+        assert_eq!(data.next().await.unwrap().unwrap(), b"b"[..]);
+        assert!(data.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_proxy_revocation_during_gather_discards_unreleased_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let active = Arc::new(AtomicBool::new(true));
+        let gate: SharedHttpGate = {
+            let active = active.clone();
+            Arc::new(move || active.load(Ordering::Acquire))
+        };
+        let input = futures_util::stream::once(async {
+            Ok::<_, io::Error>(Bytes::from_static(b"never released"))
+        })
+        .chain(futures_util::stream::once({
+            let active = active.clone();
+            async move {
+                active.store(false, Ordering::Release);
+                futures_util::future::pending::<std::result::Result<Bytes, io::Error>>().await
+            }
+        }));
+        let data = gated_data(input, gate, None);
+        futures_util::pin_mut!(data);
+        let result = tokio::time::timeout(Duration::from_millis(100), data.next()).await;
+        assert!(!active.load(Ordering::Acquire));
+        assert!(result.unwrap().unwrap().is_err());
+        assert!(data.next().await.is_none());
+
+        let oversized = gated_data(
+            futures_util::stream::once(async {
+                Ok::<_, io::Error>(Bytes::from(vec![0; AUTHORIZED_CHUNK + 1]))
+            }),
+            Arc::new(|| true),
+            None,
+        );
+        futures_util::pin_mut!(oversized);
+        assert!(oversized.next().await.unwrap().is_err());
+        assert!(oversized.next().await.is_none());
     }
 
     #[test]

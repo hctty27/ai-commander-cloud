@@ -169,7 +169,9 @@ pub(super) async fn route(
         let gate = if let Some(gate) = gate {
             // Both request/response bounded buffers and a little framing
             // overhead use the existing host-responsive memory admission.
-            let reservation = match crate::resources::global_memory_budget().reserve(512 * 1024) {
+            let reservation = match crate::resources::global_memory_budget()
+                .reserve(crate::storage::cluster_data::SHARED_PROXY_WORKING_BYTES)
+            {
                 Ok(reservation) => reservation,
                 Err(_) => return unavailable(),
             };
