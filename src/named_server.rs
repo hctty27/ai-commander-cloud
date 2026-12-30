@@ -341,8 +341,12 @@ impl NamedServer {
         let cluster = match std::env::var("AIC_TEST_CLUSTER_MODE") {
             Ok(mode) => {
                 ensure!(
-                    cfg!(debug_assertions) && fixture && tenant_mode && postgres.is_some()
-                        && loopback_proxy && mode == "1",
+                    cfg!(debug_assertions)
+                        && fixture
+                        && tenant_mode
+                        && postgres.is_some()
+                        && loopback_proxy
+                        && mode == "1",
                     "cluster fixture requires debug HTTPS tenant and PostgreSQL"
                 );
                 Some(crate::storage::cluster_runtime::BrokerConfig {
@@ -397,12 +401,16 @@ impl NamedServer {
         let cluster_config = self.cluster.take();
         let cluster_startup = if cluster_config.is_some() {
             Some(crate::storage::ClusterStartup::open(
-                self.postgres.as_ref().context("cluster PostgreSQL required")?,
+                self.postgres
+                    .as_ref()
+                    .context("cluster PostgreSQL required")?,
             )?)
         } else {
             None
         };
-        let postgres = cluster_startup.as_ref().map(|guard| guard.config())
+        let postgres = cluster_startup
+            .as_ref()
+            .map(|guard| guard.config())
             .or(self.postgres.as_ref());
         // Tenant startup acquires both private DB locks and proves the
         // matching migration markers before opening any HTTP listener. The
@@ -462,12 +470,8 @@ impl NamedServer {
                 chrono::Utc::now().timestamp(),
                 postgres,
             )?;
-            let (mut relay_db, marker) = crate::db::Db::open_tenant_prepare_backend(
-                &self.db,
-                &prepared,
-                &legacy,
-                postgres,
-            )?;
+            let (mut relay_db, marker) =
+                crate::db::Db::open_tenant_prepare_backend(&self.db, &prepared, &legacy, postgres)?;
             let ready = auth.finish_tenant(&relay_db, &prepared, &marker, &legacy)?;
             relay_db.set_tenant_ready(&ready)?;
             let issuer =
@@ -499,7 +503,9 @@ impl NamedServer {
             let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
             (issuer, oauth, relay)
         };
-        let (router, forwarder) = issuer.combined_named_router(relay, oauth, self.fixture).await?;
+        let (router, forwarder) = issuer
+            .combined_named_router(relay, oauth, self.fixture)
+            .await?;
         drop(cluster_startup);
         let served = if self.private_proxy {
             crate::tls::serve_named_private_proxy(

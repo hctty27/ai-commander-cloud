@@ -196,7 +196,10 @@ impl Registry {
     ) -> Result<Option<Route>> {
         let route = self.claim_pending(account, device, generation)?;
         if let Some(route) = route {
-            ensure!(self.publish(account, device, route)?, "fixture route publication refused");
+            ensure!(
+                self.publish(account, device, route)?,
+                "fixture route publication refused"
+            );
         }
         Ok(route)
     }
@@ -253,16 +256,27 @@ impl Registry {
         let node = self.node.to_string();
         let account = account.db();
         let device = device.to_string();
-        let mut tx = self.client.transaction().map_err(|e| redact_error(e.into()))?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|e| redact_error(e.into()))?;
         if !node_current(&mut tx, &node, true)? || !device_current(&mut tx, &account, &device)? {
             return Ok(false);
         }
-        let changed = tx.execute(
-            "UPDATE aic_cluster.device_routes SET ready=TRUE
+        let changed = tx
+            .execute(
+                "UPDATE aic_cluster.device_routes SET ready=TRUE
              WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4
                AND fence=$5 AND NOT ready AND expires_at>clock_timestamp()",
-            &[&device, &account, &node, &route.generation.to_string(), &route.fence],
-        ).map_err(|e| redact_error(e.into()))?;
+                &[
+                    &device,
+                    &account,
+                    &node,
+                    &route.generation.to_string(),
+                    &route.fence,
+                ],
+            )
+            .map_err(|e| redact_error(e.into()))?;
         tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
     }

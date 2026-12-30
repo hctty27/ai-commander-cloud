@@ -277,7 +277,9 @@ impl DeviceLease {
         let account = self.account;
         let device = self.device;
         let route = self.route;
-        self.registry.call(move |r| r.publish(account, device, route)).await
+        self.registry
+            .call(move |r| r.publish(account, device, route))
+            .await
     }
 
     pub(crate) async fn release(mut self) -> Result<()> {

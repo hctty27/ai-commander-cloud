@@ -1154,19 +1154,30 @@ impl Relay {
         };
         let (snapshots, events, local_routes) = {
             let i = self.inner.lock().unwrap();
-            let Ok(snapshots) = i.tenant_db().and_then(|db| db.tenant_account_devices(account)) else {
+            let Ok(snapshots) = i
+                .tenant_db()
+                .and_then(|db| db.tenant_account_devices(account))
+            else {
                 return fail("persistent device state unavailable");
             };
             let Ok(events) = audit_rows(&i, scope) else {
                 return fail("persistent audit unavailable");
             };
-            let routes: HashMap<_, _> = i.devices.iter().filter_map(|(id, device)| {
-                if device.scope == scope && device.wire_ready() {
-                    device.conn.as_ref()?.cluster_route.map(|route| (*id, route))
-                } else {
-                    None
-                }
-            }).collect();
+            let routes: HashMap<_, _> = i
+                .devices
+                .iter()
+                .filter_map(|(id, device)| {
+                    if device.scope == scope && device.wire_ready() {
+                        device
+                            .conn
+                            .as_ref()?
+                            .cluster_route
+                            .map(|route| (*id, route))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             (snapshots, events, routes)
         };
         let Ok(routes) = cluster.account_routes(account).await else {
@@ -1186,14 +1197,22 @@ impl Relay {
             Some(access) => self.list_mcp_scoped(access),
             None => self.list_scoped(scope),
         };
-        let local: HashMap<Uuid, _> = local.as_array().into_iter().flatten().filter_map(|row| {
-            Some((row["id"].as_str()?.parse().ok()?, row.clone()))
-        }).collect();
+        let local: HashMap<Uuid, _> = local
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| Some((row["id"].as_str()?.parse().ok()?, row.clone())))
+            .collect();
         let mut rows = Vec::new();
         for device in snapshots {
-            if device.revoked || access.is_some_and(|access| {
-                device.binding.as_ref().is_some_and(|binding| !binding.allows(access.client_id()))
-            }) {
+            if device.revoked
+                || access.is_some_and(|access| {
+                    device
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| !binding.allows(access.client_id()))
+                })
+            {
                 continue;
             }
             let route = routes.get(&device.id);
@@ -1738,10 +1757,15 @@ impl Relay {
                         // command is replayed and no other node is interrupted.
                         if !call.terminal() {
                             let i = self.inner.lock().unwrap();
-                            if i.tenant_db().and_then(|db| {
-                                db.tenant_recover_cluster_call(account, device, id, route)
-                            }).is_err() {
-                                return fail("call recovery unavailable; do not retry the operation");
+                            if i.tenant_db()
+                                .and_then(|db| {
+                                    db.tenant_recover_cluster_call(account, device, id, route)
+                                })
+                                .is_err()
+                            {
+                                return fail(
+                                    "call recovery unavailable; do not retry the operation",
+                                );
                             }
                         }
                         return self.call_result_scoped(id, access);
@@ -6481,7 +6505,10 @@ impl ServerHandler for Mcp {
                 Scope::Fixture => fail("monthly usage requires an authenticated Cloud account"),
             },
             "list_devices" => {
-                let rows = self.0.list_cluster_scoped(access.scope, Some(&access)).await;
+                let rows = self
+                    .0
+                    .list_cluster_scoped(access.scope, Some(&access))
+                    .await;
                 if rows["isError"] == true {
                     rows
                 } else {
