@@ -513,6 +513,8 @@ impl Runtime {
         request: axum::http::Request<axum::body::Body>,
         guard: Guard,
     ) -> Result<axum::http::Response<axum::body::Body>> {
+        let prefix=format!("/file-transfer/internal-copy/{}/",sink.child);
+        ensure!(request.uri().path().strip_prefix(&prefix).is_some_and(|op|matches!(op,"data"|"finish"|"abort")),"copy data identity mismatch");
         let addr=self.controller.actor().call(move |r|r.copy_data_endpoint(sink,&grant)).await?
             .ok_or_else(||anyhow::anyhow!("copy destination route lost"))?;
         self.peer_data.get().ok_or_else(||anyhow::anyhow!("cluster data plane unavailable"))?

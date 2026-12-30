@@ -116,9 +116,12 @@ async fn open_remote_sink(
     // Same map lock order as browser update admission. Registration alone
     // cannot create an active native operation or grant a user entry.
     let admitted={
-        let mut rows=relay.file_transfers.copy_sinks.lock().unwrap();
-        if rows.contains_key(&descriptor.child) || !sink.entry.admissible(relay) {false}
-        else {rows.insert(descriptor.child,sink.clone());true}
+        match relay.file_transfers.copy_sinks.lock() {
+            Ok(mut rows) if !rows.contains_key(&descriptor.child) && sink.entry.admissible(relay) => {
+                rows.insert(descriptor.child,sink.clone());true
+            }
+            _=>false,
+        }
     };
     if !admitted || !sink.current(relay).await {
         remove_sink(relay,&sink,true).await;
@@ -290,7 +293,7 @@ pub(super) async fn copy_worker_remote(
     }
     let key=reply["capability"].as_str().filter(|k|crate::wire::canonical_device_secret(k)).context("copy capability unavailable")?;
     e.phase("transferring");
-    let state=(relay.clone(),e.clone(),src.clone(),0u64,Sha256::new(),sha.clone());
+    let state=((*relay).clone(),Arc::clone(e),(*src).clone(),0u64,Sha256::new(),sha.clone());
     let content=futures_util::stream::try_unfold(state,move |(r,entry,ep,offset,mut hash,expected)|async move {
         if offset==size{return Ok::<_,std::io::Error>(None);}
         let data=read_data(&r,&entry,&ep,offset,size).await.map_err(|_|std::io::Error::other("copy source interrupted"))?;
