@@ -34,6 +34,9 @@ pub(crate) mod lifecycle;
 #[path = "cluster_http.rs"]
 pub(crate) mod http;
 
+#[path = "cluster_data.rs"]
+pub(crate) mod data;
+
 #[path = "cluster_transfer.rs"]
 mod transfer;
 

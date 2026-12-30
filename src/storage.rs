@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
+pub(crate) use cluster::data as cluster_data;
 pub(crate) use cluster::forward as cluster_forward;
 pub(crate) use cluster::http as cluster_http;
 #[cfg(test)]

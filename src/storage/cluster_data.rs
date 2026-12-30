@@ -1,0 +1,116 @@
+//! Streaming peer data plane for existing exact transfer coordinators.
+//! Unlike bounded NATS control envelopes, bytes remain a backpressured HTTP
+//! body. Only registry-owned private/fixture endpoints can be dialled.
+use anyhow::{Context, Result, ensure};
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, Method, Request, Response, header},
+};
+use http_body_util::BodyExt;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio_rustls::TlsConnector;
+use uuid::Uuid;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn private_endpoint(addr: SocketAddr) -> bool {
+    addr.port() != 0 && match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_private() || (cfg!(debug_assertions) && v4.is_loopback()),
+        _ => false,
+    }
+}
+
+pub(crate) fn transfer_path(method: &Method, path: &str) -> Option<Uuid> {
+    let raw = if method == Method::POST {
+        path.strip_prefix("/file-transfer/upload/")?
+    } else if method == Method::GET {
+        path.strip_prefix("/file-transfer/download/")?
+    } else { return None; };
+    let id = Uuid::parse_str(raw).ok()?;
+    (!id.is_nil() && raw == id.to_string()).then_some(id)
+}
+
+pub(super) struct PeerData {
+    tls: TlsConnector,
+    server_name: ServerName<'static>,
+    host: HeaderValue,
+}
+impl PeerData {
+    pub(super) fn new(issuer: &str, ca: &Path) -> Result<Self> {
+        let url = url::Url::parse(issuer)?;
+        ensure!(url.scheme() == "https", "cluster data requires HTTPS");
+        let (_, host) = issuer.split_once("://").context("invalid cluster issuer")?;
+        let host = HeaderValue::from_str(host).context("invalid cluster issuer")?;
+        let name = ServerName::try_from(url.host_str().context("missing cluster issuer host")?.to_owned())?;
+        let file = std::fs::File::open(ca).context("cluster data CA unavailable")?;
+        let mut roots = RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
+            roots.add(cert?)?;
+        }
+        ensure!(!roots.is_empty(), "cluster data CA unavailable");
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        Ok(Self { tls: TlsConnector::from(Arc::new(config)), server_name: name, host })
+    }
+
+    pub(super) async fn forward(
+        &self, addr: SocketAddr, request: Request<Body>, guard: crate::storage::ClusterGuard,
+    ) -> Result<Response<Body>> {
+        ensure!(private_endpoint(addr), "invalid cluster data endpoint");
+        ensure!(transfer_path(request.method(), request.uri().path()).is_some()
+            && request.uri().query().is_none(), "invalid cluster data path");
+        ensure!(request.headers().get_all(header::HOST).iter().count() <= 1, "invalid cluster data host");
+        let (parts, body) = request.into_parts();
+        let mut outgoing = Request::builder().method(parts.method)
+            .uri(parts.uri.path()).body(body)?;
+        // The public canonical host gate ran before selecting the route.
+        // Preserve original capability, cookie and byte range without trusting
+        // forwarded network metadata, hop headers, or caller-supplied authority.
+        let h = outgoing.headers_mut();
+        for key in [header::AUTHORIZATION, header::COOKIE, header::ORIGIN,
+            header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::RANGE, header::ACCEPT] {
+            for v in parts.headers.get_all(&key) {
+                h.append(key.clone(), v.clone());
+            }
+        }
+        h.insert(header::HOST, self.host.clone());
+        h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await?
+            .map_err(|_| anyhow::anyhow!("cluster data connect unavailable"))?;
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, self.tls.connect(self.server_name.clone(), tcp)).await?
+            .map_err(|_| anyhow::anyhow!("cluster data TLS verification failed"))?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(tls)).await
+            .map_err(|_| anyhow::anyhow!("cluster data handshake failed"))?;
+        let body_guard = guard.continue_with(crate::storage::ClusterWork::Transfer)
+            .context("cluster data stream unavailable")?;
+        // Keep the ingress node alive through the upstream connection and
+        // through response consumption separately, including slow clients.
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = connection.await;
+        });
+        // No retries or redirect following: the receiver may already have
+        // committed an upload chunk when its reply gets lost.
+        let response = sender.send_request(outgoing).await
+            .map_err(|_| anyhow::anyhow!("cluster data outcome uncertain"))?;
+        let (parts, incoming) = response.into_parts();
+        let body = incoming.map_frame(move |frame| {
+            let _ = &body_guard;
+            frame
+        });
+        let mut response = Response::new(Body::new(body));
+        *response.status_mut() = parts.status;
+        let headers: &mut HeaderMap = response.headers_mut();
+        for key in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE,
+            header::ACCEPT_RANGES, header::CONTENT_DISPOSITION, header::CACHE_CONTROL,
+            header::X_CONTENT_TYPE_OPTIONS, header::REFERRER_POLICY, header::CONTENT_SECURITY_POLICY] {
+            for value in parts.headers.get_all(&key) {
+                headers.append(key.clone(), value.clone());
+            }
+        }
+        Ok(response)
+    }
+}

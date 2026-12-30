@@ -102,10 +102,34 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 check('cluster transfer status denied for foreign family or tenant',
                       rpc(peer_req,token,'file_transfer_status',{'transferId':dl['transfer_id']}).get('isError',False))
             h={'Authorization':dl['authorization_header']}
-            st,b,_=req('/file-transfer/download/'+dl['transfer_id'],headers=h)
-            check('transfer bytes remain on coordinator HTTP path',st==200 and b.get('raw')==path.read_text())
+            st,b,_=peer_req('/file-transfer/download/'+dl['transfer_id'],headers=h,binary_response=True)
+            check('cluster download streamed through peer TLS path',st==200 and b==path.read_bytes())
+            st,b,hdr=peer_req('/file-transfer/download/'+dl['transfer_id'],headers={**h,'Range':'bytes=1-3'},binary_response=True)
+            check('cluster peer download preserves range and bytes',st==206 and b==path.read_bytes()[1:4] and hdr['Content-Range'].startswith('bytes 1-3/'))
+            check('cluster peer rejects wrong download capability',
+                  peer_req('/file-transfer/download/'+dl['transfer_id'],headers={'Authorization':'AICTransfer invalid'},binary_response=True)[0]==404)
             stopped=rpc(peer_req,owner,'cancel_file_transfer',{'transferId':dl['transfer_id']})
             check('cluster transfer cancel on peer routes to exact coordinator',json.loads(stopped['content'][0]['text'])['phase']=='cancelled')
+            payload=b'\x00\xffcluster-transfer-peer\x80'*32768
+            target=root/'uploaded-peer.bin'
+            started=rpc(peer_req,owner,'prepare_file_upload',{'deviceId':device,'path':str(target)})
+            assert not started.get('isError',False),started['content'][0]['text']
+            upload=json.loads(started['content'][0]['text'])
+            path_upload='/file-transfer/upload/'+upload['transfer_id']
+            auth={'Authorization':upload['authorization_header']}
+            midpoint=len(payload)//2
+            st,b,_=peer_req(path_upload,headers={**auth,'Content-Range':f'bytes 0-{midpoint-1}/{len(payload)}'},binary=payload[:midpoint])
+            assert st==202 and b['offset']==midpoint and not b['complete']
+            st,b,_=peer_req(path_upload,headers={**auth,'Content-Range':f'bytes {midpoint}-{len(payload)-1}/{len(payload)}'},binary=payload[midpoint:])
+            assert st==202 and b['offset']==len(payload) and b['complete']
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                info=rpc(peer_req,owner,'file_transfer_status',{'transferId':upload['transfer_id']})
+                assert not info.get('isError',False)
+                state=json.loads(info['content'][0]['text'])
+                if state['phase']=='completed':break
+                time.sleep(.1)
+            check('cluster upload two ranges streamed through peer with native SHA exact',state['phase']=='completed' and target.read_bytes()==payload and state['sha256']==hashlib.sha256(payload).hexdigest())
             pending=rpc(peer_req,owner,'prepare_file_upload',{'deviceId':device,'path':str(root/'pending-upload.bin')})
             assert not pending.get('isError',False),pending['content'][0]['text']
             upload=json.loads(pending['content'][0]['text'])

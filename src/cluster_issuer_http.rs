@@ -91,6 +91,21 @@ pub(super) async fn route(
     let Some(cluster) = issuer.cluster.as_ref() else {
         return next.run(req).await;
     };
+    // Binary transfers bypass the bounded control envelope. The exact
+    // coordinator is looked up in the registry, then stream bytes over
+    // verified private TLS with the original capability/cookie. The target's
+    // ordinary HTTP handler independently authorizes the request.
+    if let Some(id) = crate::storage::cluster_data::transfer_path(req.method(), req.uri().path()) {
+        let owner = match cluster.transfer_data_owner(id).await {
+            Ok(Some(owner)) => owner,
+            Ok(None) => return error(StatusCode::NOT_FOUND, "transfer unavailable"),
+            Err(_) => return unavailable(),
+        };
+        if owner.0 == cluster.node() {
+            return next.run(req).await;
+        }
+        return cluster.forward_transfer_data(owner.1, req).await.unwrap_or_else(|_| unavailable());
+    }
     // Only these exact issuer routes participate; never buffer uploads,
     // WebSockets, relay RPCs or other arbitrary requests.
     if !matches!(

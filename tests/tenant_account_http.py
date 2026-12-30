@@ -86,15 +86,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         handler=BackendHTTPS(context=context)
     else:handler=urllib.request.HTTPSHandler(context=context)
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),handler,NoRedirect())
-    def req(path,*,obj=None,form=None,headers=None,requester=None):
+    def req(path,*,obj=None,form=None,headers=None,requester=None,binary=None,binary_response=False):
         h=dict(headers or {})
-        if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
+        if binary is not None:h['Content-Type']='application/octet-stream';data=binary
+        elif form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
         elif obj is not None:h['Content-Type']='application/json';data=json.dumps(obj).encode()
         else:data=None
         try:r=(requester or opener).open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
         except urllib.error.HTTPError as e:r=e
         with r:
-            raw=r.read().decode()
+            data=r.read()
+            if binary_response:return r.status,data,r.headers
+            raw=data.decode()
             try:body=json.loads(raw) if raw else {}
             except ValueError:body={'raw':raw}
             return r.status,body,r.headers

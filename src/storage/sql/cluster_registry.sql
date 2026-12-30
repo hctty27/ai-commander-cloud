@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS aic_cluster.nodes (
     phase TEXT NOT NULL CHECK (phase IN ('starting','ready','draining','stopped')),
     expires_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
 CREATE TABLE IF NOT EXISTS aic_cluster.device_routes (
     device_id TEXT PRIMARY KEY REFERENCES aic_relay.devices(id),
     account_id TEXT NOT NULL REFERENCES aic_relay.tenant_owners(account_id),

@@ -4,6 +4,31 @@ use super::*;
 use crate::oauth_issuer::TransferGrant;
 
 impl Registry {
+    pub(crate) fn publish_http_endpoint(&mut self, addr: std::net::SocketAddr) -> Result<bool> {
+        ensure!(super::data::private_endpoint(addr), "invalid cluster HTTP endpoint");
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.nodes SET http_endpoint=$1 WHERE id=$2 AND phase='starting' AND http_endpoint IS NULL",
+            &[&addr.to_string(), &self.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn transfer_data_owner(&mut self, id: Uuid) -> Result<Option<(Uuid, std::net::SocketAddr)>> {
+        let row = self.client.query_opt(
+            "SELECT r.node_id,n.http_endpoint FROM aic_cluster.transfer_routes r JOIN aic_cluster.nodes n ON n.id=r.node_id
+             WHERE r.id=$1 AND r.retired_at IS NULL AND n.http_endpoint IS NOT NULL
+               AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')",
+            &[&id.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        row.map(|row| {
+            let node: String = row.get(0);
+            let endpoint: String = row.get(1);
+            let addr = endpoint.parse()?;
+            ensure!(super::data::private_endpoint(addr), "invalid cluster data endpoint");
+            Ok((Uuid::parse_str(&node)?, addr))
+        }).transpose()
+    }
+
     pub(crate) fn register_transfer(
         &mut self,
         id: Uuid,
