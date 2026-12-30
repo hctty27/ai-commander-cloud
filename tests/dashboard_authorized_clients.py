@@ -1,6 +1,7 @@
 """Actual generated dashboard, exact synthetic account-scoped authorized client HTTP."""
 import json,sys,time,copy,urllib.parse
 from pathlib import Path
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
@@ -35,10 +36,12 @@ def fixture(page,enabled=True):
                 if state['enabled']:session['authorized_clients']=True
             return reply(session)
         if path=='/devices':
-            assert state['account'] and q.method=='GET' and not csrf and 'authorization' not in q.headers
+            assert state['account'] and q.method=='GET' and 'authorization' not in q.headers
+            if csrf!='csrf-'+state['account']:return reply({'error':'browser_session_required'},401)
             return reply([])
         if path=='/account/clients' or path.startswith('/account/clients?'):
-            assert state['enabled'] and state['account'] and q.method=='GET' and not csrf and 'authorization' not in q.headers
+            assert state['enabled'] and state['account'] and q.method=='GET' and 'authorization' not in q.headers
+            if csrf!='csrf-'+state['account']:return reply({'error':'browser_session_required'},401)
             if state['hold']:
                 state['hold']=False;state['held']=r;return
             if state['list_error']:return reply({'error':'account_service_unavailable'},503)
@@ -118,57 +121,56 @@ def check(page,locale,width,engine):
         page.locator('#account-email').fill(name+'@example.invalid');page.locator('#account-password').fill(PASSWORD);act(page.locator('.email-submit'))
         expect(app).to_be_visible()
     def logout():
-        act(page.locator('#signout'));expect(app).to_be_hidden()
+        if page.locator('#signout').count():act(page.locator('#signout'))
+        else:act(page.locator('[data-console-nav=account]'));act(page.locator('button.signout'))
+        act(page.locator('#device-action-confirm'));expect(app).to_be_hidden()
         expect(card).to_be_hidden()
         expect(rows).to_have_count(0)
     ready([A['client_name_unverified'],A2['client_name_unverified']])
-    expect(card.locator('h2')).to_have_text('已授权客户端' if zh else 'Authorized clients')
-    expect(rows.locator('.badge')).to_have_text(['已授权' if zh else 'Authorized']*2)
+    expect(page.locator('[data-console-view=clients]')).to_contain_text('已授权客户端' if zh else 'Authorized clients')
+    assert all(('已授权' if zh else 'Authorized') in text for text in rows.locator('.client-main small').all_inner_texts())
     assert card.locator('.client-authorized-time').count()==0
     assert rows.locator('img,script').count()==0
     assert rows.locator('a').count()==0
     for i,row in enumerate((A,A2)):
         expect(rows.nth(i).locator('.client-id')).to_have_count(0)
-        act(rows.nth(i).locator('summary'))
         expect(rows.nth(i).locator('.client-id')).to_have_count(0)
         assert row['client_id'] not in rows.nth(i).inner_text()
-        act(rows.nth(i).locator('summary'))
-    act(rows.nth(0).locator('summary'))
+    assert rows.locator('summary').count()==0
     layout()
     assert rows.nth(0).locator('.client-expiry').is_visible()
     extend=rows.nth(0).locator('.client-extend')
-    act(extend);dialog=page.get_by_role('alertdialog');expect(dialog).to_be_visible()
+    act(extend);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     page.locator('#client-extension-days').select_option('30')
     assert ('新的到期时间' if zh else 'New expiration') in dialog.inner_text()
-    act(page.locator('#client-action-cancel'));expect(dialog).to_be_hidden()
+    act(page.locator('#device-action-cancel'));expect(dialog).to_be_hidden()
     assert not [r for r in state['calls'] if r[0]=='/account/clients/extend']
     act(extend);page.locator('#client-extension-days').select_option('7')
-    act(page.locator('#client-action-confirm'));expect(dialog).to_be_hidden()
+    act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(message).to_have_text('已延长授权' if zh else 'Authorization extended')
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert state['rows']['A'][0]['expires_at']==A['expires_at']+7*86400
-    if not rows.nth(0).locator('.client-revoke').is_visible():act(rows.nth(0).locator('summary'))
     revoke=rows.nth(0).locator('.client-revoke')
     act(revoke)
     modal=page.get_by_role('alertdialog')
     expect(modal).to_be_visible()
-    expect(page.locator('#client-action-cancel')).to_be_focused()
+    expect(page.locator('#device-action-cancel')).to_be_focused()
     assert A['client_name_unverified'] in modal.inner_text()
     assert ('设备配对保留' if zh else 'Devices remain paired') in modal.inner_text()
     assert not calls()
-    act(page.locator('#client-action-cancel'));expect(modal).to_be_hidden();expect(revoke).to_be_focused()
+    act(page.locator('#device-action-cancel'));expect(modal).to_be_hidden();expect(revoke).to_be_focused()
     assert not calls()
     act(revoke);page.keyboard.press('Escape');expect(modal).to_be_hidden();expect(revoke).to_be_focused()
     assert not calls()
     state['revoke_error']=True
-    act(revoke);act(page.locator('#client-action-confirm'))
-    expect(modal).to_be_hidden()
+    act(revoke);act(page.locator('#device-action-confirm'))
+    expect(modal).to_be_visible()
     expect(message).to_have_text('请求失败（HTTP 404）' if zh else 'Request failed: 404')
+    act(page.locator('#device-action-cancel'));expect(modal).to_be_hidden()
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
     state['revoke_error']=False
-    if not rows.nth(0).locator('.client-revoke').is_visible():act(rows.nth(0).locator('summary'))
-    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#client-action-confirm'))
+    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#device-action-confirm'))
     expect(modal).to_be_hidden();ready([A2['client_name_unverified']])
     expect(message).to_have_text('已撤销客户端授权' if zh else 'Client authorization revoked')
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
@@ -204,8 +206,8 @@ def check(page,locale,width,engine):
         page.wait_for_timeout(80);expect(app).to_be_visible();ready(names)
         assert message.text_content()==''
     # Revoke the remaining own authorization, real empty; B never changed.
-    act(rows.nth(0).locator('summary'));act(rows.nth(0).locator('.client-revoke'));act(page.locator('#client-action-confirm'))
-    expect(card.locator('.client-state')).to_have_text('暂无已授权客户端。' if zh else 'No authorized clients yet.')
+    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#device-action-confirm'))
+    expect(card.locator('.client-state')).to_contain_text('暂无已授权客户端。' if zh else 'No authorized clients yet.')
     assert state['rows']['A']==[] and state['rows']['B']==[B] and rows.count()==0
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A2['client_id']},'csrf-A')
     assert len(calls())==3
@@ -222,25 +224,55 @@ def paged(page,locale,width,engine):
     expect(page.locator('#app')).to_be_visible();act(page.locator('[data-console-nav=clients]'))
     expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
     next_label='下一页' if zh else 'Next page';prev_label='上一页' if zh else 'Previous page'
-    act(rows.locator('summary'))
     expect(rows.locator('.client-grant')).to_have_count(1)
     act(rows.get_by_role('button',name=next_label))
     expect(rows.locator('.client-grant')).to_have_count(1)
     expect(rows.get_by_role('button',name=prev_label)).to_be_visible()
     act(rows.get_by_role('button',name=prev_label))
     expect(rows.get_by_role('button',name=next_label)).to_be_visible()
-    act(rows.locator('summary'))
-    act(card.locator('.clients-panel > .client-page-nav').get_by_role('button',name=next_label))
+    act(card.locator('.client-page-nav').get_by_role('button',name=next_label))
     expect(rows.locator('.client-name')).to_have_text([A2['client_name_unverified']])
-    act(card.locator('.clients-panel > .client-page-nav').get_by_role('button',name=prev_label))
+    act(card.locator('.client-page-nav').get_by_role('button',name=prev_label))
     expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
     assert card.evaluate("""e=>{const w=document.documentElement.clientWidth;return document.documentElement.scrollWidth<=w+1&&[...e.querySelectorAll('.client-row,button')].filter(n=>n.getClientRects().length).every(n=>{const r=n.getBoundingClientRect();return r.left>=-1&&r.right<=w+1})}""")
     assert not state['errors'],state['errors']
     print('PASS bounded authorized client and family pagination',engine,locale,width,flush=True)
+def cross_tab(browser):
+    ctx=browser.new_context(locale='en',viewport={'width':1440,'height':960})
+    page=ctx.new_page();state=fixture(page);page.goto(ORIGIN+'/')
+    expect(page.locator('#app')).to_be_visible()
+    page.locator('[data-console-nav=clients]').click()
+    expect(page.locator('.client-name')).to_have_text([A['client_name_unverified'],A2['client_name_unverified']])
+    # Keep an old A response outstanding, even after AbortSignal is fired.
+    state['hold']=True;page.evaluate('window.__clientProbe.drop=true')
+    with page.expect_request(ORIGIN+'/account/clients'):
+        page.locator('#reload-clients').click()
+    held=state['held'];assert held is not None
+    other=ctx.new_page()
+    other.route(ORIGIN+'/tab',lambda r:r.fulfill(content_type='text/html',body='<p>Secondary synthetic browser tab</p>'))
+    other.goto(ORIGIN+'/tab')
+    # Same browser context receives account B cookie. Simulated server enforces
+    # exact CSRF on GET, while the browser uses its real storage-event channel.
+    state['account']='B'
+    other.evaluate("localStorage.setItem('aic-browser-session-changed',crypto.randomUUID());localStorage.removeItem('aic-browser-session-changed')")
+    page.bring_to_front()
+    expect(page.locator('.client-name')).to_have_text([B['client_name_unverified']])
+    assert page.evaluate('window.__clientProbe.signal.aborted')
+    held.fulfill(content_type='application/json',body=json.dumps({'clients':[A,A2]}))
+    for _ in range(40):
+        if page.evaluate('window.__clientProbe.delivered'):break
+        page.wait_for_timeout(25)
+    assert page.evaluate('window.__clientProbe.delivered')==1
+    expect(page.locator('.client-name')).to_have_text([B['client_name_unverified']])
+    assert page.evaluate("fetch('/account/clients',{headers:{'X-AIC-CSRF':'csrf-A'}}).then(r=>r.status)")==401
+    assert not state['errors'],state['errors']
+    assert page.evaluate("!Object.keys(localStorage).includes('aic-browser-session-changed')")
+    print('PASS actual cross-tab event reauthenticates before new account display, stale response and stale GET fenced',flush=True)
+    ctx.close()
 engine=sys.argv[1]
 assert engine in ('chromium','webkit')
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,h in [(320,720),(390,844),(1440,960)]:
         for locale in ('en','zh-CN'):
             ctx=browser.new_context(locale=locale,color_scheme='dark' if locale=='zh-CN' else 'light',viewport={'width':w,'height':h},is_mobile=w<400,has_touch=w<400)
@@ -252,4 +284,4 @@ with sync_playwright() as p:
     page.goto(ORIGIN+'/');expect(page.locator('#app')).to_be_visible();expect(page.locator('#authorized-clients')).to_be_hidden()
     assert not [r for r in state['calls'] if r[0].startswith('/account/clients')]
     assert not state['errors']
-    ctx.close();browser.close()
+    ctx.close();cross_tab(browser);browser.close()

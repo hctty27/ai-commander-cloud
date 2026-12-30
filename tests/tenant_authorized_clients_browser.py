@@ -19,7 +19,7 @@ def callback_listener():
             states=values.get('state',[]);codes=values.get('code',[])
             valid=parsed.path=='/callback' and len(states)==1 and len(codes)==1 and states[0]==received.get('expected') and bool(codes[0])
             if valid:received['code']=codes[0]
-            body=b'<p id="synthetic-callback">Synthetic callback complete</p>' if valid else b'<p>Synthetic callback rejected</p>'
+            body=b'<!doctype html><style>body{font:16px DejaVu Sans,Arial,sans-serif}p{min-height:20px}</style><p id="synthetic-callback">Synthetic callback complete</p>' if valid else b'<p>Synthetic callback rejected</p>'
             self.send_response(200 if valid else 400)
             self.send_header('Content-Type','text/html')
             self.send_header('Cache-Control','no-store')
@@ -54,7 +54,7 @@ def authorize(page,req,issuer,resource,client):
         assert q.url==decision_url and q.method=='POST','actual consent form method/path'
         assert headers.get('origin')==issuer,'actual consent form same origin'
         assert headers.get('content-type','').startswith('application/x-www-form-urlencoded'),'actual consent encoding'
-        assert set(form)=={'consent_id','csrf','decision'} and all(len(v)==1 and bool(v[0]) for v in form.values()) and form['decision']==['allow'],'actual consent form exact fields'
+        assert set(form)=={'consent_id','csrf','decision','grant_days'} and all(len(v)==1 and bool(v[0]) for v in form.values()) and form['decision']==['allow'] and form['grant_days']==['30'],'actual consent form exact fields'
         actual_posts.append(True)
         route.continue_()
     def observe_response(response):
@@ -73,7 +73,7 @@ def authorize(page,req,issuer,resource,client):
         except AssertionError:
             # No tokens, states, cookies, query values or raw body in diagnostics.
             print('CALLBACK DIAGNOSTIC',len(actual_posts),[status for status,_ in responses],urllib.parse.urlparse(page.url).path,flush=True)
-            raise
+            raise AssertionError('Synthetic callback did not display') from None
         assert actual_posts==[True],'actual explicit consent HTTP POST must occur exactly once'
         for status,location in responses:
             assert status in (302,303),'actual consent approval did not redirect'
@@ -112,7 +112,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert own_name not in cb.inner_text()
     row=ca.locator('.client-row').filter(has_text=shared_name)
     assert row.count()==1
-    row.locator('summary').tap() if pa.viewport_size['width']<400 else row.locator('summary').click()
+    assert row.locator('summary').count()==0
     expect(row.locator('.client-id')).to_have_count(0)
     assert shared[0] not in row.inner_text()
     assert row.locator('a').count()==0
@@ -120,11 +120,11 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     row.locator('.client-revoke').click()
     modal=pa.get_by_role('alertdialog');expect(modal).to_be_visible()
     assert shared_name in modal.inner_text()
-    pa.locator('#client-action-cancel').click();expect(modal).to_be_hidden()
+    pa.locator('#device-action-cancel').click();expect(modal).to_be_hidden()
     expected_names(pa,[shared_name,own_name])
     row.locator('.client-revoke').click()
     with pa.expect_response(lambda r:r.url==issuer+'/account/clients/revoke' and r.request.method=='POST') as response:
-        pa.locator('#client-action-confirm').click()
+        pa.locator('#device-action-confirm').click()
     result=response.value
     assert result.status==200 and result.json()=={'revoked':True}
     assert result.request.post_data_json=={'client_id':shared[0]}

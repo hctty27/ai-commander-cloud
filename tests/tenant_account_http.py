@@ -631,6 +631,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('explicit verification sets password',account('/account/verify',{'token':signup,'password':password})[:2]==(200,{'completed':True}))
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
+        # Same browser cookie may be replaced by another tab. New dashboard
+        # reads opt into exact session binding; legacy cookie-only reads remain.
+        assert currentA['csrf'] != bcsrf
+        for path in ('/devices','/device-groups','/account/usage','/account/clients','/account/shared-spaces'):
+            check('dashboard GET exact session binding '+path,
+                  req(path,headers={'Cookie':A,'X-AIC-CSRF':currentA['csrf']})[0]==200
+                  and req(path,headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
+                  and req(path,headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==200
+                  and req(path,headers={'Cookie':B})[0]==200)
         space_path='/account/shared-spaces'
         check('shared spaces requires browser authentication',req(space_path)[0]==403)
         check('shared space creation requires CSRF',account(space_path,{'name':'Wrong'},cs=A,csrf='wrong')[0]==403)
@@ -698,6 +707,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=req(space_path+'/'+space+'/members',headers={'Cookie':A});assert st==200
         member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
         check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
+        check('shared member directory stale browser session header refused before lookup',
+              req(space_path+'/'+space+'/members',headers={'Cookie':A,'X-AIC-CSRF':currentA['csrf']})[0]==200
+              and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
+              and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==404)
+
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
         check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled}))
@@ -991,6 +1005,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        for path in ('/devices','/device-groups','/account/usage','/account/clients','/account/shared-spaces'):
+            check(backend+' exact browser GET session binding '+path,
+                  req(path,headers={'Cookie':A,'X-AIC-CSRF':currentA['csrf']})[0]==200
+                  and req(path,headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
+                  and req(path,headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==200
+                  and req(path,headers={'Cookie':B})[0]==200)
+
         mail_before=set(maildir.glob('*.json'))
         restored_recipient='invite-restored@example.invalid'
         st,restored_invite,_=account(invite_path,{'email':restored_recipient,'send_email':True,'locale':'en'},cs=A,csrf=currentA['csrf'])

@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -17,7 +18,7 @@ def check(browser,engine,origin,local,width,locale):
     touch=width<400;zh=locale=="zh-CN"
     context=browser.new_context(locale=locale,viewport={"width":width,"height":844},is_mobile=touch,has_touch=touch)
     page=context.new_page();errors=[];requests=[]
-    refresh={"hold":False,"pending":None,"rows":[]}
+    refresh={"hold":False,"pending":[],"rows":[]}
     page.on("pageerror",lambda e:errors.append(str(e)))
     page.add_init_script("""Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{if(window.__clipboardFail)throw Error("fixture clipboard denied");window.__connectorCopied=value}}});""")
     def route(r):
@@ -32,14 +33,15 @@ def check(browser,engine,origin,local,width,locale):
         elif path=="/admin/session":
             r.fulfill(content_type="application/json",body=json.dumps({"mode":"oidc","authenticated":True,"csrf":"fixture-only","mock":False}))
         elif path=="/devices":
+            assert q.method=="GET" and q.headers.get("x-aic-csrf")=="fixture-only"
             if refresh["hold"]:
-                refresh["hold"]=False;refresh["pending"]=r;return
+                refresh["pending"].append(r);return
             r.fulfill(content_type="application/json",body=json.dumps(refresh["rows"]))
         else:raise AssertionError(("unexpected",path))
     page.route("**/*",route)
     page.goto(origin+"/");expect(page.locator("#app")).to_be_visible()
-    expect(page.locator("#project-help")).to_have_attribute("href","https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/pair-device.md")
     page.locator('[data-console-nav="clients"]').click()
+    expect(page.locator("#project-help")).to_have_attribute("href","https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/pair-device.md")
     endpoint=page.locator("#endpoint")
     expect(endpoint).to_have_value(origin+"/mcp")
     assert endpoint.evaluate("e=>e.readOnly")
@@ -49,7 +51,7 @@ def check(browser,engine,origin,local,width,locale):
         expect(endpoint).to_have_attribute("aria-describedby","endpoint-notice")
     else:
         assert note.count()==0 and endpoint.get_attribute("aria-describedby") is None
-        card=page.locator(".connector-card").inner_text()
+        card=page.locator("#connector-panel").inner_text()
         assert "添加远程 MCP 连接器时，复制此地址。" not in card
         assert "Copy this URL when adding a remote MCP connector." not in card
     copy=page.locator("#copy-endpoint")
@@ -103,7 +105,7 @@ def check(browser,engine,origin,local,width,locale):
     if local:
         expect(note).to_have_text("This preview uses a loopback address. Public deployment is not enabled." if zh else "当前预览使用本地回环地址，未启用公网部署。")
     else:assert note.count()==0
-    page.locator('[data-console-nav="pair"]').click()
+    page.locator('[data-console-nav="devices"]').click();page.locator("#add-device").click()
     # The install button has the same inline success treatment, with exact commands.
     for platform,command in [
         ("linux","curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"),
@@ -118,8 +120,8 @@ def check(browser,engine,origin,local,width,locale):
         expect(button).to_have_text("Copied" if zh else "已复制")
         assert page.evaluate("window.__connectorCopied")==command
         assert page.locator("#message").text_content()==""
+    page.locator("dialog button[aria-label=\""+("Close" if zh else "关闭")+"\"]").click()
     if not local:
-        page.locator('[data-console-nav="devices"]').click()
         # Manual refresh is an actual same-origin GET. Keep its response pending
         # long enough to observe the button's loading state, then show new data.
         refresh["hold"]=True
@@ -130,21 +132,24 @@ def check(browser,engine,origin,local,width,locale):
         expect(reload).to_be_disabled()
         expect(reload).to_have_attribute("aria-busy","true")
         expect(reload.locator("svg")).to_have_css("animation-name","spin")
-        assert refresh["pending"] is not None
+        assert refresh["pending"]
         refresh["rows"]=[{"device_name":"Fixture refreshed","id":"fixture-1","status":"online","platform":"windows"},{"device_name":"Fixture Linux","id":"fixture-2","status":"offline","platform":"linux"},{"device_name":"Windows name only","id":"fixture-3","status":"offline"}]
-        refresh["pending"].fulfill(content_type="application/json",body=json.dumps(refresh["rows"]))
-        refresh["pending"]=None
-        expect(page.locator(".row")).to_have_count(3)
+        refresh["hold"]=False
+        for pending in refresh["pending"]:pending.fulfill(content_type="application/json",body=json.dumps(refresh["rows"]))
+        refresh["pending"].clear()
+        expect(page.locator("[data-device]")).to_have_count(3)
         expect(page.locator(".row-name").first).to_have_text("Fixture refreshed")
-        expect(page.locator(".row").nth(0).get_by_role("img",name="Windows",exact=True)).to_be_visible()
-        expect(page.locator(".row").nth(1).get_by_role("img",name="Linux",exact=True)).to_be_visible()
-        assert page.locator(".row").nth(2).get_by_role("img").count()==0
-        assert page.locator(".row").nth(2).locator("svg.computer").get_attribute("aria-hidden")=="true"
+        expect(page.locator("[data-device]").nth(0).get_by_role("img",name="Windows",exact=True)).to_be_visible()
+        expect(page.locator("[data-device]").nth(1).get_by_role("img",name="Linux",exact=True)).to_be_visible()
+        assert page.locator("[data-device]").nth(2).get_by_role("img").count()==0
+        assert page.locator("[data-device]").nth(2).locator(".os-icon svg").get_attribute("aria-hidden")=="true"
         # Both places use the exact same platform glyphs; no name inference.
-        for i,platform in [(0,"windows"),(1,"linux")]:
-            row_paths=page.locator(".row").nth(i).locator("svg.computer path").evaluate_all("nodes=>nodes.map(n=>n.getAttribute('d'))")
+        glyphs={platform:page.locator("[data-device]").nth(i).locator(".os-icon svg path").evaluate_all("nodes=>nodes.map(n=>n.getAttribute('d'))") for i,platform in [(0,"windows"),(1,"linux")] }
+        page.locator("#add-device").click()
+        for platform,row_paths in glyphs.items():
             tab_paths=page.locator("#install-"+platform+" svg path").evaluate_all("nodes=>nodes.map(n=>n.getAttribute('d'))")
             assert row_paths==tab_paths and row_paths,(platform,row_paths,tab_paths)
+        page.locator("dialog button[aria-label=\""+("Close" if zh else "关闭")+"\"]").click()
         expect(reload).to_be_enabled()
         expect(reload).to_have_attribute("aria-busy","false")
         assert page.locator("#message").text_content()==""
@@ -154,34 +159,36 @@ def check(browser,engine,origin,local,width,locale):
             if touch:reload.tap()
             else:reload.click()
         expect(reload).to_be_disabled()
-        refresh["pending"].fulfill(status=503,content_type="application/json",body='{"error":"fixture-private"}')
-        refresh["pending"]=None
+        refresh["hold"]=False
+        for pending in refresh["pending"]:pending.fulfill(status=503,content_type="application/json",body='{"error":"fixture-private"}')
+        refresh["pending"].clear()
         expect(reload).to_be_enabled()
         expect(page.locator("#message")).to_contain_text("503")
         assert "fixture-private" not in page.locator("#message").inner_text()
-        # Necessary status stays at top, below visible header, and cannot intercept input.
+        # Necessary status stays near the top, centered in the redesigned
+        # shell, fully inside the viewport and unable to intercept input.
         if width==320:
             page.evaluate("""() => {
-              const nodes=[...document.querySelectorAll('.header, .header *, #message')]
+              const nodes=[...document.querySelectorAll('.desktop-top,.desktop-top *, .mobile-brand,.mobile-brand *, #message')]
               const sizes=nodes.map(n=>parseFloat(getComputedStyle(n).fontSize))
               nodes.forEach((n,i)=>{if(Number.isFinite(sizes[i]))n.style.fontSize=sizes[i]*2+'px'})
             }""")
         for measure in range(30):
             toast=page.evaluate("""() => {
           const m=document.getElementById('message'),b=m.getBoundingClientRect()
-          const header=document.querySelector('.header').getBoundingClientRect()
+          const header=document.querySelector('.mobile-brand,.desktop-top').getBoundingClientRect()
           return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,header:header.bottom,v:document.documentElement.clientWidth,
             pointer:getComputedStyle(m).pointerEvents}
         }""")
-            if abs(toast["top"]-min(144,max(12,toast["header"]+8)))<2:break
+            if 0<=toast["top"]<=144 and toast["bottom"]<=page.viewport_size["height"] and abs(toast["left"]+toast["right"]-toast["v"])<4:break
             page.wait_for_timeout(50)
-        assert abs(toast["top"]-min(144,max(12,toast["header"]+8)))<2 and toast["top"]<=144 and toast["bottom"]<300,toast
+        assert 0<=toast["top"]<=144 and toast["bottom"]<=page.viewport_size["height"],toast
+        assert page.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth+1"),toast
         assert toast["left"]>=-1 and toast["right"]<=toast["v"]+1 and toast["pointer"]=="none",toast
-        if width>700:assert toast["v"]-toast["right"]<=20,toast
-        else:assert abs((toast["left"]+toast["right"])-toast["v"])<4,toast
+        assert abs((toast["left"]+toast["right"])-toast["v"])<4,toast
         expect(page.locator("#message")).to_have_attribute("aria-atomic","true")
         if width==320:
-            page.evaluate("() => {for(const n of document.querySelectorAll('.header, .header *, #message'))n.style.fontSize=''}")
+            page.evaluate("() => {for(const n of document.querySelectorAll('.desktop-top,.desktop-top *, .mobile-brand,.mobile-brand *, #message'))n.style.fontSize=''}")
         page.locator('[data-console-nav="clients"]').click()
         # A denied clipboard still shows the actionable error, not success.
         page.evaluate("window.__clipboardFail=true")
@@ -197,7 +204,7 @@ def check(browser,engine,origin,local,width,locale):
         assert page.locator("#message").text_content()==""
     layout=page.evaluate("""() => {
       const v=document.documentElement.clientWidth;
-      return {v,width:document.documentElement.scrollWidth,bad:[...document.querySelectorAll('.connector-card,#endpoint,#copy-endpoint')].filter(e=>e.getClientRects().length).filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>v+1}).map(e=>e.id||e.className)};
+      return {v,width:document.documentElement.scrollWidth,bad:[...document.querySelectorAll('#connector-panel,#endpoint,#copy-endpoint')].filter(e=>e.getClientRects().length).filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>v+1}).map(e=>e.id||e.className)};
     }""")
     assert layout["width"]<=layout["v"]+1 and not layout["bad"],layout
     assert not errors,errors
@@ -207,7 +214,7 @@ def check(browser,engine,origin,local,width,locale):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for width in (320,390,1440):
         for locale in ("en","zh-CN"):check(browser,engine,"https://dashboard.test",False,width,locale)
     for locale in ("en","zh-CN"):check(browser,engine,"http://127.0.0.1:8123",True,390,locale)

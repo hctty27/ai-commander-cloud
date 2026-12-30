@@ -832,11 +832,14 @@ impl Relay {
             return self
                 .pairing_issuer
                 .as_ref()?
-                .browser_principal(h)
+                .browser_get_principal(h)
                 .map(|p| Scope::Tenant(p.account_id()));
         }
         if let Some((_, login)) = &self.admin_session {
-            login.csrf(h).is_some().then_some(Scope::Fixture)
+            login
+                .csrf(h)
+                .is_some_and(|csrf| crate::oauth_issuer::optional_browser_csrf(h, &csrf))
+                .then_some(Scope::Fixture)
         } else {
             self.owner(h).then_some(Scope::Fixture)
         }
@@ -7689,7 +7692,9 @@ mod installer_routes_tests {
             html.find("src=\"/assets/theme-init.js\"").unwrap()
                 < html.find("href=\"/assets/dashboard.css\"").unwrap()
         );
-        assert!(html.contains("id=\"signin\" class=\"signin\" hidden"));
+        assert!(html.contains("<div id=\"console-root\">"));
+        assert!(html.contains("id=\"session-loading\""));
+        assert!(!html.contains("id=\"app\""));
         for (path, mime, expected) in [
             (
                 "/assets/commander-icon.svg",

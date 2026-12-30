@@ -1,8 +1,6 @@
 /** Isolated synthetic test entry. Never imported by production dashboard. */
 import { createApp, h, ref } from 'vue'
-import '../src/dashboard.css'
-import '../src/components.css'
-import Observatory from '../src/Observatory.vue'
+import '../src/console/styles.css'
 import EmailAuthPanel from '../src/EmailAuthPanel.vue'
 import AccountPanel from '../src/AccountPanel.vue'
 import { emailAuthText } from '../src/email-auth-copy'
@@ -28,7 +26,7 @@ const fixture={
 }
 Object.defineProperty(window,'__emailFixture',{value:fixture})
 createApp({setup:()=>()=>h(EmailAuthPanel,{
-  locale:locale.value,entry:entry.value,revision:revision.value,report,clearReport,
+  locale:locale.value,entry:entry.value,revision:revision.value,report,clearReport,allowRegistration:true,allowReset:true,
   submit:async(action:EmailAuthAction)=>{
     // Only synthetic fixture data. No fetch, cookie, storage, or actual account operations.
     calls.push(action)
@@ -38,4 +36,3 @@ createApp({setup:()=>()=>h(EmailAuthPanel,{
   authenticated:()=>{active=true}
 })}).mount('#email-fixture-root')
 createApp({setup:()=>()=>identity.value?h(AccountPanel,{locale:locale.value,identity:identity.value,report,clearReport,link:async(email,password)=>{linkCalls.push({email,password});return linkReply}}):null}).mount('#account-fixture-root')
-createApp(Observatory).mount('#scene')

@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import playwright
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -114,8 +115,8 @@ def main():
                 check=True, cwd=ROOT)
         manifest = json.loads((output/'manifest.json').read_text())
         with sync_playwright() as p:
-            for engine in ['chromium','webkit']:
-                browser = getattr(p, engine).launch(headless=True)
+            for engine in test_engines(['chromium','webkit']):
+                browser = launch(getattr(p, engine),headless=True)
                 try:
                     for width in [390, 1440]:
                         exercise(browser, output, manifest, width)

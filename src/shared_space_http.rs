@@ -30,10 +30,25 @@ fn result(result: anyhow::Result<Option<Value>>) -> Response {
     }
 }
 
+fn read_invalid_session(headers: &HeaderMap) -> Response {
+    // An opt-in browser console GET can reauthenticate on 401 without
+    // changing the legacy unauthenticated read response or mutation contract.
+    let code = if headers.contains_key("x-aic-csrf") {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    reply(code, json!({"error":"invalid_session"}))
+}
+
 async fn list(State(s): State<AuthorizationServer>, h: HeaderMap) -> Response {
-    result(s.shared_spaces_action(&h, false, |store, actor| {
+    let value = s.shared_spaces_action(&h, false, |store, actor| {
         Ok(json!({"spaces":store.list(actor)?,"device_sharing_available":crate::relay::shared_device_sharing_available()}))
-    }))
+    });
+    if matches!(&value, Ok(None)) {
+        return read_invalid_session(&h);
+    }
+    result(value)
 }
 
 #[derive(Deserialize)]
@@ -67,7 +82,7 @@ async fn members(
     match s.shared_spaces_action(&h, false, |store, actor| store.members(space, actor)) {
         Ok(Some(Some(rows))) => reply(StatusCode::OK, json!({"members":rows})),
         Ok(Some(None)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
-        Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
+        Ok(None) => read_invalid_session(&h),
         Err(_) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"shared_space_unavailable"}),
@@ -235,7 +250,7 @@ async fn runtime_audit(
     }) {
         Ok(Some(Some(rows))) => reply(StatusCode::OK, json!({"rows":rows})),
         Ok(Some(None)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
-        Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
+        Ok(None) => read_invalid_session(&h),
         Err(_) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"shared_space_unavailable"}),

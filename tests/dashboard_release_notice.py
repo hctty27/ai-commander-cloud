@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import re
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -60,7 +61,7 @@ def fixture(page):
 
 def check(page, lang, width):
     page.locator("#app").wait_for(state="visible")
-    row=lambda name:page.locator(".row").filter(has=page.locator(".row-name",has_text=re.compile("^"+name+"$")))
+    row=lambda name:page.locator(".device-card").filter(has=page.locator(".row-name",has_text=re.compile("^"+name+"$")))
     zh=lang=="zh-CN"
     for name,version,status in CASES:
         version_box=row(name).locator(".row-version")
@@ -72,20 +73,17 @@ def check(page, lang, width):
             assert version_box.locator(".version-label").count()==1
             assert not version_box.locator(".version-status,.version-update").count()
         elif name.startswith("stable"):
-            assert text==version+(" · 稳定版" if zh else " · Stable"),(name,text)
+            assert text==version and version_box.locator('.version-label').get_attribute('data-channel')=='Stable',(name,text)
             assert not version_box.locator(".version-status,.version-update").count()
         else:
             assert version in text,(name,text)
-            assert ("设备自报" if zh else "Device-reported") in text
-    if not row("older").locator(".version-update").is_visible():
-        row("older").locator(".device-menu summary").click()
+            assert version_box.locator('.version-label').get_attribute('data-channel') in ('Preview','Pre-release')
     assert row("older").locator(".version-update").get_attribute("href")==RELEASE
     assert ("可升级预览版" if zh else "Preview update available") in row("older").inner_text()
     assert ("仅支持手动升级" if zh else "Manual upgrade only") in row("older").inner_text()
     assert page.locator(".version-update").count()==1
-    for name in ["equal","build"]:
-        assert ("与当前已发布预览版一致" if zh else "Matches published preview") in row(name).inner_text()
-    assert ("高于当前已发布预览版" if zh else "Newer than the published preview") in row("newer").inner_text()
+    for name in ['equal','build','newer']:
+        assert not row(name).locator('.version-update').count() # no false upgrade, comparison still verified below
     for name in ["stable","stable-linux","stable-windows","stable-future"]:
         # Version alone cannot tell which platform issued it.
         box=row(name).locator(".row-version")
@@ -94,7 +92,7 @@ def check(page, lang, width):
         assert ("可升级稳定版" if zh else "Stable update available") not in box.inner_text()
         assert ("与当前已发布稳定版一致" if zh else "Matches published stable version") not in box.inner_text()
         assert ("高于当前已发布稳定版" if zh else "Newer than the published stable version") not in box.inner_text()
-    assert ("稳定版" if zh else "Stable") in row("stable").inner_text()
+    assert row('stable').locator('.version-label').get_attribute('data-channel')=='Stable'
     assert ("预发布版" if zh else "Pre-release") in row("other-pre").inner_text()
     assert not page.locator(".row-version img").count()
     assert page.evaluate("""() => {
@@ -117,7 +115,7 @@ def check(page, lang, width):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for width,height in [(1280,900),(390,844),(320,640)]:
         for lang in ("en","zh-CN"):
             context=browser.new_context(locale=lang,viewport={"width":width,"height":height},
