@@ -2112,8 +2112,8 @@ pub(crate) fn cluster_route_key(
 #[cfg(test)]
 mod cluster_route_tests {
     use super::*;
-    use axum::http::{Method, Uri};
     use crate::storage::cluster_transient::FlowKind;
+    use axum::http::{Method, Uri};
 
     #[test]
     fn recognized_routes_use_original_parser_and_exact_kind() {
@@ -2162,14 +2162,26 @@ mod cluster_route_tests {
             FlowKind::AuthorizationCode
         );
         for (method, uri, body) in [
-            (Method::GET, "/signin/start?consent_id=abc&consent_id=other", ""),
+            (
+                Method::GET,
+                "/signin/start?consent_id=abc&consent_id=other",
+                "",
+            ),
             (Method::GET, "/signin/start?consent_id=abc&extra=1", ""),
             (Method::GET, "/signin/callback?state=abc&state=other", ""),
             (Method::GET, "/signin/callback?state=abc%2Fdef", ""),
             (Method::GET, "/authorize/resume/extra?consent_id=abc", ""),
             (Method::POST, "/token", "grant_type=refresh_token&code=abc"),
-            (Method::GET, "/token?grant_type=authorization_code&code=abc", ""),
-            (Method::POST, "/token", "grant_type=authorization_code&code=abc&code=other"),
+            (
+                Method::GET,
+                "/token?grant_type=authorization_code&code=abc",
+                "",
+            ),
+            (
+                Method::POST,
+                "/token",
+                "grant_type=authorization_code&code=abc&code=other",
+            ),
             (Method::POST, "/account/login", "consent_id=abc"),
         ] {
             assert!(key(method, uri, body).is_none(), "unexpected routable path");

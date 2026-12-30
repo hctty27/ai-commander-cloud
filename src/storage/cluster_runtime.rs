@@ -350,9 +350,13 @@ impl Runtime {
     }
 
     pub(crate) async fn forward_http(&self, request: &HttpForward) -> Result<HttpReply> {
-        let _guard = self.admit(Work::Flow)
+        let _guard = self
+            .admit(Work::Flow)
             .ok_or_else(|| anyhow::anyhow!("cluster HTTP source unavailable"))?;
-        ensure!(self.flow_owner(request.key).await? == Some(request.to), "cluster HTTP route unavailable");
+        ensure!(
+            self.flow_owner(request.key).await? == Some(request.to),
+            "cluster HTTP route unavailable"
+        );
         self.broker.forward_http(request).await
     }
 
@@ -364,7 +368,9 @@ impl Runtime {
     // record alone does not prove the original authorization or permit work.
     pub(crate) async fn hold_forwarded_http(&self, request: &HttpForward) -> Option<Guard> {
         request.validate(self.node()).ok()?;
-        if !self.peer_live(request.from).await.ok()? || self.flow_owner(request.key).await.ok()? != Some(self.node()) {
+        if !self.peer_live(request.from).await.ok()?
+            || self.flow_owner(request.key).await.ok()? != Some(self.node())
+        {
             return None;
         }
         self.hold_flow(request.key).await
@@ -636,25 +642,39 @@ mod tests {
         // through an already-draining recipient; cookies remain separate.
         let mut http_sub = a.subscribe_http().await?;
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("host", axum::http::HeaderValue::from_static("fixture.example"));
+        headers.insert(
+            "host",
+            axum::http::HeaderValue::from_static("fixture.example"),
+        );
         let http = HttpForward::new(
-            b.node(), a.node(), &axum::http::Method::GET,
+            b.node(),
+            a.node(),
+            &axum::http::Method::GET,
             &format!("/authorize/resume?consent_id={consent_secret}").parse()?,
-            &headers, axum::body::Bytes::new(),
+            &headers,
+            axum::body::Bytes::new(),
         )?;
         let (http_response, receipt) = tokio::join!(b.forward_http(&http), async {
             let message = tokio::time::timeout(Duration::from_secs(3), http_sub.next())
-                .await?.ok_or_else(|| anyhow::anyhow!("HTTP subscription closed"))?;
-            let inbound = a.decode_http(message)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("HTTP subscription closed"))?;
+            let inbound = a
+                .decode_http(message)
                 .ok_or_else(|| anyhow::anyhow!("invalid HTTP fixture"))?;
-            let _guard = a.hold_forwarded_http(&inbound.request).await
+            let _guard = a
+                .hold_forwarded_http(&inbound.request)
+                .await
                 .ok_or_else(|| anyhow::anyhow!("HTTP flow continuation denied"))?;
             assert_eq!(inbound.request.key, consent);
             let mut headers = axum::http::HeaderMap::new();
             headers.append("set-cookie", axum::http::HeaderValue::from_static("a=one"));
             headers.append("set-cookie", axum::http::HeaderValue::from_static("b=two"));
-            let reply = HttpReply::new(&inbound.request, axum::http::StatusCode::OK,
-                &headers, axum::body::Bytes::from_static(b"fixture"))?;
+            let reply = HttpReply::new(
+                &inbound.request,
+                axum::http::StatusCode::OK,
+                &headers,
+                axum::body::Bytes::from_static(b"fixture"),
+            )?;
             a.answer_http(inbound, reply).await
         });
         receipt?;
