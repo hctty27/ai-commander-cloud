@@ -488,21 +488,44 @@ impl Runtime {
             .await
     }
 
-
-    pub(crate) async fn register_copy_sink(&self, sink: CopySink, grant: crate::oauth_issuer::TransferGrant) -> Result<bool> {
-        self.controller.actor().call(move |r| r.register_copy_sink(sink, &grant)).await
+    pub(crate) async fn register_copy_sink(
+        &self,
+        sink: CopySink,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.register_copy_sink(sink, &grant))
+            .await
     }
 
-    pub(crate) async fn copy_sink_current(&self, sink: CopySink, grant: crate::oauth_issuer::TransferGrant) -> Result<bool> {
-        self.controller.actor().call(move |r| r.copy_sink_current(sink, &grant)).await
+    pub(crate) async fn copy_sink_current(
+        &self,
+        sink: CopySink,
+        grant: crate::oauth_issuer::TransferGrant,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.copy_sink_current(sink, &grant))
+            .await
     }
 
     pub(crate) async fn retire_copy_sink(&self, sink: CopySink) -> Result<bool> {
-        self.controller.actor().call(move |r| r.retire_copy_sink(sink)).await
+        self.controller
+            .actor()
+            .call(move |r| r.retire_copy_sink(sink))
+            .await
     }
 
-    pub(crate) async fn forward_copy_open(&self, request: &ForwardRequest, _guard: Guard) -> Result<serde_json::Value> {
-        ensure!(request.from==self.node() && request.tool=="_cluster_copy_sink_open","invalid copy control");
+    pub(crate) async fn forward_copy_open(
+        &self,
+        request: &ForwardRequest,
+        _guard: Guard,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            request.from == self.node() && request.tool == "_cluster_copy_sink_open",
+            "invalid copy control"
+        );
         self.broker.forward(request).await
     }
 
@@ -513,12 +536,26 @@ impl Runtime {
         request: axum::http::Request<axum::body::Body>,
         guard: Guard,
     ) -> Result<axum::http::Response<axum::body::Body>> {
-        let prefix=format!("/file-transfer/internal-copy/{}/",sink.child);
-        ensure!(request.uri().path().strip_prefix(&prefix).is_some_and(|op|matches!(op,"data"|"finish"|"abort")),"copy data identity mismatch");
-        let addr=self.controller.actor().call(move |r|r.copy_data_endpoint(sink,&grant)).await?
-            .ok_or_else(||anyhow::anyhow!("copy destination route lost"))?;
-        self.peer_data.get().ok_or_else(||anyhow::anyhow!("cluster data plane unavailable"))?
-            .forward_copy(addr,request,guard).await
+        let prefix = format!("/file-transfer/internal-copy/{}/", sink.child);
+        ensure!(
+            request
+                .uri()
+                .path()
+                .strip_prefix(&prefix)
+                .is_some_and(|op| matches!(op, "data" | "finish" | "abort")),
+            "copy data identity mismatch"
+        );
+        let addr = self
+            .controller
+            .actor()
+            .call(move |r| r.copy_data_endpoint(sink, &grant))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("copy destination route lost"))?;
+        self.peer_data
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
+            .forward_copy(addr, request, guard)
+            .await
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
@@ -778,11 +815,18 @@ mod tests {
                 )
                 .map_err(|e| anyhow::anyhow!("fixture device insert: {:?}", e.code()))?;
             let dest_hash = crate::wire::digest(&crate::wire::secret());
-            registry.client.execute(
-                "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
+            registry
+                .client
+                .execute(
+                    "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
                  VALUES($1,'cluster-runtime-sink',$2,0,$3)",
-                &[&dest_device.to_string(), &dest_hash.as_slice(), &account.db()],
-            ).map_err(|e| anyhow::anyhow!("fixture sink insert: {:?}", e.code()))?;
+                    &[
+                        &dest_device.to_string(),
+                        &dest_hash.as_slice(),
+                        &account.db(),
+                    ],
+                )
+                .map_err(|e| anyhow::anyhow!("fixture sink insert: {:?}", e.code()))?;
             Ok(())
         })
         .await??;
@@ -837,46 +881,70 @@ mod tests {
         foreign.family = Uuid::new_v4();
         assert!(b.transfer_owner(transfer_id, foreign).await?.is_none());
         assert!(!b.retire_transfer(transfer_id).await?);
-        let dest_lease=b.claim_device(account,dest_device,Uuid::new_v4()).await?.unwrap();
-        let sink=CopySink{
-            parent:transfer_id,child:Uuid::new_v4(),
-            source:CopyEndpoint{device,route:lease.route()},
-            destination:CopyEndpoint{device:dest_device,route:dest_lease.route()},
+        let dest_lease = b
+            .claim_device(account, dest_device, Uuid::new_v4())
+            .await?
+            .unwrap();
+        let sink = CopySink {
+            parent: transfer_id,
+            child: Uuid::new_v4(),
+            source: CopyEndpoint {
+                device,
+                route: lease.route(),
+            },
+            destination: CopyEndpoint {
+                device: dest_device,
+                route: dest_lease.route(),
+            },
         };
-        assert!(!b.register_copy_sink(sink,grant.clone()).await?); // unpublished destination
+        assert!(!b.register_copy_sink(sink, grant.clone()).await?); // unpublished destination
         assert!(dest_lease.publish().await?);
-        let mut wrong_grant=grant.clone();wrong_grant.family=Uuid::new_v4();
-        assert!(!b.register_copy_sink(sink,wrong_grant.clone()).await?);
-        assert!(!a.register_copy_sink(sink,grant.clone()).await?);
-        let mut stale=sink;stale.destination.route.fence+=1;
-        assert!(!b.register_copy_sink(stale,grant.clone()).await?);
-        assert!(b.register_copy_sink(sink,grant.clone()).await?);
-        assert!(!b.register_copy_sink(sink,grant.clone()).await?);
-        let mut duplicate=sink;duplicate.child=Uuid::new_v4();
-        assert!(!b.register_copy_sink(duplicate,grant.clone()).await?);
-        assert!(a.copy_sink_current(sink,grant.clone()).await?);
-        assert!(b.copy_sink_current(sink,grant.clone()).await?);
-        assert!(!b.copy_sink_current(sink,wrong_grant).await?);
-        assert!(!a.copy_sink_current(stale,grant.clone()).await?);
+        let mut wrong_grant = grant.clone();
+        wrong_grant.family = Uuid::new_v4();
+        assert!(!b.register_copy_sink(sink, wrong_grant.clone()).await?);
+        assert!(!a.register_copy_sink(sink, grant.clone()).await?);
+        let mut stale = sink;
+        stale.destination.route.fence += 1;
+        assert!(!b.register_copy_sink(stale, grant.clone()).await?);
+        assert!(b.register_copy_sink(sink, grant.clone()).await?);
+        assert!(!b.register_copy_sink(sink, grant.clone()).await?);
+        let mut duplicate = sink;
+        duplicate.child = Uuid::new_v4();
+        assert!(!b.register_copy_sink(duplicate, grant.clone()).await?);
+        assert!(a.copy_sink_current(sink, grant.clone()).await?);
+        assert!(b.copy_sink_current(sink, grant.clone()).await?);
+        assert!(!b.copy_sink_current(sink, wrong_grant).await?);
+        assert!(!a.copy_sink_current(stale, grant.clone()).await?);
         assert!(!a.retire_copy_sink(sink).await?);
         assert!(b.retire_copy_sink(sink).await?);
         assert!(!b.retire_copy_sink(sink).await?);
-        assert!(!a.copy_sink_current(sink,grant.clone()).await?);
-        assert!(!b.register_copy_sink(duplicate,grant.clone()).await?);
+        assert!(!a.copy_sink_current(sink, grant.clone()).await?);
+        assert!(!b.register_copy_sink(duplicate, grant.clone()).await?);
         // The parent can still be read for terminal status; child retirement
         // must not retire or charge the original parent operation.
-        assert_eq!(b.transfer_owner(transfer_id,grant.clone()).await?,Some((device,lease.route())));
+        assert_eq!(
+            b.transfer_owner(transfer_id, grant.clone()).await?,
+            Some((device, lease.route()))
+        );
         // A second parent proves a replacement destination generation
         // cannot continue the original child.
-        let second=Uuid::new_v4();
-        assert!(a.register_transfer(second,grant.clone(),device,lease.route()).await?);
-        let mut sink2=sink;sink2.parent=second;sink2.child=Uuid::new_v4();
-        assert!(b.register_copy_sink(sink2,grant.clone()).await?);
+        let second = Uuid::new_v4();
+        assert!(
+            a.register_transfer(second, grant.clone(), device, lease.route())
+                .await?
+        );
+        let mut sink2 = sink;
+        sink2.parent = second;
+        sink2.child = Uuid::new_v4();
+        assert!(b.register_copy_sink(sink2, grant.clone()).await?);
         dest_lease.release().await?;
-        assert!(!b.copy_sink_current(sink2,grant.clone()).await?);
-        let dest_next=b.claim_device(account,dest_device,Uuid::new_v4()).await?.unwrap();
+        assert!(!b.copy_sink_current(sink2, grant.clone()).await?);
+        let dest_next = b
+            .claim_device(account, dest_device, Uuid::new_v4())
+            .await?
+            .unwrap();
         assert!(dest_next.publish().await?);
-        assert!(!a.copy_sink_current(sink2,grant.clone()).await?);
+        assert!(!a.copy_sink_current(sink2, grant.clone()).await?);
         assert!(a.retire_transfer(second).await?);
         assert!(b.retire_copy_sink(sink2).await?);
         dest_next.release().await?;

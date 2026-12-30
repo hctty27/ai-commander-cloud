@@ -122,16 +122,24 @@ impl Registry {
         Ok(changed == 1)
     }
 
-
     // The destination owner registers exactly one child for the parent,
     // after admitting its own transfer guard and rechecking the original
     // OAuth grant. Current routes, not claimed addresses, determine peers.
-    pub(crate) fn register_copy_sink(&mut self, sink: CopySink, grant: &TransferGrant) -> Result<bool> {
-        let source=sink.source;
-        let dest=sink.destination;
-        if sink.parent.is_nil() || sink.child.is_nil() || sink.parent==sink.child
-            || source.device==dest.device || source.route.node==dest.route.node
-            || dest.route.node!=self.node || grant.family.is_nil() {
+    pub(crate) fn register_copy_sink(
+        &mut self,
+        sink: CopySink,
+        grant: &TransferGrant,
+    ) -> Result<bool> {
+        let source = sink.source;
+        let dest = sink.destination;
+        if sink.parent.is_nil()
+            || sink.child.is_nil()
+            || sink.parent == sink.child
+            || source.device == dest.device
+            || source.route.node == dest.route.node
+            || dest.route.node != self.node
+            || grant.family.is_nil()
+        {
             return Ok(false);
         }
         let changed=self.client.execute(
@@ -157,16 +165,20 @@ impl Registry {
               &source.device.to_string(),&source.route.node.to_string(),&source.route.generation.to_string(),&source.route.fence,
               &dest.device.to_string(),&dest.route.node.to_string(),&dest.route.generation.to_string(),&dest.route.fence],
         ).map_err(|e| redact_error(e.into()))?;
-        Ok(changed==1)
+        Ok(changed == 1)
     }
 
     // Each data/control continuation must prove both current exact routes.
     // A dead/replaced source, sink, revoked device, retired parent or foreign
     // family cannot renew the child. The ephemeral native session separately
     // holds and revalidates the same grant; database metadata grants no I/O.
-    pub(crate) fn copy_sink_current(&mut self, sink: CopySink, grant: &TransferGrant) -> Result<bool> {
-        let source=sink.source;
-        let dest=sink.destination;
+    pub(crate) fn copy_sink_current(
+        &mut self,
+        sink: CopySink,
+        grant: &TransferGrant,
+    ) -> Result<bool> {
+        let source = sink.source;
+        let dest = sink.destination;
         let row=self.client.query_opt(
             "SELECT c.child_id FROM aic_cluster.transfer_sinks c
              JOIN aic_cluster.transfer_routes p ON p.id=c.parent_id
@@ -193,30 +205,52 @@ impl Registry {
         Ok(row.is_some())
     }
 
-    pub(crate) fn copy_data_endpoint(&mut self, sink: CopySink, grant: &TransferGrant) -> Result<Option<std::net::SocketAddr>> {
-        if sink.source.route.node!=self.node || !self.copy_sink_current(sink,grant)? {return Ok(None);}
+    pub(crate) fn copy_data_endpoint(
+        &mut self,
+        sink: CopySink,
+        grant: &TransferGrant,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        if sink.source.route.node != self.node || !self.copy_sink_current(sink, grant)? {
+            return Ok(None);
+        }
         let row=self.client.query_opt(
             "SELECT http_endpoint FROM aic_cluster.nodes WHERE id=$1 AND expires_at>clock_timestamp() AND phase IN ('ready','draining')",
             &[&sink.destination.route.node.to_string()],
         ).map_err(|e| redact_error(e.into()))?;
-        let Some(endpoint)=row.and_then(|r| r.get::<_,Option<String>>(0)) else {return Ok(None);};
-        let addr=endpoint.parse()?;
-        ensure!(super::data::private_endpoint(addr),"invalid copy data endpoint");
+        let Some(endpoint) = row.and_then(|r| r.get::<_, Option<String>>(0)) else {
+            return Ok(None);
+        };
+        let addr = endpoint.parse()?;
+        ensure!(
+            super::data::private_endpoint(addr),
+            "invalid copy data endpoint"
+        );
         Ok(Some(addr))
     }
 
     // Only the exact destination incarnation may close its child. Keep the
     // tombstone to prevent a second staging open after uncertain completion.
     pub(crate) fn retire_copy_sink(&mut self, sink: CopySink) -> Result<bool> {
-        if sink.destination.route.node!=self.node {return Ok(false);}
-        let changed=self.client.execute(
-            "UPDATE aic_cluster.transfer_sinks SET retired_at=clock_timestamp()
+        if sink.destination.route.node != self.node {
+            return Ok(false);
+        }
+        let changed = self
+            .client
+            .execute(
+                "UPDATE aic_cluster.transfer_sinks SET retired_at=clock_timestamp()
              WHERE parent_id=$1 AND child_id=$2 AND device_id=$3 AND node_id=$4
                 AND generation=$5 AND fence=$6 AND retired_at IS NULL",
-            &[&sink.parent.to_string(),&sink.child.to_string(),&sink.destination.device.to_string(),
-              &self.node.to_string(),&sink.destination.route.generation.to_string(),&sink.destination.route.fence],
-        ).map_err(|e| redact_error(e.into()))?;
-        Ok(changed==1)
+                &[
+                    &sink.parent.to_string(),
+                    &sink.child.to_string(),
+                    &sink.destination.device.to_string(),
+                    &self.node.to_string(),
+                    &sink.destination.route.generation.to_string(),
+                    &sink.destination.route.fence,
+                ],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn prune_transfers(&mut self) -> Result<u64> {

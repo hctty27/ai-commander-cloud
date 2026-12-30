@@ -2368,7 +2368,8 @@ impl Relay {
         };
         if route.node == cluster.node() {
             let identity = (!status).then(|| (Uuid::new_v4(), route));
-            return file_transfer::call(self, grant, name, args, identity, access.forward_digest).await;
+            return file_transfer::call(self, grant, name, args, identity, access.forward_digest)
+                .await;
         }
         let Some(credential) = access.forward_digest else {
             return fail("cluster file transfer authorization unavailable");
@@ -2415,7 +2416,7 @@ impl Relay {
         // Internal copy control exists only on authenticated node ingress.
         // No public MCP descriptor or ordinary dispatch admits this name.
         if file_transfer::is_cluster_copy_open(&request.tool) {
-            return file_transfer::receive_cluster_copy(self,request,grant).await;
+            return file_transfer::receive_cluster_copy(self, request, grant).await;
         }
         let access = Access {
             scope: Scope::Tenant(account),
@@ -2441,8 +2442,15 @@ impl Relay {
                 {
                     return fail("transfer unavailable");
                 }
-                return file_transfer::call(self, grant, &request.tool, request.args.clone(), None, None)
-                    .await;
+                return file_transfer::call(
+                    self,
+                    grant,
+                    &request.tool,
+                    request.args.clone(),
+                    None,
+                    None,
+                )
+                .await;
             }
             if file_transfer::target_device(&request.tool, &request.args) != Some(request.device)
                 || !matches!(cluster.lookup(account, request.device).await, Ok(Some(route)) if route == request.route)
