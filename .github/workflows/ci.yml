@@ -100,6 +100,11 @@ jobs:
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
           AIC_TEST_SHARED_SPACE=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
 
+      - name: Actual checksum-pinned old Agent remains owner-only without shared capability
+        run: |
+          set -euo pipefail
+          AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_OLD_AGENT=1 AIC_SHARED_OLD_AGENT_BIN="$PWD/target/debug/agent" python3 tests/tenant_account_http.py
+
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
