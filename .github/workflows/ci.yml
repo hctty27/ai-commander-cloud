@@ -150,6 +150,7 @@ jobs:
           AIC_TEST_AGENT_VERSION=v0.3.10 python3 tests/device_release_notice.py
           python3 tests/oidc_login.py
           python3 tests/identity_help.py
+          AIC_TEST_WEB_ACTIVATION=1 python3 tests/tenant_account_http.py
           node --test download-edge/worker.test.mjs
       - name: Actual public signed Agent activation and isolated Cloud manifest proof
         run: |
@@ -157,6 +158,7 @@ jobs:
           python3 tests/historical_installer_pins.py
           python3 .github/scripts/test_cloud_release.py
           python3 .github/scripts/test_cloud_r2_layout.py
+          python3 .github/scripts/test_web_r2_layout.py
           d="$(mktemp -d)"
           trap 'rm -rf "$d"' EXIT
           curl -fsSL --retry 3 --max-time 180 https://github.com/hctty27/ai-commander/releases/download/linux-agent-v0.3.10/component-channel.tar.gz -o "$d/channel.tar.gz"

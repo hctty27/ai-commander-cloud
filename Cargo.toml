@@ -27,6 +27,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock","std"]
 futures-util = { version = "0.3" }
 rand = "0.8"
 rusqlite = { version = "0.37", features = ["bundled"] }
+ring = "=0.17.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rmcp = { version = "3.17.0", features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }

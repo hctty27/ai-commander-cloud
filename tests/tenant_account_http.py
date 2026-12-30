@@ -281,6 +281,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         csrf=session(cs)['csrf']
         return req('/signin/logout',form={'consent_id':'','csrf':csrf},headers={'Origin':issuer,'Cookie':cs})
     try:
+        if os.environ.get('AIC_TEST_WEB_ACTIVATION')=='1':
+            from web_channel_http import setup as web_setup, exercise as web_exercise
+            fixture=web_setup(td)
+            proc=launch({**base,'AIC_WEB_RELEASE_ROOT':str(fixture[0]),'AIC_WEB_RELEASE_PUBLIC_KEY_HEX':fixture[1]})
+            web_exercise(req,fixture,proc,check)
+            raise SystemExit(0)
         if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
             assert not routed_fixture and not family_proxy
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']

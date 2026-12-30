@@ -13,6 +13,7 @@ test('deterministic independent Web artifact, same origin and immutable assets',
   try {
     const m = packageStatic(a)
     assert.deepEqual(m, packageStatic(b))
+    assert.equal(m.api_contract, 1)
     for (const name of ['index.html', 'manifest.json', '_headers']) {
       assert.deepEqual(readFileSync(resolve(a, name)), readFileSync(resolve(b, name)))
     }

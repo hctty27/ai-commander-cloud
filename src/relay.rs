@@ -1,5 +1,7 @@
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
+#[path = "web_channel.rs"]
+pub(crate) mod web_channel;
 #[path = "device_group_http.rs"]
 mod device_group_http;
 #[path = "release_channel.rs"]
@@ -892,6 +894,7 @@ impl Relay {
             .route("/assets/commander-icon.svg", get(dashboard_icon))
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route("/assets/dashboard-config.js", get(dashboard_assets::config))
+            .route("/assets/{file}", get(web_channel::asset))
             .route(
                 "/install/linux.sh",
                 get(release_channel::linux).head(reject_install_head),
@@ -3057,6 +3060,9 @@ fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
 }
 
 pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
+    if let Some(response) = web_channel::index() {
+        return response;
+    }
     const HTML: &str = include_str!("../web/index.html");
     const MIME: &str = "text/html; charset=utf-8";
     let release_origin = ai_commander_protocol::official_update::OFFICIAL_ORIGIN;

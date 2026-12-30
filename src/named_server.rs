@@ -507,6 +507,7 @@ impl NamedServer {
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
         drop(cluster_startup);
+        let _web_watch = crate::relay::web_channel::start_from_env()?;
         let served = if self.private_proxy {
             crate::tls::serve_named_private_proxy(
                 router,

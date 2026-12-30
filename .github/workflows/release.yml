@@ -331,3 +331,34 @@ jobs:
           cd "$RUNNER_TEMP/web-dist"
           gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander Web $VERSION" --notes "Independent static Web release. Cloud and Agent releases and running deployments are unchanged." ./*
           gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false
+
+  web-mirror-r2:
+    needs: [web-build, web-publish]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'web-v') && vars.AIC_CLOUD_R2_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.web-build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+      AIC_CLOUD_R2_ENDPOINT: ${{ vars.AIC_CLOUD_R2_ENDPOINT }}
+      AIC_CLOUD_R2_BUCKET: ${{ vars.AIC_CLOUD_R2_BUCKET || 'ai-commander' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AIC_CLOUD_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AIC_CLOUD_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Mirror verified Web archive and signature without activating it
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY"
+          test "$(gh release view "web-$VERSION" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          mkdir "$RUNNER_TEMP/web-mirror"
+          gh release download "web-$VERSION" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/web-mirror"
+          python3 .github/scripts/mirror_web_r2.py "$RUNNER_TEMP/web-mirror"

@@ -27,7 +27,7 @@ export function packageStatic(destination, root = resolve(here, '../..')) {
   const version = readFileSync(resolve(root, 'frontend/web.version'), 'utf8').trim()
   if (!/^v\d+\.\d+\.\d+$/.test(version)) throw Error('Invalid Web version')
   let html = readFileSync(resolve(root, 'web/index.html'), 'utf8')
-  const manifest = { format: 1, version, same_origin_config: configPath, assets: [] }
+  const manifest = { format: 1, version, api_contract: 1, same_origin_config: configPath, assets: [] }
   const assetBytes = new Map()
   for (const [name, source, type] of assets) {
     const raw = readFileSync(resolve(root, source))
