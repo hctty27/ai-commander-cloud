@@ -16,6 +16,7 @@ CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'sel
 def exercise(browser, output, manifest, width):
     context = browser.new_context(locale='en-US', viewport={'width': width, 'height': 900})
     page = context.new_page()
+    page.add_init_script("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{if(window.__failGuideCopy)throw Error('fixture denied');window.__guideCopied=value}}});")
     errors, calls = [], []
     page.on('pageerror', lambda exc: errors.append(str(exc)))
     assets = {asset['path']: asset for asset in manifest['assets']}
@@ -59,6 +60,39 @@ def exercise(browser, output, manifest, width):
     assert manifest['same_origin_config'] in calls
     assert '/admin/session' in calls and '/devices' in calls
     assert {path for path in assets if not path.endswith('.svg')}.issubset(calls), calls
+    page.locator('[data-console-nav=clients]').click()
+    expect(page.locator('#connector-panel')).to_be_visible()
+    expect(page.locator('#endpoint')).to_have_value(ORIGIN+'/mcp')
+    assert page.locator('[data-client-guide]').count()==7
+    expect(page.locator('[data-client-guide=chatgpt]')).to_have_attribute('aria-pressed','true')
+    assert page.locator('#copy-client-prompt').count()==0
+    expect(page.get_by_role('link',name='打开 ChatGPT 插件 ↗')).to_have_attribute('href','https://chatgpt.com/plugins')
+    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('workbuddy','streamableHttp')]:
+        choice=page.locator(f'[data-client-guide={client}]')
+        choice.click()
+        expect(choice).to_have_attribute('aria-pressed','true')
+        expect(page.locator('.guide-command-box pre')).to_contain_text(command)
+        page.locator('#copy-client-prompt').click()
+        expect(page.locator('#copy-client-prompt')).to_have_text('已复制')
+        copied=page.evaluate('window.__guideCopied')
+        assert ORIGIN+'/mcp' in copied and command in copied and 'list_devices' in copied and 'mcp:access' in copied
+        page.locator('#copy-client-command').click()
+        expect(page.locator('#copy-client-command')).to_have_text('已复制')
+        assert command in page.evaluate('window.__guideCopied')
+    page.locator('[data-client-guide=other]').click()
+    assert page.locator('#copy-client-command').count()==0
+    page.locator('#copy-client-prompt').click()
+    expect(page.locator('#copy-client-prompt')).to_have_text('已复制')
+    assert ORIGIN+'/mcp' in page.evaluate('window.__guideCopied')
+    page.evaluate('window.__failGuideCopy=true')
+    page.locator('[data-client-guide=opencode]').click()
+    page.locator('#copy-client-prompt').click()
+    expect(page.locator('#manual-client-prompt')).to_be_visible()
+    assert ORIGIN+'/mcp' in page.locator('#manual-client-prompt').input_value()
+    page.evaluate('window.__failGuideCopy=false')
+    page.locator('#copy-client-prompt').click()
+    expect(page.locator('#manual-client-prompt')).to_have_count(0)
+    assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
     assert not errors, errors
     context.close()
 

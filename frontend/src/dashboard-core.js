@@ -152,6 +152,18 @@ const zh={
   "Cancel": "取消",
   "Connect an AI assistant": "连接 AI 助手",
   "Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.": "在 ChatGPT、Claude 或 Codex 中添加下方地址。",
+  "Select AI client": "选择 AI 客户端",
+  "Other": "其他",
+  "Connection guide": "接入指南",
+  "Set up with your AI": "让 AI 帮你接入",
+  "Copy the setup prompt into your AI client. Sign in yourself when asked.": "将接入提示词发送给 AI，浏览器授权时由你登录确认。",
+  "Copy setup prompt": "复制接入提示词",
+  "Setup prompt": "接入提示词",
+  "Copy the setup prompt manually": "复制失败，请手动复制接入提示词",
+  "Manual setup": "手动接入",
+  "Copy command": "复制命令",
+  "Open ChatGPT Plugins": "打开 ChatGPT 插件",
+  "Official client documentation": "官方接入文档",
   "MCP server URL": "MCP 服务器地址",
   "Copy": "复制",
   "This preview uses a loopback address. Public deployment is not enabled.": "当前预览使用本地回环地址，未启用公网部署。",
@@ -771,7 +783,7 @@ const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
  error=>error instanceof StaleSession?'':t(error instanceof UiError?error.key:'Request failed. Please try again.',error instanceof UiError?error.values:{}),
  ()=>{});
-const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
+const connectorView=mountConnector(locale,t,async (value,kind)=>{const warning=kind==='prompt'?'Copy the setup prompt manually':kind==='command'?'Copy the command from the field':'Copy the URL from the field';try{await navigator.clipboard.writeText(value);clearMatchingMessage(warning);return true}catch{message(warning,true);return false}});
 const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient,pageAuthorizedClients,pageAuthorizedFamilies);
 $('reload-clients').onclick=()=>void refreshAuthorizedClients().catch(e=>showError(e));
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
