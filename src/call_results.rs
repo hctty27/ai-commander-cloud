@@ -118,6 +118,13 @@ pub(crate) struct ResultCache {
     rows: Mutex<HashMap<Uuid, Cached>>,
 }
 impl ResultCache {
+    // Terminal results remain retrievable through the exact owning node
+    // for the existing cache contract. Drain must not shorten that lease.
+    pub(crate) fn live_count(&self) -> Option<usize> {
+        let now = Instant::now();
+        Some(self.rows.lock().ok()?.values().filter(|r| r.expires > now).count())
+    }
+
     pub(crate) fn insert(
         self: &Arc<Self>,
         id: Uuid,
@@ -248,6 +255,7 @@ mod tests {
         let now = Instant::now();
         let held = cache.lookup_at(id, &auth, now).unwrap();
         assert_eq!(held.read(), Some(expected));
+        assert_eq!(cache.live_count(), Some(1));
         let mut foreign = auth.clone();
         foreign.origin.family = Uuid::new_v4();
         assert!(cache.lookup_at(id, &foreign, now).is_none());
@@ -257,6 +265,7 @@ mod tests {
         assert!(cache.lookup_at(id, &auth, now + RESULT_IDLE * 2).is_none());
         assert!(!cache.touch_at(id, &auth, &held, now + RESULT_IDLE * 2));
         assert!(cache.rows.lock().unwrap().is_empty());
+        assert_eq!(cache.live_count(), Some(0));
         assert!(Arc::new(ResultCache::default()).lookup(id, &auth).is_none());
     }
     #[tokio::test]

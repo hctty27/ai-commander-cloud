@@ -320,7 +320,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                          'AIC_TEST_CLUSTER_MODE':'1'}
             for env_key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
                 cluster_env[env_key]=os.environ[env_key]
-            proc=launch(cluster_env)
+            def control(path,op,peer=None):
+                args={'op':op}
+                if peer is not None:args['peer']=peer
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(12);sock.connect(str(path));sock.sendall(json.dumps(args).encode()+b'\n')
+                    raw=sock.makefile('rb').readline(4096)
+                    return json.loads(raw)
+            a_socket=td/'a.sock';b_socket=td/'b.sock';c_socket=td/'c.sock'
+            proc=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
             st,_,h=google(old_subject);assert st==303
             A=cookie(h,'__Host-aic_oidc_session')
             csrf=session(A)['csrf']
@@ -347,8 +355,16 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     return self.do_open(ClusterPeerConnection,request,context=self._context)
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
-            peer=launch(cluster_env,f'127.0.0.1:{peer_port}')
+            peer=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
             try:
+                a_status=control(a_socket,'status');b_status=control(b_socket,'status')
+                check('gateway readiness only reports live ready nodes',req('/health/ready')[0]==200 and peer_req('/health/ready')[0]==200 and a_status['ready'] and b_status['ready'])
+                c=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{port()}')
+                try:
+                    check('idle third fixture node drains independently',control(c_socket,'begin',a_status['node'])['ok'])
+                    c_done=control(c_socket,'finish',a_status['node'])
+                    check('empty drained node seals without stopping the process',c_done['ok'] and c_done['phase']=='sealed' and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
+                finally:stop(c)
                 # OIDC authorization starts on A, but completes on B. Wrong
                 # browser cookie cannot consume the actual state.
                 st,_,h=req('/signin/dashboard');assert st==303
@@ -411,7 +427,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 check('cluster account link callback preserves exact local account',st==303 and h['Location']=='/?linked=google' and session(B)['authenticated'] and session(A)['authenticated'])
                 from cluster_route_matrix import execute as cluster_execute
                 cluster_execute(req,peer_req,lambda:peer,stop,
-                                issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check)
+                                issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,
+                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer))
             finally:
                 if peer.poll() is None:stop(peer)
             raise SystemExit(0)

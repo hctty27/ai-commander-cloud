@@ -10,7 +10,7 @@ pub(crate) use cluster::forward as cluster_forward;
 pub(crate) use cluster::http as cluster_http;
 #[cfg(test)]
 pub(crate) use cluster::lifecycle::Gate as ClusterGate;
-pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Work as ClusterWork};
+pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Phase as ClusterPhase, Work as ClusterWork};
 pub(crate) use cluster::runtime as cluster_runtime;
 pub(crate) use cluster::transient as cluster_transient;
 mod dialect;

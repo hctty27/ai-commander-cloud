@@ -129,6 +129,10 @@ pub(super) struct Registry {
     retained: Mutex<HashMap<Uuid, Retained>>,
 }
 impl Registry {
+    pub(super) fn retained_live(&self) -> usize {
+        let now = Instant::now();
+        self.retained.lock().unwrap().values().map(|r| r.leases.values().filter(|l| l.expires > now).count()).sum()
+    }
     fn take(&self, device: Uuid) -> HashMap<Uuid, Lease> {
         self.retained
             .lock()

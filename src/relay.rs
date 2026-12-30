@@ -595,6 +595,14 @@ impl Relay {
             })
     }
 
+    pub(crate) fn cluster_retained_families(&self) -> usize {
+        self.runtime_families.retained_live()
+    }
+
+    pub(crate) fn cluster_retained_payloads(&self) -> (Option<usize>, Option<usize>) {
+        (self.result_cache.live_count(), self.file_transfers.live_count())
+    }
+
     pub(crate) fn cluster_runtime(&self) -> Option<Arc<crate::storage::cluster_runtime::Runtime>> {
         self.cluster.clone()
     }

@@ -197,6 +197,10 @@ impl Runtime {
         self.controller.ready() && self.transport_ready()
     }
 
+    pub(crate) fn snapshot(&self) -> super::lifecycle::Snapshot {
+        self.controller.snapshot()
+    }
+
     pub(crate) async fn begin_drain(&self, peer: Uuid) -> Result<bool> {
         if !self.ready() || self.broker.probe(peer).await.is_err() {
             return Ok(false);

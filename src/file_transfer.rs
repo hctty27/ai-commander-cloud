@@ -169,6 +169,13 @@ pub(super) struct TransferStore {
     request_sequence: Arc<AtomicU64>,
 }
 impl TransferStore {
+    // A completed upload/copy still has an exact status handle. Do not
+    // silently shorten its existing lifetime by stopping the coordinator.
+    pub(super) fn live_count(&self) -> Option<usize> {
+        let now = Instant::now();
+        Some(self.entries.lock().ok()?.values().filter(|e| e.deadline() > now).count())
+    }
+
     // Admission and owner update share the existing registry -> issuer ->
     // relay lock order. Never hold this guard during a network await.
     pub(super) fn with_device_activity<R>(

@@ -3,7 +3,7 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -168,6 +168,24 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             st,_,_=req('/mcp',obj={'jsonrpc':'2.0','id':981,'method':'tools/call','params':{'name':'get_tool_result','arguments':{'call_id':cid}}},headers={'Authorization':'Bearer '+owner,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
             check('exact revoke from peer denies original token on owner node',st==401)
             check('sibling family remains usable',not rpc(peer_req,sibling,'list_devices',{}).get('isError',False))
+            # A drain is coordinated through an owner-only Unix socket, not
+            # by a public MCP or browser request. Existing work must complete.
+            a=control_a('status');b=control_b('status')
+            result=rpc(peer_req,sibling,'start_process',{'deviceId':device,'command':'sleep 3; printf %s '+marker,'timeout_ms':5000})
+            cid=result.get('structuredContent',{}).get('call_id');assert cid
+            check('local operator starts drain with ready peer',control_a('begin',b['node'])['ok'])
+            check('gateway removes draining backend without stopping connection',req('/health/ready')[0]==503 and peer_req('/health/ready')[0]==200 and control_a('status')['connections']>=1)
+            check('cannot drain last ready peer',not control_b('begin',a['node'])['ok'])
+            check('finish refuses while native connection exists',not control_a('finish',b['node'])['ok'] and agent.poll() is None)
+            st,busy,_=req('/device/update',obj={'device_id':device,'offer_id':str(uuid.uuid4()),'background':True},headers=ah)
+            check('draining node refuses new browser update admission',st==409 and 'update_busy' in json.dumps(busy))
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                result=rpc(peer_req,sibling,'get_tool_result',{'call_id':cid})
+                if result.get('structuredContent',{}).get('status')=='completed':break
+                time.sleep(.1)
+            check('previous admitted native command completes during drain',result.get('structuredContent',{}).get('status')=='completed' and marker in result['content'][0]['text'])
+            check('draining node does not admit unrelated new native call',rpc(peer_req,sibling,'read_file',{'deviceId':device,'path':str(path)}).get('isError',False))
         finally:
             for process in (agent,pair,peer):
                 if process is not None and process.poll() is None:stop(process)
