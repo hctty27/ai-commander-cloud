@@ -122,10 +122,12 @@ pub struct Relay {
     call_scheduler: Arc<call_scheduler::FairCalls>,
     result_cache: Arc<ResultCache>,
     runtime_families: Arc<runtime_family::Registry>,
+    cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
 }
 struct CallResources {
     _memory: MemoryReservation,
     _disk: Option<crate::resources::DiskReservation>,
+    _cluster: Option<crate::storage::ClusterGuard>,
     started: Instant,
 }
 struct Inner {
@@ -137,6 +139,8 @@ struct Inner {
     // Tenant mode keeps only live work here. The isolated fixture also caches results.
     calls: HashMap<Uuid, OwnedCall>,
     call_resources: HashMap<Uuid, Arc<CallResources>>,
+    cluster_calls: HashMap<Uuid, (crate::storage::ClusterRoute, crate::oauth_issuer::TransferGrant)>,
+    cluster_enabled: bool,
     reviews: HashMap<Uuid, Review>,
     support: HashMap<Scope, Support>,
     db: Option<Db>,
@@ -255,6 +259,7 @@ impl Device {
 struct Connection {
     scope: Scope,
     generation: Uuid,
+    cluster_route: Option<crate::storage::ClusterRoute>,
     runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
     release_version: Option<String>,
@@ -457,6 +462,7 @@ impl Relay {
             call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
             result_cache: Arc::new(ResultCache::default()),
             runtime_families: Arc::new(runtime_family::Registry::default()),
+            cluster: None,
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -464,6 +470,8 @@ impl Relay {
                 audit: HashMap::new(),
                 calls: HashMap::new(),
                 call_resources: HashMap::new(),
+                cluster_calls: HashMap::new(),
+                cluster_enabled: false,
                 reviews: HashMap::new(),
                 support: HashMap::new(),
                 db: None,
@@ -483,6 +491,17 @@ impl Relay {
         let mut s = Self::empty(None);
         s.tenant = true;
         s.restore(db)
+    }
+    // Runtime injection is kept internal until shared startup, authenticated
+    // cross-node routing, and all rolling-update release gates are complete.
+    #[allow(dead_code)]
+    pub(crate) fn with_cluster(mut self, runtime: Arc<crate::storage::cluster_runtime::Runtime>) -> Result<Self> {
+        ensure!(self.tenant && self.inner.lock().unwrap().tenant_db()?.cluster_compatible(),
+            "cluster requires a prepared PostgreSQL tenant");
+        ensure!(runtime.ready(), "cluster runtime not ready");
+        self.inner.lock().unwrap().cluster_enabled = true;
+        self.cluster = Some(runtime);
+        Ok(self)
     }
     fn restore(self, db: Db) -> Result<Self> {
         let s = self;
@@ -1364,9 +1383,27 @@ impl Relay {
     fn remember_metered(i: &mut Inner, c: OwnedCall, consumed: Option<bool>) -> bool {
         let saved = match c.scope {
             Scope::Fixture => i.db.as_ref().map_or(Ok(()), |db| db.save_call(&c)),
-            Scope::Tenant(account) => i
-                .tenant_db()
-                .and_then(|db| db.tenant_save_call_metered(account, &c, consumed)),
+            Scope::Tenant(account) => {
+                if let Some((route,grant))=i.cluster_calls.get(&c.id) {
+                    let result=i.tenant_db().and_then(|db| {
+                        if c.status=="interrupted" {
+                            db.tenant_interrupt_cluster_call(grant,&c,*route)
+                        } else {
+                            db.tenant_save_cluster_call(grant,&c,*route,consumed)
+                        }
+                    });
+                    match result {
+                        Ok(true) => Ok(()),
+                        // Exact lease/grant refused: no result may escape.
+                        Ok(false) => return false,
+                        Err(e) => Err(e),
+                    }
+                } else if i.cluster_enabled {
+                    return false;
+                } else {
+                    i.tenant_db().and_then(|db| db.tenant_save_call_metered(account, &c, consumed))
+                }
+            },
         };
         if saved.is_err() {
             i.healthy = false;
@@ -1375,6 +1412,7 @@ impl Relay {
         if matches!(c.scope, Scope::Tenant(_)) && c.terminal() {
             i.calls.remove(&c.id);
             i.call_resources.remove(&c.id);
+            i.cluster_calls.remove(&c.id);
         } else {
             i.calls.insert(c.id, c);
         }
@@ -1916,17 +1954,47 @@ impl Relay {
                 let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
                     return Err(fail("database disk pressure; call was not dispatched"));
                 };
-                match i.tenant_db().and_then(|db| match quota_period {
-                    Some(period) => db.tenant_insert_call_metered(account, &record, period),
-                    None => db.tenant_insert_call(account, &record).map(Some),
-                }) {
+                let (cluster_guard, cluster_call) = if let Some(cluster) = &self.cluster {
+                    let Some(route)=c.cluster_route else {
+                        return Err(fail("cluster device route unavailable; nothing ran"));
+                    };
+                    let Some(grant)=access.grant.as_ref() else {
+                        return Err(fail("cluster call requires authenticated OAuth family"));
+                    };
+                    let Some(guard)=cluster.admit(crate::storage::ClusterWork::Call) else {
+                        return Err(fail("cluster node draining or unavailable; nothing ran"));
+                    };
+                    (Some(guard),Some((route,grant.clone())))
+                } else {
+                    (None,None)
+                };
+                let admission=i.tenant_db().and_then(|db| {
+                    if let Some((route,grant))=&cluster_call {
+                        match db.tenant_insert_cluster_call(grant,&record,*route,quota_period)? {
+                            crate::db::ClusterAdmission::Admitted=>Ok(Some(true)),
+                            crate::db::ClusterAdmission::QuotaExhausted=>Ok(None),
+                            crate::db::ClusterAdmission::Duplicate=>Ok(Some(false)),
+                            crate::db::ClusterAdmission::Unavailable=>Ok(Some(false)),
+                        }
+                    } else {
+                        match quota_period {
+                            Some(period) => db.tenant_insert_call_metered(account, &record, period),
+                            None => db.tenant_insert_call(account, &record).map(Some),
+                        }
+                    }
+                });
+                match admission {
                     Ok(Some(true)) => {
+                        if let Some(cluster_call)=cluster_call {
+                            i.cluster_calls.insert(id,cluster_call);
+                        }
                         i.calls.insert(id, OwnedCall { scope, record });
                         i.call_resources.insert(
                             id,
                             Arc::new(CallResources {
                                 _memory: reservation,
                                 _disk: disk,
+                                _cluster: cluster_guard,
                                 started: Instant::now(),
                             }),
                         );
@@ -2324,7 +2392,7 @@ impl Relay {
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
-        let interrupted = c.family_runtime && (interrupted || !still || !authorization_current);
+        let interrupted = (c.family_runtime || c.cluster_route.is_some()) && (interrupted || !still || !authorization_current);
         let outcome_unknown = interrupted && record.status == "executing";
         record.status = if interrupted {
             "interrupted".into()
@@ -2351,7 +2419,7 @@ impl Relay {
             record.result = Some(result.clone());
         }
         let consumed = (record.origin.is_some() && crate::usage::metered_tool(tool))
-            .then_some(device_completed);
+            .then_some(device_completed && !(c.cluster_route.is_some() && interrupted));
         let saved = Self::remember_metered(i, record, consumed);
         if saved {
             if let (Some(authority), Some(data)) = (cache_authority, prepared) {
@@ -4324,6 +4392,22 @@ async fn full_runtime_handshake(
         .await;
         return;
     }
+    let cluster_lease = if let Some(cluster) = &s.cluster {
+        let Scope::Tenant(account) = scope else {
+            send_agent_close(&mut socket, 1013, "cluster requires a tenant device").await;
+            return;
+        };
+        match cluster.claim_device(account,id,generation).await {
+            Ok(Some(lease)) => Some(lease),
+            _ => {
+                // This is a transient route/drain refusal, not revoked pairing.
+                send_agent_close(&mut socket, 1013, "device route unavailable").await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     if !runtime_frame_send(&mut socket, deadline, &ready_ack).await {
         return;
     }
@@ -4368,6 +4452,7 @@ async fn full_runtime_handshake(
         i.devices.get_mut(&id)?.conn = Some(Connection {
             scope,
             generation,
+            cluster_route: cluster_lease.as_ref().map(|lease| lease.route()),
             runtime: Some(stamp.clone()),
             release_version,
             update,
@@ -4406,6 +4491,7 @@ async fn full_runtime_handshake(
         update_rx,
         transfer_rx,
         families,
+        cluster_lease,
     )
     .await;
 }
@@ -4481,6 +4567,9 @@ async fn agent(
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
     let platform = authenticated_platform_claim(&h);
+    if s.cluster.is_some() && wire != AgentWire::Runtime {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "cluster native runtime required");
+    }
     if wire == AgentWire::Runtime {
         if s.with_current_bound_full(id, &sha, false, |i, _| {
             (!i.full_handshake_slots.contains_key(&id)).then_some(())
@@ -4673,6 +4762,7 @@ async fn agent_conn(
                     d.conn = Some(Connection {
                         scope,
                         generation,
+            cluster_route: None,
                         runtime: None,
                         release_version,
                         update: None,
@@ -4782,7 +4872,9 @@ async fn full_runtime_conn(
     mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
     mut transfer_rx: mpsc::Receiver<file_transfer::TransferDispatch>,
     mut families: Option<runtime_family::Session>,
+    cluster_lease: Option<crate::storage::cluster_runtime::DeviceLease>,
 ) {
+    let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
     let id = stamp.device_id();
     let generation = stamp.session_generation();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
@@ -4793,6 +4885,7 @@ async fn full_runtime_conn(
     loop {
         tokio::select! {
             biased;
+            _ = crate::storage::cluster_runtime::wait_for_loss(&mut cluster_loss) => { recoverable=true; break; },
             _ = stop_rx.changed() => break,
             frame = socket.next() => match frame {
                 Some(Ok(Message::Pong(_))) => last_heard = Instant::now(),
@@ -4826,6 +4919,7 @@ async fn full_runtime_conn(
                 if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
                 let outcome = tokio::select! {
                     biased;
+                    _ = crate::storage::cluster_runtime::wait_for_loss(&mut cluster_loss) => None,
                     _ = stop_rx.changed() => None,
                     result = tokio::time::timeout(Duration::from_secs(80),
                         web_update::exchange(&s, &mut socket, &stamp, scope, update)) => result.ok().flatten(),
@@ -4887,6 +4981,7 @@ async fn full_runtime_conn(
                 }else{
                     tokio::select! {
                         biased;
+                        _ = crate::storage::cluster_runtime::wait_for_loss(&mut cluster_loss) => None,
                         _ = stop_rx.changed() => None,
                         r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
                     }
@@ -4897,6 +4992,11 @@ async fn full_runtime_conn(
                         // Recheck current selected OAuth grant after the job,
                         // before any output leaves this transport. The call
                         // worker separately checks again while persisting.
+                        if cluster_lease.as_ref().is_some_and(|lease| lease.lost()) {
+                            recoverable = true;
+                            let _ = dispatch.reply.send(DispatchReply::Interrupted);
+                            break;
+                        }
                         if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                             authorization_lost = true;
                             let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{DispatchReply::Refused(fail("device runtime authorization changed; execution outcome uncertain; not retried"))});
@@ -4938,6 +5038,9 @@ async fn full_runtime_conn(
         }
     }
     disconnect(&s, id, scope, generation);
+    if let Some(lease) = cluster_lease {
+        let _ = lease.release().await;
+    }
 }
 async fn runtime_exchange(socket: &mut WebSocket, job: FullRuntimeJob) -> Result<FullRuntimeReply> {
     let text = serde_json::to_string(&job)?;
@@ -7226,6 +7329,7 @@ mod dormant_client_binding_tests {
                     conn: Some(Connection {
                         scope: Scope::Fixture,
                         generation,
+            cluster_route: None,
                         runtime: Some(runtime.clone()),
                         release_version: None,
                         update: None,
@@ -7435,6 +7539,7 @@ mod stale_wire_pending_tests {
                         conn: Some(Connection {
                             scope: Scope::Fixture,
                             generation,
+            cluster_route: None,
                             runtime: None,
                             release_version: None,
                             update: None,

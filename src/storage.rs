@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
+pub(crate) use cluster::runtime as cluster_runtime;
+pub(crate) use cluster::lifecycle::{Guard as ClusterGuard, Work as ClusterWork};
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -12,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::types::{FromSql, ToSqlOutput, Value};
 use std::path::Path;
 
-pub(crate) use pg::{PostgresConfig, Schema};
+pub(crate) use pg::{ClusterStartup, PostgresConfig, Schema};
 pub(crate) use rusqlite::{TransactionBehavior, params};
 
 pub(crate) trait Params {
@@ -537,6 +539,34 @@ mod postgres_tests {
             .is_err()
         );
         assert!(c.execute("INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id) VALUES(?1,?2,?3,?4,?5,?6)",params![Uuid::new_v4().to_string(),1000,"fixture","{}",owner.db(),device.to_string()]).is_err());
+        // An existing standalone process is an explicit startup blocker.
+        assert!(ClusterStartup::open(&cfg).is_err());
+        drop(c);
+        // Two real independent auth/relay store pairs can attach only through
+        // the serialized cluster startup token. Standalone remains excluded.
+        let first = ClusterStartup::open(&cfg)?;
+        assert!(ClusterStartup::open(&cfg).is_err());
+        let (mut a_auth, a_prepared) = AuthDb::open_tenant_prepare_backend(no_sqlite,&legacy,1020,Some(first.config()))?;
+        let (mut a_relay,a_marker)=Db::open_tenant_prepare_backend(no_sqlite,&a_prepared,&legacy,Some(first.config()))?;
+        let a_ready=a_auth.finish_tenant(&a_relay,&a_prepared,&a_marker,&legacy)?;
+        a_relay.set_tenant_ready(&a_ready)?;
+        drop(first);
+        assert!(Connection::postgres(&cfg,Schema::Auth).is_err());
+        assert!(Connection::postgres(&cfg,Schema::Relay).is_err());
+        let second=ClusterStartup::open(&cfg)?;
+        let (mut b_auth,b_prepared)=AuthDb::open_tenant_prepare_backend(no_sqlite,&legacy,1030,Some(second.config()))?;
+        let (mut b_relay,b_marker)=Db::open_tenant_prepare_backend(no_sqlite,&b_prepared,&legacy,Some(second.config()))?;
+        let b_ready=b_auth.finish_tenant(&b_relay,&b_prepared,&b_marker,&legacy)?;
+        b_relay.set_tenant_ready(&b_ready)?;
+        drop(second);
+        assert_eq!(a_ready.legacy_account(),b_ready.legacy_account());
+        let shared=Uuid::new_v4();
+        a_relay.tenant_insert_device(owner,shared,"shared-fixture",&[4;32],"{}")?;
+        assert_eq!(b_relay.tenant_device_revoked(owner,shared,&[4;32])?,Some(false));
+        assert!(b_relay.tenant_revoke_owner(owner,shared,"{}")?);
+        assert_eq!(a_relay.tenant_device_revoked(owner,shared,&[4;32])?,Some(true));
+        drop((a_auth,a_relay,b_auth,b_relay));
+        assert!(Connection::postgres(&cfg,Schema::Relay).is_ok());
         Ok(())
     }
     #[test]

@@ -1,0 +1,265 @@
+//! Runtime wiring for the PostgreSQL registry and authenticated NATS broker.
+//! It owns the node heartbeat and per-device leases independently of socket
+//! traffic, so a long file/terminal operation cannot starve its route renewal.
+use super::{
+    LEASE_SECONDS, PostgresConfig, Route,
+    actor::Actor,
+    broker::Broker,
+    controller::Controller,
+    lifecycle::{Guard, Phase, Work},
+};
+use anyhow::{Result, ensure};
+use futures_util::StreamExt;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle};
+use uuid::Uuid;
+
+pub(crate) struct BrokerConfig {
+    pub(crate) endpoint: String,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) ca: PathBuf,
+}
+
+pub(crate) struct Runtime {
+    controller: Arc<Controller>,
+    broker: Broker,
+    responder: JoinHandle<()>,
+    heartbeat: JoinHandle<()>,
+}
+
+impl Runtime {
+    pub(crate) async fn open(config: PostgresConfig, broker: BrokerConfig) -> Result<Self> {
+        let controller = Arc::new(Controller::open(config).await?);
+        let broker = Broker::connect(
+            controller.node(),
+            &broker.endpoint,
+            broker.user,
+            broker.password,
+            broker.ca,
+        )
+        .await?;
+        let mut subscriber = broker.subscribe().await?;
+        // Subscribe and flush before activating the durable node.
+        controller.activate().await?;
+        let responder_controller = controller.clone();
+        let responder_broker = broker.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(message) = subscriber.next().await {
+                // The health probe represents a ready node only, not a
+                // draining or isolated node with a still-open broker connection.
+                if responder_controller.ready()
+                    && responder_broker.connected()
+                    && responder_broker.answer_probe(message).await.is_err()
+                {
+                    responder_controller.fault();
+                    break;
+                }
+            }
+            responder_controller.fault();
+        });
+        let heartbeat_controller = controller.clone();
+        let heartbeat = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(LEASE_SECONDS as u64 / 3));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                if heartbeat_controller.heartbeat().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { controller, broker, responder, heartbeat })
+    }
+
+    pub(crate) fn node(&self) -> Uuid {
+        self.controller.node()
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.controller.ready()
+            && self.broker.connected()
+            && !self.responder.is_finished()
+            && !self.heartbeat.is_finished()
+    }
+
+    pub(crate) async fn begin_drain(&self, peer: Uuid) -> Result<bool> {
+        if !self.ready() || self.broker.probe(peer).await.is_err() {
+            return Ok(false);
+        }
+        self.controller.begin_drain(peer).await
+    }
+
+    pub(crate) async fn finish_drain(&self, peer: Uuid) -> Result<bool> {
+        if !self.broker.connected() || self.broker.probe(peer).await.is_err() {
+            return Ok(false);
+        }
+        self.controller.finish_drain(peer).await
+    }
+
+    pub(crate) fn admit(&self, work: Work) -> Option<Guard> {
+        self.ready().then(|| self.controller.admit(work)).flatten()
+    }
+
+    pub(crate) async fn lookup(&self, account: crate::account_auth::AccountId, device: Uuid) -> Result<Option<Route>> {
+        self.controller.actor().call(move |r| r.lookup(account, device)).await
+    }
+
+    pub(crate) async fn claim_device(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        generation: Uuid,
+    ) -> Result<Option<DeviceLease>> {
+        let Some(guard) = self.admit(Work::Connection) else { return Ok(None); };
+        let registry = self.controller.actor();
+        let Some(route) = registry.call(move |r| r.claim(account,device,generation)).await? else {
+            return Ok(None);
+        };
+        let (lost, wait) = watch::channel(false);
+        let renew_registry = registry.clone();
+        let controller = self.controller.clone();
+        let renew = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(LEASE_SECONDS as u64 / 3));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                if matches!(controller.snapshot().phase, Phase::Faulted | Phase::Sealed)
+                    || !matches!(renew_registry.call(move |r| r.renew(account,device,route)).await, Ok(true))
+                {
+                    let _ = lost.send(true);
+                    break;
+                }
+            }
+        });
+        Ok(Some(DeviceLease { route, account, device, registry, renew, wait, guard: Some(guard) }))
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.responder.abort();
+        self.heartbeat.abort();
+    }
+}
+
+pub(crate) struct DeviceLease {
+    route: Route,
+    account: crate::account_auth::AccountId,
+    device: Uuid,
+    registry: Actor,
+    renew: JoinHandle<()>,
+    wait: watch::Receiver<bool>,
+    guard: Option<Guard>,
+}
+
+impl DeviceLease {
+    pub(crate) fn route(&self) -> Route {
+        self.route
+    }
+
+    pub(crate) fn lost(&self) -> bool {
+        *self.wait.borrow() || self.renew.is_finished()
+    }
+
+    pub(crate) fn loss_receiver(&self) -> watch::Receiver<bool> {
+        self.wait.clone()
+    }
+
+    pub(crate) async fn release(mut self) -> Result<()> {
+        self.renew.abort();
+        let account = self.account;
+        let device = self.device;
+        let route = self.route;
+        let released = self.registry.call(move |r| r.release(account,device,route)).await?;
+        ensure!(released || self.lost(), "device route release refused");
+        self.guard.take();
+        Ok(())
+    }
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        self.renew.abort();
+        // Never block a Tokio worker in Drop. Keep its counted local guard
+        // until the exact durable route release attempt returns.
+        if let Some(guard) = self.guard.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let registry = self.registry.clone();
+                let account = self.account;
+                let device = self.device;
+                let route = self.route;
+                runtime.spawn(async move {
+                    let _guard = guard;
+                    let _ = registry.call(move |r| r.release(account,device,route)).await;
+                });
+            }
+        }
+    }
+}
+
+pub(crate) async fn wait_for_loss(receiver: &mut Option<watch::Receiver<bool>>) {
+    if let Some(receiver) = receiver {
+        if !*receiver.borrow() {
+            let _ = receiver.changed().await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_auth::AccountId;
+
+    fn broker() -> Result<BrokerConfig> {
+        Ok(BrokerConfig {
+            endpoint: std::env::var("AIC_TEST_NATS_ENDPOINT")?,
+            user: std::env::var("AIC_TEST_NATS_USER")?,
+            password: std::env::var("AIC_TEST_NATS_PASSWORD")?,
+            ca: std::env::var("AIC_TEST_NATS_CA")?.into(),
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable initialized PostgreSQL and TLS NATS fixture"]
+    async fn actual_nodes_drain_and_handoff_device_route() -> Result<()> {
+        let cfg = PostgresConfig::from_env()?;
+        let account = AccountId::new();
+        let device = Uuid::new_v4();
+        let setup = cfg.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut registry = super::super::Registry::connect(&setup)?;
+            let hash = crate::wire::digest(&crate::wire::secret());
+            registry.client.execute(
+                "INSERT INTO aic_relay.tenant_owners(account_id) VALUES($1)",
+                &[&account.db()],
+            )?;
+            registry.client.execute(
+                "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
+                 VALUES($1,'cluster-runtime-fixture',$2,0,$3)",
+                &[&device.to_string(), &hash.as_slice(), &account.db()],
+            )?;
+            Ok(())
+        }).await??;
+        let a = Runtime::open(cfg.clone(), broker()?).await?;
+        let b = Runtime::open(cfg, broker()?).await?;
+        assert!(a.ready() && b.ready());
+        let lease = a.claim_device(account,device,Uuid::new_v4()).await?.unwrap();
+        assert_eq!(b.lookup(account,device).await?,Some(lease.route()));
+        assert!(b.claim_device(account,device,Uuid::new_v4()).await?.is_none());
+        assert!(a.begin_drain(b.node()).await?);
+        assert!(!a.ready());
+        assert!(a.admit(Work::Call).is_none());
+        assert!(!a.finish_drain(b.node()).await?);
+        let old = lease.route();
+        lease.release().await?;
+        assert!(a.finish_drain(b.node()).await?);
+        let next = b.claim_device(account,device,Uuid::new_v4()).await?.unwrap();
+        assert!(next.route().fence>old.fence);
+        assert_eq!(a.lookup(account,device).await?,Some(next.route()));
+        next.release().await?;
+        Ok(())
+    }
+}

@@ -81,6 +81,10 @@ impl Broker {
         Ok(Self { client, node })
     }
 
+    pub(crate) fn connected(&self) -> bool {
+        self.client.connection_state() == async_nats::connection::State::Connected
+    }
+
     pub(crate) async fn subscribe(&self) -> Result<Subscriber> {
         let sub = self
             .client

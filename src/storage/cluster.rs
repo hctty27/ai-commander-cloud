@@ -10,6 +10,9 @@ use anyhow::{Result, ensure};
 use postgres::{Client, GenericClient};
 use uuid::Uuid;
 
+#[path = "cluster_runtime.rs"]
+pub(crate) mod runtime;
+
 #[path = "cluster_broker.rs"]
 mod broker;
 
@@ -23,7 +26,7 @@ mod dispatch;
 mod controller;
 
 #[path = "cluster_lifecycle.rs"]
-mod lifecycle;
+pub(crate) mod lifecycle;
 
 #[path = "cluster_transient.rs"]
 mod transient;

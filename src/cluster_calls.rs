@@ -135,6 +135,54 @@ impl Db {
         Ok(true)
     }
 
+    /// Retire only the exact locally stopped or uncertain operation. This
+    /// path cannot persist a successful result or consume quota after a
+    /// revocation. An expired node must leave reconciliation to recovery.
+    pub(crate) fn tenant_interrupt_cluster_call(
+        &self,
+        grant: &TransferGrant,
+        call: &RecordedCall,
+        route: ClusterRoute,
+    ) -> Result<bool> {
+        self.checked_tenant()?;
+        ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
+        ensure!(
+            call.status == "interrupted"
+                && call.ephemeral_result
+                && call.result.is_none()
+                && call.origin.as_ref() == Some(&CallOrigin::from_grant(grant)),
+            "cluster interruption must contain exact metadata"
+        );
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if tx.query_row(
+            "SELECT id FROM aic_cluster.nodes WHERE id=?1 AND phase IN ('ready','draining')
+             AND expires_at>clock_timestamp() FOR UPDATE",
+            [route.node.to_string()],
+            |row| row.get::<_,String>(0),
+        ).optional()?.is_none() {
+            return Ok(false);
+        }
+        let meter = tx.query_row(
+            "SELECT metered FROM aic_cluster.dispatches WHERE id=?1 AND account_id=?2 AND device_id=?3
+             AND node_id=?4 AND generation=?5 AND fence=?6 AND phase='admitted' FOR UPDATE",
+            params![call.id.to_string(),grant.account.db(),call.device.to_string(),route.node.to_string(),
+                route.generation.to_string(),route.fence],
+            |row| row.get::<_,bool>(0),
+        ).optional()?;
+        let Some(metered) = meter else { return Ok(false); };
+        Self::save_call_sql(&tx,grant.account,call)?;
+        if metered {
+            crate::usage::settle(&tx,grant.account,call.id,false)?;
+        }
+        ensure!(tx.execute(
+            "UPDATE aic_cluster.dispatches SET phase='uncertain',settled_at=clock_timestamp()
+             WHERE id=?1 AND phase='admitted'",
+            [call.id.to_string()],
+        )?==1,"cluster interruption changed");
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Reconcile one exact orphaned call, never all active work at startup.
     /// The old node must have irrevocably lost its DB lease; no replay occurs.
     pub(crate) fn tenant_recover_cluster_call(

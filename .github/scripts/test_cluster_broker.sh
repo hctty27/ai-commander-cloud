@@ -46,3 +46,7 @@ if ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_br
   docker logs "$cid" 2>&1
   exit 1
 fi
+if ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
+  docker logs "$cid" 2>&1
+  exit 1
+fi

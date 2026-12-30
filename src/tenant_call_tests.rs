@@ -84,6 +84,7 @@ fn connect(relay: &Relay, device: Uuid) -> (Uuid, mpsc::Receiver<Dispatch>) {
     d.conn = Some(Connection {
         scope: d.scope,
         generation,
+        cluster_route: None,
         runtime: None,
         release_version: None,
         update: None,

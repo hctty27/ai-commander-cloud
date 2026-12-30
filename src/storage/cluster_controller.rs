@@ -34,6 +34,10 @@ impl Controller {
         })
     }
 
+    pub(crate) fn actor(&self) -> Actor {
+        self.registry.clone()
+    }
+
     pub(crate) fn node(&self) -> Uuid {
         self.registry.node()
     }
@@ -72,7 +76,7 @@ impl Controller {
         self.gate.continue_work(parent, work)
     }
 
-    fn fault(&self) {
+    pub(crate) fn fault(&self) {
         *self.expires.lock().unwrap() = None;
         self.gate.fault();
     }
