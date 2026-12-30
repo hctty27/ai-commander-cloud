@@ -106,11 +106,19 @@ impl<'a> SharedSpaces<'a> {
             return Ok(None);
         }
         let raw = secret();
-        let expiry = now.checked_add(INVITE_SECONDS).ok_or_else(|| anyhow::anyhow!("invalid expiry"))?;
+        let expiry = now
+            .checked_add(INVITE_SECONDS)
+            .ok_or_else(|| anyhow::anyhow!("invalid expiry"))?;
         tx.execute(
             "INSERT INTO shared_space_invites(token_hash,space_id,email,created,expires)
              VALUES(?1,?2,?3,?4,?5)",
-            params![token_hash(&raw), space.to_string(), email.as_str(), now, expiry],
+            params![
+                token_hash(&raw),
+                space.to_string(),
+                email.as_str(),
+                now,
+                expiry
+            ],
         )?;
         Self::audit(&tx, space, actor, None, "invite", now)?;
         tx.commit()?;
@@ -118,20 +126,28 @@ impl<'a> SharedSpaces<'a> {
     }
 
     pub(crate) fn accept(&self, actor: AccountId, raw: &str, now: i64) -> Result<Option<Uuid>> {
-        if raw.len() != 43 || !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        if raw.len() != 43
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
             return Ok(None);
         }
         let tx = self.conn.unchecked_immediate_transaction()?;
         let hashed = token_hash(raw);
-        let space: Option<String> = tx.query_row(
-            "SELECT i.space_id FROM shared_space_invites i
+        let space: Option<String> = tx
+            .query_row(
+                "SELECT i.space_id FROM shared_space_invites i
              JOIN local_account_mail m ON m.email=i.email
              WHERE i.token_hash=?1 AND m.account_id=?2 AND i.created<=?3 AND i.expires>?3
                AND i.consumed IS NULL AND i.revoked IS NULL",
-            params![&hashed, actor.db(), now],
-            |r| r.get(0),
-        ).optional()?;
-        let Some(space) = space else { return Ok(None); };
+                params![&hashed, actor.db(), now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(space) = space else {
+            return Ok(None);
+        };
         let space = Uuid::parse_str(&space)?;
         if Self::owner(&tx, space, actor)? {
             return Ok(None);
@@ -141,13 +157,19 @@ impl<'a> SharedSpaces<'a> {
             "UPDATE shared_space_invites SET consumed=?1
              WHERE token_hash=?2 AND consumed IS NULL AND revoked IS NULL AND expires>?1",
             params![now, hashed],
-        )? != 1 {
+        )? != 1
+        {
             return Ok(None);
         }
         tx.execute(
             "INSERT INTO shared_space_members(space_id,account_id,joined,epoch)
              VALUES(?1,?2,?3,?4) ON CONFLICT(space_id,account_id) DO NOTHING",
-            params![space.to_string(), actor.db(), now, Uuid::new_v4().to_string()],
+            params![
+                space.to_string(),
+                actor.db(),
+                now,
+                Uuid::new_v4().to_string()
+            ],
         )?;
         Self::audit(&tx, space, actor, Some(actor), "accept", now)?;
         tx.commit()?;
