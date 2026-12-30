@@ -981,7 +981,8 @@ impl Relay {
                 }
             }
         }
-        let mut result = json!(
+        let mut result =
+            json!(
             i.devices
                 .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)

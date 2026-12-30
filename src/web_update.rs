@@ -92,9 +92,8 @@ impl Attempt {
             Phase::Success => "success",
         };
         let retention = if phase == Phase::Success { 10 } else { 300 };
-        (changed.elapsed() < Duration::from_secs(retention)).then(|| {
-            json!({"id":self.id,"version":self.version,"phase":label})
-        })
+        (changed.elapsed() < Duration::from_secs(retention))
+            .then(|| json!({"id":self.id,"version":self.version,"phase":label}))
     }
 }
 struct AttemptGuard(Attempt);
@@ -394,7 +393,12 @@ pub(super) async fn request(
                     attempt: guard,
                 }) {
                     let request = error.into_inner();
-                    device.conn.as_mut()?.update.as_mut()?.finish_current(&request.offer, true)?;
+                    device
+                        .conn
+                        .as_mut()?
+                        .update
+                        .as_mut()?
+                        .finish_current(&request.offer, true)?;
                     attempt.set(Phase::Rejected);
                     return None;
                 }
@@ -635,11 +639,17 @@ mod tests {
         let observer = attempt.clone();
         let guard = AttemptGuard(attempt);
         assert_eq!(observer.summary(None).unwrap()["phase"], "updating");
-        assert_eq!(observer.summary(Some("v0.4.4")).unwrap()["phase"], "updating");
+        assert_eq!(
+            observer.summary(Some("v0.4.4")).unwrap()["phase"],
+            "updating"
+        );
         guard.0.set(Phase::Handoff);
         drop(guard);
         assert_eq!(observer.summary(None).unwrap()["phase"], "updating");
-        assert_eq!(observer.summary(Some("v0.4.5")).unwrap()["phase"], "success");
+        assert_eq!(
+            observer.summary(Some("v0.4.5")).unwrap()["phase"],
+            "success"
+        );
         observer.set(Phase::Working);
         drop(AttemptGuard(observer.clone()));
         assert_eq!(observer.summary(None).unwrap()["phase"], "unknown");

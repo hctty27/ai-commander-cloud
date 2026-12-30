@@ -96,7 +96,8 @@ def execute(req,issuer,ca_cert,A,Acsrf,Btoken,grant_rows,refresh,revoke,introspe
         try:
             fields=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].strip().split()
             return fields[19] if fields[0]!='Z' else None
-        except FileNotFoundError:return None
+        # procfs can return ESRCH if a process exits between open and read.
+        except (FileNotFoundError, ProcessLookupError):return None
     def owned(token):return {entry['pid'] for entry in good(token,'list_sessions')['structuredContent']['sessions']}
     def cat(token):
         pid=good(token,'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid'];ident=identity(pid);assert ident;return pid,ident
