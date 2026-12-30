@@ -457,7 +457,7 @@ async fn link_google(
     if proof.account() != principal.account_id() {
         return problem(StatusCode::UNAUTHORIZED, "invalid_credentials");
     }
-    match issuer.start_google_link(&h, proof) {
+    match issuer.start_google_link(&h, proof).await {
         Ok((url, cookie)) => cookies_response(StatusCode::OK, json!({"url":url}), &[cookie]),
         Err(_) => problem(StatusCode::FORBIDDEN, "identity_link_unavailable"),
     }

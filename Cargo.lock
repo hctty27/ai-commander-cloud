@@ -44,6 +44,7 @@ dependencies = [
  "tokio",
  "tokio-postgres-rustls",
  "tokio-tungstenite",
+ "tower",
  "url",
  "uuid",
  "webpki-roots 1.0.12",

@@ -577,6 +577,9 @@ impl Relay {
         s.tenant = true;
         s.restore(db)
     }
+    pub(crate) fn cluster_runtime(&self) -> Option<Arc<crate::storage::cluster_runtime::Runtime>> {
+        self.cluster.clone()
+    }
     // Runtime injection is kept internal until shared startup, authenticated
     // cross-node routing, and all rolling-update release gates are complete.
     #[allow(dead_code)]

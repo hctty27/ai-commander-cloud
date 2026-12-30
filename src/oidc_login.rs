@@ -324,7 +324,7 @@ impl OidcLogin {
     pub fn is_mock(&self) -> bool {
         self.mock
     }
-    pub fn start(&self, consent: &str, h: &HeaderMap) -> Result<(String, String)> {
+    pub fn start(&self, consent: &str, h: &HeaderMap) -> Result<(String, String, Hash)> {
         self.start_inner(consent, h, None)
     }
 
@@ -333,7 +333,7 @@ impl OidcLogin {
         h: &HeaderMap,
         raw_session: &str,
         proof: crate::account_auth::LoginProof,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, Hash)> {
         self.start_inner(
             "__account_link__",
             h,
@@ -350,7 +350,7 @@ impl OidcLogin {
         consent: &str,
         h: &HeaderMap,
         link: Option<LinkFlow>,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, Hash)> {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let (url, state, nonce) = self
             .client
@@ -369,8 +369,9 @@ impl OidcLogin {
             i.flows.retain(|_, f| f.browser != b);
         }
         ensure!(i.flows.len() < MAX, "too many OIDC transactions");
+        let state_hash = digest(state.secret());
         i.flows.insert(
-            digest(state.secret()),
+            state_hash,
             LoginFlow {
                 browser: digest(&browser),
                 consent: consent.into(),
@@ -389,8 +390,17 @@ impl OidcLogin {
                 300,
                 self.secure_cookies,
             ),
+            state_hash,
         ))
     }
+    pub(crate) fn has_pending_flow(&self, hash: &Hash) -> bool {
+        self.inner.lock().unwrap().flows.contains_key(hash)
+    }
+
+    pub(crate) fn discard_pending_flow(&self, hash: &Hash) {
+        self.inner.lock().unwrap().flows.remove(hash);
+    }
+
     pub async fn finish(&self, h: &HeaderMap, state: &str, code: &str) -> Result<(String, String)> {
         let browser = cookie(h, self.flow_cookie()).context("missing login cookie")?;
         let key = digest(state);

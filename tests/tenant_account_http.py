@@ -344,9 +344,42 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     return self.do_open(ClusterPeerConnection,request,context=self._context)
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
-            from cluster_route_matrix import execute as cluster_execute
-            cluster_execute(req,peer_req,lambda:launch(cluster_env,f'127.0.0.1:{peer_port}'),stop,
-                            issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check)
+            peer=launch(cluster_env,f'127.0.0.1:{peer_port}')
+            try:
+                # OIDC authorization starts on A, but completes on B. Wrong
+                # browser cookie cannot consume the actual state.
+                st,_,h=req('/signin/dashboard');assert st==303
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                target=urllib.parse.urlparse(h['Location'])
+                op={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,old_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                check('cluster OAuth wrong browser cannot consume real Google state',peer_req(path,headers={'Cookie':'__Secure-aic_oidc_flow=wrong'})[0]==401)
+                st,_,h=peer_req(path,headers={'Cookie':flow});assert st==303
+                C=cookie(h,'__Host-aic_oidc_session')
+                check('cluster Google callback on peer preserves cookie and canonical redirect',h['Location']=='/' and session(C)['authenticated'])
+                check('cluster OIDC state replay rejected',req(path,headers={'Cookie':flow})[0]==401)
+                # Consent and code remain on A, with resume, decision and
+                # exchange all arriving via the other actual HTTPS socket.
+                ident,csrf2,params,v=consent(A,client)
+                st,b,_=peer_req('/authorize/resume?'+urllib.parse.urlencode({'consent_id':ident}),headers={'Cookie':A})
+                check('cluster consent resumes on peer',st==200 and ident in b['raw'])
+                bad={'consent_id':ident,'csrf':csrf2,'decision':'allow'}
+                st,_,_=peer_req('/authorize/browser-decision',form=bad,headers={'Cookie':B,'Origin':issuer})
+                check('foreign browser cannot consume cluster consent',st in (400,403))
+                st,_,h=peer_req('/authorize/browser-decision',form=bad,headers={'Cookie':A,'Origin':issuer})
+                assert st in (302,303)
+                out=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+                check('cluster consent decision preserved exact client state',out['state']==[params['state']])
+                form={'grant_type':'authorization_code','client_id':client,'redirect_uri':params['redirect_uri'],'resource':resource,'code':out['code'][0],'code_verifier':v}
+                st,b,_=peer_req('/token',form=form)
+                check('cluster PKCE code exchange on other HTTPS node',st==200 and introspect(b['access_token'])['active'])
+                check('cluster code replay refused at original node',req('/token',form=form)[0]==400)
+                from cluster_route_matrix import execute as cluster_execute
+                cluster_execute(req,peer_req,lambda:peer,stop,
+                                issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check)
+            finally:
+                if peer.poll() is None:stop(peer)
             raise SystemExit(0)
         proc=launch(base)
         st,_,h=google(old_subject);check('legacy signed Google owner creates existing browser session',st==303)

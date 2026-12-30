@@ -503,7 +503,7 @@ impl NamedServer {
             let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
             (issuer, oauth, relay)
         };
-        let (router, forwarder) = issuer
+        let (router, forwarders) = issuer
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
         drop(cluster_startup);
@@ -523,7 +523,7 @@ impl NamedServer {
             )
             .await
         };
-        if let Some(forwarder) = forwarder {
+        for forwarder in forwarders {
             forwarder.abort();
         }
         served
