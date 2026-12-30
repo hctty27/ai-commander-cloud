@@ -149,6 +149,22 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "shared_space_oidc_mail",
+        &["issuer", "subject", "account_id", "email", "verified"],
+    ),
+    (
+        "shared_space_member_revocations",
+        &["space_id", "account_id", "revoked_revision"],
+    ),
+    (
+        "shared_space_invitation_clock",
+        &["space_id", "revision"],
+    ),
+    (
+        "shared_space_invitation_order",
+        &["token_hash", "space_id", "revision"],
+    ),
+    (
         "shared_space_audit",
         &[
             "id",
@@ -297,9 +313,12 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
+        if !actual.iter().any(|v| matches!(v.as_str(), "shared_space_oidc_mail" | "shared_space_member_revocations" | "shared_space_invitation_clock" | "shared_space_invitation_order")) {
+            expected.retain(|v| !matches!(v.as_str(), "shared_space_oidc_mail" | "shared_space_member_revocations" | "shared_space_invitation_clock" | "shared_space_invitation_order"));
+        }
         if !actual.iter().any(|v| v.starts_with("shared_space_device_")) {
             expected.retain(|v| !v.starts_with("shared_space_device_") && v != "shared_space_consent_audit");
-        } else if !actual.contains("shared_space_device_consents") && !actual.contains("shared_space_consent_audit") {
+        } else if !actual.iter().any(|v| v == "shared_space_device_consents" || v == "shared_space_consent_audit") {
             expected.retain(|v| v != "shared_space_device_consents" && v != "shared_space_consent_audit");
         }
     }
@@ -328,6 +347,17 @@ fn owned_rows(c: &Connection, auth: bool) -> Result<()> {
         ensure!(
             c.query_row(q, [], |r| r.get::<_, i64>(0))? == 0,
             "unowned SQLite record"
+        );
+    }
+    if auth && c.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_space_oidc_mail'")?.exists([])? {
+        ensure!(
+            c.query_row(
+                "SELECT count(*) FROM shared_space_oidc_mail p
+                 LEFT JOIN tenant_oidc_identities i ON i.issuer=p.issuer AND i.subject=p.subject AND i.account_id=p.account_id
+                 WHERE i.account_id IS NULL OR p.verified<=0",
+                [], |r| r.get::<_,i64>(0)
+            )? == 0,
+            "OIDC shared invitation proof account mismatch"
         );
     }
     Ok(())

@@ -39,6 +39,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     oidc_client='synthetic-oidc-tenant';oidc_secret=secrets.token_urlsafe(32);introspection=secrets.token_urlsafe(32)
     static_client='tenant-static-client';introspector='tenant-introspector'
     codes={}
+    claim_email={}
+    claim_verified={}
     class Provider(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def send_json(self,value,status=200):
@@ -46,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             self.send_response(status);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body)
         def do_GET(self):
             if self.path=='/.well-known/openid-configuration':
-                self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':provider+'/jwks','response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid'],'code_challenge_methods_supported':['S256']})
+                self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':provider+'/jwks','response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid','email'],'code_challenge_methods_supported':['S256']})
             elif self.path=='/jwks':
                 self.send_json({'keys':[{'kty':'RSA','kid':'fixture','use':'sig','alg':'RS256','n':b64(modulus),'e':'AQAB'}]})
             else:self.send_error(404)
@@ -62,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             now=int(time.time());access=secrets.token_urlsafe(32)
             # Both signed subjects intentionally claim identical verified email.
             # The application must never join them by email.
-            claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':email,'email_verified':True}
+            claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':claim_email.get(subject,email),'email_verified':claim_verified.get(subject,True)}
             jwt=b64(json.dumps({'alg':'RS256','typ':'JWT','kid':'fixture'}).encode())+'.'+b64(json.dumps(claims).encode())
             sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(key)],input=jwt.encode())
             self.send_json({'access_token':access,'token_type':'Bearer','expires_in':300,'id_token':jwt+'.'+b64(sig)})
@@ -328,6 +330,40 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('owner cannot leave his own space',account(space_path+'/'+space+'/leave',{},cs=A,csrf=currentA['csrf'])[0]==404)
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
         check('new invitation creates new membership and member may leave',account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+
+        # Same signed email on two distinct accounts is never an account merge
+        # or an unambiguous invitation target. Old Google-only session obtains
+        # fresh verified claims only through the actual OIDC callback.
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        st,ambiguous,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        check('two exact account identities with the same verified email cannot redeem ambiguous invitation',
+              account(space_path+'/accept',{'token':ambiguous['token']},cs=B,csrf=bcsrf)[0]==404)
+        distinct='synthetic-google-only@example.invalid'
+        claim_email[old_subject]=distinct
+        time.sleep(1.05) # distinct signed issue time for a changed provider claim
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        check('fresh signed distinct Google claim removes ambiguity without merging accounts',
+              account(space_path+'/accept',{'token':ambiguous['token']},cs=B,csrf=bcsrf)[0]==200)
+        assert account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200
+        st,google_space,_=account(space_path,{'name':'Google only member'},cs=B,csrf=bcsrf);assert st==200
+        google_space=google_space['id']
+        st,target,_=account(space_path+'/'+google_space+'/invite',{'email':distinct},cs=B,csrf=bcsrf);assert st==200
+        check('existing Google-only account may join by exact verified signed email',
+              account(space_path+'/accept',{'token':target['token']},cs=signed_a,csrf=signed_csrf)[0]==200)
+        assert account(space_path+'/'+google_space+'/leave',{},cs=signed_a,csrf=signed_csrf)[0]==200
+        st,target,_=account(space_path+'/'+google_space+'/invite',{'email':distinct},cs=B,csrf=bcsrf);assert st==200
+        claim_verified[old_subject]=False
+        time.sleep(1.05)
+        st,_,h=google(old_subject);assert st==303
+        signed_a=cookie(h,'__Host-aic_oidc_session')
+        signed_csrf=session(signed_a)['csrf']
+        check('fresh unverified provider email cannot redeem invitation',
+              account(space_path+'/accept',{'token':target['token']},cs=signed_a,csrf=signed_csrf)[0]==404)
+        claim_email.pop(old_subject,None);claim_verified.pop(old_subject,None)
 
         check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
         # Real named HTTPS sessions + exact cookies, synthetic expiry only.

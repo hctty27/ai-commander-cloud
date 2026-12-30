@@ -75,7 +75,7 @@ pub(crate) fn shared_projection(
         }
     }
     for spaces in devices.values_mut() {
-        spaces.sort_by(|a,b| (&a.name,a.id).cmp(&(&b.name,b.id)));
+        spaces.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
     }
     devices
 }
@@ -197,8 +197,12 @@ impl<'a> SharedSpaces<'a> {
         let rows = self
             .conn
             .prepare(
-                "SELECT m.account_id,e.email,m.joined FROM shared_space_members m
-             LEFT JOIN local_account_mail e ON e.account_id=m.account_id
+                "SELECT m.account_id,COALESCE(e.email,(
+                 SELECT p.email FROM shared_space_oidc_mail p JOIN tenant_oidc_identities i
+                 ON i.issuer=p.issuer AND i.subject=p.subject AND i.account_id=p.account_id
+                 WHERE p.account_id=m.account_id AND p.verified>0 ORDER BY p.verified DESC,p.email LIMIT 1
+             )),m.joined FROM shared_space_members m
+             LEFT JOIN local_account_mail e ON e.account_id=m.account_id AND e.verified>0
              WHERE m.space_id=?1 ORDER BY m.joined,m.account_id",
             )?
             .query_map([space.to_string()], |r| {
@@ -239,6 +243,12 @@ impl<'a> SharedSpaces<'a> {
                 expiry
             ],
         )?;
+        let revision = Self::next_invitation_revision(&tx, space)?;
+        tx.execute(
+            "INSERT INTO shared_space_invitation_order(token_hash,space_id,revision)
+             VALUES(?1,?2,?3)",
+            params![token_hash(&raw), space.to_string(), revision],
+        )?;
         Self::audit(&tx, space, actor, None, "invite", now)?;
         tx.commit()?;
         Ok(Some(raw))
@@ -256,10 +266,22 @@ impl<'a> SharedSpaces<'a> {
         let hashed = token_hash(raw);
         let space: Option<String> = tx
             .query_row(
-                "SELECT i.space_id FROM shared_space_invites i
-             JOIN local_account_mail m ON m.email=i.email
-             WHERE i.token_hash=?1 AND m.account_id=?2 AND m.verified>0 AND i.created<=?3 AND i.expires>?3
-               AND i.consumed IS NULL AND i.revoked IS NULL",
+                "WITH verified_mail(account_id,email) AS (
+                   SELECT account_id,email FROM local_account_mail WHERE verified>0
+                   UNION
+                   SELECT p.account_id,p.email FROM shared_space_oidc_mail p
+                   JOIN tenant_oidc_identities oidc ON oidc.issuer=p.issuer
+                     AND oidc.subject=p.subject AND oidc.account_id=p.account_id
+                   WHERE p.verified>0
+                 )
+                 SELECT i.space_id FROM shared_space_invites i
+                 JOIN shared_space_invitation_order o ON o.token_hash=i.token_hash AND o.space_id=i.space_id
+                 WHERE i.token_hash=?1 AND i.created<=?3 AND i.expires>?3
+                   AND i.consumed IS NULL AND i.revoked IS NULL
+                   AND EXISTS(SELECT 1 FROM verified_mail p WHERE p.email=i.email AND p.account_id=?2)
+                   AND NOT EXISTS(SELECT 1 FROM verified_mail p WHERE p.email=i.email AND p.account_id<>?2)
+                   AND NOT EXISTS(SELECT 1 FROM shared_space_member_revocations r
+                     WHERE r.space_id=i.space_id AND r.account_id=?2 AND r.revoked_revision>=o.revision)",
                 params![&hashed, actor.db(), now],
                 |r| r.get(0),
             )
@@ -410,7 +432,8 @@ impl<'a> SharedSpaces<'a> {
         let SharedSpaceConsentDecision::Approved {
             request_id,
             consent,
-        } = decision else {
+        } = decision
+        else {
             return Ok(false);
         };
         if consent.owner_account_id != owner.as_uuid()
@@ -425,8 +448,12 @@ impl<'a> SharedSpaces<'a> {
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              WHERE r.space_id=?1 AND r.device_id=?2 AND r.owner_account_id=?3
                AND r.share_epoch=?4 AND r.revoked IS NULL)",
-            params![consent.space_id.to_string(), consent.device_id.to_string(), owner.db(),
-                consent.share_epoch.to_string()],
+            params![
+                consent.space_id.to_string(),
+                consent.device_id.to_string(),
+                owner.db(),
+                consent.share_epoch.to_string()
+            ],
             |r| r.get(0),
         )?;
         if !valid {
@@ -507,10 +534,13 @@ impl<'a> SharedSpaces<'a> {
             return Ok(false);
         }
         let tx = self.conn.unchecked_immediate_transaction()?;
-        let current_json: Option<String> = tx.query_row(
-            "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
-            [consent.share_epoch.to_string()], |r| r.get(0),
-        ).optional()?;
+        let current_json: Option<String> = tx
+            .query_row(
+                "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
+                [consent.share_epoch.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
         let Some(current_json) = current_json else {
             return Ok(false);
         };
@@ -521,14 +551,21 @@ impl<'a> SharedSpaces<'a> {
             "UPDATE shared_space_device_requests SET revoked=?1
              WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
                AND share_epoch=?5 AND revoked IS NULL",
-            params![now,consent.space_id.to_string(),consent.device_id.to_string(),
-                owner.db(),consent.share_epoch.to_string()],
+            params![
+                now,
+                consent.space_id.to_string(),
+                consent.device_id.to_string(),
+                owner.db(),
+                consent.share_epoch.to_string()
+            ],
         )? == 1;
         if !changed {
             return Ok(false);
         }
-        tx.execute("DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
-            [consent.share_epoch.to_string()])?;
+        tx.execute(
+            "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
+            [consent.share_epoch.to_string()],
+        )?;
         Self::consent_audit(&tx, owner, consent, "local_revoke", now)?;
         tx.commit()?;
         Ok(true)
@@ -603,6 +640,82 @@ impl<'a> SharedSpaces<'a> {
         Ok(())
     }
 
+    fn next_invitation_revision(conn: &Connection, space: Uuid) -> Result<i64> {
+        conn.execute(
+            "INSERT INTO shared_space_invitation_clock(space_id,revision) VALUES(?1,0)
+             ON CONFLICT(space_id) DO NOTHING",
+            [space.to_string()],
+        )?;
+        ensure!(conn.execute(
+            "UPDATE shared_space_invitation_clock SET revision=revision+1
+             WHERE space_id=?1 AND revision<9223372036854775807",
+            [space.to_string()],
+        )? == 1, "shared space invitation revision exhausted");
+        conn.query_row(
+            "SELECT revision FROM shared_space_invitation_clock WHERE space_id=?1",
+            [space.to_string()],
+            |r| r.get(0),
+        )
+    }
+
+    fn record_member_removal(
+        conn: &Connection,
+        space: Uuid,
+        member: AccountId,
+    ) -> Result<()> {
+        let revision = Self::next_invitation_revision(conn, space)?;
+        conn.execute(
+            "INSERT INTO shared_space_member_revocations(space_id,account_id,revoked_revision)
+             VALUES(?1,?2,?3) ON CONFLICT(space_id,account_id) DO UPDATE
+             SET revoked_revision=excluded.revoked_revision
+             WHERE shared_space_member_revocations.revoked_revision<excluded.revoked_revision",
+            params![space.to_string(), member.db(), revision],
+        )?;
+        Ok(())
+    }
+
+    // Only the already verified OIDC callback may call this after resolving
+    // the exact issuer/subject mapping. This never links accounts by email.
+    pub(crate) fn record_oidc_mail(
+        &self,
+        account: AccountId,
+        issuer: &str,
+        subject: &str,
+        email: Option<&EmailAddress>,
+        now: i64,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities
+             WHERE issuer=?1 AND subject=?2 AND account_id=?3)",
+            params![issuer, subject, account.db()],
+            |r| r.get(0),
+        )?;
+        ensure!(known, "OIDC proof does not match an exact linked account");
+        ensure!(now > 0, "invalid signed OIDC claim issue time");
+        let previous: Option<String> = tx.query_row(
+            "SELECT account_id FROM shared_space_oidc_mail WHERE issuer=?1 AND subject=?2",
+            params![issuer,subject],
+            |r| r.get(0),
+        ).optional()?;
+        ensure!(previous.as_deref().is_none_or(|id| id == account.db()), "OIDC proof account conflict");
+        // Persist a NULL tombstone for missing or unverified email. An older
+        // signed callback cannot overwrite a newer claim. Different claims
+        // at the same signed issue time fail closed until a newer token.
+        tx.execute(
+            "INSERT INTO shared_space_oidc_mail(issuer,subject,account_id,email,verified)
+             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(issuer,subject) DO UPDATE
+             SET email=CASE WHEN excluded.verified>shared_space_oidc_mail.verified THEN excluded.email
+                       WHEN excluded.email=shared_space_oidc_mail.email THEN excluded.email
+                       ELSE NULL END,verified=excluded.verified
+             WHERE shared_space_oidc_mail.account_id=excluded.account_id
+               AND shared_space_oidc_mail.verified<=excluded.verified",
+            params![issuer,subject,account.db(),email.map(EmailAddress::as_str),now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn leave(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
         // Owner cannot leave without transferring ownership (not supported).
         let tx = self.conn.unchecked_immediate_transaction()?;
@@ -611,10 +724,16 @@ impl<'a> SharedSpaces<'a> {
             params![space.to_string(), actor.db()],
         )? == 1;
         if changed {
+            Self::record_member_removal(&tx, space, actor)?;
             tx.execute(
                 "UPDATE shared_space_invites SET revoked=?1 WHERE space_id=?2
                  AND consumed IS NULL AND revoked IS NULL
-                 AND email IN (SELECT email FROM local_account_mail WHERE account_id=?3)",
+                 AND email IN (
+                    SELECT email FROM local_account_mail WHERE account_id=?3 AND verified>0
+                    UNION SELECT p.email FROM shared_space_oidc_mail p JOIN tenant_oidc_identities i
+                      ON i.issuer=p.issuer AND i.subject=p.subject AND i.account_id=p.account_id
+                      WHERE p.account_id=?3 AND p.verified>0
+                 )",
                 params![now, space.to_string(), actor.db()],
             )?;
             Self::audit(&tx, space, actor, Some(actor), "leave", now)?;
@@ -640,10 +759,16 @@ impl<'a> SharedSpaces<'a> {
         )? == 1;
         if changed {
             // An older unredeemed invitation must not restore removed access.
+            Self::record_member_removal(&tx, space, member)?;
             tx.execute(
                 "UPDATE shared_space_invites SET revoked=?1 WHERE space_id=?2
                  AND consumed IS NULL AND revoked IS NULL
-                 AND email IN (SELECT email FROM local_account_mail WHERE account_id=?3)",
+                 AND email IN (
+                    SELECT email FROM local_account_mail WHERE account_id=?3 AND verified>0
+                    UNION SELECT p.email FROM shared_space_oidc_mail p JOIN tenant_oidc_identities i
+                      ON i.issuer=p.issuer AND i.subject=p.subject AND i.account_id=p.account_id
+                      WHERE p.account_id=?3 AND p.verified>0
+                 )",
                 params![now, space.to_string(), member.db()],
             )?;
             Self::audit(&tx, space, actor, Some(member), "remove", now)?;
@@ -694,12 +819,20 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     let second = store.request_device(two, owner, device, 13)?.unwrap();
     assert_ne!(request, second);
     assert!(store.requested_devices(space, member)?.is_none());
-    assert!(store.member_device_access(member, Some(device), None)?.is_empty());
+    assert!(
+        store
+            .member_device_access(member, Some(device), None)?
+            .is_empty()
+    );
     let stamp = FamilyStamp {
         device_id: device,
         access_grant: crate::wire::AccessGrant::new(
-            crate::wire::AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 1, "a".repeat(64),
-        ).unwrap(),
+            crate::wire::AccessMode::FullCurrentAccountV1,
+            Uuid::new_v4(),
+            1,
+            "a".repeat(64),
+        )
+        .unwrap(),
         session_generation: Uuid::new_v4(),
     };
     assert!(store.pending_device_consents(foreign, &stamp)?.is_empty());
@@ -733,17 +866,31 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     let filtered = shared_projection(grants, Some("Another space"));
     assert_eq!(filtered.get(&device).unwrap().len(), 1);
     assert_eq!(filtered.get(&device).unwrap()[0].id, two);
-    assert_eq!(store.member_device_access(member, Some(device), Some(space))?.len(), 1);
-    assert!(store.member_device_access(foreign, Some(device), None)?.is_empty());
+    assert_eq!(
+        store
+            .member_device_access(member, Some(device), Some(space))?
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .member_device_access(foreign, Some(device), None)?
+            .is_empty()
+    );
     assert!(!store.cancel_device(space, member, device, request, 14)?);
     assert!(store.cancel_device(space, owner, device, request, 14)?);
     assert!(store.requested_devices(space, owner)?.unwrap().is_empty());
     assert_eq!(store.requested_devices(two, owner)?.unwrap().len(), 1);
     let stale = approved.iter().find(|c| c.space_id == space).unwrap();
-    assert!(!store.activate_device_consent(owner, &stamp, &SharedSpaceConsentDecision::Approved {
-        request_id: stale.share_epoch,
-        consent: stale.clone(),
-    }, 15)?);
+    assert!(!store.activate_device_consent(
+        owner,
+        &stamp,
+        &SharedSpaceConsentDecision::Approved {
+            request_id: stale.share_epoch,
+            consent: stale.clone(),
+        },
+        15
+    )?);
     let newer = store.request_device(space, owner, device, 15)?.unwrap();
     assert_ne!(request, newer);
     assert!(!store.cancel_device(space, owner, device, request, 15)?);
@@ -754,16 +901,52 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.accept(member, &pending, 16)?.is_none());
     assert!(store.role(space, member)?.is_none());
     assert_eq!(store.role(two, member)?, Some(Role::Member));
-    assert_eq!(store.member_device_access(member, Some(device), None)?.len(), 1);
+    assert_eq!(
+        store
+            .member_device_access(member, Some(device), None)?
+            .len(),
+        1
+    );
     let sibling = approved.iter().find(|c| c.space_id == two).unwrap();
     assert!(store.revoke_local_consent(owner, &stamp, sibling, 16)?);
-    assert!(store.member_device_access(member, Some(device), None)?.is_empty());
+    assert!(
+        store
+            .member_device_access(member, Some(device), None)?
+            .is_empty()
+    );
     assert!(store.leave(two, member, 17)?);
     assert!(store.role(two, member)?.is_none());
     assert!(!store.leave(two, owner, 17)?);
     let expired = store.invite(space, owner, &mail, 20)?.unwrap();
     assert!(store.accept(member, &expired, 920)?.is_none());
     assert_eq!(store.role(space, owner)?, Some(Role::Owner));
+    let provider = "https://oidc.example.invalid";
+    let subject = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO tenant_oidc_identities(issuer,subject,account_id) VALUES(?1,?2,?3)",
+        params![provider, &subject, foreign.db()],
+    )?;
+    let google_mail = EmailAddress::parse(&format!("google-{}@example.invalid",Uuid::new_v4()))?;
+    let proof_space = store.create(member, "Google-only invitation", 30)?;
+    let proof = store.invite(proof_space, member, &google_mail, 30)?.unwrap();
+    assert!(store.accept(foreign, &proof, 31)?.is_none());
+    assert!(store.record_oidc_mail(member, provider, &subject, Some(&google_mail), 31).is_err());
+    store.record_oidc_mail(foreign, provider, &subject, Some(&google_mail), 31)?;
+    assert_eq!(store.accept(foreign, &proof, 31)?, Some(proof_space));
+    let old_proof = store.invite(proof_space, member, &google_mail, 32)?.unwrap();
+    store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 32)?;
+    assert!(store.remove(proof_space, member, foreign, 32)?);
+    store.record_oidc_mail(foreign, provider, &subject, Some(&google_mail), 33)?;
+    assert!(store.accept(foreign, &old_proof, 33)?.is_none());
+    let renewed_proof = store.invite(proof_space, member, &google_mail, 32)?.unwrap();
+    assert_eq!(store.accept(foreign, &renewed_proof, 32)?, Some(proof_space));
+    let ambiguous = store.invite(space, owner, &mail, 33)?.unwrap();
+    store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 34)?;
+    assert!(store.accept(member, &ambiguous, 34)?.is_none());
+    assert!(store.accept(foreign, &ambiguous, 34)?.is_none());
+    store.record_oidc_mail(foreign, provider, &subject, None, 35)?;
+    store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 34)?;
+    assert_eq!(store.accept(member, &ambiguous, 35)?, Some(space));
     Ok(())
 }
 
@@ -777,7 +960,8 @@ mod tests {
         conn.enable_foreign_keys()?;
         conn.execute_batch(
             "CREATE TABLE local_accounts(id TEXT PRIMARY KEY,created BIGINT,auth_version BIGINT);
-             CREATE TABLE local_account_mail(email TEXT PRIMARY KEY,account_id TEXT UNIQUE REFERENCES local_accounts(id),verified BIGINT,password_phc TEXT);",
+             CREATE TABLE local_account_mail(email TEXT PRIMARY KEY,account_id TEXT UNIQUE REFERENCES local_accounts(id),verified BIGINT,password_phc TEXT);
+             CREATE TABLE tenant_oidc_identities(issuer TEXT NOT NULL,subject TEXT NOT NULL,account_id TEXT NOT NULL REFERENCES local_accounts(id),PRIMARY KEY(issuer,subject));",
         )?;
         exercise(&conn)
     }

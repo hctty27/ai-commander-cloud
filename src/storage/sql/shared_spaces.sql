@@ -74,3 +74,32 @@ CREATE TABLE IF NOT EXISTS shared_space_consent_audit(
     created BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shared_space_consent_audit_space ON shared_space_consent_audit(space_id,created,id);
+-- Verified provider email claims only; this is neither an account linking
+-- table nor a sign-in credential. Multiple accounts may have the same email;
+-- invitation acceptance rejects ambiguous proof instead of merging identities.
+CREATE TABLE IF NOT EXISTS shared_space_oidc_mail(
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    email TEXT,
+    verified BIGINT NOT NULL,
+    PRIMARY KEY(issuer,subject),
+    FOREIGN KEY(issuer,subject) REFERENCES tenant_oidc_identities(issuer,subject)
+);
+CREATE INDEX IF NOT EXISTS shared_space_oidc_mail_email ON shared_space_oidc_mail(email,account_id);
+CREATE TABLE IF NOT EXISTS shared_space_member_revocations(
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    revoked_revision BIGINT NOT NULL,
+    PRIMARY KEY(space_id,account_id)
+);
+-- Monotonic per-space revision avoids same-second revoke/re-invite races.
+CREATE TABLE IF NOT EXISTS shared_space_invitation_clock(
+    space_id TEXT PRIMARY KEY REFERENCES shared_spaces(id),
+    revision BIGINT NOT NULL CHECK(revision>=0)
+);
+CREATE TABLE IF NOT EXISTS shared_space_invitation_order(
+    token_hash TEXT PRIMARY KEY REFERENCES shared_space_invites(token_hash),
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    revision BIGINT NOT NULL CHECK(revision>0)
+);

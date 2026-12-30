@@ -221,6 +221,19 @@ impl AuthDb {
         f(&crate::shared_spaces::SharedSpaces::initialized(&self.conn))
     }
 
+    pub(crate) fn record_shared_space_oidc_mail(
+        &self,
+        account: AccountId,
+        issuer: &str,
+        subject: &str,
+        email: Option<&crate::account_auth::EmailAddress>,
+        now: i64,
+    ) -> Result<()> {
+        self.with_shared_spaces(|store| {
+            store.record_oidc_mail(account, issuer, subject, email, now)
+        })
+    }
+
     pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
         self.checked_tenant()?;
         self.conn.query_row(
