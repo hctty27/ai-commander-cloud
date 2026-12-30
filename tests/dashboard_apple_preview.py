@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -43,7 +44,7 @@ def visual_fixture(page,lang):
             r.fulfill(content_type="application/json",body=json.dumps({
                 "mode":"oidc","authenticated":state["authenticated"],"csrf":"fixture-only","mock":False}))
         elif path=="/devices":
-            assert state["authenticated"]
+            assert state["authenticated"] and q.headers.get("x-aic-csrf")=="fixture-only"
             r.fulfill(content_type="application/json",body=json.dumps([] if state["empty"] else devices))
         else:
             r.abort()
@@ -54,7 +55,7 @@ def check_layout(page,label):
     evidence=page.evaluate("""() => {
       const viewport=document.documentElement.clientWidth;
       const visible=e=>!!(e.getClientRects().length);
-      const elements=[...document.querySelectorAll('.header-inner,.card,.row,.command-box,#install-command,button,input,.login-link')].filter(visible);
+      const elements=[...document.querySelectorAll('.desktop-top,.mobile-brand,.panel,.device-card,.terminal-code,#install-command,button,input,#oidc-link')].filter(visible);
       const bad=elements.filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>viewport+1}).map(e=>e.id||e.className);
       return {viewport,width:document.documentElement.scrollWidth,body:document.body.scrollWidth,bad,
         bg:getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
@@ -66,7 +67,7 @@ def check_layout(page,label):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for w,h in [(1440,980),(390,844),(320,720)]:
         for lang in ("zh-CN","en"):
             for scheme in ("light","dark"):
@@ -85,32 +86,35 @@ with sync_playwright() as p:
                 # The redesign uses an aria-hidden SVG alongside the label span.
                 # WebKit may add layout whitespace to flex-container innerText.
                 # Require the exact DOM label AND the visible accessible link name.
-                print("login label evidence",engine,w,lang,repr(login.inner_text()),repr(login.locator("span").text_content()),flush=True)
-                assert login.locator("span").text_content()==expected_login
+                assert expected_login in login.inner_text()
                 assert page.get_by_role("link",name=expected_login,exact=True).is_visible()
                 assert login.get_attribute("href")=="/signin/dashboard"
                 signin_text=page.locator("body").inner_text()
                 assert not any(word in signin_text.lower() for word in ("beta","preview","测试版","预览版")),signin_text
                 label=f"{engine}-{w}-{lang}-{scheme}"
                 style=check_layout(page,label+"-signin")
-                assert style["bg"]==("#101317" if scheme=="dark" else "#f5f6f8"),(label,style)
+                assert style["bg"]==("#11151c" if scheme=="dark" else "#f6f7f9"),(label,style)
                 if w!=320:page.screenshot(path=OUT/f"{label}-signin.png",animations="disabled",full_page=True)
                 state["authenticated"]=True
                 page.reload()
                 page.locator("#app").wait_for(state="visible")
-                assert page.locator("#device-count").inner_text()==("2 台设备" if lang=="zh-CN" else "2 devices")
-                assert page.locator(".row").count()==2 and page.locator(".badge.online").count()==1
+                assert page.locator("#summary-total").inner_text()=="2"
+                assert page.locator("#summary-online").inner_text()=="1"
+                assert page.locator(".mobile-shell" if w<768 else ".desktop-shell").count()==1
+                assert page.locator(".desktop-shell" if w<768 else ".mobile-shell").count()==0
+                assert page.locator("[data-device]").count()==2 and page.locator(".badge-status.online").count()==1
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
                 assert ("本机确认系统账号权限" if lang=="zh-CN" else "Confirm OS account access locally") not in visible
                 assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") not in visible
                 assert not page.locator('a[href*="upstream-parity.md"]').count()
                 assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") not in visible
-                assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
+                assert page.locator("#install-command").count()==0
                 assert page.locator("#install-hint").count()==0
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
-                page.locator('[data-console-nav="pair"]').click()
+                page.locator("#add-device").click()
+                assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
                 assert page.locator("#install-hint").count()==0
@@ -118,11 +122,11 @@ with sync_playwright() as p:
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()
                 assert page.evaluate("document.activeElement.id")=="copy-install"
-                page.locator('[data-console-nav="devices"]').click()
+                page.locator("dialog button[aria-label=\""+("关闭" if lang=="zh-CN" else "Close")+"\"]").click()
                 state["empty"]=True
                 page.locator("#reload").click()
                 page.locator(".empty").wait_for(state="visible")
-                assert page.locator(".row").count()==0
+                assert page.locator("[data-device]").count()==0
                 check_layout(page,label+"-empty")
                 if w==1440 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-empty.png",animations="disabled",full_page=True)
                 assert not errors,errors

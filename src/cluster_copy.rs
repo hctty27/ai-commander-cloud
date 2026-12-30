@@ -189,6 +189,7 @@ async fn open_remote_sink(
         grant,
         endpoints: vec![endpoint],
         remote_copy_pair: pair,
+        shared_http: false,
         cluster_work: Mutex::new(ClusterTransferWork::Active(guard)),
         lease: Mutex::new(Lease::new(Instant::now())),
         capability: Mutex::new(Capability::new(&key)),

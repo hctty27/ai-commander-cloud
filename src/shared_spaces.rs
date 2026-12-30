@@ -158,6 +158,66 @@ impl<'a> SharedSpaces<'a> {
         store.cluster_binding_current(owner, device, grant, route)
     }
 
+    /// Native consent exchanges already carry the exact authenticated route.
+    /// In cluster mode the mutation holds request/receipt locks (where
+    /// applicable) and the physical device/route/binding fence through commit.
+    /// A heartbeat can advance the route lease between those checks; using the
+    /// generic SERIALIZABLE snapshot would abort a valid native probe and close
+    /// its socket. READ COMMITTED locking reads recheck the current exact
+    /// generation/fence after waiting, without retrying a mutation or relaxing
+    /// any receipt predicate. Browser and non-cluster writes retain their
+    /// existing transaction isolation.
+    fn native_mutation_transaction(&self) -> Result<crate::storage::Transaction<'_>> {
+        if self.native_route.is_some() {
+            if let Some(tx) = self.conn.cluster_authority_transaction()? {
+                return Ok(tx);
+            }
+        }
+        self.conn.unchecked_immediate_transaction()
+    }
+
+    /// Shared access readers lock the membership/space/request/receipt before
+    /// physical device/route rows. Mutations must acquire the same exact
+    /// request then receipt before native_guard, never device then request.
+    /// Negative old-epoch acknowledgements may legitimately have no live
+    /// request; their durable tombstone is checked by the caller separately.
+    fn lock_share_mutation(
+        conn: &Connection,
+        space: Uuid,
+        owner: AccountId,
+        device: Uuid,
+        epoch: Uuid,
+    ) -> Result<bool> {
+        if !conn.is_shared_cluster() {
+            return Ok(true);
+        }
+        let request = conn
+            .query_row(
+                "SELECT share_epoch FROM shared_space_device_requests
+             WHERE space_id=?1 AND owner_account_id=?2 AND device_id=?3 AND share_epoch=?4
+             FOR UPDATE",
+                params![
+                    space.to_string(),
+                    owner.db(),
+                    device.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if request.is_none() {
+            return Ok(false);
+        }
+        // The request row is already held exclusively, so no concurrent
+        // activation/epoch replacement can insert a new matching receipt.
+        let _ = conn.query_row(
+            "SELECT receipt_id FROM shared_space_device_consents WHERE share_epoch=?1 FOR UPDATE",
+            [epoch.to_string()],
+            |r| r.get::<_, String>(0),
+        ).optional()?;
+        Ok(true)
+    }
+
     fn audit(
         conn: &Connection,
         space: Uuid,
@@ -582,7 +642,7 @@ impl<'a> SharedSpaces<'a> {
         owner: AccountId,
         revoke: &NativeMemberRevoke,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !self.native_guard(
             &tx,
             owner,
@@ -640,7 +700,7 @@ impl<'a> SharedSpaces<'a> {
         if !request.valid() || request.owner_account_id != owner.as_uuid() {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !self.native_guard(
             &tx,
             owner,
@@ -797,7 +857,17 @@ impl<'a> SharedSpaces<'a> {
         {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
+        if !Self::lock_share_mutation(
+            &tx,
+            consent.space_id,
+            owner,
+            consent.device_id,
+            consent.share_epoch,
+        )? {
+            return Ok(false);
+        }
+
         if !(self.native_guard(&tx, owner, current.device_id, &current.access_grant)?) {
             return Ok(false);
         }
@@ -852,22 +922,41 @@ impl<'a> SharedSpaces<'a> {
         device: Option<Uuid>,
         space: Option<Uuid>,
     ) -> Result<Vec<MemberDeviceAccess>> {
-        let lock = if self.conn.is_shared_cluster() {
-            " FOR SHARE OF m,s,r,c"
+        let sql = if self.conn.is_shared_cluster() {
+            // Do not let a planner's multi-table rowmark order invert the
+            // mutation order. All candidate row locks are held through the
+            // same transaction; a concurrent revoke is rechecked by PG's
+            // READ COMMITTED locking SELECT before a receipt can be used.
+            "WITH members AS MATERIALIZED (
+                SELECT s.id AS space_id,s.name,s.owner_account_id,m.epoch AS member_epoch
+                FROM shared_space_members m JOIN shared_spaces s ON s.id=m.space_id
+                WHERE m.account_id=?1 AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3)
+                ORDER BY m.account_id,m.space_id FOR SHARE OF m,s
+             ), requests AS MATERIALIZED (
+                SELECT m.space_id,m.name,m.owner_account_id,m.member_epoch,r.device_id,r.share_epoch
+                FROM members m JOIN shared_space_device_requests r
+                  ON r.space_id=m.space_id AND r.owner_account_id=m.owner_account_id
+                WHERE r.revoked IS NULL AND (CAST(?2 AS TEXT) IS NULL OR r.device_id=?2)
+                  AND EXISTS(SELECT 1 FROM shared_space_device_consents c WHERE c.share_epoch=r.share_epoch)
+                ORDER BY r.device_id,r.space_id,r.share_epoch FOR SHARE OF r
+             ), receipts AS MATERIALIZED (
+                SELECT r.space_id,r.name,r.owner_account_id,r.member_epoch,c.receipt_json,r.device_id,r.share_epoch
+                FROM requests r JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+                ORDER BY r.device_id,r.space_id,r.share_epoch FOR SHARE OF c
+             ) SELECT space_id,name,owner_account_id,member_epoch,receipt_json,device_id,share_epoch
+               FROM receipts ORDER BY device_id,name,space_id"
         } else {
-            ""
-        };
-        let rows = self
-            .conn
-            .prepare(&format!(
             "SELECT s.id,s.name,s.owner_account_id,m.epoch,c.receipt_json,r.device_id,r.share_epoch
              FROM shared_space_members m JOIN shared_spaces s ON s.id=m.space_id
              JOIN shared_space_device_requests r ON r.space_id=s.id
                AND r.owner_account_id=s.owner_account_id AND r.revoked IS NULL
              JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
              WHERE m.account_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR r.device_id=?2)
-               AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id{lock}",
-        ))?
+               AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id"
+        };
+        let rows = self
+            .conn
+            .prepare(sql)?
             .query_map(
                 params![
                     actor.db(),
@@ -916,16 +1005,31 @@ impl<'a> SharedSpaces<'a> {
         if !self.conn.is_shared_cluster() {
             return Ok(false);
         }
+        // Registry claim/publish/renew lock the physical device before
+        // changing its route. A joined FOR SHARE OF r,d may lock the route
+        // first, deadlocking a lease heartbeat. Lock separately in order.
+        let device_current = self
+            .conn
+            .query_row(
+                "SELECT id FROM aic_relay.devices
+             WHERE id=?1 AND account_id=?2 AND revoked=0 FOR SHARE",
+                params![device.to_string(), owner.db()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
+        if !device_current {
+            return Ok(false);
+        }
         Ok(self
             .conn
             .query_row(
-                "SELECT d.id FROM aic_cluster.device_routes r
+                "SELECT r.device_id FROM aic_cluster.device_routes r
              JOIN aic_cluster.nodes n ON n.id=r.node_id
-             JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
              WHERE r.account_id=?1 AND r.device_id=?2 AND r.node_id=?3 AND r.generation=?4
-             AND r.fence=?5 AND d.revoked=0 AND r.ready AND r.expires_at>clock_timestamp()
-             AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')
-             FOR SHARE OF r,d",
+               AND r.fence=?5 AND r.ready AND r.expires_at>clock_timestamp()
+               AND n.expires_at>clock_timestamp() AND n.phase IN ('ready','draining')
+             FOR SHARE OF r",
                 params![
                     owner.db(),
                     device.to_string(),
@@ -950,6 +1054,98 @@ impl<'a> SharedSpaces<'a> {
             &access.consent.access_grant,
             route,
         )
+    }
+
+    /// Valid only inside the live actor transaction. Physical device receipt
+    /// and generation are independently checked by cluster_authority_current.
+    pub(crate) fn cluster_http_registry_current(
+        &self,
+        actor: &crate::oauth_issuer::TransferGrant,
+        binding: crate::storage::cluster_runtime::SharedHttpBinding,
+    ) -> Result<bool> {
+        if !self.conn.is_shared_cluster() || !binding.valid_for(actor) {
+            return Ok(false);
+        }
+        let selector = binding.selector;
+        let share = selector.shared.expect("validated shared HTTP binding");
+        let route = selector.endpoint.route;
+        let consent_digest = share
+            .consent_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        // Retire/prune lock the parent first (FK cascade can then lock
+        // the child). Explicitly follow that order rather than JOIN rowmarks.
+        let current = self
+            .conn
+            .query_row(
+                "SELECT id FROM aic_cluster.transfer_routes
+             WHERE id=?1 AND account_id=?2 AND client_id=?3 AND family_id=?4
+               AND device_id=?5 AND node_id=?6 AND generation=?7 AND fence=?8
+               AND retired_at IS NULL FOR SHARE",
+                params![
+                    binding.id.to_string(),
+                    actor.account.db(),
+                    &actor.client_id,
+                    actor.family.to_string(),
+                    selector.endpoint.device.to_string(),
+                    route.node.to_string(),
+                    route.generation.to_string(),
+                    route.fence
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
+        if !current {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT transfer_id FROM aic_cluster.transfer_http_bindings
+             WHERE transfer_id=?1 AND owner_id=?2 AND space_id=?3 AND member_epoch=?4
+               AND share_epoch=?5 AND receipt_id=?6 AND consent_digest=?7
+               AND direction=?8 AND closed_at IS NULL FOR SHARE",
+                params![
+                    binding.id.to_string(),
+                    selector.owner.to_string(),
+                    share.space_id.to_string(),
+                    share.member_epoch.to_string(),
+                    share.share_epoch.to_string(),
+                    share.local_consent_id.to_string(),
+                    consent_digest,
+                    binding.direction()
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub(crate) fn cluster_shared_http_current(
+        &self,
+        actor: &crate::oauth_issuer::TransferGrant,
+        binding: crate::storage::cluster_runtime::SharedHttpBinding,
+    ) -> Result<bool> {
+        if !binding.valid_for(actor) {
+            return Ok(false);
+        }
+        let selector = binding.selector;
+        let share = selector.shared.expect("validated shared HTTP binding");
+        for row in self.member_device_access(
+            actor.account,
+            Some(selector.endpoint.device),
+            Some(share.space_id),
+        )? {
+            if selector.matches_member_access(&row)? {
+                return Ok(
+                    self.cluster_authority_current(&row, selector.endpoint.route)?
+                        && self.cluster_http_registry_current(actor, binding)?,
+                );
+            }
+        }
+        Ok(false)
     }
 
     fn cluster_binding_current(
@@ -1044,7 +1240,15 @@ impl<'a> SharedSpaces<'a> {
         {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
+        let _ = Self::lock_share_mutation(
+            &tx,
+            consent.space_id,
+            owner,
+            consent.device_id,
+            consent.share_epoch,
+        )?;
+
         if !(self.native_guard(&tx, owner, current.device_id, &current.access_grant)?) {
             return Ok(false);
         }
@@ -1168,16 +1372,19 @@ impl<'a> SharedSpaces<'a> {
         epoch: Uuid,
         now: i64,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
+        if !Self::owner(&tx, space, actor)?
+            || !Self::lock_share_mutation(&tx, space, actor, device, epoch)?
+        {
+            return Ok(false);
+        }
+
         if let Some(route) = self.native_route {
             if !SharedSpaces::initialized(&tx)
                 .cluster_owned_authority_current(actor, device, route)?
             {
                 return Ok(false);
             }
-        }
-        if !Self::owner(&tx, space, actor)? {
-            return Ok(false);
         }
         let changed = tx.execute(
             "UPDATE shared_space_device_requests SET revoked=?1

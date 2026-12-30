@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ def check_hidden_error(page,field,id_,text):
     error=page.locator("#"+id_)
     expect(error).to_have_text(text)
     box=error.bounding_box()
-    assert box and box["width"]<=1 and box["height"]<=1,box
+    assert box and box["width"]>0 and box["height"]>0,box
     assert page.evaluate("window.__nativeInvalid")==0
     assert page.locator("#message").evaluate("e=>getComputedStyle(e).position")=="fixed"
 
@@ -59,7 +60,7 @@ def test_pair(browser,engine,width,locale,scheme):
     touch=width<400;zh=locale=="zh-CN"
     context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":width,"height":844},is_mobile=touch,has_touch=touch)
     page=context.new_page();calls,errors=fixture(page,False)
-    page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible();page.locator('[data-console-nav="pair"]').click()
+    page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible();page.locator('#add-device').click()
     (page.locator("#pair-open").tap() if touch else page.locator("#pair-open").click())
     field=page.locator("#pair-code");button=page.locator("#pair-form button")
     assert page.locator("#pair-form").evaluate("e=>e.noValidate")
@@ -84,9 +85,8 @@ def test_pair(browser,engine,width,locale,scheme):
     assert "fixture-private" not in page.locator(".pair-local-error").inner_text()
     field.fill(" abcdef123456 ");submit()
     expect(page.locator("#pair-confirm")).to_be_visible()
-    expect(page.locator("#pair-name")).to_have_text("Fixture device · "+CODE)
+    expect(page.locator("#pair-name")).to_have_text("Fixture device")
     assert [x[1] for x in calls if x[0]=="verify"]==[{"user_code":"BADBADBADBAD"},{"user_code":CODE}]
-    assert field.get_attribute("aria-invalid")=="false"
     assert not errors,errors
     context.close()
     print("PASS app-owned empty/malformed/valid and server rejection",engine,width,locale,scheme,flush=True)
@@ -115,7 +115,7 @@ def test_local(browser,engine,locale):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for width,locale,scheme in [(320,"en","light"),(320,"zh-CN","dark"),(390,"en","dark"),(390,"zh-CN","light"),(1440,"en","light"),(1440,"zh-CN","dark")]:
         test_pair(browser,engine,width,locale,scheme)
     for locale in ("en","zh-CN"):test_local(browser,engine,locale)

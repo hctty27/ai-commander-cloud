@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS aic_cluster.nodes (
     expires_at TIMESTAMPTZ NOT NULL
 );
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
+-- Old v0.5.0 nodes retain the default false on startup/publication. New
+-- nodes advertise only when their private HTTPS data endpoint is registered.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS shared_http_v1 BOOLEAN NOT NULL DEFAULT FALSE;
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;
@@ -143,4 +146,19 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transfer_copy_bindings (
             AND destination_receipt_id IS NULL AND destination_consent_digest IS NULL)
         OR (destination_space IS NOT NULL AND destination_member_epoch IS NOT NULL AND destination_share_epoch IS NOT NULL
             AND destination_receipt_id IS NOT NULL AND destination_consent_digest IS NOT NULL AND length(destination_consent_digest)=64))
+);
+
+-- Delegated raw HTTPS metadata. This is never a capability or file spool:
+-- OAuth actor and exact generation/fence remain in transfer_routes, while
+-- the physical owner and immutable member/native-consent identity are pinned.
+CREATE TABLE IF NOT EXISTS aic_cluster.transfer_http_bindings (
+    transfer_id TEXT PRIMARY KEY REFERENCES aic_cluster.transfer_routes(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES aic_auth.local_accounts(id),
+    space_id TEXT NOT NULL,
+    member_epoch TEXT NOT NULL,
+    share_epoch TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    consent_digest TEXT NOT NULL CHECK(length(consent_digest)=64),
+    direction TEXT NOT NULL CHECK(direction IN ('upload','download')),
+    closed_at TIMESTAMPTZ
 );

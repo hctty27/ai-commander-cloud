@@ -3,6 +3,7 @@ All hosted origins and responses are disposable synthetic fixtures; never run sc
 """
 import json,sys
 from pathlib import Path
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -50,32 +51,32 @@ def scenario(browser,origin,width,preferred,language,stored,capability,want,regi
             expect(page.locator('#install-command')).to_have_text(text)
             if copy:
                 tap('#copy-install')
-                expect(page.locator('#copy-install')).to_have_text('已复制' if locale=='zh-CN' else 'Copied')
+                expect(page.locator('#copy-install')).to_have_attribute('aria-label','已复制' if locale=='zh-CN' else 'Copied')
                 assert page.evaluate('window.lastClipboard')==text
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
     try:
         page.goto(origin+'/')
-        expect(page.locator('#app')).to_be_visible();page.locator('[data-console-nav="pair"]').click()
+        expect(page.locator('#app')).to_be_visible();page.locator('#add-device').click()
         assert page.evaluate(f"localStorage.getItem({json.dumps(KEY)})")==stored
         assert_commands(want)
         other='en' if want=='zh-CN' else 'zh-CN'
-        tap('#language-trigger');tap('#lang-en' if other=='en' else '#lang-zh')
+        page.locator('#pair-language').select_option(other)
         if capability is True and origin.startswith('https://'):
-            expect(page.locator('#copy-install')).to_have_text('复制命令' if other=='zh-CN' else 'Copy command')
+            expect(page.locator('#copy-install')).to_have_attribute('aria-label','复制命令' if other=='zh-CN' else 'Copy command')
         assert_commands(other)
         assert page.evaluate(f"localStorage.getItem({json.dumps(KEY)})")==other
         # Wait for a naturally active authenticated device fetch before reload.
         # Route fixture has already fulfilled it; browser follows actual session on reload.
-        page.reload();expect(page.locator('#app')).to_be_visible();page.locator('[data-console-nav="pair"]').click()
+        page.reload();expect(page.locator('#app')).to_be_visible();page.locator('#add-device').click()
         assert_commands(other)
         assert not errors and set(calls)<={'/admin/session','/devices'}
         print('PASS locale '+want+' -> '+other+' width '+str(width)+' capability '+str(capability),flush=True)
     finally:context.close()
 if __name__=='__main__':
     with sync_playwright() as p:
-        engines=[sys.argv[1]] if len(sys.argv)>1 else ['chromium','webkit']
+        engines=[sys.argv[1]] if len(sys.argv)>1 else test_engines(['chromium','webkit'])
         for engine in engines:
-            browser=getattr(p,engine).launch()
+            browser=launch(getattr(p,engine))
             try:
                 # An explicit choice survives a conflicting region. Automatic
                 # hints never become a saved preference without a user action.

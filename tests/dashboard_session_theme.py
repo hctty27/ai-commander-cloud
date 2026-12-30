@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -48,6 +49,7 @@ class Fixture:
         elif path=="/admin/session":
             r.fulfill(status=status,content_type="application/json",body=json.dumps(self.session))
         elif path=="/devices":
+            assert r.request.headers.get("x-aic-csrf")=="fixture-csrf"
             r.fulfill(status=status,content_type="application/json",body=json.dumps(ROWS))
         else:
             raise AssertionError(("unexpected request",path))
@@ -79,13 +81,13 @@ def check_theme(page,mode,dark):
     html=page.locator("html")
     if mode=="system":assert html.get_attribute("data-theme") is None
     else:expect(html).to_have_attribute("data-theme",mode)
-    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()")==("#101317" if dark else "#f5f6f8")
+    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()")==("#11151c" if dark else "#f6f7f9")
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme")==("dark" if dark else "light dark" if mode=="system" else "light")
 
 def layout(page,label):
     result=page.evaluate("""() => {
       const v=document.documentElement.clientWidth;
-      const controls=[...document.querySelectorAll('.header-inner,.brand,#theme-trigger,#language-trigger,#signout')].filter(e=>e.getClientRects().length);
+      const controls=[...document.querySelectorAll('.desktop-top,.mobile-brand,.brand,#theme-trigger,#language-trigger,#signout')].filter(e=>e.getClientRects().length);
       return {v,width:document.documentElement.scrollWidth,bad:controls.filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>v+1}).map(e=>e.id||e.className)};
     }""")
     assert result["width"]<=result["v"]+1 and not result["bad"],(label,result)
@@ -189,7 +191,7 @@ def blocked_storage(browser,engine):
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
-    browser=getattr(p,engine).launch()
+    browser=launch(getattr(p,engine))
     for width in (320,390,1440):
         for locale in ("en","zh-CN"):active(browser,engine,width,locale)
     unauth_and_errors(browser,engine)

@@ -1,6 +1,6 @@
 # Native file transfers
 
-Cloud file transfers require an authenticated personal OAuth grant and a paired,
+Cloud file transfers require an authenticated OAuth account/family with an authorized personal or explicitly shared paired,
 online Agent that negotiates both the core and binary transfer capability.
 Existing Agents and ordinary MCP tools are unchanged. The transfer tools never
 grant additional OS permissions and do not serve a public file repository.
@@ -17,12 +17,17 @@ grant additional OS permissions and do not serve a public file repository.
   HTTPS endpoint and a short-lived authorization header. Send the local file
   with `curl --data-binary @local-file -H 'Content-Type: application/octet-stream' -H 'Authorization: AICTransfer <returned-key>' <returned-url>`.
   The endpoint is already bound to the requested native device/path and cannot
-  select a new destination. Never publish or log the returned key.
+  select a new destination. For an explicitly shared device, the endpoint
+  requires the requester's valid OAuth `Authorization: Bearer <token>` and
+  the separate returned `X-AIC-Transfer-Capability: <key>` header. Do not use
+  the personal `AICTransfer` authorization header, browser cookies, or a
+  different client's OAuth grant for a shared transfer. Never publish or log
+  either credential.
 - **Download**: `download_device_file` produces a private link; wait for
   `file_transfer_status` to show ready. Open the link in the same signed-in
   account's browser, or use the returned one-transfer authorization header.
   A ready transfer also returns an MCP resource-link content item. This is a
-  downloadable HTTPS link, not a claimed native ChatGPT conversation attachment. No public or reusable URL.
+  downloadable HTTPS link, not a claimed native ChatGPT conversation attachment. No public or reusable URL. Shared downloads require the same two headers above; browser login alone is insufficient.
 - **Device to device**: `copy_device_file` attempts a bounded authenticated
   ephemeral direct TLS transfer only when both current Agents advertise direct
   capability. Otherwise the Cloud streams raw binary chunks (1 MiB, two-chunk

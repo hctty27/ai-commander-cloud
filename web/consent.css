@@ -26,7 +26,7 @@ body {
   place-items: center;
   margin: 0;
   padding: 20px;
-  font: 15px/1.55 'Segoe UI Variable Text', 'Segoe UI', -apple-system, system-ui, sans-serif;
+  font: 15px/1.55 'Segoe UI Variable Text', 'Segoe UI', -apple-system, 'DejaVu Sans', 'Liberation Sans', system-ui, sans-serif;
   background: var(--bg);
   color: var(--ink);
   overflow-wrap: anywhere;
@@ -59,3 +59,11 @@ form + form button { margin: 10px auto 0; border: 0; font-size: 14px; color: var
   header svg { width: 30px; height: 30px; }
   header span { padding-inline: 6px; font-size: 11px; }
 }
+/* Match the console's restrained surface and mobile sheet-sized controls. */
+:root{--bg:#f6f7f9;--paper:#fff;--ink:#1a2433;--muted:#667385;--rule:#e4e8ee;--accent:#335bd7;--tint:#edf2ff}
+@media(prefers-color-scheme:dark){:root{--bg:#11151c;--paper:#1a202a;--ink:#e9edf5;--muted:#a1afc1;--rule:#2c3746;--accent:#91aaff;--tint:#293858}}
+main{width:min(100%,510px);border-radius:16px;padding:28px;box-shadow:0 14px 48px #1923340e}
+header span:first-of-type{color:inherit;background:none;font-size:16px;font-weight:680;margin-left:0;padding:0;letter-spacing:-.025em}
+header .authorization-badge{margin-left:auto;border-radius:6px;font-size:11px}
+h1{font-size:27px;letter-spacing:-.032em;margin:24px 0 8px}dl{grid-template-columns:90px minmax(0,1fr);font-size:13px}.primary{background:#335bd7}.primary:hover{background:#2449c2}
+@media(max-width:480px){body{padding:12px}main{padding:19px;border-radius:13px}dl{grid-template-columns:1fr;gap:4px}h1{font-size:23px}header span:first-of-type{font-size:14px}.actions{gap:8px}.actions button{min-height:46px}}

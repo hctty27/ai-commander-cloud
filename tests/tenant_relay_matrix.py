@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -22,8 +22,14 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
     binary_hash=hashlib.sha256(native.read_bytes()).hexdigest()
     env={**{k:v for k,v in os.environ.items() if not k.startswith('AIC_')},'AIC_TLS_CA':str(ca_cert)}
     if shared_fixture:env['AIC_TEST_SHARED_SPACE']='1'
+    def fresh_fixture_access(include_sibling=True):
+        nonlocal A2,Btoken,other_member_token,same_member_family_token
+        if renew_access is not None:
+            A2,Btoken,other_member_token,same_member_family_token=renew_access(include_sibling)
     def tool(token,name,args=None):
-        st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},
+        method='tools/list' if name=='__catalog__' else 'tools/call'
+        params={} if method=='tools/list' else {'name':name,'arguments':args or {}}
+        st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':method,'params':params},
                    headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         # Report bounded protocol/status only, never raw content or credentials.
         ctype=(h.get('Content-Type') or '').split(';')[0]
@@ -302,6 +308,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                       (td/'handoff').read_text()==second['id'] and
                       req('/device/update',obj=payload,headers=Bheaders)[0]==409)
             if browser_check:browser_check()
+            fresh_fixture_access()
             for token,own,other,root,sentinel in [(A2,a,b,ar,sa),(Btoken,b,a,br,sb)]:
                 result=complete(token,tool(token,'read_file',{'path':str(root/'proof.txt')}))
                 check('implicit device resolves only own online device',not result.get('isError',False) and sentinel in message(result))
@@ -375,6 +382,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             next_epoch=req(shares,headers=Aheaders)[1]['requests'][0]['share_epoch']
             assert req(shares+'/cancel',obj={'device_id':a,'share_epoch':next_epoch},headers=Aheaders)[0]==200
             if shared_fixture:
+                fresh_fixture_access()
                 assert share_email
                 st,private_group,_=req('/device-groups/create',obj={'name':'Owner private fixture group'},headers=Aheaders);assert st==200
                 assert req('/device-groups/assign',obj={'device_id':a,'group_id':private_group['id']},headers=Aheaders)[0]==200
@@ -456,13 +464,14 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
                 exact=unpack_shared(Btoken,tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))
                 check('real member exact device UUID uses same delegated authorization',not exact.get('isError',False) and sa in message(exact))
-                def scoped(space,name,args=None,token=Btoken):
-                    return tool(token,name,{'deviceId':a,'space_id':space,**(args or {})})
-                def good(space,name,args=None,token=Btoken):
+                def scoped(space,name,args=None,token=None):
+                    return tool(Btoken if token is None else token,name,{'deviceId':a,'space_id':space,**(args or {})})
+                def good(space,name,args=None,token=None):
+                    token=Btoken if token is None else token
                     result=unpack_shared(token,scoped(space,name,args,token))
                     assert not result.get('isError',False),name
                     return result
-                def owned_pids(space,token=Btoken):
+                def owned_pids(space,token=None):
                     return {row['pid'] for row in good(space,'list_sessions',token=token)['structuredContent']['sessions']}
                 def alive(pid):
                     try:
@@ -556,6 +565,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 shared_copy(copy_args(b,source_b,a,copy_in,dst_space=second[0]),source_b,copy_in)
                 check('actual owned to shared binary relay copy verified SHA',copy_in.exists())
                 if os.environ.get('AIC_TEST_SHARED_HTTP')=='1':
+                    fresh_fixture_access()
                     # Real shared HTTPS bytes are delivered only with both the
                     # same exact OAuth family and one-file capability. Browser
                     # login and separate family (even on the same account) fail.
@@ -574,11 +584,13 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                         try: response=opener.open(urllib.request.Request(url,headers=headers,data=data),timeout=25)
                         except urllib.error.HTTPError as error:response=error
                         with response:return response.status,response.read(),response.headers
-                    def http_headers(grant,token=Btoken):
+                    def http_headers(grant,token=None):
+                        token=Btoken if token is None else token
                         assert grant['authorization_scheme']=='Bearer' and grant['transfer_capability_header']=='X-AIC-Transfer-Capability'
                         assert 'authorization_header' not in grant
                         return {'Authorization':'Bearer '+token,'X-AIC-Transfer-Capability':grant['transfer_capability']}
-                    def shared_transfer(name,path,space,token=Btoken):
+                    def shared_transfer(name,path,space,token=None):
+                        token=Btoken if token is None else token
                         result=tool(token,name,{'deviceId':a,'path':str(path),'spaceId':space})
                         assert not result.get('isError',False),'shared HTTPS transfer refused'
                         return json.loads(message(result))
@@ -689,6 +701,36 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     # traffic never reaches a real URL or a private network.
                     check('shared attachment provider path still refuses private URL without creating any file',
                         tool(Btoken,'upload_attachment',{'deviceId':a,'spaceId':first[0],'path':str(pending_path),'file':{'file_id':'fixture','download_url':'https://127.0.0.1/private'}}).get('isError',False) and not pending_path.exists())
+                    if os.environ.get('AIC_TEST_SHARED_ATTACHMENT')=='1':
+                        fresh_fixture_access()
+                        from shared_attachment_matrix import execute as attachment_execute
+                        def create_revocable_attachment(kind):
+                            share=create_share('Synthetic attachment revocation '+kind)
+                            confirm_local(ar,share[0],share[3])
+                            await_condition(lambda:share[0] in {sp['id'] for sp in listing(Btoken)[a]['shared_spaces']})
+                            withdrawn=False
+                            def withdraw():
+                                nonlocal withdrawn
+                                if not withdrawn:
+                                    assert req(share[2]+'/cancel',obj={'device_id':a,'share_epoch':share[3]},headers=Aheaders)[0]==200
+                                    withdrawn=True
+                            def revoke():
+                                if kind=='member':
+                                    assert req(share[1]+'/remove',obj={'account_id':share[4]},headers=Aheaders)[0]==200
+                                else:withdraw()
+                            def cleanup():
+                                withdraw()
+                                await_condition(lambda:share[0] not in {sp['id'] for sp in listing(Btoken)[a]['shared_spaces']})
+                            return share[0],revoke,cleanup
+                        def revoke_attachment_family():
+                            assert req('/revoke',form={'token':same_member_family_token,'client_id':shared})[0]==200
+                        attachment_execute(start=tool,status=tool,member=Btoken,owner=A2,
+                            other_family=same_member_family_token,device=a,root=ar,primary=first[0],sibling=second[0],
+                            create_revocable=create_revocable_attachment,check=check,
+                            revoke_other_family=revoke_attachment_family if same_member_family_token else None)
+                # The attachment fixture explicitly revokes the independent
+                # same-member family. Only refresh the surviving families.
+                fresh_fixture_access(False)
                 c,cr,sc,cp,rc=create('C-shared-copy',Aheaders,Bheaders,A2)
                 st,additional,_=req(second[2],obj={'device_id':c},headers=Aheaders);assert st==200
                 confirm_local(cr,second[0],additional['share_epoch']);await_condition(lambda:c in listing(Btoken))
@@ -720,6 +762,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 # Revoke a separate exact shared membership after actual binary
                 # data reached the destination stage. The other two spaces and
                 # owner/member personal connections must remain usable.
+                fresh_fixture_access(False)
                 revoke_space=create_share('Synthetic transfer revoke fixture')
                 confirm_local(ar,revoke_space[0],revoke_space[3])
                 await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
@@ -755,6 +798,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 # Never expose a successful result to the revoked actor, and
                 # distinguish a possible already-completed atomic commit from
                 # an uncommitted partial file. No replay or destination deletion.
+                fresh_fixture_access(False)
                 finish_space=create_share('Synthetic transfer finish revoke')
                 confirm_local(ar,finish_space[0],finish_space[3])
                 await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
@@ -774,7 +818,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                         seen_finish=True;break
                     assert state['phase'] not in ('completed','failed','cancelled','interrupted'),state['phase']
                     time.sleep(.05)
-                assert seen_finish,'fixture did not reach exact Finish phase'
+                assert seen_finish, ('fixture did not reach exact Finish phase',state.get('phase'),state.get('bytes_transferred'),state.get('size'))
                 assert req(finish_space[1]+'/remove',obj={'account_id':finish_space[4]},headers=Aheaders)[0]==200
                 check('member removed while destination Finish in flight cannot observe status or replay cancellation',
                     tool(Btoken,'file_transfer_status',{'transferId':finish_id}).get('isError',False) and
@@ -798,6 +842,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 assert req(finish_space[2]+'/cancel',obj={'device_id':a,'share_epoch':finish_space[3]},headers=Aheaders)[0]==200
                 # Delegated resource continuation is exact to the negotiated
                 # native family, not merely the same OS device or account.
+                fresh_fixture_access(False)
                 stream_sample=ar/'shared-stream-sample.txt'
                 stream_sample.write_text('shared stream fixture marker\n'*1000)
                 stream_args={'path':str(stream_sample),'streaming':True,'byteLength':4096}
@@ -821,7 +866,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     'path':str(stream_search_root),'pattern':'stream-hit',
                     'searchType':'files','streaming':True,
                 })['structuredContent']['sessionId']
-                def search_page(space,search,offset=0,token=Btoken):
+                def search_page(space,search,offset=0,token=None):
+                    token=Btoken if token is None else token
                     return good(space,'get_more_search_results',{
                         'sessionId':search,'offset':offset,'ackOffset':offset,'length':1,
                     },token)['structuredContent']
@@ -949,6 +995,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                         rows=json.loads((ar/'installed'/'shared-space-withdrawals.json').read_text())['withdrawals']
                         return next((row['pending'] for row in rows if row['receipt']['consent']['share_epoch']==epoch),None)
                     except (FileNotFoundError,ValueError,KeyError):return None
+                fresh_fixture_access(False)
                 third=create_share('Synthetic local withdrawal online')
                 confirm_local(ar,third[0],third[3])
                 await_condition(lambda:a in listing(Btoken))

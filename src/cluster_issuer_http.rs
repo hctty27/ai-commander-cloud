@@ -118,13 +118,81 @@ pub(super) async fn route(
             Ok(None) => return error(StatusCode::NOT_FOUND, "transfer unavailable"),
             Err(_) => return unavailable(),
         };
-        if owner.0 == cluster.node() {
+        let gate = if let Some(shared) = owner.shared.as_ref() {
+            // A transfer UUID is routing metadata only. The exact live member
+            // bearer/family plus a well-formed single capability must be
+            // presented before contacting the coordinator. It verifies the
+            // actual capability as well as the native receipt independently.
+            let denied = || error(StatusCode::NOT_FOUND, "transfer unavailable");
+            let download = req.method() == axum::http::Method::GET;
+            let mut caps = req
+                .headers()
+                .get_all(crate::storage::cluster_data::SHARED_CAPABILITY_HEADER)
+                .iter();
+            let Some(capability) = caps.next().and_then(|v| v.to_str().ok()) else {
+                return denied();
+            };
+            if req.uri().query().is_some()
+                || download != shared.binding.download
+                || caps.next().is_some()
+                || !crate::wire::canonical_device_secret(capability)
+            {
+                return denied();
+            }
+            let Some(token) = crate::relay::bearer(req.headers()) else {
+                return denied();
+            };
+            let hash = crate::wire::digest(token);
+            let issuer = issuer.clone();
+            let shared = shared.clone();
+            let check: crate::storage::cluster_data::SharedHttpGate = Arc::new(move || {
+                issuer
+                    .with_shared_runtime_bearer(&shared.grant, &hash, |store| {
+                        store.cluster_shared_http_current(&shared.grant, shared.binding)
+                    })
+                    .ok()
+                    .flatten()
+                    == Some(true)
+            });
+            if !check() {
+                return denied();
+            }
+            Some(check)
+        } else {
+            None
+        };
+        if owner.node == cluster.node() {
+            // The actual HTTP entry validates the capability and local native
+            // authority, including ongoing request/response body checks.
             return next.run(req).await;
         }
-        return cluster
-            .forward_transfer_data(owner.1, req)
+        let gate = if let Some(gate) = gate {
+            // Both request/response bounded buffers and a little framing
+            // overhead use the existing host-responsive memory admission.
+            let reservation = match crate::resources::global_memory_budget()
+                .reserve(crate::storage::cluster_data::SHARED_PROXY_WORKING_BYTES)
+            {
+                Ok(reservation) => reservation,
+                Err(_) => return unavailable(),
+            };
+            let guarded: crate::storage::cluster_data::SharedHttpGate = Arc::new(move || {
+                let _ = &reservation;
+                gate()
+            });
+            Some(guarded)
+        } else {
+            None
+        };
+        return match cluster
+            .forward_transfer_data(owner.address, req, gate)
             .await
-            .unwrap_or_else(|_| unavailable());
+        {
+            Ok(response) => response,
+            Err(error) if error.is::<crate::storage::cluster_data::SharedHttpRevoked>() => {
+                self::error(StatusCode::NOT_FOUND, "transfer unavailable")
+            }
+            Err(_) => unavailable(),
+        };
     }
     // Only these exact issuer routes participate; never buffer uploads,
     // WebSockets, relay RPCs or other arbitrary requests.

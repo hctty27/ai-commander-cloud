@@ -1172,6 +1172,12 @@ impl AuthorizationServer {
     pub(crate) fn browser_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         self.browser_auth(h).map(|auth| auth.principal)
     }
+    /// Browser console reads may opt into exact cookie-session binding. Older
+    /// clients without the header retain their original read-only semantics.
+    pub(crate) fn browser_get_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
+        let auth = self.browser_auth(h)?;
+        optional_browser_csrf(h, auth.principal.csrf()).then_some(auth.principal)
+    }
     pub(crate) fn shared_spaces_action<R>(
         &self,
         h: &HeaderMap,
@@ -1186,6 +1192,9 @@ impl AuthorizationServer {
         let Some(auth) = self.browser_auth_locked(&i, h) else {
             return Ok(None);
         };
+        if !mutation && !optional_browser_csrf(h, auth.principal.csrf()) {
+            return Ok(None);
+        }
         if mutation {
             let mut values = h.get_all("x-aic-csrf").iter();
             let valid = values
@@ -1697,6 +1706,9 @@ impl AuthorizationServer {
         let Some(auth) = self.browser_auth_locked(&i, h) else {
             return Ok(None);
         };
+        if !optional_browser_csrf(h, auth.principal.csrf()) {
+            return Ok(None);
+        }
         let account = auth.principal.account_id();
         let now = Utc::now().timestamp();
         let db = i
@@ -2844,6 +2856,29 @@ async fn resume_consent(
     }
     consent_page(&s, id, &h)
 }
+pub(crate) fn optional_browser_csrf(h: &HeaderMap, expected: &str) -> bool {
+    let mut values = h.get_all("x-aic-csrf").iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && value
+            .to_str()
+            .ok()
+            .is_some_and(|value| bool::from(digest(value).ct_eq(&digest(expected))))
+}
+
+#[test]
+fn optional_browser_csrf_requires_one_exact_supplied_header() {
+    let mut headers = HeaderMap::new();
+    assert!(optional_browser_csrf(&headers, "session-a"));
+    headers.insert("x-aic-csrf", "session-a".parse().unwrap());
+    assert!(optional_browser_csrf(&headers, "session-a"));
+    assert!(!optional_browser_csrf(&headers, "session-b"));
+    headers.append("x-aic-csrf", "session-a".parse().unwrap());
+    assert!(!optional_browser_csrf(&headers, "session-a"));
+}
+
 fn same_origin(s: &AuthorizationServer, h: &HeaderMap) -> bool {
     let mut origins = h.get_all(header::ORIGIN).iter();
     origins.next().and_then(|h| h.to_str().ok()) == Some(s.issuer.as_str())
@@ -2913,6 +2948,83 @@ fn html_escape(s: &str) -> String {
         .replace('{', "&#123;")
         .replace('}', "&#125;")
 }
+/// Only fixed display locales, never influenced by credentials or consent identity.
+fn chinese_consent(headers: &HeaderMap) -> bool {
+    if let Some(country) = headers.get("cf-ipcountry").and_then(|v| v.to_str().ok()) {
+        if matches!(country, "CN" | "HK" | "MO" | "TW") {
+            return true;
+        }
+        if country.len() == 2 && country != "XX" && country.bytes().all(|v| v.is_ascii_uppercase())
+        {
+            return false;
+        }
+    }
+    headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            v.trim()
+                .split('-')
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("zh"))
+        })
+}
+
+/// Expand only placeholders in the immutable template, never scan inserted
+/// client-provided display text for template instructions or form markup.
+fn render_consent_template(values: &[(&str, &str)]) -> String {
+    let mut parts = include_str!("../web/consent.html").split("{{");
+    let mut html = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (key, rest) = part.split_once("}}").expect("valid consent template");
+        html.push_str(
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .expect("known consent marker")
+                .1,
+        );
+        html.push_str(rest);
+    }
+    html
+}
+
+#[test]
+fn consent_template_never_reinterprets_client_display_markers() {
+    let mock = html_escape("{{CONTROLS}}<client&name>");
+    let values = [
+        ("LANG", "en"),
+        ("TITLE", "t"),
+        ("ICON", ""),
+        ("BADGE", "b"),
+        ("HEADING", "h"),
+        ("LEAD", "l"),
+        ("APPLICATION", "a"),
+        ("CLIENT", mock.as_str()),
+        ("RESOURCE_LABEL", "r"),
+        ("RESOURCE", "r"),
+        ("REDIRECT_LABEL", "d"),
+        ("REDIRECT", "d"),
+        ("PERMISSION_LABEL", "p"),
+        ("PERMISSION", "p"),
+        ("CONTROLS", "<form></form>"),
+        ("EXPIRY", "e"),
+    ];
+    let html = render_consent_template(&values);
+    assert_eq!(html.matches("<form>").count(), 1);
+    assert!(html.contains(mock.as_str()));
+    assert!(html.contains("&#123;&#123;CONTROLS&#125;&#125;&lt;client&amp;name&gt;"));
+    assert!(!html.contains("<client"));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_LANGUAGE,
+        "zh-CN,zh;q=0.9,en;q=0.8".parse().unwrap(),
+    );
+    assert!(chinese_consent(&headers));
+}
+
 fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Response {
     let (client, redirect, tenant_csrf) = {
         let mut i = s.inner.lock().unwrap();
@@ -2943,22 +3055,17 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
             }
             None
         };
-        (
-            format!("{} (unverified name; ID: {})", p.client_name, p.client_id),
-            p.redirect.clone(),
-            tenant_csrf,
-        )
+        (p.client_name.clone(), p.redirect.clone(), tenant_csrf)
     };
-    let mut html = include_str!("../web/consent.html").to_owned();
-    for (key, value) in [
-        ("CLIENT", client.as_str()),
-        ("RESOURCE", s.resource.as_str()),
-        ("REDIRECT", redirect.as_str()),
-        ("SCOPE", SCOPE),
-        ("ID", id),
-    ] {
-        html = html.replace(&format!("{{{{{key}}}}}"), &html_escape(value));
-    }
+    let zh = chinese_consent(headers);
+    let tr = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let duration = tr(
+        "Authorization duration (days, 1–90)",
+        "授权有效期（1–90 天）",
+    );
+    let deny = tr("Deny", "拒绝");
+    let allow = tr("Authorize", "授权");
+    let signout = tr("Sign out", "退出登录");
     let controls = if let Some(oidc) = &s.oidc {
         let csrf = if s.tenant_mode {
             tenant_csrf
@@ -2967,37 +3074,91 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         };
         if let Some(csrf) = csrf {
             format!(
-                r#"<div class="notice">Verified owner account. Review the exact requested permissions.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><label for="grant-days">Authorization duration (days, 1–90)</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">Sign out</button></form>"#,
+                r#"<div class="notice">{notice}</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><label for="grant-days">{duration}</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">{deny}</button><button name="decision" value="allow" class="primary">{allow}</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">{signout}</button></form>"#,
                 id = html_escape(id),
-                csrf = html_escape(&csrf)
+                csrf = html_escape(&csrf),
+                notice = tr(
+                    "Verified owner account. Review the exact requested permissions.",
+                    "所有者身份已验证，请确认请求的权限。"
+                )
             )
         } else {
             let label = if oidc.is_mock() {
-                "Sign in with test identity provider"
+                tr(
+                    "Sign in with test identity provider",
+                    "使用测试身份提供方登录",
+                )
             } else {
-                "Sign in with Google"
+                tr("Sign in with Google", "使用 Google 登录")
             };
             let email_link = if s.tenant_mode {
                 format!(
-                    r#"<p><a class="secondary sign-in" href="/account/login?consent_id={}">Sign in with email</a></p>"#,
-                    html_escape(id)
+                    r#"<p><a class="secondary sign-in" href="/account/login?consent_id={}">{}</a></p>"#,
+                    html_escape(id),
+                    tr("Sign in with email", "使用邮箱登录")
                 )
             } else {
                 String::new()
             };
             format!(
-                r#"<div class="notice">Sign in to verify the owner account before approving access.</div><p><a class="primary sign-in" href="/signin/start?consent_id={}">{label}</a></p>{email_link}"#,
-                html_escape(id)
+                r#"<div class="notice">{notice}</div><p><a class="primary sign-in" href="/signin/start?consent_id={}">{label}</a></p>{email_link}"#,
+                html_escape(id),
+                notice = tr(
+                    "Sign in to verify the owner account before approving access.",
+                    "请先登录，验证所有者身份后再授权。"
+                )
             )
         }
     } else {
         format!(
-            r#"<div class="notice">This is an isolated local test. Use only the generated test owner credential. Google or email login is not enabled.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{}"><label for="credential">Local test owner credential</label><input id="credential" name="credential" type="password" autocomplete="off" required><label for="grant-days">Authorization duration (days, 1–90)</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form>"#,
-            html_escape(id)
+            r#"<div class="notice">{notice}</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{}"><label for="credential">{credential_label}</label><input id="credential" name="credential" type="password" autocomplete="off" required><label for="grant-days">{duration}</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">{deny}</button><button name="decision" value="allow" class="primary">{allow}</button></div></form>"#,
+            html_escape(id),
+            notice = tr(
+                "This is an isolated local test. Use only the generated test owner credential. Google or email login is not enabled.",
+                "当前为隔离的本机测试，仅使用生成的本机测试所有者凭据；不支持 Google 或邮箱登录。"
+            ),
+            credential_label = tr("Local test owner credential", "本机测试所有者凭据")
         )
     };
-    html = html.replace("{{CONTROLS}}", &controls);
-    html = html.replace("{{ICON}}", include_str!("../assets/ai-commander.svg"));
+    let html = render_consent_template(&[
+        ("LANG", tr("en", "zh-CN")),
+        ("TITLE", tr("Authorize", "授权")),
+        ("ICON", include_str!("../assets/ai-commander.svg")),
+        ("BADGE", tr("Authorization", "授权")),
+        ("HEADING", tr("Connect AI assistant", "连接 AI 助手")),
+        (
+            "LEAD",
+            tr(
+                "Review the requested access before authorizing the application.",
+                "授权前，请核对应用请求的访问权限。",
+            ),
+        ),
+        (
+            "APPLICATION",
+            tr("Application (unverified name)", "应用（名称未验证）"),
+        ),
+        ("CLIENT", &html_escape(&client)),
+        ("RESOURCE_LABEL", tr("Resource", "资源")),
+        ("RESOURCE", &html_escape(s.resource.as_str())),
+        ("REDIRECT_LABEL", tr("Return to", "返回地址")),
+        ("REDIRECT", &html_escape(redirect.as_str())),
+        ("PERMISSION_LABEL", tr("Permission", "权限")),
+        (
+            "PERMISSION",
+            tr(
+                "Use remote tools on your authorized devices.",
+                "使用已授权设备上的远程工具。",
+            ),
+        ),
+        ("CONTROLS", &controls),
+        (
+            "EXPIRY",
+            tr(
+                "This one-time request expires in five minutes. Authorization remains subject to device permissions.",
+                "此一次性请求将在五分钟后失效。授权仍受设备权限约束。",
+            ),
+        ),
+    ]);
     let destination = Url::parse(&redirect)
         .expect("validated URL")
         .origin()

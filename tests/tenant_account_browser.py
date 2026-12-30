@@ -4,6 +4,7 @@ No external provider, mail service, production endpoint or real account is used.
 The HTTP fixture owns the server and private mailbox; the native matrix owns devices.
 """
 import base64, hashlib, json, os, pathlib, secrets, socket, time, urllib.parse
+from dashboard_browser_runtime import launch,engines as requested_engines
 from playwright.sync_api import sync_playwright, expect
 
 PASSWORD='synthetic browser password one'
@@ -36,7 +37,9 @@ def actual_login(context,page,email,password,locale,width):
     page.locator('#account-email').fill(email);page.locator('#account-password').fill(password)
     accept(page,page.locator('.email-submit'),width)
     expect(page.locator('#app')).to_be_visible(timeout=20000)
+    accept(page,page.locator('[data-console-nav=account]'),width)
     expect(page.locator('.account-provider')).to_have_text(text(locale,'Email account','邮箱账户'))
+    accept(page,page.locator('[data-console-nav=devices]'),width)
     # The real current API exposes authenticated account type, not verified email address.
     assert page.locator('#verified-account-email').count()==0
     cookies=[cookie for cookie in context.cookies() if cookie['name']==SESSION_NAME]
@@ -46,12 +49,16 @@ def actual_login(context,page,email,password,locale,width):
     assert 604700<=cookie['expires']-time.time()<=604900,'account expiry differs from seven days'
     assert page.evaluate("Object.keys(localStorage).every(k=>['ai-commander.dashboard.locale','ai-commander.dashboard.theme'].includes(k))&&sessionStorage.length===0")
 def actual_logout(context,page,width):
+    if page.locator('#signout').count():accept(page,page.locator('#signout'),width)
+    else:
+        accept(page,page.locator('[data-console-nav=account]'),width)
+        accept(page,page.locator('button.signout'),width)
     with page.expect_response(lambda r:r.url.endswith('/signin/logout') and r.request.method=='POST') as response:
-        accept(page,page.locator('#signout'),width)
+        accept(page,page.locator('#device-action-confirm'),width)
     assert response.value.status==204,'logout response not 204'
     expect(page.locator('#app')).to_be_hidden();expect(page.locator('.email-auth')).to_be_visible()
     assert not any(cookie['name']==SESSION_NAME for cookie in context.cookies())
-    assert page.locator('.account-panel').count()==0 and page.locator('.row').count()==0
+    assert page.locator('.account-panel').count()==0 and page.locator('.device-card').count()==0
 def wait_mail(maildir,email,purpose):
     deadline=time.monotonic()+15
     while time.monotonic()<deadline:
@@ -125,6 +132,8 @@ def consent_flow(browser,req,issuer,resource,email,locale,check):
     try:
         page.goto(issuer+'/authorize?'+urllib.parse.urlencode(params))
         email_link=page.locator('a[href^="/account/login?consent_id="]')
+        expect(page.locator('html')).to_have_attribute('lang',locale)
+        expect(page.locator('h1')).to_have_text(text(locale,'Connect AI assistant','连接 AI 助手'))
         expect(email_link).to_be_visible()
         href=email_link.get_attribute('href')
         opaque=urllib.parse.parse_qs(urllib.parse.urlparse(href).query)['consent_id'][0]
@@ -137,16 +146,46 @@ def consent_flow(browser,req,issuer,resource,email,locale,check):
         # Actual server resumes consent; no authorization has been made.
         expect(page.locator('form[action="/authorize/browser-decision"] button[value="allow"]')).to_be_visible(timeout=20000)
         assert page.url==issuer+'/authorize/resume?consent_id='+opaque
+        expect(page.locator('form[action="/authorize/browser-decision"] button[value="allow"]')).to_have_text(text(locale,'Authorize','授权'))
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         assert not errors
         check('actual browser email login resumes exact pending consent, no auto approval',True)
     finally:context.close()
+def actual_cross_tab_switch(browser,issuer,first_email,second_email,locale,check):
+    """Actual same-context browser cookie change with distinct server grants."""
+    context,first,errors=setup_context(browser,issuer,locale,390)
+    try:
+        first.goto(issuer+'/')
+        actual_login(context,first,first_email,PASSWORD,locale,390)
+        first.locator('[data-console-nav=clients]').tap()
+        expect(first.locator('.client-name')).to_have_text('Synthetic first-account-only client')
+        before=first.evaluate("fetch('/admin/session',{cache:'no-store'}).then(r=>r.json()).then(s=>s.csrf)")
+        other=context.new_page()
+        other.on('pageerror',lambda error:errors.append(str(error)))
+        other.goto(issuer+'/')
+        expect(other.locator('#app')).to_be_visible()
+        actual_logout(context,other,390)
+        expect(first.locator('#app')).to_be_hidden(timeout=15000)
+        actual_login(context,other,second_email,PASSWORD,locale,390)
+        first.bring_to_front()
+        expect(first.locator('#app')).to_be_visible(timeout=15000)
+        first.locator('[data-console-nav=clients]').tap()
+        expect(first.locator('.client-name')).to_have_text('Synthetic shared client')
+        assert 'Synthetic first-account-only client' not in first.locator('#app').inner_text()
+        after=first.evaluate("fetch('/admin/session',{cache:'no-store'}).then(r=>r.json()).then(s=>s.csrf)")
+        assert before and after and before!=after
+        assert first.evaluate("(old)=>fetch('/account/clients',{headers:{'X-AIC-CSRF':old}}).then(r=>r.status)",before)==401
+        assert not errors,errors
+        check('actual same-browser tab switch shows only new account grants and stale GET header is denied',True)
+    finally:
+        context.close()
 def execute(req,issuer,resource,ca_cert,maildir,check):
     """Independent of WSS/native matrix, after actual account service is ready."""
     assert pathlib.Path(ca_cert).exists() and pathlib.Path(maildir).stat().st_mode&0o777==0o700
     with sync_playwright() as p:
         engines=[os.environ['AIC_TENANT_BROWSER_ENGINE']] if os.environ.get('AIC_TENANT_BROWSER_ENGINE') in ('chromium','webkit') else ['chromium','webkit']
-        for engine in engines:
-            browser=getattr(p,engine).launch()
+        for engine in requested_engines(engines):
+            browser=launch(getattr(p,engine))
             locale_a='zh-CN' if engine=='chromium' else 'en'
             locale_b='en' if engine=='chromium' else 'zh-CN'
             ca,pa,ea=setup_context(browser,issuer,locale_a,390)
@@ -157,11 +196,12 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
                 register(ca,pa,issuer,maildir,a,locale_a,390)
                 register(cb,pb,issuer,maildir,b,locale_b,1440)
                 # Both are independent, real server sessions; no global owner data.
-                expect(pa.locator('.row')).to_have_count(0);expect(pb.locator('.row')).to_have_count(0)
+                expect(pa.locator('.device-card')).to_have_count(0);expect(pb.locator('.device-card')).to_have_count(0)
                 check('actual '+engine+' two independent verified email accounts, cookies and empty owner views',not ea and not eb)
                 if os.environ.get('AIC_TENANT_CLIENT_BROWSER_MATRIX')=='1':
                     from tenant_authorized_clients_browser import execute as client_execute
                     client_execute(req,issuer,resource,pa,pb,locale_a,locale_b,check)
+                    actual_cross_tab_switch(browser,issuer,a,b,locale_a,check)
                 pa.locator('[data-console-nav=account]').click()
                 link=pa.get_by_role('button',name=text(locale_a,'Link Google account','绑定 Google 账户'))
                 link.tap();pa.locator('#account-link-email').fill(a);pa.locator('#account-link-password').fill('wrong-password')
@@ -179,7 +219,9 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
                     assert not ea2
                 finally:ca2.close()
                 pb.reload();expect(pb.locator('#app')).to_be_visible()
+                pb.locator('[data-console-nav=account]').click()
                 expect(pb.locator('.account-provider')).to_have_text(text(locale_b,'Email account','邮箱账户'))
+                pb.locator('[data-console-nav=devices]').click()
                 # Resetting A revoked only A; B remains logged in.
                 check('actual '+engine+' password reset expires another A session, B session survives',not ea and not eb)
                 actual_logout(ca,pa,390);actual_logout(cb,pb,1440)
@@ -189,8 +231,8 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
 def check_live_devices(issuer,legacy_cookie,email,password,check):
     """Called while the already-existing A/B real native matrix devices are online."""
     with sync_playwright() as p:
-        for engine in ('chromium','webkit'):
-            browser=getattr(p,engine).launch()
+        for engine in requested_engines(('chromium','webkit')):
+            browser=launch(getattr(p,engine))
             ca,pa,ea=setup_context(browser,issuer,'en',1440)
             cb,pb,eb=setup_context(browser,issuer,'zh-CN',390)
             try:
@@ -201,10 +243,10 @@ def check_live_devices(issuer,legacy_cookie,email,password,check):
                 pb.goto(issuer+'/');actual_login(cb,pb,email,password,'zh-CN',390)
                 expect(pa.locator('.row-name')).to_have_text('tenant-A')
                 expect(pb.locator('.row-name')).to_have_text('tenant-B')
-                expect(pa.locator('.row')).to_have_count(1);expect(pb.locator('.row')).to_have_count(1)
+                expect(pa.locator('.device-card')).to_have_count(1);expect(pb.locator('.device-card')).to_have_count(1)
                 assert 'tenant-B' not in pa.locator('#app').inner_text() and 'tenant-A' not in pb.locator('#app').inner_text()
-                expect(pa.locator('.row').get_by_role('img',name='Linux',exact=True)).to_be_visible()
-                expect(pb.locator('.row').get_by_role('img',name='Linux',exact=True)).to_be_visible()
+                expect(pa.locator('.device-card').get_by_role('img',name='Linux',exact=True)).to_be_visible()
+                expect(pb.locator('.device-card').get_by_role('img',name='Linux',exact=True)).to_be_visible()
                 actual_logout(cb,pb,390)
                 pa.reload();expect(pa.locator('.row-name')).to_have_text('tenant-A')
                 check('actual '+engine+' signed owner and email owner see only their live native device; B signout never affects A',not ea and not eb)
