@@ -1,4 +1,4 @@
-//! Local-only planned drain control for the clustered HTTPS fixture.
+//! Local-only planned drain control for a clustered HTTPS service.
 //! A successful finish permits a separate operator stop; it never exits a
 //! process, kills a device, drops a socket, or migrates a live native handle.
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     storage::{ClusterPhase, cluster_runtime::Runtime},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -21,7 +21,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Status,
@@ -190,9 +190,126 @@ pub(crate) fn start(path: &Path, relay: Relay, runtime: Arc<Runtime>) -> Result<
     }))
 }
 
+/// Local operator CLI, intended to run under the same dedicated service UID.
+/// It sends exactly one request and never retries an uncertain operation.
+pub async fn cli(args: &[String]) -> Result<()> {
+    let command = match args {
+        [action] if action == "status" => Command::Status,
+        [action, raw] => {
+            let peer = Uuid::parse_str(raw).context("invalid cluster peer UUID")?;
+            ensure!(!peer.is_nil(), "invalid cluster peer UUID");
+            match action.as_str() {
+                "begin" => Command::Begin { peer },
+                "handoff" => Command::Handoff { peer },
+                "cancel" => Command::Cancel { peer },
+                "finish" => Command::Finish { peer },
+                _ => anyhow::bail!("invalid cluster-control operation"),
+            }
+        }
+        _ => anyhow::bail!(
+            "usage: server cluster-control status | begin|handoff|cancel|finish PEER_UUID"
+        ),
+    };
+    let path = PathBuf::from(
+        std::env::var_os("AIC_CLUSTER_CONTROL_SOCKET")
+            .context("missing AIC_CLUSTER_CONTROL_SOCKET")?,
+    );
+    let reply = client_request(&path, &command).await?;
+    println!("{}", serde_json::to_string_pretty(&reply)?);
+    ensure!(
+        reply.get("ok").and_then(Value::as_bool) == Some(true),
+        "cluster-control operation refused; inspect status before continuing"
+    );
+    Ok(())
+}
+
+async fn client_request(path: &Path, command: &Command) -> Result<Value> {
+    let owner = unsafe { libc::geteuid() };
+    let parent = path.parent().context("missing cluster control parent")?;
+    let dir = std::fs::symlink_metadata(parent)?;
+    let file = std::fs::symlink_metadata(path)?;
+    ensure!(
+        path.is_absolute()
+            && parent.canonicalize()? == parent
+            && dir.is_dir()
+            && dir.uid() == owner
+            && dir.permissions().mode() & 0o077 == 0
+            && file.file_type().is_socket()
+            && file.uid() == owner
+            && file.permissions().mode() & 0o777 == 0o600,
+        "cluster control socket is not owned privately by this service account"
+    );
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(path))
+        .await
+        .context("cluster control connect timeout")??;
+    ensure!(
+        stream.peer_cred()?.uid() == owner,
+        "cluster control peer UID mismatch"
+    );
+    let mut wire = serde_json::to_vec(command)?;
+    wire.push(b'\n');
+    tokio::time::timeout(Duration::from_secs(3), stream.write_all(&wire))
+        .await
+        .context("cluster control request outcome uncertain; inspect status")??;
+    let mut reader = BufReader::new(stream.take(8193));
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        reader.read_until(b'\n', &mut response),
+    )
+    .await
+    .context("cluster control response outcome uncertain; inspect status")??;
+    ensure!(
+        response.len() <= 8192 && response.last() == Some(&b'\n'),
+        "cluster control response unavailable; inspect status"
+    );
+    let reply: Value = serde_json::from_slice(&response)?;
+    ensure!(
+        reply.get("ok").and_then(Value::as_bool).is_some()
+            && reply
+                .get("node")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| !id.is_nil()),
+        "invalid cluster control response"
+    );
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn actual_operator_client_sends_only_exact_command_to_owner_socket() {
+        let root = std::env::temp_dir().join(format!("aic-control-cli-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("control.sock");
+        let (listener, file) = bind(&path).unwrap();
+        let peer = Uuid::new_v4();
+        let node = Uuid::new_v4();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = Vec::new();
+            BufReader::new(&mut socket)
+                .read_until(b'\n', &mut line)
+                .await
+                .unwrap();
+            let actual: Command = serde_json::from_slice(&line).unwrap();
+            assert!(matches!(actual, Command::Handoff { peer: p } if p == peer));
+            let mut reply =
+                serde_json::to_vec(&json!({"ok":true,"node":node,"phase":"draining"})).unwrap();
+            reply.push(b'\n');
+            socket.write_all(&reply).await.unwrap();
+        });
+        let reply = client_request(&path, &Command::Handoff { peer })
+            .await
+            .unwrap();
+        assert_eq!(reply["node"], node.to_string());
+        responder.await.unwrap();
+        drop(file);
+        std::fs::remove_dir(root).unwrap();
+    }
     #[tokio::test]
     async fn refuses_existing_path_and_never_unlinks_replacement() {
         let root = std::env::temp_dir().join(format!("aic-control-{}", Uuid::new_v4()));
@@ -201,6 +318,7 @@ mod tests {
         let path = root.join("control.sock");
         std::fs::write(&path, b"keep").unwrap();
         assert!(bind(&path).is_err());
+        assert!(client_request(&path, &Command::Status).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(&path).unwrap();
         let (_listener, file) = bind(&path).unwrap();

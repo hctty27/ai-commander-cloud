@@ -3,7 +3,7 @@ All mail, OIDC signing credentials and files are synthetic and private."""
 import base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
-BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
+BIN=pathlib.Path(os.environ.get('AIC_TEST_CLOUD_BIN_DIR',pathlib.Path(__file__).resolve().parents[1]/'target/debug')).resolve()
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 def b64(x):return base64.urlsafe_b64encode(x).decode().rstrip('=')
@@ -331,6 +331,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     return json.loads(raw)
             a_socket=td/'a.sock';b_socket=td/'b.sock';c_socket=td/'c.sock'
             proc=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
+            cli_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_CLUSTER_CONTROL_SOCKET':str(a_socket)}
+            cli=subprocess.run([str(BIN/'server'),'cluster-control','status'],env=cli_env,capture_output=True,text=True,timeout=15)
+            check('actual built-in local operator status matches owner-only socket',cli.returncode==0 and json.loads(cli.stdout)==control(a_socket,'status'))
+            # A different trust root still permits a syntactically valid
+            # isolated named config, but cannot join the existing TLS peer.
+            bad_tls=td/'wrong-peer-ca';bad_tls.mkdir(mode=0o700)
+            bad_ca,_=ca(bad_tls)
+            bad_socket=td/'wrong-peer.sock'
+            bad_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|cluster_env|{'AIC_TLS_CA':str(bad_ca),'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(bad_socket)}
+            bad=subprocess.run([str(BIN/'server'),f'127.0.0.1:{port()}',str(relaydb)],env=bad_env,capture_output=True,text=True,timeout=30)
+            check('cluster join with wrong peer TLS CA fails before operator socket/serving',bad.returncode!=0 and 'cluster peer TLS readiness verification failed' in bad.stderr and not bad_socket.exists())
+            check('existing native Cloud remains ready after wrong peer CA refusal',control(a_socket,'status')['ready'])
             st,_,h=google(old_subject);assert st==303
             A=cookie(h,'__Host-aic_oidc_session')
             csrf=session(A)['csrf']

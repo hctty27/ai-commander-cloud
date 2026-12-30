@@ -21,15 +21,22 @@ pub(crate) struct CopySink {
 }
 
 impl Registry {
-    pub(crate) fn publish_http_endpoint(&mut self, addr: std::net::SocketAddr) -> Result<bool> {
+    pub(crate) fn publish_http_endpoint(
+        &mut self,
+        addr: std::net::SocketAddr,
+        fixture: bool,
+    ) -> Result<bool> {
         ensure!(
-            super::data::private_endpoint(addr),
+            super::data::private_endpoint(addr, fixture),
             "invalid cluster HTTP endpoint"
         );
         let changed = self.client.execute(
             "UPDATE aic_cluster.nodes SET http_endpoint=$1 WHERE id=$2 AND phase='starting' AND http_endpoint IS NULL",
             &[&addr.to_string(), &self.node.to_string()],
         ).map_err(|e| redact_error(e.into()))?;
+        if changed == 1 {
+            self.fixture_peer_loopback = fixture;
+        }
         Ok(changed == 1)
     }
 
@@ -48,7 +55,7 @@ impl Registry {
             let endpoint: String = row.get(1);
             let addr = endpoint.parse()?;
             ensure!(
-                super::data::private_endpoint(addr),
+                super::data::private_endpoint(addr, self.fixture_peer_loopback),
                 "invalid cluster data endpoint"
             );
             Ok((Uuid::parse_str(&node)?, addr))
@@ -222,7 +229,7 @@ impl Registry {
         };
         let addr = endpoint.parse()?;
         ensure!(
-            super::data::private_endpoint(addr),
+            super::data::private_endpoint(addr, self.fixture_peer_loopback),
             "invalid copy data endpoint"
         );
         Ok(Some(addr))

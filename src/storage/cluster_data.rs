@@ -16,12 +16,10 @@ use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) fn private_endpoint(addr: SocketAddr) -> bool {
+pub(super) fn private_endpoint(addr: SocketAddr, fixture: bool) -> bool {
     addr.port() != 0
         && match addr.ip() {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_private() || (cfg!(debug_assertions) && v4.is_loopback())
-            }
+            std::net::IpAddr::V4(v4) => v4.is_private() || (fixture && v4.is_loopback()),
             _ => false,
         }
 }
@@ -57,9 +55,10 @@ pub(super) struct PeerData {
     tls: TlsConnector,
     server_name: ServerName<'static>,
     host: HeaderValue,
+    fixture: bool,
 }
 impl PeerData {
-    pub(super) fn new(issuer: &str, ca: &Path) -> Result<Self> {
+    pub(super) fn new(issuer: &str, ca: &Path, fixture: bool) -> Result<Self> {
         let url = url::Url::parse(issuer)?;
         ensure!(url.scheme() == "https", "cluster data requires HTTPS");
         let (_, host) = issuer.split_once("://").context("invalid cluster issuer")?;
@@ -83,7 +82,46 @@ impl PeerData {
             tls: TlsConnector::from(Arc::new(config)),
             server_name: name,
             host,
+            fixture,
         })
+    }
+
+    // Startup readiness probe: same exact registered private endpoint and
+    // canonical TLS hostname as the streaming data path, no user credentials.
+    pub(super) async fn probe_ready(&self, addr: SocketAddr) -> Result<()> {
+        ensure!(
+            private_endpoint(addr, self.fixture),
+            "invalid cluster data endpoint"
+        );
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
+            .await?
+            .map_err(|_| anyhow::anyhow!("cluster peer TLS readiness connect failed"))?;
+        let tls = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.tls.connect(self.server_name.clone(), tcp),
+        )
+        .await?
+        .map_err(|_| anyhow::anyhow!("cluster peer TLS readiness verification failed"))?;
+        let (mut sender, connection) =
+            tokio::time::timeout(CONNECT_TIMEOUT, http1::handshake(TokioIo::new(tls)))
+                .await?
+                .map_err(|_| anyhow::anyhow!("cluster peer TLS readiness handshake failed"))?;
+        let connection = tokio::spawn(connection);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/health/ready")
+            .header(header::HOST, self.host.clone())
+            .header(header::CONNECTION, "close")
+            .body(Body::empty())?;
+        let reply = tokio::time::timeout(CONNECT_TIMEOUT, sender.send_request(request)).await;
+        connection.abort();
+        let reply =
+            reply?.map_err(|_| anyhow::anyhow!("cluster peer TLS readiness response failed"))?;
+        ensure!(
+            reply.status() == axum::http::StatusCode::OK,
+            "cluster peer is not ready over HTTPS"
+        );
+        Ok(())
     }
 
     pub(super) async fn forward(
@@ -118,7 +156,10 @@ impl PeerData {
         request: Request<Body>,
         guard: crate::storage::ClusterGuard,
     ) -> Result<Response<Body>> {
-        ensure!(private_endpoint(addr), "invalid cluster data endpoint");
+        ensure!(
+            private_endpoint(addr, self.fixture),
+            "invalid cluster data endpoint"
+        );
         ensure!(
             request.uri().query().is_none(),
             "invalid cluster data query"
@@ -203,5 +244,25 @@ impl PeerData {
             }
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn peer_endpoint_loopback_is_fixture_only_in_every_profile() {
+        for (address, production, fixture) in [
+            ("127.0.0.1:8765", false, true),
+            ("172.19.0.2:8765", true, true),
+            ("8.8.8.8:8765", false, false),
+            ("0.0.0.0:8765", false, false),
+            ("10.0.0.1:0", false, false),
+            ("[::1]:8765", false, false),
+        ] {
+            let addr = address.parse().unwrap();
+            assert_eq!(private_endpoint(addr, false), production);
+            assert_eq!(private_endpoint(addr, true), fixture);
+        }
     }
 }

@@ -4,7 +4,7 @@ mod account_mail;
 mod call_results;
 pub mod calls;
 mod cimd;
-mod cluster_operator;
+pub mod cluster_operator;
 pub mod db;
 mod device_binding;
 mod device_groups;

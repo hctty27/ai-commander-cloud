@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS aic_cluster.nodes (
     expires_at TIMESTAMPTZ NOT NULL
 );
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
+-- Epoch 0 denotes an old pre-production fixture. Live incompatible
+-- incarnations must drain before a different cluster wire/schema can join.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS aic_cluster.device_routes (
     device_id TEXT PRIMARY KEY REFERENCES aic_relay.devices(id),
     account_id TEXT NOT NULL REFERENCES aic_relay.tenant_owners(account_id),

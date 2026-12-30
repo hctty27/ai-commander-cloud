@@ -45,6 +45,9 @@ pub(crate) mod transient;
 
 const MIGRATION_LOCK: i64 = 0x4149435f434c5354;
 const LEASE_SECONDS: i64 = 30;
+// A rolling-compatible change keeps this value. Incompatible wire/schema
+// changes must advance it and cannot coexist with live earlier incarnations.
+const CLUSTER_PROTOCOL_EPOCH: i32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +60,7 @@ pub(crate) struct Route {
 pub(crate) struct Registry {
     client: Client,
     node: Uuid,
+    fixture_peer_loopback: bool,
 }
 
 impl Registry {
@@ -72,13 +76,27 @@ impl Registry {
             .map_err(|e| redact_error(e.into()))?;
         tx.batch_execute(include_str!("sql/cluster_registry.sql"))
             .map_err(|e| redact_error(e.into()))?;
-        tx.commit().map_err(|e| redact_error(e.into()))?;
+        // Commit the compatibility check and node insertion under the same
+        // migration lock so two concurrently starting epochs cannot race.
+        ensure!(!tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes WHERE phase IN ('starting','ready','draining')
+             AND expires_at>clock_timestamp() AND protocol_epoch<>$1)",
+            &[&CLUSTER_PROTOCOL_EPOCH],
+        ).map_err(|e| redact_error(e.into()))?.get::<_,bool>(0),
+            "live cluster uses incompatible protocol epoch; drain or stop it before joining");
         let node = Uuid::new_v4();
-        client.execute(
-            "INSERT INTO aic_cluster.nodes(id,phase,expires_at) VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'))",
-            &[&node.to_string(), &LEASE_SECONDS],
-        ).map_err(|e| redact_error(e.into()))?;
-        Ok(Self { client, node })
+        tx.execute(
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch)
+             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3)",
+            &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH],
+        )
+        .map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(Self {
+            client,
+            node,
+            fixture_peer_loopback: false,
+        })
     }
 
     pub(crate) fn node(&self) -> Uuid {
@@ -148,6 +166,45 @@ impl Registry {
         }
         tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)
+    }
+
+    pub(crate) fn existing_ready_peers(&mut self) -> Result<Vec<Uuid>> {
+        self.client
+            .query(
+                "SELECT id FROM aic_cluster.nodes WHERE id<>$1 AND phase='ready'
+             AND expires_at>clock_timestamp() AND protocol_epoch=$2 ORDER BY id",
+                &[&self.node.to_string(), &CLUSTER_PROTOCOL_EPOCH],
+            )
+            .map_err(|e| redact_error(e.into()))?
+            .into_iter()
+            .map(|row| {
+                let id: String = row.get(0);
+                Ok(Uuid::parse_str(&id)?)
+            })
+            .collect()
+    }
+
+    pub(crate) fn existing_ready_peer_endpoint(
+        &mut self,
+        peer: Uuid,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT http_endpoint FROM aic_cluster.nodes WHERE id=$1 AND phase='ready'
+             AND expires_at>clock_timestamp() AND protocol_epoch=$2",
+                &[&peer.to_string(), &CLUSTER_PROTOCOL_EPOCH],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        let Some(raw) = row.and_then(|r| r.get::<_, Option<String>>(0)) else {
+            return Ok(None);
+        };
+        let addr = raw.parse()?;
+        ensure!(
+            data::private_endpoint(addr, self.fixture_peer_loopback),
+            "invalid ready cluster peer TLS endpoint"
+        );
+        Ok(Some(addr))
     }
 
     pub(crate) fn peer_ready(&mut self, peer: Uuid) -> Result<bool> {
@@ -487,11 +544,34 @@ pub(super) fn exercise_registry(
     device: Uuid,
 ) -> Result<()> {
     let mut a = Registry::connect(cfg)?;
+    // A synthetic live incompatible node blocks startup atomically, then
+    // its expired record can remain without preventing compatible startup.
+    let incompatible = Uuid::new_v4().to_string();
+    a.client.execute(
+        "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch)
+         VALUES($1,'ready',clock_timestamp()+INTERVAL '30 seconds',0)",
+        &[&incompatible],
+    )?;
+    let before: i64 = a
+        .client
+        .query_one("SELECT count(*) FROM aic_cluster.nodes", &[])?
+        .get(0);
+    assert!(Registry::connect(cfg).is_err());
+    let after: i64 = a
+        .client
+        .query_one("SELECT count(*) FROM aic_cluster.nodes", &[])?
+        .get(0);
+    assert_eq!(before, after);
+    a.client.execute(
+        "UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1",
+        &[&incompatible],
+    )?;
     let mut b = Registry::connect(cfg)?;
     assert_ne!(a.node(), b.node());
     assert!(a.claim(owner, device, Uuid::new_v4())?.is_none());
     assert!(a.activate()?);
     assert!(b.activate()?);
+    assert_eq!(a.existing_ready_peers()?, vec![b.node()]);
     let first = a.claim(owner, device, Uuid::new_v4())?.unwrap();
     assert_eq!(b.lookup(owner, device)?, Some(first));
     assert_eq!(b.lookup(other, device)?, None);

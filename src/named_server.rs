@@ -26,6 +26,7 @@ pub struct NamedServer {
     postgres: Option<crate::storage::PostgresConfig>,
     cluster: Option<crate::storage::cluster_runtime::BrokerConfig>,
     cluster_control: Option<PathBuf>,
+    cluster_peer_ca: Option<PathBuf>,
 }
 
 fn required(key: &str) -> Result<String> {
@@ -156,6 +157,26 @@ fn validate_listener(
             "named HTTPS candidate requires a fixed literal loopback listener"
         );
     }
+    Ok(())
+}
+
+fn validate_production_cluster(
+    mode: &str,
+    fixture: bool,
+    tenant: bool,
+    postgres: bool,
+    private_proxy: bool,
+    addr: SocketAddr,
+) -> Result<()> {
+    ensure!(
+        mode == "1"
+            && !fixture
+            && tenant
+            && postgres
+            && private_proxy
+            && private_proxy_listener(addr),
+        "production cluster requires named HTTPS tenant, PostgreSQL and private proxy listener"
+    );
     Ok(())
 }
 
@@ -336,36 +357,86 @@ impl NamedServer {
             }
             _ => anyhow::bail!("AIC_DATABASE_BACKEND must be sqlite or postgres"),
         };
-        // The real HTTPS two-node fixture is opt-in and impossible in
-        // release builds. Production cluster activation is not exposed until
-        // the remaining distributed state and drain contract is verified.
-        let cluster = match std::env::var("AIC_TEST_CLUSTER_MODE") {
+        // Single-instance mode remains the default. Production clustering is
+        // explicit and operator-configured; synthetic fixture credentials
+        // cannot opt a production server into cluster mode.
+        let production_cluster_keys = [
+            "AIC_CLUSTER_NATS_ENDPOINT",
+            "AIC_CLUSTER_NATS_USER",
+            "AIC_CLUSTER_NATS_PASSWORD",
+            "AIC_CLUSTER_NATS_CA",
+            "AIC_CLUSTER_PEER_CA",
+            "AIC_CLUSTER_CONTROL_SOCKET",
+        ];
+        if !fixture {
+            absent(&[
+                "AIC_TEST_CLUSTER_MODE",
+                "AIC_TEST_CLUSTER_CONTROL_SOCKET",
+                "AIC_TEST_NATS_ENDPOINT",
+                "AIC_TEST_NATS_USER",
+                "AIC_TEST_NATS_PASSWORD",
+                "AIC_TEST_NATS_CA",
+            ])?;
+        }
+        let (cluster, cluster_control, cluster_peer_ca) = match std::env::var("AIC_CLUSTER_MODE") {
             Ok(mode) => {
-                ensure!(
-                    cfg!(debug_assertions)
-                        && fixture
-                        && tenant_mode
-                        && postgres.is_some()
-                        && loopback_proxy
-                        && mode == "1",
-                    "cluster fixture requires debug HTTPS tenant and PostgreSQL"
-                );
-                Some(crate::storage::cluster_runtime::BrokerConfig {
-                    endpoint: required("AIC_TEST_NATS_ENDPOINT")?,
-                    user: required("AIC_TEST_NATS_USER")?,
-                    password: required("AIC_TEST_NATS_PASSWORD")?,
-                    ca: required("AIC_TEST_NATS_CA")?.into(),
-                })
+                validate_production_cluster(
+                    &mode,
+                    fixture,
+                    tenant_mode,
+                    postgres.is_some(),
+                    private_proxy,
+                    addr,
+                )?;
+                let broker = crate::storage::cluster_runtime::BrokerConfig {
+                    endpoint: required("AIC_CLUSTER_NATS_ENDPOINT")?,
+                    user: required("AIC_CLUSTER_NATS_USER")?,
+                    password: required("AIC_CLUSTER_NATS_PASSWORD")?,
+                    ca: required("AIC_CLUSTER_NATS_CA")?.into(),
+                };
+                (
+                    Some(broker),
+                    Some(required("AIC_CLUSTER_CONTROL_SOCKET")?.into()),
+                    Some(required("AIC_CLUSTER_PEER_CA")?.into()),
+                )
             }
-            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotPresent) => {
+                absent(&production_cluster_keys)?;
+                let test_cluster = match std::env::var("AIC_TEST_CLUSTER_MODE") {
+                    Ok(mode) => {
+                        ensure!(
+                            fixture
+                                && tenant_mode
+                                && postgres.is_some()
+                                && loopback_proxy
+                                && mode == "1",
+                            "cluster fixture requires isolated HTTPS tenant and PostgreSQL"
+                        );
+                        Some(crate::storage::cluster_runtime::BrokerConfig {
+                            endpoint: required("AIC_TEST_NATS_ENDPOINT")?,
+                            user: required("AIC_TEST_NATS_USER")?,
+                            password: required("AIC_TEST_NATS_PASSWORD")?,
+                            ca: required("AIC_TEST_NATS_CA")?.into(),
+                        })
+                    }
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let control =
+                    std::env::var_os("AIC_TEST_CLUSTER_CONTROL_SOCKET").map(PathBuf::from);
+                ensure!(
+                    control.is_none() || test_cluster.is_some(),
+                    "cluster control fixture requires cluster mode"
+                );
+                let ca = if test_cluster.is_some() {
+                    Some(required("AIC_TLS_CA")?.into())
+                } else {
+                    None
+                };
+                (test_cluster, control, ca)
+            }
             Err(error) => return Err(error.into()),
         };
-        let cluster_control =
-            std::env::var_os("AIC_TEST_CLUSTER_CONTROL_SOCKET").map(PathBuf::from);
-        ensure!(
-            cluster_control.is_none() || cluster.is_some(),
-            "cluster control fixture requires cluster mode"
-        );
         let (db, auth_db) = if postgres.is_none() {
             let db = private_path(db)?;
             let auth_db = private_path(&required("AIC_AUTH_DB")?)?;
@@ -402,6 +473,7 @@ impl NamedServer {
             postgres,
             cluster,
             cluster_control,
+            cluster_peer_ca,
         })
     }
 
@@ -496,13 +568,16 @@ impl NamedServer {
                     broker,
                 )
                 .await?;
-                // The fixture and future operator-provisioned private TLS
-                // peer plane use the same canonical issuer certificate.
-                let peer_ca =
-                    std::env::var_os("AIC_TLS_CA").context("cluster fixture TLS CA unavailable")?;
+                // Restrict the inter-node TLS trust store to the
+                // operator-selected CA and canonical public issuer hostname.
+                let peer_ca = self
+                    .cluster_peer_ca
+                    .as_deref()
+                    .context("cluster peer TLS CA unavailable")?;
                 runtime
-                    .configure_peer_data(self.addr, &self.origin, std::path::Path::new(&peer_ca))
+                    .configure_peer_data(self.addr, &self.origin, peer_ca, self.fixture)
                     .await?;
+                runtime.verify_existing_ready_peers().await?;
                 crate::relay::Relay::persistent_cluster_tenant(relay_db)?
                     .with_cluster(std::sync::Arc::new(runtime))?
             } else {
@@ -627,6 +702,29 @@ mod tests {
         assert!(select_private_proxy_addr(8765, [public, loopback]).is_err());
         assert!(select_private_proxy_addr(8765, [private, Ipv4Addr::new(10, 1, 0, 2)]).is_err());
         assert!(select_private_proxy_addr(0, [private]).is_err());
+    }
+
+    #[test]
+    fn production_cluster_cannot_use_test_or_non_private_listeners() {
+        assert!(
+            validate_production_cluster("1", false, true, true, true, addr("10.5.0.1:8765"))
+                .is_ok()
+        );
+        for (mode, fixture, tenant, postgres, proxy, ip) in [
+            ("0", false, true, true, true, "10.5.0.1:8765"),
+            ("1", true, true, true, true, "10.5.0.1:8765"),
+            ("1", false, false, true, true, "10.5.0.1:8765"),
+            ("1", false, true, false, true, "10.5.0.1:8765"),
+            ("1", false, true, true, false, "10.5.0.1:8765"),
+            ("1", false, true, true, true, "127.0.0.1:8765"),
+            ("1", false, true, true, true, "8.8.8.8:8765"),
+            ("1", false, true, true, true, "0.0.0.0:8765"),
+        ] {
+            assert!(
+                validate_production_cluster(mode, fixture, tenant, postgres, proxy, addr(ip))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

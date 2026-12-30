@@ -13,7 +13,7 @@ use super::{
     lifecycle::{Guard, Phase, Work},
     transient::FlowKey,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use std::{
     collections::HashMap,
@@ -133,16 +133,17 @@ impl Runtime {
         addr: std::net::SocketAddr,
         issuer: &str,
         ca: &std::path::Path,
+        fixture: bool,
     ) -> Result<()> {
         ensure!(
-            super::data::private_endpoint(addr),
+            super::data::private_endpoint(addr, fixture),
             "invalid cluster data address"
         );
-        let peer = super::data::PeerData::new(issuer, ca)?;
+        let peer = super::data::PeerData::new(issuer, ca, fixture)?;
         ensure!(
             self.controller
                 .actor()
-                .call(move |r| r.publish_http_endpoint(addr))
+                .call(move |r| r.publish_http_endpoint(addr, fixture))
                 .await?,
             "cluster data endpoint registration refused"
         );
@@ -175,6 +176,35 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
             .forward(addr, request, guard)
             .await
+    }
+
+    // A private peer registered in the same PostgreSQL database must be
+    // reachable through this exact authenticated broker before a named node
+    // joins. A separate broker must not look like a healthy second node.
+    pub(crate) async fn verify_existing_ready_peers(&self) -> Result<()> {
+        let peers = self
+            .controller
+            .actor()
+            .call(|r| r.existing_ready_peers())
+            .await?;
+        let data = self
+            .peer_data
+            .get()
+            .context("cluster peer TLS transport unavailable")?;
+        for peer in peers {
+            ensure!(
+                self.broker.probe(peer).await.is_ok(),
+                "existing ready cluster peer is unavailable on the configured broker"
+            );
+            let addr = self
+                .controller
+                .actor()
+                .call(move |r| r.existing_ready_peer_endpoint(peer))
+                .await?
+                .context("existing ready cluster peer has no TLS endpoint")?;
+            data.probe_ready(addr).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn transport_ready(&self) -> bool {

@@ -2,7 +2,7 @@
 
 The release target is a real multi-node Cloud, not two independent single-node
 processes. This document describes gates for implementation, not features already
-available. A deployment must never start two ordinary Cloud processes against the
+available. For the configuration and local drain procedure, see [cluster deployment](cluster-deployment.md). A deployment must never start two ordinary Cloud processes against the
 same PostgreSQL database merely by bypassing the existing exclusive locks.
 
 ## Deployment and compatibility
