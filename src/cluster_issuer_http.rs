@@ -19,10 +19,17 @@ use futures_util::StreamExt;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+#[derive(Clone)]
+pub(super) struct RouteContext {
+    pub(super) issuer: AuthorizationServer,
+    pub(super) relay: crate::relay::Relay,
+}
+
 fn missing(key: FlowKey) -> Response {
     match key.kind {
         FlowKind::AuthorizationCode => error(StatusCode::BAD_REQUEST, "invalid_grant"),
         FlowKind::OidcState => error(StatusCode::UNAUTHORIZED, "identity_login_denied"),
+        FlowKind::Pairing => error(StatusCode::NOT_FOUND, "pairing code expired or invalid"),
         _ => error(StatusCode::BAD_REQUEST, "invalid_consent"),
     }
 }
@@ -34,7 +41,18 @@ fn unavailable() -> Response {
     )
 }
 
-async fn retire_if_consumed(issuer: &AuthorizationServer, cluster: &Runtime, key: FlowKey) {
+async fn retire_if_consumed(context: &RouteContext, cluster: &Runtime, key: FlowKey, pair_keys: Option<[FlowKey; 2]>) {
+    let issuer = &context.issuer;
+    if key.kind == FlowKind::Pairing {
+        if context.relay.matching_pair_flows(key).is_none() {
+            if let Some(keys) = pair_keys {
+                for key in keys {
+                    let _ = cluster.retire_flow(key).await;
+                }
+            } else { let _ = cluster.retire_flow(key).await; }
+        }
+        return;
+    }
     // The local authoritative handler may have refused a bad cookie, CSRF,
     // token client or PKCE. Do not retire a still-live pending credential.
     let exists = match key.kind {
@@ -58,10 +76,11 @@ async fn retire_if_consumed(issuer: &AuthorizationServer, cluster: &Runtime, key
 }
 
 pub(super) async fn route(
-    State(issuer): State<AuthorizationServer>,
+    State(context): State<RouteContext>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let issuer = &context.issuer;
     let Some(cluster) = issuer.cluster.as_ref() else {
         return next.run(req).await;
     };
@@ -75,6 +94,9 @@ pub(super) async fn route(
             | "/authorize/browser-decision"
             | "/signin/logout"
             | "/token"
+            | "/device/verify"
+            | "/device/approve"
+            | "/device/poll"
     ) {
         return next.run(req).await;
     }
@@ -95,8 +117,9 @@ pub(super) async fn route(
         let Some(_guard) = cluster.hold_flow(key).await else {
             return unavailable();
         };
+        let pair_keys = (key.kind == FlowKind::Pairing).then(|| context.relay.matching_pair_flows(key)).flatten();
         let response = next.run(Request::from_parts(parts, Body::from(body))).await;
-        retire_if_consumed(&issuer, cluster, key).await;
+        retire_if_consumed(&context, cluster, key, pair_keys).await;
         return response;
     }
     // The enclosing canonical host gate already checked HTTP/2 authority and
@@ -132,10 +155,10 @@ pub(super) async fn route(
 }
 
 pub(super) async fn start(
-    issuer: AuthorizationServer,
+    context: RouteContext,
     local: Router,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let cluster = issuer
+    let cluster = context.issuer
         .cluster
         .as_ref()
         .context("issuer cluster unavailable")?
@@ -154,7 +177,7 @@ pub(super) async fn start(
             };
             let local = local.clone();
             let cluster = cluster.clone();
-            let issuer = issuer.clone();
+            let context = context.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let response = if let Some(_guard) =
@@ -174,11 +197,13 @@ pub(super) async fn start(
                     *request.headers_mut() = headers;
                     // This router is deliberately the ordinary local
                     // issuer router, not the public forwarding router.
+                    let key = inbound.request.key;
+                    let pair_keys = (key.kind == FlowKind::Pairing).then(|| context.relay.matching_pair_flows(key)).flatten();
                     let response = local
                         .oneshot(request)
                         .await
                         .unwrap_or_else(|never| match never {});
-                    retire_if_consumed(&issuer, &cluster, inbound.request.key).await;
+                    retire_if_consumed(&context, &cluster, key, pair_keys).await;
                     // Hold through serialization and publish, not just
                     // until the handler returns its status.
                     let (parts, body) = response.into_parts();

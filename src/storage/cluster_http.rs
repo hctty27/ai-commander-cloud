@@ -32,6 +32,7 @@ const REQUEST_HEADERS: &[&str] = &[
     "accept",
     "referer",
     "user-agent",
+    "x-aic-csrf",
 ];
 const RESPONSE_HEADERS: &[&str] = &[
     "content-type",

@@ -1447,11 +1447,14 @@ impl AuthorizationServer {
             "named HTTPS requires verified matching OIDC mode without legacy owner bearer"
         );
         let (issuer, relay) = self.prepare_combined(relay, oauth)?;
+        let local = issuer.clone().finish_combined(relay.clone());
         let mut forwarders = Vec::new();
-        if issuer.cluster.is_some() {
-            forwarders
-                .push(cluster_issuer_http::start(issuer.clone(), issuer.clone().router()).await?);
-        }
+        let public = if issuer.cluster.is_some() {
+            let context = cluster_issuer_http::RouteContext { issuer: issuer.clone(), relay: relay.clone() };
+            forwarders.push(cluster_issuer_http::start(context.clone(), local.clone()).await?);
+            local.layer(middleware::from_fn_with_state(context, cluster_issuer_http::route))
+                .layer(middleware::from_fn_with_state(issuer.clone(), issuer_host_gate))
+        } else { local };
         match relay.activate_cluster_forwarder().await {
             Ok(Some(forwarder)) => forwarders.push(forwarder),
             Ok(None) => {}
@@ -1462,7 +1465,7 @@ impl AuthorizationServer {
                 return Err(e);
             }
         }
-        Ok((issuer.finish_combined(relay), forwarders))
+        Ok((public, forwarders))
     }
     fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
         tenant_client_record(
@@ -1969,16 +1972,7 @@ impl AuthorizationServer {
         Ok((self, relay))
     }
     fn finish_combined(self, relay: crate::relay::Relay) -> Router {
-        let issuer = self.clone().router();
-        let issuer = if self.cluster.is_some() {
-            issuer.layer(middleware::from_fn_with_state(
-                self.clone(),
-                cluster_issuer_http::route,
-            ))
-        } else {
-            issuer
-        };
-        let merged = relay.router().merge(issuer);
+        let merged = relay.router().merge(self.clone().router());
         merged.layer(middleware::from_fn_with_state(self, issuer_host_gate))
     }
     pub fn router(self) -> Router {
@@ -2133,6 +2127,9 @@ pub(crate) fn cluster_route_key(
 ) -> Option<crate::storage::cluster_transient::FlowKey> {
     use crate::storage::cluster_transient::{FlowKey, FlowKind};
 
+    if method.as_str() == "POST" && matches!(uri.path(), "/device/verify" | "/device/approve" | "/device/poll") {
+        return crate::relay::pair_route_key(uri.path(), headers, body);
+    }
     let (kind, key) = match (method.as_str(), uri.path()) {
         ("GET", "/signin/callback") if body.is_empty() => {
             let p = parameters(uri.query()?.as_bytes())?;

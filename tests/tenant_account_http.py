@@ -375,6 +375,37 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 st,b,_=peer_req('/token',form=form)
                 check('cluster PKCE code exchange on other HTTPS node',st==200 and introspect(b['access_token'])['active'])
                 check('cluster code replay refused at original node',req('/token',form=form)[0]==400)
+                # Create a consent without a browser login on A. Google start,
+                # callback, resume and decision can all enter B.
+                v=secrets.token_urlsafe(32)
+                params={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
+                st,b,_=req('/authorize?'+urllib.parse.urlencode(params));assert st==200
+                ident=b['consent_id']
+                query=urllib.parse.urlencode({'consent_id':ident})
+                st,_,h=peer_req('/signin/start?'+query);assert st==303
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                op={k:v[0] for k,v in urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,old_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                st,_,h=peer_req(path,headers={'Cookie':flow})
+                check('cluster consent-origin Google state continues on peer',st==303 and h['Location']=='/authorize/resume?'+query)
+                C=cookie(h,'__Host-aic_oidc_session')
+                st,b,_=peer_req(h['Location'],headers={'Cookie':C});assert st==200
+                csrf2=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+                st,_,h=peer_req('/authorize/browser-decision',form={'consent_id':ident,'csrf':csrf2,'decision':'allow'},headers={'Cookie':C,'Origin':issuer})
+                assert st in (302,303)
+                out=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+                st,b,_=peer_req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':out['code'][0],'code_verifier':v})
+                check('cluster consent-origin Google completes exact PKCE exchange',st==200 and introspect(b['access_token'])['active'])
+                # Account linking stays bound to the exact verified local
+                # session and current password even when callback changes node.
+                st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf);assert st==200
+                flow=cookie(h,'__Secure-aic_oidc_flow')
+                op={k:v[0] for k,v in urllib.parse.parse_qs(urllib.parse.urlparse(b['url']).query).items()}
+                nonce=secrets.token_urlsafe(32);codes[nonce]=(op,linked_subject)
+                path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
+                st,_,h=peer_req(path,headers={'Cookie':flow+'; '+B})
+                check('cluster account link callback preserves exact local account',st==303 and h['Location']=='/?linked=google' and session(B)['authenticated'] and session(A)['authenticated'])
                 from cluster_route_matrix import execute as cluster_execute
                 cluster_execute(req,peer_req,lambda:peer,stop,
                                 issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check)

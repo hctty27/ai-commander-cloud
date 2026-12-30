@@ -577,6 +577,14 @@ impl Relay {
         s.tenant = true;
         s.restore(db)
     }
+    pub(crate) fn matching_pair_flows(&self, key: crate::storage::cluster_transient::FlowKey)
+        -> Option<[crate::storage::cluster_transient::FlowKey; 2]> {
+        self.inner.lock().unwrap().pairs.iter().find_map(|(device_code, pair)| {
+            let keys = [pair_flow_key(false, device_code), pair_flow_key(true, &pair.user_code)];
+            keys.contains(&key).then_some(keys)
+        })
+    }
+
     pub(crate) fn cluster_runtime(&self) -> Option<Arc<crate::storage::cluster_runtime::Runtime>> {
         self.cluster.clone()
     }
@@ -3566,6 +3574,38 @@ async fn admin_session_renew(State(s): State<Relay>, h: HeaderMap) -> Response {
     }
     response
 }
+fn pair_flow_key(user: bool, raw: &str) -> crate::storage::cluster_transient::FlowKey {
+    use crate::storage::cluster_transient::{FlowKey, FlowKind};
+    let domain = if user { "pairing-user:" } else { "pairing-device:" };
+    FlowKey { kind: FlowKind::Pairing, hash: digest(&format!("{domain}{raw}")) }
+}
+
+pub(crate) fn pair_route_key(
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<crate::storage::cluster_transient::FlowKey> {
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE)?.to_str().ok()?
+        .split(';').next()?.trim();
+    if content_type != "application/json" &&
+        !(content_type.starts_with("application/") && content_type.ends_with("+json")) {
+        return None;
+    }
+    match path {
+        "/device/verify" | "/device/approve" => {
+            let p: Approve = serde_json::from_slice(body).ok()?;
+            (p.user_code.len() == 12 && p.user_code.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
+                .then(|| pair_flow_key(true, &p.user_code))
+        }
+        "/device/poll" => {
+            let p: Poll = serde_json::from_slice(body).ok()?;
+            (p.device_code.len() == 43 && p.device_code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                .then(|| pair_flow_key(false, &p.device_code))
+        }
+        _ => None,
+    }
+}
+
 fn pair_visible(pair: &Pending, scope: Scope, code: &str) -> bool {
     pair.user_code == code
         && pair.deadline > Instant::now()
@@ -3864,45 +3904,65 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
     {
         return status(StatusCode::BAD_REQUEST, "invalid pairing request");
     }
-    let mut i = s.inner.lock().unwrap();
-    if p.requested_access.is_some() {
-        if !p.extra.is_empty() {
-            return status(
-                StatusCode::BAD_REQUEST,
-                "invalid full pairing request fields",
-            );
+    let (dc, uc) = {
+        let mut i = s.inner.lock().unwrap();
+        if p.requested_access.is_some() {
+            if !p.extra.is_empty() {
+                return status(
+                    StatusCode::BAD_REQUEST,
+                    "invalid full pairing request fields",
+                );
+            }
+            if s.pairing_issuer.is_none() || s.admin_session.is_none() || i.db.is_none() || !i.healthy {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "full pairing requires verified owner and persistent authorization storage",
+                );
+            }
         }
-        if s.pairing_issuer.is_none() || s.admin_session.is_none() || i.db.is_none() || !i.healthy {
-            return status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "full pairing requires verified owner and persistent authorization storage",
-            );
+        i.pairs.retain(|_, p| p.deadline > Instant::now());
+        if i.pairs.len() >= 128 {
+            return status(StatusCode::TOO_MANY_REQUESTS, "pairing capacity reached");
         }
-    }
-    i.pairs.retain(|_, p| p.deadline > Instant::now());
-    if i.pairs.len() >= 128 {
-        return status(StatusCode::TOO_MANY_REQUESTS, "pairing capacity reached");
-    }
-    let dc = secret();
-    let uc = (0..8)
-        .map(|_| Uuid::new_v4().simple().to_string()[..12].to_uppercase())
-        .find(|code| !i.pairs.values().any(|pair| pair.user_code == *code));
-    let Some(uc) = uc else {
-        return status(StatusCode::SERVICE_UNAVAILABLE, "pairing code unavailable");
+        let dc = secret();
+        if i.pairs.contains_key(&dc) {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "pairing code unavailable");
+        }
+        let uc = (0..8)
+            .map(|_| Uuid::new_v4().simple().to_string()[..12].to_uppercase())
+            .find(|code| !i.pairs.values().any(|pair| pair.user_code == *code));
+        let Some(uc) = uc else {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "pairing code unavailable");
+        };
+        i.pairs.insert(
+            dc.clone(),
+            Pending {
+                scope: None,
+                name: p.name,
+                challenge: p.code_challenge,
+                user_code: uc.clone(),
+                deadline: Instant::now() + Duration::from_secs(300),
+                approved: false,
+                requested_access: p.requested_access,
+                selected_client_id: None,
+            },
+        );
+        (dc, uc)
     };
-    i.pairs.insert(
-        dc.clone(),
-        Pending {
-            scope: None,
-            name: p.name,
-            challenge: p.code_challenge,
-            user_code: uc.clone(),
-            deadline: Instant::now() + Duration::from_secs(300),
-            approved: false,
-            requested_access: p.requested_access,
-            selected_client_id: None,
-        },
-    );
+    if let Some(cluster) = s.cluster.as_ref() {
+        let keys = [pair_flow_key(false, &dc), pair_flow_key(true, &uc)];
+        let ttl = Duration::from_secs(300);
+        // Register both identifiers before either is exposed; a partial
+        // reservation must never expose the pairing or leave it usable.
+        let registered = cluster.register_flow(keys[0], None, ttl).await.unwrap_or(false);
+        if !registered || !cluster.continue_flow(keys[0], keys[1], None, ttl).await.unwrap_or(false) {
+            s.inner.lock().unwrap().pairs.remove(&dc);
+            if registered {
+                let _ = cluster.retire_flow(keys[0]).await;
+            }
+            return status(StatusCode::SERVICE_UNAVAILABLE, "pairing temporarily unavailable");
+        }
+    }
     let mut response = json!({"device_code":dc,"user_code":uc,"expires_in":300,"interval":2});
     if let Some(mode) = p.requested_access {
         response["requested_access"] = json!(mode);

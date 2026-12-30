@@ -1,7 +1,7 @@
 """Actual two named HTTPS servers, one native Agent, PostgreSQL and TLS NATS.
 All credentials and files are disposable; only the synthetic fixture calls this.
 """
-import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
+import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
 def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
@@ -43,15 +43,29 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 if codes:break
             assert len(codes)==1
             code=codes[0].decode()
-            assert req('/device/verify',obj={'user_code':code},headers=ah)[0]==200
-            assert req('/device/approve',obj={'user_code':code},headers=bh)[0]==404
-            assert req('/device/approve',obj={'user_code':code},headers=ah)[0]==200
+            peer=launch_peer()
+            check('native pairing issued on A verifies on separate HTTPS peer',peer_req('/device/verify',obj={'user_code':code},headers=ah)[0]==200)
+            check('foreign account cannot approve pair across nodes',peer_req('/device/approve',obj={'user_code':code},headers=bh)[0]==404)
+            check('owner approves native pairing on peer',peer_req('/device/approve',obj={'user_code':code},headers=ah)[0]==200)
             pair.communicate(timeout=20);assert pair.returncode==0
             device=json.loads((prefix/'os-user-pair.json').read_text())['device_id'];uuid.UUID(device)
             agent=subprocess.Popen([str(exe),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             ready(req,device)
-            peer=launch_peer()
             ready(peer_req,device)
+            # A separate disposable pairing issued by B is polled and
+            # approved through A. Original PKCE, tenant and one-time proofs
+            # remain mandatory and no device credential is logged.
+            verifier=secrets.token_urlsafe(32)
+            challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+            st,p,_=peer_req('/device/start',obj={'name':'cluster-pair-poll-fixture','code_challenge':challenge})
+            assert st==200
+            user_code=p['user_code'];device_code=p['device_code']
+            assert req('/device/verify',obj={'user_code':user_code},headers=ah)[0]==200
+            assert req('/device/approve',obj={'user_code':user_code},headers=ah)[0]==200
+            check('cluster pair poll rejects wrong PKCE',req('/device/poll',obj={'device_code':device_code,'code_verifier':secrets.token_urlsafe(32)})[0]==403)
+            st,p,_=req('/device/poll',obj={'device_code':device_code,'code_verifier':verifier})
+            check('cluster device-code poll on different node succeeds',st==200 and bool(p.get('device_token')))
+            check('cluster pairing poll replay denied',peer_req('/device/poll',obj={'device_code':device_code,'code_verifier':verifier})[0]==404)
             result=rpc(peer_req,owner,'list_devices',{})
             rows=json.loads(result['content'][0]['text'])
             check('peer lists exact remote device online',any(r['id']==device and r['status']=='online' for r in rows))
