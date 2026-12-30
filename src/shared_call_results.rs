@@ -304,7 +304,9 @@ impl Registry {
         matches!(self.snapshot(entry), Some(Snapshot::Pending))
     }
 
-    fn remove_exact(&self, entry: &Arc<Entry>) {
+    /// Discard only this exact captured entry, not another call or an
+    /// unrelated member/device. No authority lock is acquired here.
+    pub(in crate::relay) fn discard(&self, entry: &Arc<Entry>) {
         if let Ok(mut rows) = self.rows.lock() {
             if rows.get(&entry.id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
                 rows.remove(&entry.id);
@@ -368,7 +370,7 @@ impl Registry {
             Ok(Some(true)) => true,
             Ok(Some(false)) => false, // another terminal outcome/expiry won
             _ => {
-                self.remove_exact(entry);
+                self.discard(entry);
                 false
             }
         }
@@ -387,7 +389,7 @@ impl Registry {
                 Ok(Some(true)) => return Some((value, pending)),
                 Ok(Some(false)) => continue,
                 _ => {
-                    self.remove_exact(entry);
+                    self.discard(entry);
                     return None;
                 }
             }
@@ -402,13 +404,24 @@ impl Registry {
             tokio::pin!(notified);
             notified.as_mut().enable();
             match self.project(s, entry, true) {
-                Some((value, false)) => return value,
+                Some((value, false)) => {
+                    self.discard(entry);
+                    return value;
+                }
                 Some((value, true)) if tokio::time::Instant::now() >= deadline => return value,
                 Some(_) => {}
                 None => return fail(UNKNOWN),
             }
             if tokio::time::timeout_at(deadline, &mut notified).await.is_err() {
-                return self.project(s, entry, true).map(|(value, _)| value).unwrap_or_else(|| fail(UNKNOWN));
+                return match self.project(s, entry, true) {
+                    Some((value, pending)) => {
+                        if !pending {
+                            self.discard(entry);
+                        }
+                        value
+                    }
+                    None => fail(UNKNOWN),
+                };
             }
         }
     }
