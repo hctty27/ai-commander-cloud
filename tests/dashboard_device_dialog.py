@@ -1,18 +1,21 @@
 """Actual browser confirmation dialogs; synthetic devices only, no external network."""
 from pathlib import Path
 import json
+import os
 import sys
 from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
+# Local-only read-only candidate checkout override; ordinary CI uses its own exact repo.
+ASSET_ROOT=Path(os.environ.get("AIC_TEST_DASHBOARD_ASSET_ROOT",str(ROOT))).resolve()
 ORIGIN="https://dashboard.test"
 ASSETS={
-    "/":("text/html",(ROOT/"web/index.html").read_text()),
-    "/assets/dashboard.css":("text/css",(ROOT/"web/dashboard.css").read_text()),
-    "/assets/dashboard.js":("text/javascript",(ROOT/"web/dashboard.js").read_text()),
-    "/assets/theme-init.js":("text/javascript",(ROOT/"web/theme-init.js").read_text()),
-    "/assets/commander-icon.svg":("image/svg+xml",(ROOT/"assets/ai-commander.svg").read_text()),
+    "/":("text/html",(ASSET_ROOT/"web/index.html").read_text()),
+    "/assets/dashboard.css":("text/css",(ASSET_ROOT/"web/dashboard.css").read_text()),
+    "/assets/dashboard.js":("text/javascript",(ASSET_ROOT/"web/dashboard.js").read_text()),
+    "/assets/theme-init.js":("text/javascript",(ASSET_ROOT/"web/theme-init.js").read_text()),
+    "/assets/commander-icon.svg":("image/svg+xml",(ASSET_ROOT/"assets/ai-commander.svg").read_text()),
 }
 OUT=Path("device-dialog-preview");OUT.mkdir(exist_ok=True)
 NAME='Fixture <img src=x onerror=alert(1)> & workstation'

@@ -7,11 +7,13 @@ from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
-HTML = (ROOT / "web/index.html").read_text(encoding="utf-8")
-CSS = (ROOT / "web/dashboard.css").read_text(encoding="utf-8")
-JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
-THEME = (ROOT / "web/theme-init.js").read_text(encoding="utf-8")
-ICON = (ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
+# Local-only read-only candidate checkout override; ordinary CI uses its own exact repo.
+ASSET_ROOT=Path(os.environ.get("AIC_TEST_DASHBOARD_ASSET_ROOT",str(ROOT))).resolve()
+HTML = (ASSET_ROOT / "web/index.html").read_text(encoding="utf-8")
+CSS = (ASSET_ROOT / "web/dashboard.css").read_text(encoding="utf-8")
+JS = (ASSET_ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+THEME = (ASSET_ROOT / "web/theme-init.js").read_text(encoding="utf-8")
+ICON = (ASSET_ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
 ORIGIN = "https://dashboard.test"
 WIDTHS = [(320,568),(375,667),(390,844),(430,932),(768,1024)]
 OUT = Path("dashboard-mobile-screenshots")
@@ -74,6 +76,10 @@ def fixture(page):
     return state,requests
 
 def assert_layout(page, label, touch=True):
+    if page.locator("#app").is_visible():
+        mobile=page.evaluate("matchMedia('(max-width: 767px)').matches")
+        expect(page.locator(".mobile-shell" if mobile else ".desktop-shell")).to_have_count(1)
+        expect(page.locator(".desktop-shell" if mobile else ".mobile-shell")).to_have_count(0)
     metrics = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
       const visible = e => !!(e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
