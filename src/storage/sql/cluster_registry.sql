@@ -90,3 +90,17 @@ CREATE TABLE IF NOT EXISTS aic_cluster.transfer_routes (
     retired_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS cluster_transfer_routes_node ON aic_cluster.transfer_routes(node_id);
+
+-- A remote sink is subordinate to exactly one original transfer coordinator.
+-- Its separate native staging session is never a second user operation.
+-- Tombstones last with the parent; no path, secret, hash or file bytes here.
+CREATE TABLE IF NOT EXISTS aic_cluster.transfer_sinks (
+    parent_id TEXT PRIMARY KEY REFERENCES aic_cluster.transfer_routes(id) ON DELETE CASCADE,
+    child_id TEXT UNIQUE NOT NULL,
+    device_id TEXT NOT NULL REFERENCES aic_relay.devices(id),
+    node_id TEXT NOT NULL REFERENCES aic_cluster.nodes(id),
+    generation TEXT NOT NULL,
+    fence BIGINT NOT NULL CHECK (fence>0),
+    retired_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS cluster_transfer_sinks_node ON aic_cluster.transfer_sinks(node_id);

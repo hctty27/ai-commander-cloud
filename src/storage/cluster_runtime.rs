@@ -2,6 +2,7 @@
 //! It owns the node heartbeat and per-device leases independently of socket
 //! traffic, so a long file/terminal operation cannot starve its route renewal.
 pub(crate) use super::broker::{InboundForward, InboundHttp};
+pub(crate) use super::transfer::{CopyEndpoint, CopySink};
 use super::{
     LEASE_SECONDS, PostgresConfig, Route,
     actor::Actor,
@@ -487,6 +488,19 @@ impl Runtime {
             .await
     }
 
+
+    pub(crate) async fn register_copy_sink(&self, sink: CopySink, grant: crate::oauth_issuer::TransferGrant) -> Result<bool> {
+        self.controller.actor().call(move |r| r.register_copy_sink(sink, &grant)).await
+    }
+
+    pub(crate) async fn copy_sink_current(&self, sink: CopySink, grant: crate::oauth_issuer::TransferGrant) -> Result<bool> {
+        self.controller.actor().call(move |r| r.copy_sink_current(sink, &grant)).await
+    }
+
+    pub(crate) async fn retire_copy_sink(&self, sink: CopySink) -> Result<bool> {
+        self.controller.actor().call(move |r| r.retire_copy_sink(sink)).await
+    }
+
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
         let _guard = self
             .admit(Work::Call)
@@ -710,6 +724,7 @@ mod tests {
         let cfg = PostgresConfig::from_env()?;
         let account = AccountId::new();
         let device = Uuid::new_v4();
+        let dest_device = Uuid::new_v4();
         let setup = cfg.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut registry = super::super::Registry::connect(&setup)?;
@@ -742,6 +757,12 @@ mod tests {
                     &[&device.to_string(), &hash.as_slice(), &account.db()],
                 )
                 .map_err(|e| anyhow::anyhow!("fixture device insert: {:?}", e.code()))?;
+            let dest_hash = crate::wire::digest(&crate::wire::secret());
+            registry.client.execute(
+                "INSERT INTO aic_relay.devices(id,name,token_hash,revoked,account_id)
+                 VALUES($1,'cluster-runtime-sink',$2,0,$3)",
+                &[&dest_device.to_string(), &dest_hash.as_slice(), &account.db()],
+            ).map_err(|e| anyhow::anyhow!("fixture sink insert: {:?}", e.code()))?;
             Ok(())
         })
         .await??;
@@ -796,6 +817,49 @@ mod tests {
         foreign.family = Uuid::new_v4();
         assert!(b.transfer_owner(transfer_id, foreign).await?.is_none());
         assert!(!b.retire_transfer(transfer_id).await?);
+        let dest_lease=b.claim_device(account,dest_device,Uuid::new_v4()).await?.unwrap();
+        let sink=CopySink{
+            parent:transfer_id,child:Uuid::new_v4(),
+            source:CopyEndpoint{device,route:lease.route()},
+            destination:CopyEndpoint{device:dest_device,route:dest_lease.route()},
+        };
+        assert!(!b.register_copy_sink(sink,grant.clone()).await?); // unpublished destination
+        assert!(dest_lease.publish().await?);
+        let mut wrong_grant=grant.clone();wrong_grant.family=Uuid::new_v4();
+        assert!(!b.register_copy_sink(sink,wrong_grant.clone()).await?);
+        assert!(!a.register_copy_sink(sink,grant.clone()).await?);
+        let mut stale=sink;stale.destination.route.fence+=1;
+        assert!(!b.register_copy_sink(stale,grant.clone()).await?);
+        assert!(b.register_copy_sink(sink,grant.clone()).await?);
+        assert!(!b.register_copy_sink(sink,grant.clone()).await?);
+        let mut duplicate=sink;duplicate.child=Uuid::new_v4();
+        assert!(!b.register_copy_sink(duplicate,grant.clone()).await?);
+        assert!(a.copy_sink_current(sink,grant.clone()).await?);
+        assert!(b.copy_sink_current(sink,grant.clone()).await?);
+        assert!(!b.copy_sink_current(sink,wrong_grant).await?);
+        assert!(!a.copy_sink_current(stale,grant.clone()).await?);
+        assert!(!a.retire_copy_sink(sink).await?);
+        assert!(b.retire_copy_sink(sink).await?);
+        assert!(!b.retire_copy_sink(sink).await?);
+        assert!(!a.copy_sink_current(sink,grant.clone()).await?);
+        assert!(!b.register_copy_sink(duplicate,grant.clone()).await?);
+        // The parent can still be read for terminal status; child retirement
+        // must not retire or charge the original parent operation.
+        assert_eq!(b.transfer_owner(transfer_id,grant.clone()).await?,Some((device,lease.route())));
+        // A second parent proves a replacement destination generation
+        // cannot continue the original child.
+        let second=Uuid::new_v4();
+        assert!(a.register_transfer(second,grant.clone(),device,lease.route()).await?);
+        let mut sink2=sink;sink2.parent=second;sink2.child=Uuid::new_v4();
+        assert!(b.register_copy_sink(sink2,grant.clone()).await?);
+        dest_lease.release().await?;
+        assert!(!b.copy_sink_current(sink2,grant.clone()).await?);
+        let dest_next=b.claim_device(account,dest_device,Uuid::new_v4()).await?.unwrap();
+        assert!(dest_next.publish().await?);
+        assert!(!a.copy_sink_current(sink2,grant.clone()).await?);
+        assert!(a.retire_transfer(second).await?);
+        assert!(b.retire_copy_sink(sink2).await?);
+        dest_next.release().await?;
         let mut sub = a.subscribe_forward().await?;
         let (response, receipt) = tokio::join!(b.forward(&request), async {
             let message = tokio::time::timeout(Duration::from_secs(3), sub.next())
