@@ -448,9 +448,18 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     [x['id'] for x in filtered_name[0]['shared_spaces']]==[second[0]])
                 # Removing one membership does not invalidate sibling space.
                 assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
-                check('exact membership removal preserves independent shared space',
-                    [x['id'] for x in listing(Btoken)[a]['shared_spaces']]==[second[0]] and
-                    sa in message(tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})))
+                remaining=listing(Btoken).get(a,{})
+                check('exact membership removal preserves independent shared space listing',
+                    [x['id'] for x in remaining.get('shared_spaces',[])]==[second[0]])
+                sibling_result=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                if sa not in message(sibling_result):
+                    allowed=('shared authorization revoked','shared authorization changed','shared local consent or capacity unavailable',
+                        'shared transport interrupted','shared native invocation unavailable','shared device busy','shared runtime disconnected',
+                        'device not found','shared authorization unavailable','shared invocation interrupted','shared audit unavailable')
+                    reason=next((v for v in allowed if v in message(sibling_result)), 'unknown sanitized error')
+                    print('Shared sibling call failure:',reason,'isError:',bool(sibling_result.get('isError')))
+                check('exact membership removal preserves independent shared space invocation',
+                    not sibling_result.get('isError',False) and sa in message(sibling_result))
                 assert req(first[1]+'/audit',headers=Bheaders)[0]==404
                 # Owner retracts the remaining share; new access denied immediately.
                 assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':second[3]},headers=Aheaders)[0]==200
