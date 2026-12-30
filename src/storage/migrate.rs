@@ -89,10 +89,37 @@ const AUTH: &[(&str, &[&str])] = &[
         "local_account_limits",
         &["bucket", "subject", "window", "n", "expires"],
     ),
-    ("shared_spaces", &["id", "owner_account_id", "name", "created", "epoch"]),
-    ("shared_space_members", &["space_id", "account_id", "joined", "epoch"]),
-    ("shared_space_invites", &["token_hash", "space_id", "email", "created", "expires", "consumed", "revoked"]),
-    ("shared_space_audit", &["id", "space_id", "actor_account_id", "target_account_id", "action", "created"]),
+    (
+        "shared_spaces",
+        &["id", "owner_account_id", "name", "created", "epoch"],
+    ),
+    (
+        "shared_space_members",
+        &["space_id", "account_id", "joined", "epoch"],
+    ),
+    (
+        "shared_space_invites",
+        &[
+            "token_hash",
+            "space_id",
+            "email",
+            "created",
+            "expires",
+            "consumed",
+            "revoked",
+        ],
+    ),
+    (
+        "shared_space_audit",
+        &[
+            "id",
+            "space_id",
+            "actor_account_id",
+            "target_account_id",
+            "action",
+            "created",
+        ],
+    ),
 ];
 const RELAY: &[(&str, &[&str])] = &[
     ("relay_identity", &["id", "identity"]),
@@ -446,7 +473,8 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     }
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
-            || table.starts_with("account_usage_") || table.starts_with("shared_space"))
+            || table.starts_with("account_usage_")
+            || table.starts_with("shared_space"))
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
                 .exists([*table])?

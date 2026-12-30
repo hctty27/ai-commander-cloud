@@ -113,38 +113,53 @@ impl<'a> SharedSpaces<'a> {
     }
 
     pub(crate) fn list(&self, actor: AccountId) -> Result<Vec<SpaceSummary>> {
-        self.conn.prepare(
-            "SELECT id,name,'owner' AS role FROM shared_spaces WHERE owner_account_id=?1
+        self.conn
+            .prepare(
+                "SELECT id,name,'owner' AS role FROM shared_spaces WHERE owner_account_id=?1
              UNION ALL
              SELECT s.id,s.name,'member' AS role FROM shared_space_members m
              JOIN shared_spaces s ON s.id=m.space_id WHERE m.account_id=?1
              ORDER BY name,id",
-        )?.query_map([actor.db()], |r| {
-            let role: String = r.get(2)?;
-            Ok(SpaceSummary {
-                id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
-                name: r.get(1)?,
-                role: if role == "owner" { Role::Owner } else { Role::Member },
-            })
-        })?.collect()
+            )?
+            .query_map([actor.db()], |r| {
+                let role: String = r.get(2)?;
+                Ok(SpaceSummary {
+                    id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    name: r.get(1)?,
+                    role: if role == "owner" {
+                        Role::Owner
+                    } else {
+                        Role::Member
+                    },
+                })
+            })?
+            .collect()
     }
 
-    pub(crate) fn members(&self, space: Uuid, actor: AccountId) -> Result<Option<Vec<MemberSummary>>> {
+    pub(crate) fn members(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+    ) -> Result<Option<Vec<MemberSummary>>> {
         // Only the owner is entitled to see verified member email addresses.
         if !Self::owner(self.conn, space, actor)? {
             return Ok(None);
         }
-        let rows = self.conn.prepare(
-            "SELECT m.account_id,e.email,m.joined FROM shared_space_members m
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT m.account_id,e.email,m.joined FROM shared_space_members m
              LEFT JOIN local_account_mail e ON e.account_id=m.account_id
              WHERE m.space_id=?1 ORDER BY m.joined,m.account_id",
-        )?.query_map([space.to_string()], |r| {
-            Ok(MemberSummary {
-                account_id: AccountId::from_db(&r.get::<_, String>(0)?)?.as_uuid(),
-                email: r.get(1)?,
-                joined: r.get(2)?,
-            })
-        })?.collect::<Result<Vec<_>>>()?;
+            )?
+            .query_map([space.to_string()], |r| {
+                Ok(MemberSummary {
+                    account_id: AccountId::from_db(&r.get::<_, String>(0)?)?.as_uuid(),
+                    email: r.get(1)?,
+                    joined: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(rows))
     }
 
