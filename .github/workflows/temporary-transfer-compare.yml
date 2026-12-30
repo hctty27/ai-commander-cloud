@@ -77,8 +77,10 @@ jobs:
           set -euo pipefail
           docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'"
           export AIC_SHARED_AGENT_BIN="$RUNNER_TEMP/signed-agent" AIC_FILE_TRANSFER_AGENT="$RUNNER_TEMP/signed-agent"
-          for label in baseline candidate; do
+          for label in baseline candidate candidate baseline; do
             echo "COMPARE $label begin"
+            printf "Runner load: "; cat /proc/loadavg
+            printf "CPU topology: "; nproc
             docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_http
             AIC_TEST_CLOUD_BIN_DIR="$RUNNER_TEMP/$label-bin" bash .github/scripts/test_cluster_broker.sh --release-native-fixture
             docker exec "$AIC_TEST_PG_CONTAINER" dropdb -U aic_ci aic_cluster_http
