@@ -145,6 +145,55 @@ os.execv(str(exe),[str(exe),*args])
 '''
 
 
+# Never echo raw subprocess output. Even an isolated failed executable may
+# include an argument, absolute path, pairing credential, or generated secret.
+def install_failure(returncode, captured):
+    raw = (captured or b'').decode('utf-8', 'replace') if isinstance(captured, bytes) else (captured or '')
+    classes = (
+        ('ancestor', 'unsafe root installation path ancestor'),
+        ('root_identity', 'Linux-root installation requires the actual root account'),
+        ('root_identity', 'Linux-root consent requires real and effective UID/GID 0'),
+        ('root_launch', 'root receipt requires Linux-root launch'),
+        ('root_path', 'root installation path must be canonical'),
+        ('root_path', 'root installation path must be absolute'),
+        ('root_path', 'prefix parent must exist'),
+        ('root_path', 'authorized root must exist'),
+        ('checksum', 'artifact checksum mismatch'),
+        ('checksum', 'artifact changed before copy'),
+        ('checksum', 'invalid stored checksum'),
+        ('checksum', 'invalid SHA256'),
+        ('private_metadata', 'installation paths must be private regular files/directories owned by this user'),
+        ('private_metadata', 'dormant installation prefix must be owner-only mode 0700'),
+        ('identity_changed', 'dormant installation prefix identity changed'),
+        ('identity_changed', 'dormant installation file identity changed'),
+        ('identity_changed', 'OS-user working directory changed'),
+        ('prefix_exists', 'installation prefix must not already exist'),
+        ('relay_origin', 'relay must use canonical URL'),
+        ('relay_origin', 'invalid relay origin'),
+        ('relay_origin', 'HTTPS relay'),
+        ('bounded_config', 'launch configuration too large'),
+        ('proc_exe', 'Linux /proc/self/exe is required'),
+        ('permission_denied', 'PermissionError:'),
+        ('permission_denied', 'Permission denied'),
+        ('no_space', 'No space left on device'),
+        ('not_found', 'FileNotFoundError:'),
+        ('not_found', 'No such file or directory'),
+        ('exec_format', 'Exec format error'),
+        ('loader', 'error while loading shared libraries'),
+        ('sudo_refused', 'sudo:'),
+        ('panic', 'panicked at'),
+    )
+    kind = next((label for label, phrase in classes if phrase.lower() in raw.lower()), 'unknown')
+    # For Python -c helper assertion only, report fixed interpreter line index.
+    # This index is in ROOT_LAUNCH above; no path, source text or args.
+    if kind == 'unknown' and 'AssertionError' in raw:
+        lines = re.findall(r'File "<string>", line ([0-9]+)', raw)
+        kind = 'launcher_assertion_line_' + lines[-1] if lines and int(lines[-1]) <= len(ROOT_LAUNCH.splitlines()) else 'launcher_assertion'
+    # A mount can be noexec without exposing a filesystem path or contents.
+    noexec = bool(os.statvfs('/run').f_flag & os.ST_NOEXEC)
+    return f'actual UID0 installation refused (code={returncode}, class={kind}, run_noexec={noexec})'
+
+
 def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
             member, member_other_family, client, share_email, owner_account_id, check):
     assert os.environ.get('AIC_TEST_ROOT_SHARED') == '1'
@@ -351,8 +400,8 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
                  '--name', 'synthetic-root-uid0', '--access-mode', 'linux-root',
                  '--confirm-linux-root-access', '--allow-remote-https'],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            p.communicate(timeout=45)
-            assert p.returncode == 0, 'actual UID0 installation refused'
+            output, _ = p.communicate(timeout=45)
+            assert p.returncode == 0, install_failure(p.returncode, output)
             pair = launch_root('pair', exe, ['remote', '--pair-os-user', '--prefix', prefix],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
             approve(pair, root_mode=True)
