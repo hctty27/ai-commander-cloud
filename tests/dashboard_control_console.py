@@ -7,6 +7,7 @@ ORIGIN='https://dashboard.test'
 TARGET='11111111-2222-4333-8444-555555555555'
 GROUP='22222222-3333-4444-8555-666666666666'
 OFFER='11111111-1222-4333-8444-555555555555'
+OUT=Path('apple-dashboard-preview');OUT.mkdir(exist_ok=True)
 
 def exercise(browser,locale,width):
     ctx=browser.new_context(locale=locale,viewport={'width':width,'height':850},is_mobile=width<400,has_touch=width<400)
@@ -21,7 +22,8 @@ def exercise(browser,locale,width):
             name=path.split('/')[-1];file=ROOT/'web'/name
             if name=='commander-icon.svg':file=ROOT/'assets/ai-commander.svg'
             if file.exists():return r.fulfill(path=str(file))
-        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True}
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','google_link_available':True,'authorized_clients':True}
+        elif path=='/account/clients':body={'clients':[]}
         elif path=='/devices':body=rows
         elif path=='/device-groups':body={'groups':[{'id':GROUP,'name':'Engineering'}],'memberships':[{'device_id':row['id'],'group_id':GROUP} for row in rows[:60]]}
         elif path=='/device/update':
@@ -38,6 +40,8 @@ def exercise(browser,locale,width):
     expect(page.locator('#app')).to_be_visible()
     expect(page.locator('#summary-total')).to_have_text('126')
     expect(page.locator('.device-card')).to_have_count(50)
+    prefix=f'control-console-{browser.browser_type.name}-{width}-{locale}'
+    page.screenshot(path=OUT/(prefix+'-devices.png'),animations='disabled')
     expect(page.locator('#pair-panel')).to_be_hidden()
     expect(page.locator('#connector-panel')).to_be_hidden()
     page.locator('.device-pagination button').last.click()
@@ -57,8 +61,13 @@ def exercise(browser,locale,width):
     page.locator('#device-status-filter').select_option('all')
     page.locator('#device-search').fill('')
     page.locator('[data-console-nav=pair]').click();expect(page.locator('#pair-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-pair.png'),animations='disabled')
     expect(page.locator('.device-card').first).to_be_hidden()
     page.locator('[data-console-nav=clients]').click();expect(page.locator('#connector-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-clients.png'),animations='disabled')
+    page.locator('[data-console-nav=account]').click();expect(page.locator('.account-panel')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-account.png'),animations='disabled')
+    page.go_back();expect(page.locator('#connector-panel')).to_be_visible()
     page.go_back();expect(page.locator('#pair-panel')).to_be_visible()
     page.locator('[data-console-nav=devices]').click()
     first=page.locator('.device-card').filter(has_text='Update workstation')
@@ -67,6 +76,7 @@ def exercise(browser,locale,width):
         page.locator('#device-action-confirm').click()
     expect(page.locator('.device-dialog')).to_be_hidden()
     expect(first.locator('.row-spinner')).to_be_visible()
+    page.screenshot(path=OUT/(prefix+'-updating.png'),animations='disabled')
     assert state['posts']==[{'device_id':TARGET,'offer_id':OFFER}]
     # While the update HTTP request is still held, another device can open/cancel actions.
     second=page.locator('.device-card').filter(has_text='Node 001')

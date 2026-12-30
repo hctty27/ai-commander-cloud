@@ -77,17 +77,19 @@ const aliasInput = ref('')
 const aliasError = ref('')
 const aliasValid = () => [...aliasInput.value.trim()].length <= 64
 let returnTrigger: HTMLElement|null = null
+let returnMenu: HTMLDetailsElement|null = null
 function ask(kind: Selection['kind'], device: Device, event: MouseEvent) {
   if (selection.value || busy.value || pending.has(key(kind,device.id)) || updating(device.id)) return
   returnTrigger = event.currentTarget as HTMLButtonElement
+  returnMenu = returnTrigger.closest("details.compact-menu")
   // Snapshot exactly the device the owner clicked. Never infer an alias from its name.
   if (kind === 'rename') { aliasInput.value = device.device_alias ?? device.device_name; aliasError.value = '' }
   selection.value = {kind, device: {...device}}
 }
 function closeSelection() {
   if(!selection.value)return
-  const trigger=returnTrigger
-  returnTrigger=null
+  const trigger=returnTrigger, menu=returnMenu
+  returnTrigger=null;returnMenu=null
   selection.value=null
   // Restore after the modal focus scope has finished unmounting. A successful
   // disconnect/revoke may remove the original button, so use the visible refresh.
@@ -95,6 +97,9 @@ function closeSelection() {
     if(selection.value)return
     if(trigger?.isConnected&&!trigger.hasAttribute('disabled')&&trigger.getClientRects().length)trigger.focus()
     else {
+      // A successful disconnect removed its action. Close the original popover
+      // so it cannot cover the next device row; then restore accessible focus.
+      if(menu?.isConnected)menu.open=false
       const fallback=document.getElementById('reload')
       if(fallback?.getClientRects().length)fallback.focus()
     }

@@ -33,7 +33,7 @@ function close(){
   void nextTick(()=>setTimeout(()=>{
     if(selection.value)return
     if(returnTo?.isConnected&&!returnTo.hasAttribute('disabled')&&returnTo.getClientRects().length)returnTo.focus()
-    else{const fallback=document.getElementById('reload');if(fallback?.getClientRects().length)fallback.focus()}
+    else{const fallback=document.getElementById('reload-clients');if(fallback?.getClientRects().length)fallback.focus()}
   },0))
 }
 function openChanged(open:boolean){if(!open&&!busy.value)close()}

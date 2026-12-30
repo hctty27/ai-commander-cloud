@@ -121,6 +121,7 @@ def check(browser,engine,w,locale,scheme):
     f.release("/device/disconnect")
     expect(dialog).to_be_hidden()
     expect(disconnect).to_be_hidden()
+    expect(row.locator(".device-menu[open]")).to_have_count(0)
     expect(page.locator("#reload")).to_be_focused(timeout=3000)
     act(page.locator(".row").nth(1).locator(".device-menu summary"),touch)
     revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if zh else "Revoke",exact=True)
