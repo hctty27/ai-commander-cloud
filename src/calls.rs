@@ -173,9 +173,21 @@ fn project_result_content(wrapper: &mut Value, result: &Value) {
         } else {
             outer.extend(blocks.iter().cloned());
         }
-    } else if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
-        let status = outer[0]["text"].as_str().unwrap_or_default();
-        outer[0]["text"] = json!(format!("{status}\n\n{structured}"));
+    }
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        // Tool metadata (such as process status/exit code) can be meaningful
+        // even when stdout is already present. Make it text-client accessible
+        // too, but avoid appending an identical serialized native text block.
+        let rendered = structured.to_string();
+        let already_visible = blocks.is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| plain_text(block) == Some(rendered.as_str()))
+        });
+        if !already_visible {
+            let status = outer[0]["text"].as_str().unwrap_or_default();
+            outer[0]["text"] = json!(format!("{status}\n\nStructured result: {rendered}"));
+        }
     }
 }
 
@@ -196,6 +208,7 @@ mod tests {
         let result = call.as_tool_result();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("fixture output"));
+        assert!(text.contains("\"value\":42"));
         assert_eq!(result["structuredContent"]["result"], native);
         assert_eq!(
             result["structuredContent"]["result_availability"],
