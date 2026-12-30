@@ -72,8 +72,14 @@ pub(super) fn relay_enabled(s: &Relay) -> bool {
     s.tenant && enabled() && (s.cluster.is_none() || cluster_enabled(true))
 }
 
-fn raw_http_mode(mode: SharedMode, cluster: bool, fixture_http: bool) -> bool {
-    !cluster && (mode == SharedMode::Production || (mode == SharedMode::Fixture && fixture_http))
+fn raw_http_mode(
+    mode: SharedMode,
+    cluster: bool,
+    fixture_http: bool,
+    fixture_cluster: bool,
+) -> bool {
+    mode == SharedMode::Production
+        || (mode == SharedMode::Fixture && fixture_http && (!cluster || fixture_cluster))
 }
 
 // Account routes and static descriptors lack a Relay reference. NamedServer
@@ -88,7 +94,12 @@ pub(super) fn configured_cluster() -> bool {
 }
 
 pub(super) fn raw_http_enabled() -> bool {
-    raw_http_mode(mode(), configured_cluster(), flag("AIC_TEST_SHARED_HTTP"))
+    raw_http_mode(
+        mode(),
+        configured_cluster(),
+        flag("AIC_TEST_SHARED_HTTP"),
+        flag("AIC_TEST_SHARED_CLUSTER"),
+    )
 }
 
 #[cfg(test)]
@@ -122,16 +133,20 @@ mod mode_tests {
             SharedMode::Production,
         ] {
             assert!(!cluster_mode(mode, false, true));
-            assert!(!raw_http_mode(mode, true, true));
         }
         assert!(cluster_mode(SharedMode::Production, true, false));
-        assert!(raw_http_mode(SharedMode::Production, false, false));
+        assert!(raw_http_mode(SharedMode::Production, false, false, false));
+        assert!(raw_http_mode(SharedMode::Production, true, false, false));
+        assert!(raw_http_mode(SharedMode::Fixture, true, true, true));
+        assert!(!raw_http_mode(SharedMode::Fixture, true, true, false));
+        assert!(!raw_http_mode(SharedMode::Fixture, true, false, true));
+        assert!(!raw_http_mode(SharedMode::Disabled, true, true, true));
         assert!(!cluster_mode(SharedMode::Fixture, true, false));
         assert!(cluster_mode(SharedMode::Fixture, true, true));
-        assert!(!raw_http_mode(SharedMode::Fixture, false, false));
-        assert!(raw_http_mode(SharedMode::Fixture, false, true));
+        assert!(!raw_http_mode(SharedMode::Fixture, false, false, false));
+        assert!(raw_http_mode(SharedMode::Fixture, false, true, false));
         assert!(!cluster_mode(SharedMode::Disabled, true, true));
-        assert!(!raw_http_mode(SharedMode::Disabled, false, true));
+        assert!(!raw_http_mode(SharedMode::Disabled, false, true, true));
     }
 }
 

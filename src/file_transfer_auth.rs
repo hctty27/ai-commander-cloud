@@ -75,6 +75,27 @@ impl AuthorizationServer {
         grant: &TransferGrant,
         f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
     ) -> Result<Option<R>> {
+        self.with_shared_runtime_authority(grant, None, f)
+    }
+
+    /// Raw delegated HTTP requires the exact live access-token row, not merely
+    /// a surviving refresh grant. The PG family rows are locked in the same
+    /// transaction as member, device receipt and route checks.
+    pub(crate) fn with_shared_runtime_bearer<R>(
+        &self,
+        grant: &TransferGrant,
+        hash: &[u8; 32],
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.with_shared_runtime_authority(grant, Some(hash), f)
+    }
+
+    fn with_shared_runtime_authority<R>(
+        &self,
+        grant: &TransferGrant,
+        bearer_hash: Option<&[u8; 32]>,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
         if !self.tenant_mode {
             return Ok(None);
         }
@@ -99,6 +120,9 @@ impl AuthorizationServer {
         )?;
         let mut authorized = false;
         for row in &rows {
+            if bearer_hash.is_some_and(|hash| row.token.kind != 0 || &row.token.hash != hash) {
+                continue;
+            }
             if self.transfer_row_valid(&db, &i, &i.tokens.stored_sql(row)?)? {
                 authorized = true;
                 break;

@@ -23,7 +23,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
     env={**{k:v for k,v in os.environ.items() if not k.startswith('AIC_')},'AIC_TLS_CA':str(ca_cert)}
     if shared_fixture:env['AIC_TEST_SHARED_SPACE']='1'
     def tool(token,name,args=None):
-        st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},
+        method='tools/list' if name=='__catalog__' else 'tools/call'
+        params={} if method=='tools/list' else {'name':name,'arguments':args or {}}
+        st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':method,'params':params},
                    headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         # Report bounded protocol/status only, never raw content or credentials.
         ctype=(h.get('Content-Type') or '').split(';')[0]
@@ -689,6 +691,32 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     # traffic never reaches a real URL or a private network.
                     check('shared attachment provider path still refuses private URL without creating any file',
                         tool(Btoken,'upload_attachment',{'deviceId':a,'spaceId':first[0],'path':str(pending_path),'file':{'file_id':'fixture','download_url':'https://127.0.0.1/private'}}).get('isError',False) and not pending_path.exists())
+                    if os.environ.get('AIC_TEST_SHARED_ATTACHMENT')=='1':
+                        from shared_attachment_matrix import execute as attachment_execute
+                        def create_revocable_attachment(kind):
+                            share=create_share('Synthetic attachment revocation '+kind)
+                            confirm_local(ar,share[0],share[3])
+                            await_condition(lambda:share[0] in {sp['id'] for sp in listing(Btoken)[a]['shared_spaces']})
+                            withdrawn=False
+                            def withdraw():
+                                nonlocal withdrawn
+                                if not withdrawn:
+                                    assert req(share[2]+'/cancel',obj={'device_id':a,'share_epoch':share[3]},headers=Aheaders)[0]==200
+                                    withdrawn=True
+                            def revoke():
+                                if kind=='member':
+                                    assert req(share[1]+'/remove',obj={'account_id':share[4]},headers=Aheaders)[0]==200
+                                else:withdraw()
+                            def cleanup():
+                                withdraw()
+                                await_condition(lambda:share[0] not in {sp['id'] for sp in listing(Btoken)[a]['shared_spaces']})
+                            return share[0],revoke,cleanup
+                        def revoke_attachment_family():
+                            assert req('/revoke',form={'token':same_member_family_token,'client_id':shared})[0]==200
+                        attachment_execute(start=tool,status=tool,member=Btoken,owner=A2,
+                            other_family=same_member_family_token,device=a,root=ar,primary=first[0],sibling=second[0],
+                            create_revocable=create_revocable_attachment,check=check,
+                            revoke_other_family=revoke_attachment_family if same_member_family_token else None)
                 c,cr,sc,cp,rc=create('C-shared-copy',Aheaders,Bheaders,A2)
                 st,additional,_=req(second[2],obj={'device_id':c},headers=Aheaders);assert st==200
                 confirm_local(cr,second[0],additional['share_epoch']);await_condition(lambda:c in listing(Btoken))

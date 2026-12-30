@@ -6,15 +6,132 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, Method, Request, Response, header},
 };
+use bytes::{Bytes, BytesMut};
+use futures_util::{FutureExt, Stream, StreamExt};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use std::io;
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) type SharedHttpGate = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) const SHARED_CAPABILITY_HEADER: &str = "x-aic-transfer-capability";
+
+#[derive(Debug)]
+pub(crate) struct SharedHttpRevoked;
+impl std::fmt::Display for SharedHttpRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transfer authorization unavailable")
+    }
+}
+impl std::error::Error for SharedHttpRevoked {}
+
+fn require_current(gate: Option<&SharedHttpGate>) -> Result<()> {
+    if gate.is_some_and(|current| !current()) {
+        return Err(SharedHttpRevoked.into());
+    }
+    Ok(())
+}
+
+// Hyper often yields very small chunks. Coalesce only frames already ready,
+// bounded to the existing native transfer chunk; never wait to fill a buffer.
+// Every released chunk has a fresh exact authority check, and a stalled peer
+// is interrupted by periodic checks even when no next data frame arrives.
+const AUTHORIZED_CHUNK: usize = 128 * 1024;
+const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+
+fn gated_data<S, E>(
+    stream: S,
+    gate: SharedHttpGate,
+    lifetime: Option<crate::storage::ClusterGuard>,
+) -> impl Stream<Item = std::result::Result<Bytes, io::Error>>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    futures_util::stream::unfold(
+        (Box::pin(stream), gate, Bytes::new(), false, false, lifetime),
+        |(mut stream, gate, mut pending, mut eof, mut failed, lifetime)| async move {
+            if failed {
+                return None;
+            }
+            let mut output = BytesMut::with_capacity(AUTHORIZED_CHUNK);
+            let mut empty_frames = 0usize;
+            loop {
+                if !pending.is_empty() {
+                    let count = (AUTHORIZED_CHUNK - output.len()).min(pending.len());
+                    output.extend_from_slice(&pending.split_to(count));
+                    if output.len() == AUTHORIZED_CHUNK {
+                        break;
+                    }
+                }
+                if eof {
+                    break;
+                }
+                let next = if output.is_empty() {
+                    // No bytes to forward yet; wake even if upstream is idle.
+                    match tokio::time::timeout(AUTHORITY_POLL, stream.next()).await {
+                        Ok(item) => Some(item),
+                        Err(_) => {
+                            if !gate() {
+                                failed = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    stream.next().now_or_never()
+                };
+                match next {
+                    None => break,
+                    Some(None) => {
+                        eof = true;
+                        break;
+                    }
+                    Some(Some(Ok(bytes))) => {
+                        if bytes.is_empty() {
+                            empty_frames += 1;
+                            if empty_frames == 32 {
+                                if !gate() {
+                                    failed = true;
+                                    break;
+                                }
+                                empty_frames = 0;
+                                tokio::task::yield_now().await;
+                            }
+                        } else {
+                            empty_frames = 0;
+                            pending = bytes;
+                        }
+                    }
+                    Some(Some(Err(_))) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed || !gate() {
+                return Some((
+                    Err(io::Error::other("transfer interrupted")),
+                    (stream, gate, Bytes::new(), eof, true, lifetime),
+                ));
+            }
+            if output.is_empty() {
+                return None;
+            }
+            Some((
+                Ok(output.freeze()),
+                (stream, gate, pending, eof, false, lifetime),
+            ))
+        },
+    )
+}
 
 pub(super) fn private_endpoint(addr: SocketAddr, fixture: bool) -> bool {
     addr.port() != 0
@@ -129,12 +246,13 @@ impl PeerData {
         addr: SocketAddr,
         request: Request<Body>,
         guard: crate::storage::ClusterGuard,
+        shared_gate: Option<SharedHttpGate>,
     ) -> Result<Response<Body>> {
         ensure!(
             transfer_path(request.method(), request.uri().path()).is_some(),
             "invalid transfer data path"
         );
-        self.forward_inner(addr, request, guard).await
+        self.forward_inner(addr, request, guard, shared_gate).await
     }
 
     pub(super) async fn forward_copy(
@@ -147,7 +265,7 @@ impl PeerData {
             copy_path(request.method(), request.uri().path()),
             "invalid copy data path"
         );
-        self.forward_inner(addr, request, guard).await
+        self.forward_inner(addr, request, guard, None).await
     }
 
     async fn forward_inner(
@@ -155,7 +273,9 @@ impl PeerData {
         addr: SocketAddr,
         request: Request<Body>,
         guard: crate::storage::ClusterGuard,
+        shared_gate: Option<SharedHttpGate>,
     ) -> Result<Response<Body>> {
+        require_current(shared_gate.as_ref())?;
         ensure!(
             private_endpoint(addr, self.fixture),
             "invalid cluster data endpoint"
@@ -169,6 +289,10 @@ impl PeerData {
             "invalid cluster data host"
         );
         let (parts, body) = request.into_parts();
+        let body = match shared_gate.clone() {
+            Some(gate) => Body::from_stream(gated_data(body.into_data_stream(), gate, None)),
+            None => body,
+        };
         let mut outgoing = Request::builder()
             .method(parts.method)
             .uri(parts.uri.path())
@@ -187,8 +311,19 @@ impl PeerData {
             header::RANGE,
             header::ACCEPT,
         ] {
+            if shared_gate.is_some() && (key == header::COOKIE || key == header::ORIGIN) {
+                continue;
+            }
             for v in parts.headers.get_all(&key) {
                 h.append(key.clone(), v.clone());
+            }
+        }
+        if shared_gate.is_some() {
+            // Only this exact, independently authenticated delegated route may
+            // forward the second capability header. Coordinator rechecks it.
+            let name = header::HeaderName::from_static(SHARED_CAPABILITY_HEADER);
+            for value in parts.headers.get_all(&name) {
+                h.append(name.clone(), value.clone());
             }
         }
         h.insert(header::HOST, self.host.clone());
@@ -205,27 +340,63 @@ impl PeerData {
         let (mut sender, connection) = http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|_| anyhow::anyhow!("cluster data handshake failed"))?;
+        require_current(shared_gate.as_ref())?;
         let body_guard = guard
             .continue_with(crate::storage::ClusterWork::Transfer)
             .context("cluster data stream unavailable")?;
         // Keep the ingress node alive through the upstream connection and
         // through response consumption separately, including slow clients.
-        tokio::spawn(async move {
+        let connection = tokio::spawn(async move {
             let _guard = guard;
             let _ = connection.await;
         });
         // No retries or redirect following: the receiver may already have
         // committed an upload chunk when its reply gets lost.
-        let response = sender
-            .send_request(outgoing)
-            .await
-            .map_err(|_| anyhow::anyhow!("cluster data outcome uncertain"))?;
+        let response = if let Some(gate) = shared_gate.as_ref() {
+            let future = sender.send_request(outgoing);
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    biased;
+                    value = &mut future => break value,
+                    _ = tokio::time::sleep(AUTHORITY_POLL) => {
+                        if !gate() {
+                            connection.abort();
+                            return Err(SharedHttpRevoked.into());
+                        }
+                    }
+                }
+            }
+        } else {
+            sender.send_request(outgoing).await
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(_) => {
+                if let Err(error) = require_current(shared_gate.as_ref()) {
+                    connection.abort();
+                    return Err(error);
+                }
+                return Err(anyhow::anyhow!("cluster data outcome uncertain"));
+            }
+        };
+        if let Err(error) = require_current(shared_gate.as_ref()) {
+            connection.abort();
+            return Err(error);
+        }
         let (parts, incoming) = response.into_parts();
-        let body = incoming.map_frame(move |frame| {
-            let _ = &body_guard;
-            frame
-        });
-        let mut response = Response::new(Body::new(body));
+        let body = match shared_gate {
+            Some(gate) => Body::from_stream(gated_data(
+                incoming.into_data_stream(),
+                gate,
+                Some(body_guard),
+            )),
+            None => Body::new(incoming.map_frame(move |frame| {
+                let _ = &body_guard;
+                frame
+            })),
+        };
+        let mut response = Response::new(body);
         *response.status_mut() = parts.status;
         let headers: &mut HeaderMap = response.headers_mut();
         for key in [
@@ -250,6 +421,67 @@ impl PeerData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn shared_proxy_bounds_and_preserves_ready_bytes() {
+        let gate: SharedHttpGate = Arc::new(|| true);
+        let total = AUTHORIZED_CHUNK * 2 + 17;
+        let input = Bytes::from((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let chunks = input
+            .chunks(4093)
+            .map(Bytes::copy_from_slice)
+            .map(Ok::<_, io::Error>)
+            .collect::<Vec<_>>();
+        let data = gated_data(futures_util::stream::iter(chunks), gate, None);
+        futures_util::pin_mut!(data);
+        let mut out = Vec::new();
+        while let Some(chunk) = data.next().await {
+            let chunk = chunk.unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= AUTHORIZED_CHUNK);
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(out, input);
+    }
+
+    #[tokio::test]
+    async fn shared_proxy_stalled_stream_and_buffered_bytes_stop_on_revoke() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let active = Arc::new(AtomicBool::new(true));
+        let gate: SharedHttpGate = {
+            let active = active.clone();
+            Arc::new(move || active.load(Ordering::Acquire))
+        };
+        let data = gated_data(
+            futures_util::stream::once(async {
+                Ok::<_, io::Error>(Bytes::from(vec![7; AUTHORIZED_CHUNK * 2]))
+            }),
+            gate.clone(),
+            None,
+        );
+        futures_util::pin_mut!(data);
+        assert_eq!(data.next().await.unwrap().unwrap().len(), AUTHORIZED_CHUNK);
+        active.store(false, Ordering::Release);
+        assert!(data.next().await.unwrap().is_err());
+        assert!(data.next().await.is_none());
+
+        active.store(true, Ordering::Release);
+        let stalled = gated_data(
+            futures_util::stream::pending::<std::result::Result<Bytes, io::Error>>(),
+            gate,
+            None,
+        );
+        futures_util::pin_mut!(stalled);
+        let revoke = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            active.store(false, Ordering::Release);
+        };
+        let (result, _) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), stalled.next()),
+            revoke
+        );
+        assert!(result.unwrap().unwrap().is_err());
+        assert!(stalled.next().await.is_none());
+    }
+
     #[test]
     fn peer_endpoint_loopback_is_fixture_only_in_every_profile() {
         for (address, production, fixture) in [
