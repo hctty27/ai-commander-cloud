@@ -543,6 +543,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         onlyB=b['client_id']
         onlyToken,onlyRefresh=exchange(B,onlyB)
         only_identity=introspect(onlyToken)
+        if os.environ.get('AIC_TEST_ROOT_SHARED')=='1':
+            # Explicit disposable Linux root matrix. It reuses these real
+            # synthetic OAuth accounts, but does not run the remaining
+            # ordinary/native or database migration matrices in this process.
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and not os.environ.get('AIC_TEST_PG_URL')
+            from shared_root_uid_matrix import execute as root_execute
+            if not old_ai.get('active') or old_ai['exp']<=int(time.time())+180:
+                st,fresh,_=refresh(oldRefresh,shared);assert st==200
+                oldA=fresh['access_token'];assert introspect(oldA)['account_id']==ai['account_id']
+            root_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,oldA,Btoken,onlyToken,shared,email,ai['account_id'],check)
+            raise SystemExit(0)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
