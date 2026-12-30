@@ -6,12 +6,21 @@ use axum::extract::Path;
 
 pub(super) fn routes() -> Router<Relay> {
     Router::new()
-        .route("/shared-spaces/{space}/device-requests", get(list).post(request))
-        .route("/shared-spaces/{space}/device-requests/cancel", post(cancel))
+        .route(
+            "/shared-spaces/{space}/device-requests",
+            get(list).post(request),
+        )
+        .route(
+            "/shared-spaces/{space}/device-requests/cancel",
+            post(cancel),
+        )
 }
 
 fn unavailable() -> Response {
-    status(StatusCode::SERVICE_UNAVAILABLE, "shared device requests unavailable")
+    status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "shared device requests unavailable",
+    )
 }
 fn unauthorized() -> Response {
     status(StatusCode::UNAUTHORIZED, "owner authentication required")
@@ -27,7 +36,9 @@ async fn list(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> 
     match issuer.shared_spaces_action(&h, false, |store, actor| {
         store.requested_devices(space, actor)
     }) {
-        Ok(Some(Some(rows))) => private_json(json!({"requests":rows,"device_sharing_available":false})),
+        Ok(Some(Some(rows))) => {
+            private_json(json!({"requests":rows,"device_sharing_available":false}))
+        }
         Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),
@@ -100,7 +111,13 @@ async fn cancel(
         return unauthorized();
     };
     match issuer.shared_spaces_action(&h, true, |store, actor| {
-        store.cancel_device(space, actor, p.device_id, p.share_epoch, chrono::Utc::now().timestamp())
+        store.cancel_device(
+            space,
+            actor,
+            p.device_id,
+            p.share_epoch,
+            chrono::Utc::now().timestamp(),
+        )
     }) {
         Ok(Some(true)) => private_json(json!({"cancelled":true})),
         Ok(Some(false)) => unknown(),

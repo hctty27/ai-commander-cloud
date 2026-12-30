@@ -2,12 +2,12 @@
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
 mod device_group_http;
-#[path = "shared_device_http.rs"]
-mod shared_device_http;
 #[path = "release_channel.rs"]
 mod release_channel;
 #[path = "runtime_family.rs"]
 mod runtime_family;
+#[path = "shared_device_http.rs"]
+mod shared_device_http;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;

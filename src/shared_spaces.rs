@@ -337,7 +337,13 @@ impl<'a> SharedSpaces<'a> {
             "UPDATE shared_space_device_requests SET revoked=?1
              WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
                AND share_epoch=?5 AND revoked IS NULL",
-            params![now, space.to_string(), device.to_string(), actor.db(), epoch.to_string()],
+            params![
+                now,
+                space.to_string(),
+                device.to_string(),
+                actor.db(),
+                epoch.to_string()
+            ],
         )? == 1;
         if changed {
             Self::device_audit(&tx, space, device, actor, epoch, "cancel_request", now)?;
@@ -448,7 +454,10 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     let device = Uuid::new_v4();
     assert!(store.request_device(space, member, device, 13)?.is_none());
     let request = store.request_device(space, owner, device, 13)?.unwrap();
-    assert_eq!(store.request_device(space, owner, device, 13)?, Some(request));
+    assert_eq!(
+        store.request_device(space, owner, device, 13)?,
+        Some(request)
+    );
     let second = store.request_device(two, owner, device, 13)?.unwrap();
     assert_ne!(request, second);
     assert!(store.requested_devices(space, member)?.is_none());
