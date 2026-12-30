@@ -1,6 +1,9 @@
 //! Typed database operations shared by Cloud's SQLite and PostgreSQL stores.
 //! PostgreSQL uses an owned connection thread: the sync postgres driver must
 //! never enter its private Tokio runtime on Cloud's existing runtime thread.
+// Coordination foundation; no live cluster mode until dispatch and authorization are integrated.
+#[allow(dead_code)]
+mod cluster;
 mod dialect;
 pub mod migrate;
 mod pg;
@@ -347,6 +350,10 @@ mod postgres_tests {
         let token = [9; 32];
         relay.ensure_tenant_account(other)?;
         relay.tenant_insert_device(owner, device, "original-name", &token, "{}")?;
+        cluster::exercise_registry(&cfg, owner, other, device)?;
+        cluster::exercise_transient_flows(&cfg, owner, other)?;
+        cluster::exercise_registry_actor(&cfg)?;
+        cluster::exercise_cluster_controller(&cfg)?;
         assert!(relay.save_device_alias(Some(owner), device, Some("研发中台_测试"))?);
         assert!(!relay.save_device_alias(Some(other), device, Some("foreign"))?);
         assert_eq!(
@@ -472,7 +479,16 @@ mod postgres_tests {
             relay.tenant_device_revoked(owner, device, &token)?,
             Some(true)
         );
+        cluster::exercise_revoked_registry(&cfg, owner, device)?;
         assert_eq!(relay.tenant_device_revoked(other, device, &token)?, None);
+        let dispatch_device = Uuid::new_v4();
+        relay.tenant_insert_device(owner, dispatch_device, "dispatch-fixture", &[8; 32], "{}")?;
+        cluster::exercise_dispatches(&cfg, owner, other, dispatch_device)?;
+        let quota_devices = [Uuid::new_v4(), Uuid::new_v4()];
+        for (device, token_byte) in quota_devices.into_iter().zip([6u8, 7u8]) {
+            relay.tenant_insert_device(other, device, &format!("quota-fixture-{token_byte}"), &[token_byte; 32], "{}")?;
+        }
+        cluster::exercise_dispatch_quota_race(&cfg, other, quota_devices)?;
         drop(relay);
         drop(auth);
         // Direct database constraints must also reject reparenting and

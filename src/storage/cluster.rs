@@ -1,0 +1,435 @@
+//! PostgreSQL cluster coordination foundation, not yet connected to dispatch.
+//! Every process incarnation uses a new node ID. Device routes are fenced by
+//! a monotonically increasing number plus the exact runtime generation. PostgreSQL
+//! provides the shared clock; coordination does not depend on a node's wall clock.
+//! The legacy auth/relay exclusive locks remain intact until all shared runtime
+//! state and authorization operations have been converted.
+use super::pg::{PostgresConfig, redact_error};
+use crate::account_auth::AccountId;
+use anyhow::{Result, ensure};
+use postgres::{Client, GenericClient};
+use uuid::Uuid;
+
+#[path = "cluster_actor.rs"]
+mod actor;
+
+#[path = "cluster_dispatch.rs"]
+mod dispatch;
+
+#[path = "cluster_controller.rs"]
+mod controller;
+
+#[path = "cluster_lifecycle.rs"]
+mod lifecycle;
+
+#[path = "cluster_transient.rs"]
+mod transient;
+
+const MIGRATION_LOCK: i64 = 0x4149435f434c5354;
+const LEASE_SECONDS: i64 = 30;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Route {
+    pub(crate) node: Uuid,
+    pub(crate) generation: Uuid,
+    pub(crate) fence: i64,
+}
+
+pub(crate) struct Registry {
+    client: Client,
+    node: Uuid,
+}
+
+impl Registry {
+    // Synchronous PostgreSQL clients are confined to an owning blocking thread.
+    // Never call this constructor from an async Tokio worker.
+    pub(crate) fn connect(config: &PostgresConfig) -> Result<Self> {
+        let mut client = config.connect()?;
+        client
+            .batch_execute("SET statement_timeout='15s'; SET lock_timeout='5s'")
+            .map_err(|e| redact_error(e.into()))?;
+        let mut tx = client.transaction().map_err(|e| redact_error(e.into()))?;
+        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+            .map_err(|e| redact_error(e.into()))?;
+        tx.batch_execute(include_str!("sql/cluster_registry.sql"))
+            .map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        let node = Uuid::new_v4();
+        client.execute(
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at) VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'))",
+            &[&node.to_string(), &LEASE_SECONDS],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(Self { client, node })
+    }
+
+    pub(crate) fn node(&self) -> Uuid {
+        self.node
+    }
+
+    // Only advertise a node after its database, broker and runtime startup
+    // checks succeed. Constructing a registry alone never marks it ready.
+    pub(crate) fn activate(&mut self) -> Result<bool> {
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='starting' AND expires_at>clock_timestamp()",
+            &[&self.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    // An expired incarnation cannot revive itself: restart with a new node ID,
+    // reconcile its previous work, and reauthenticate device generations.
+    pub(crate) fn heartbeat(&mut self) -> Result<bool> {
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()+($2::bigint * INTERVAL '1 second') WHERE id=$1 AND phase IN ('starting','ready','draining') AND expires_at>clock_timestamp()",
+            &[&self.node.to_string(), &LEASE_SECONDS],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn begin_drain(&mut self) -> Result<bool> {
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.nodes SET phase='draining' WHERE id=$1 AND phase IN ('ready','draining') AND expires_at>clock_timestamp()",
+            &[&self.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    // Both peers' rows are locked in a deterministic order. Two operators
+    // cannot simultaneously drain the last two ready nodes.
+    pub(crate) fn begin_drain_with_peer(&mut self, peer: Uuid) -> Result<bool> {
+        if peer == self.node {
+            return Ok(false);
+        }
+        let node = self.node.to_string();
+        let peer = peer.to_string();
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|e| redact_error(e.into()))?;
+        let rows = tx.query(
+            "SELECT id FROM aic_cluster.nodes WHERE id IN ($1,$2) AND expires_at>clock_timestamp() ORDER BY id FOR UPDATE",
+            &[&node, &peer],
+        ).map_err(|e| redact_error(e.into()))?;
+        if rows.len() != 2 {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE aic_cluster.nodes SET phase='draining' WHERE id=$1 AND phase IN ('ready','draining')
+               AND expires_at>clock_timestamp() AND EXISTS(SELECT 1 FROM aic_cluster.nodes WHERE id=$2 AND phase='ready' AND expires_at>clock_timestamp())",
+            &[&node, &peer],
+        ).map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn peer_ready(&mut self, peer: Uuid) -> Result<bool> {
+        if peer == self.node {
+            return Ok(false);
+        }
+        Ok(self.client.query_opt(
+            "SELECT id FROM aic_cluster.nodes WHERE id=$1 AND phase='ready' AND expires_at>clock_timestamp()",
+            &[&peer.to_string()],
+        ).map_err(|e| redact_error(e.into()))?.is_some())
+    }
+
+    // Explicit abort of a planned drain after the orchestrator re-verifies
+    // health and version compatibility. Expired/stopped nodes cannot rejoin.
+    pub(crate) fn cancel_drain(&mut self) -> Result<bool> {
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
+            &[&self.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    // Final coordination gate; the caller must also atomically seal its
+    // local execution/stream admission and verify that all local guards are
+    // empty. Lock the node row against claims/renewals/flow continuation.
+    pub(crate) fn finish_drain(&mut self) -> Result<bool> {
+        let node = self.node.to_string();
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|e| redact_error(e.into()))?;
+        if tx.query_opt(
+            "SELECT id FROM aic_cluster.nodes WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp() FOR UPDATE",
+            &[&node],
+        ).map_err(|e| redact_error(e.into()))?.is_none() {
+            return Ok(false);
+        }
+        let busy: bool = tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM aic_cluster.device_routes WHERE node_id=$1 AND expires_at>clock_timestamp())
+                OR EXISTS(SELECT 1 FROM aic_cluster.transient_routes WHERE node_id=$1 AND NOT retired AND expires_at>clock_timestamp())
+                OR EXISTS(SELECT 1 FROM aic_cluster.dispatches WHERE node_id=$1 AND phase='admitted')",
+            &[&node],
+        ).map_err(|e| redact_error(e.into()))?.get(0);
+        if busy {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE aic_cluster.nodes SET phase='stopped',expires_at=clock_timestamp() WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
+            &[&node],
+        ).map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    // A new device claim is admitted only on a live, ready node. Serialize
+    // against node drain/expiry and device revocation via row locks. An
+    // existing live lease is never replaced merely because another node asks.
+    pub(crate) fn claim(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        generation: Uuid,
+    ) -> Result<Option<Route>> {
+        ensure!(
+            !device.is_nil() && !generation.is_nil(),
+            "invalid route identity"
+        );
+        let node = self.node.to_string();
+        let account = account.db();
+        let device = device.to_string();
+        let generation_text = generation.to_string();
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|e| redact_error(e.into()))?;
+        if !node_current(&mut tx, &node, true)? || !device_current(&mut tx, &account, &device)? {
+            return Ok(None);
+        }
+        let row = tx.query_opt(
+            "INSERT INTO aic_cluster.device_routes AS r(device_id,account_id,node_id,generation,fence,expires_at)
+            VALUES($1,$2,$3,$4,1,clock_timestamp()+($5::bigint * INTERVAL '1 second'))
+            ON CONFLICT(device_id) DO UPDATE SET node_id=EXCLUDED.node_id,generation=EXCLUDED.generation,
+                fence=r.fence+1,expires_at=EXCLUDED.expires_at
+            WHERE r.account_id=EXCLUDED.account_id AND r.expires_at<=clock_timestamp()
+            RETURNING fence",
+            &[&device, &account, &node, &generation_text, &LEASE_SECONDS],
+        ).map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(row.map(|row| Route {
+            node: self.node,
+            generation,
+            fence: row.get(0),
+        }))
+    }
+
+    // A draining node may renew existing work, but cannot claim new devices.
+    // A superseded generation, expired lease or revoked device cannot renew.
+    pub(crate) fn renew(&mut self, account: AccountId, device: Uuid, route: Route) -> Result<bool> {
+        if route.node != self.node {
+            return Ok(false);
+        }
+        let node = self.node.to_string();
+        let account = account.db();
+        let device = device.to_string();
+        let generation = route.generation.to_string();
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|e| redact_error(e.into()))?;
+        if !node_current(&mut tx, &node, false)? || !device_current(&mut tx, &account, &device)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE aic_cluster.device_routes SET expires_at=clock_timestamp()+($6::bigint * INTERVAL '1 second')
+            WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4 AND fence=$5 AND expires_at>clock_timestamp()",
+            &[&device, &account, &node, &generation, &route.fence, &LEASE_SECONDS],
+        ).map_err(|e| redact_error(e.into()))?;
+        tx.commit().map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn lookup(&mut self, account: AccountId, device: Uuid) -> Result<Option<Route>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT r.node_id,r.generation,r.fence FROM aic_cluster.device_routes r
+            JOIN aic_cluster.nodes n ON n.id=r.node_id
+            JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
+            WHERE r.account_id=$1 AND r.device_id=$2 AND d.revoked=0
+                AND r.expires_at>clock_timestamp() AND n.expires_at>clock_timestamp()
+                AND n.phase IN ('ready','draining')",
+                &[&account.db(), &device.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        row.map(|row| {
+            let node: String = row.get(0);
+            let generation: String = row.get(1);
+            Ok(Route {
+                node: Uuid::parse_str(&node)?,
+                generation: Uuid::parse_str(&generation)?,
+                fence: row.get(2),
+            })
+        })
+        .transpose()
+    }
+
+    // Retain the row when releasing so the next owner increments the fence.
+    // The exact account/node/generation/fence prevents stale or foreign release.
+    pub(crate) fn release(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        if route.node != self.node {
+            return Ok(false);
+        }
+        let changed = self.client.execute(
+            "UPDATE aic_cluster.device_routes SET expires_at=clock_timestamp()
+            WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4 AND fence=$5 AND expires_at>clock_timestamp()",
+            &[&device.to_string(), &account.db(), &self.node.to_string(), &route.generation.to_string(), &route.fence],
+        ).map_err(|e| redact_error(e.into()))?;
+        Ok(changed == 1)
+    }
+}
+
+fn node_current(client: &mut impl GenericClient, node: &str, ready_only: bool) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT id FROM aic_cluster.nodes WHERE id=$1 AND expires_at>clock_timestamp()
+        AND (phase='ready' OR (NOT $2::boolean AND phase='draining')) FOR UPDATE",
+            &[&node, &ready_only],
+        )
+        .map_err(|e| redact_error(e.into()))?
+        .is_some())
+}
+
+fn device_current(client: &mut impl GenericClient, account: &str, device: &str) -> Result<bool> {
+    Ok(client.query_opt(
+        "SELECT id FROM aic_relay.devices WHERE id=$1 AND account_id=$2 AND revoked=0 FOR UPDATE",
+        &[&device, &account],
+    ).map_err(|e| redact_error(e.into()))?.is_some())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_registry(
+    cfg: &PostgresConfig,
+    owner: AccountId,
+    other: AccountId,
+    device: Uuid,
+) -> Result<()> {
+    let mut a = Registry::connect(cfg)?;
+    let mut b = Registry::connect(cfg)?;
+    assert_ne!(a.node(), b.node());
+    assert!(a.claim(owner, device, Uuid::new_v4())?.is_none());
+    assert!(a.activate()?);
+    assert!(b.activate()?);
+    let first = a.claim(owner, device, Uuid::new_v4())?.unwrap();
+    assert_eq!(b.lookup(owner, device)?, Some(first));
+    assert_eq!(b.lookup(other, device)?, None);
+    assert!(b.claim(other, device, Uuid::new_v4())?.is_none());
+    assert!(b.claim(owner, device, Uuid::new_v4())?.is_none());
+    assert!(!b.release(owner, device, first)?);
+    assert!(a.begin_drain()?);
+    assert!(!a.finish_drain()?);
+    assert!(a.cancel_drain()?);
+    assert!(a.begin_drain()?);
+    assert!(a.heartbeat()?);
+    assert!(a.renew(owner, device, first)?);
+    assert!(a.claim(owner, device, Uuid::new_v4())?.is_none());
+    assert!(a.release(owner, device, first)?);
+    assert_eq!(b.lookup(owner, device)?, None);
+    assert!(a.finish_drain()?);
+    assert!(!a.heartbeat()?);
+    assert!(!a.cancel_drain()?);
+    let second = b.claim(owner, device, Uuid::new_v4())?.unwrap();
+    assert!(second.fence > first.fence);
+    assert!(!a.renew(owner, device, first)?);
+    assert!(!a.release(owner, device, first)?);
+    assert!(!b.renew(other, device, second)?);
+    assert_eq!(a.lookup(owner, device)?, Some(second));
+
+    // Simulate lease expiry using the authoritative database clock, with
+    // no sleep and no modification of the original tenant/device identity.
+    b.client.execute(
+        "UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1",
+        &[&b.node().to_string()],
+    )?;
+    assert!(!b.heartbeat()?);
+    assert_eq!(a.lookup(owner, device)?, None);
+    assert!(!b.renew(owner, device, second)?);
+    b.client.execute(
+        "UPDATE aic_cluster.device_routes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE device_id=$1",
+        &[&device.to_string()],
+    )?;
+    let mut c = Registry::connect(cfg)?;
+    assert!(c.activate()?);
+    let third = c.claim(owner, device, Uuid::new_v4())?.unwrap();
+    assert!(third.fence > second.fence);
+    assert!(!b.release(owner, device, second)?);
+    assert!(c.release(owner, device, third)?);
+
+    // Two independent PostgreSQL sessions race for the same expired route.
+    // Exactly one must win, and its fence must advance monotonically.
+    let barrier = std::sync::Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            let registry = Registry::connect(cfg);
+            barrier.wait();
+            let mut registry = registry?;
+            assert!(registry.activate()?);
+            registry.claim(owner, device, Uuid::new_v4())
+        });
+        let right = scope.spawn(|| {
+            let registry = Registry::connect(cfg);
+            barrier.wait();
+            let mut registry = registry?;
+            assert!(registry.activate()?);
+            registry.claim(owner, device, Uuid::new_v4())
+        });
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let (left, right) = (left?, right?);
+    assert_ne!(left.is_some(), right.is_some());
+    let winner = left.or(right).unwrap();
+    assert!(winner.fence > third.fence);
+    assert_eq!(c.lookup(owner, device)?, Some(winner));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_revoked_registry(
+    cfg: &PostgresConfig,
+    owner: AccountId,
+    device: Uuid,
+) -> Result<()> {
+    let mut registry = Registry::connect(cfg)?;
+    assert!(registry.activate()?);
+    assert_eq!(registry.lookup(owner, device)?, None);
+    assert!(registry.claim(owner, device, Uuid::new_v4())?.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn exercise_transient_flows(
+    cfg: &PostgresConfig,
+    owner: AccountId,
+    other: AccountId,
+) -> Result<()> {
+    transient::exercise_flows(cfg, owner, other)
+}
+
+#[cfg(test)]
+pub(super) fn exercise_registry_actor(config: &PostgresConfig) -> Result<()> {
+    actor::exercise(config)
+}
+
+
+#[cfg(test)]
+pub(super) fn exercise_cluster_controller(config: &PostgresConfig) -> Result<()> {
+    controller::exercise(config)
+}
+
+
+#[cfg(test)]
+pub(super) fn exercise_dispatches(config: &PostgresConfig, owner: AccountId, other: AccountId, device: Uuid) -> Result<()> {
+    dispatch::exercise(config, owner, other, device)
+}
+
+#[cfg(test)]
+pub(super) fn exercise_dispatch_quota_race(config: &PostgresConfig, account: AccountId, devices: [Uuid; 2]) -> Result<()> {
+    dispatch::exercise_quota_race(config, account, devices)
+}
