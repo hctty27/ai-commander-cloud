@@ -498,7 +498,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 if shared_only:
                     from cluster_route_matrix import execute as cluster_execute
                     cluster_execute(req,peer_req,lambda:peer,stop,issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,None,None,gateway,gateway_req,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens,
-                                    http_connections=(BackendConnection,ClusterPeerConnection) if gateway_port else None,new_http_family=new_cluster_http_family,cloud_memory=cloud_memory)
+                                    http_connections=(BackendConnection,ClusterPeerConnection) if gateway_port else None,new_http_family=new_cluster_http_family,cloud_memory=cloud_memory,inspect_access=introspect)
                     raise SystemExit(0)
                 a_status=control(a_socket,'status');b_status=control(b_socket,'status')
                 check('gateway readiness only reports live ready nodes',req('/health/ready')[0]==200 and peer_req('/health/ready')[0]==200 and a_status['ready'] and b_status['ready'])
@@ -601,7 +601,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                                 lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req,
                                 replace_sealed_node if gateway else None,share_email=email,member_sibling=foreign_sibling,renew_tokens=renew_cluster_tokens,
                                     http_connections=(BackendConnection,ClusterPeerConnection) if gateway_port else None,new_http_family=new_cluster_http_family,
-                                    old_cloud_peer=old_cloud_peer if os.environ.get('AIC_TEST_OLD_CLOUD_BIN') else None,cloud_memory=cloud_memory)
+                                    old_cloud_peer=old_cloud_peer if os.environ.get('AIC_TEST_OLD_CLOUD_BIN') else None,cloud_memory=cloud_memory,inspect_access=introspect)
             finally:
                 if gateway:gateway.close()
                 if peer.poll() is None:stop(peer)

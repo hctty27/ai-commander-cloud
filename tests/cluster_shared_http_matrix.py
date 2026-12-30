@@ -27,7 +27,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             rpc, check, *, a_device, a_root, b_device, b_root, main,
             sibling_space, create_space, add_device, remove_member, listing,
             usage, wait, http_connections, pg_probe=None, new_http_family=None,
-            mixed_copy=None, old_cloud_peer=None, renew_access=None, cloud_memory=None):
+            mixed_copy=None, old_cloud_peer=None, renew_access=None, cloud_memory=None, inspect_access=None):
     assert os.environ.get('AIC_TEST_SHARED_HTTP') == '1'
     assert member_sibling and len(http_connections) == 2
     origin = urllib.parse.urlsplit(issuer)
@@ -187,6 +187,108 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             and row['tool'] == operation and row['outcome'] == 'completed'
             and set(row) == {'id', 'actor_account_id', 'device_id', 'tool', 'outcome', 'created'}
             for row in data['rows'])
+
+    def fresh_access():
+        nonlocal owner, member, member_sibling
+        if renew_access is not None:
+            owner, member, member_sibling = renew_access()
+    def benchmark(dl,large,total,retained,samples_count):
+        # Same-host samples, not a production benchmark. Alternate the same
+        # shared and personal ready grant/file/ingress. Report nearest
+        # rank P95 latency, median latency and measured throughput; no
+        # production inference. Stream hashes in bounded 1MiB reads.
+        def measure_download(value, fields, mode, index, token):
+            began = time.monotonic()
+            conn = open_request(0, value, False, fields, timeout=30)
+            measured = hashlib.sha256()
+            size = 0
+            peak={}
+            def sample_memory():
+                if cloud_memory is not None:
+                    for node,rss in cloud_memory().items():peak[node]=max(peak.get(node,0),rss)
+            sample_memory()
+            response_code,declared=None,None
+            def failure(reason):
+                active=inspect_access(token) if inspect_access is not None else {}
+                left=max(0,active.get('exp',0)-int(time.time())) if active else None
+                ident=str(uuid.UUID(value['transfer_id']))
+                route=query("SELECT (t.retired_at IS NULL)::text||':'||coalesce(r.ready::text,'missing')||':'||coalesce((r.expires_at>clock_timestamp())::text,'missing') "
+                            "FROM aic_cluster.transfer_routes t LEFT JOIN aic_cluster.device_routes r ON r.device_id=t.device_id AND r.generation=t.generation AND r.fence=t.fence "
+                            f"WHERE t.id='{ident}'")
+                return ('benchmark raw response',reason,mode,index,response_code,declared,size,round(time.monotonic()-began,3),active.get('active'),left,route)
+            try:
+                response = conn.getresponse()
+                response_code=response.status
+                declared=response.getheader('Content-Length')
+                if response_code!=200 or declared!=str(total):
+                    raise AssertionError(failure('header'))
+                while True:
+                    part = response.read(CHUNK)
+                    if not part: break
+                    size += len(part); measured.update(part); sample_memory()
+            except (OSError,HTTPException) as exc:
+                raise AssertionError(failure(type(exc).__name__)) from None
+            finally:
+                conn.close()
+            assert size == total, failure('body_size')
+            elapsed=time.monotonic()-began
+            return measured.hexdigest(),elapsed,size/CHUNK/elapsed,peak
+
+        fresh_access()
+        personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
+        assert not personal.get('isError', False), 'personal HTTP benchmark admission refused'
+        personal = json.loads(personal['content'][0]['text'])
+        phase(personal, 'ready', 1, owner)
+        zero_hash = hashlib.sha256()
+        for _ in range(total // CHUNK):
+            zero_hash.update(b'\0' * CHUNK)
+        zero_hash.update(b'\0' * (total % CHUNK))
+        expected_hash=zero_hash.hexdigest()
+        timings={'shared':[],'personal':[]}
+        for index in range(samples_count):
+            for mode in (('shared','personal') if index%2==0 else ('personal','shared')):
+                fresh_access()
+                value,token=(dl,member) if mode=='shared' else (personal,owner)
+                state=status(value,1,token)
+                assert state and state['phase']=='ready', ('benchmark phase',mode,index,(state or {}).get('phase'))
+                # The normal status API renews only when the old capability is
+                # near expiry; use that returned capability, never stale bytes.
+                if mode=='shared' and state.get('transfer_capability'):value['transfer_capability']=state['transfer_capability']
+                if mode=='personal' and state.get('authorization_header'):value['authorization_header']=state['authorization_header']
+                fields=headers(value,token) if mode=='shared' else [('Authorization',value['authorization_header'])]
+                actual,elapsed,rate,peak=measure_download(value,fields,mode,index,token)
+                assert actual==expected_hash, ('32 MiB exact benchmark hash',mode,index)
+                timings[mode].append((elapsed,rate,peak))
+                print('MEASURE exact 32MiB sample',mode,index+1,'seconds',round(elapsed,3),'MiB/s',round(rate,2),'Cloud RSS MiB',{k:round(v/1024,2) for k,v in peak.items()},flush=True)
+                # Keep exact original sibling grant live under its own capability;
+                # validity here is an independent check, not a benchmark sample.
+                for retained_grant,retained_payload in retained:
+                    retained_state=status(retained_grant,1,member)
+                    assert retained_state and retained_state['phase']=='ready', 'benchmark sibling grant unexpectedly missing'
+                    if retained_state.get('transfer_capability'):retained_grant['transfer_capability']=retained_state['transfer_capability']
+                    code,body,_=http(0,retained_grant,False,headers(retained_grant)+[('Range','bytes=0-255')])
+                    assert code==206 and body==retained_payload[:256]
+        for mode,samples in timings.items():
+            elapsed=sorted(x[0] for x in samples);rates=[x[1] for x in samples]
+            print('MEASURE same-host 32MiB HTTP download',mode,'n',len(samples),
+                  'P50 seconds',round(statistics.median(elapsed),3),'P95 seconds',round(elapsed[math.ceil(.95*len(elapsed))-1],3),
+                  'P50 MiB/s',round(statistics.median(rates),2),'raw seconds',[round(x,3) for x in elapsed],
+                  'sampled peak Cloud RSS MiB', {node:round(max(x[2].get(node,0) for x in samples)/1024,2) for node in ('a','b')}
+                  if all(x[2] for x in samples) else 'unavailable',flush=True)
+        check('32 MiB cross-node shared and personal HTTP download each exact SHA in matched samples',
+              all(len(x)==samples_count for x in timings.values()))
+    # Local-only Python harness selection, never passed to the Cloud child.
+    # The full hosted matrix always runs all security assertions and 3 samples.
+    if os.environ.get('AIC_TEST_HTTP_BENCHMARK_ONLY')=='1':
+        assert os.environ.get('GITHUB_ACTIONS')!='true' and os.environ.get('AIC_TEST_CLUSTER_LOCAL_COPY')=='1' and os.environ.get('AIC_TEST_CLUSTER_SHARED_ONLY')=='1'
+        fresh_access()
+        large=b_root/'cluster-fresh-benchmark.bin'
+        total=32*CHUNK+19
+        with large.open('wb') as f:f.truncate(total)
+        dl=grant(0,b_device,large,'download_device_file',main[0])
+        phase(dl,'ready',1)
+        benchmark(dl,large,total,[],1)
+        return
 
     # Model the exact legacy v0.5.0 registry writer, not a running old
     # Cloud process. Its INSERT and private endpoint publication omit the
@@ -426,10 +528,6 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     # Exercise actual native route renewal concurrently with repeated HTTP
     # authority transactions. Small bounded ranges retain real SQL/HTTPS
     # behavior without changing production heartbeat or transfer timers.
-    def fresh_access():
-        nonlocal owner, member, member_sibling
-        if renew_access is not None:
-            owner, member, member_sibling = renew_access()
     def deadlocks():
         return int(query("SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()"))
     def heartbeat_snapshot():
@@ -594,65 +692,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     dl = grant(0, b_device, large, 'download_device_file', stream_space[0])
     phase(dl, 'ready', 1)
 
-    # Same-host samples, not a production benchmark. Alternate the same
-    # shared and personal ready grant/file/ingress three times. Report nearest
-    # rank P95 latency (n=3), median latency and measured throughput; no
-    # production inference. Stream hashes in bounded 1MiB reads.
-    def measure_download(value, fields):
-        began = time.monotonic()
-        conn = open_request(0, value, False, fields, timeout=30)
-        measured = hashlib.sha256()
-        size = 0
-        peak={}
-        def sample_memory():
-            if cloud_memory is not None:
-                for node,rss in cloud_memory().items():peak[node]=max(peak.get(node,0),rss)
-        sample_memory()
-        try:
-            response = conn.getresponse()
-            assert response.status == 200 and int(response.getheader('Content-Length')) == total
-            while True:
-                part = response.read(CHUNK)
-                if not part: break
-                size += len(part); measured.update(part); sample_memory()
-        finally:
-            conn.close()
-        assert size == total
-        elapsed=time.monotonic()-began
-        return measured.hexdigest(),elapsed,size/CHUNK/elapsed,peak
-
-    fresh_access()
-    personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
-    assert not personal.get('isError', False), 'personal HTTP benchmark admission refused'
-    personal = json.loads(personal['content'][0]['text'])
-    phase(personal, 'ready', 1, owner)
-    zero_hash = hashlib.sha256()
-    for _ in range(total // CHUNK):
-        zero_hash.update(b'\0' * CHUNK)
-    zero_hash.update(b'\0' * (total % CHUNK))
-    expected_hash=zero_hash.hexdigest()
-    timings={'shared':[],'personal':[]}
-    for index in range(3):
-        for mode in (('shared','personal') if index%2==0 else ('personal','shared')):
-            fresh_access()
-            value,fields=(dl,headers(dl)) if mode=='shared' else (personal,[('Authorization',personal['authorization_header'])])
-            actual,elapsed,rate,peak=measure_download(value,fields)
-            assert actual==expected_hash, ('32 MiB exact benchmark hash',mode,index)
-            timings[mode].append((elapsed,rate,peak))
-            # Keep exact original sibling grant live under its own capability;
-            # validity here is an independent check, not a benchmark sample.
-            for retained_grant,retained_payload in retained:
-                code,body,_=http(0,retained_grant,False,headers(retained_grant)+[('Range','bytes=0-255')])
-                assert code==206 and body==retained_payload[:256]
-    for mode,samples in timings.items():
-        elapsed=sorted(x[0] for x in samples);rates=[x[1] for x in samples]
-        print('MEASURE same-host 32MiB HTTP download',mode,'n',len(samples),
-              'P50 seconds',round(statistics.median(elapsed),3),'P95 seconds',round(elapsed[math.ceil(.95*len(elapsed))-1],3),
-              'P50 MiB/s',round(statistics.median(rates),2),'raw seconds',[round(x,3) for x in elapsed],
-              'sampled peak Cloud RSS MiB', {node:round(max(x[2].get(node,0) for x in samples)/1024,2) for node in ('a','b')}
-              if all(x[2] for x in samples) else 'unavailable',flush=True)
-    check('32 MiB cross-node shared and personal HTTP download each exact SHA in three samples',
-          all(len(x)==3 for x in timings.values()))
+    benchmark(dl,large,total,retained,3)
     fresh_access()
     conn = open_request(0, dl, False, headers(dl), timeout=15)
     read = 0

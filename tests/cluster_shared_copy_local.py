@@ -3,7 +3,7 @@ The two native Agent routes are independently proven by exact PG node IDs.
 """
 import hashlib,json,os,pathlib,re,select,subprocess,time,uuid,urllib.parse
 
-def execute(req,peer_req,issuer,ca,ah,bh,owner,member,email,rpc,check,gateway,root,device,env,binary,stop,member_sibling=None,http_connections=None,new_http_family=None,renew_tokens=None,cloud_memory=None):
+def execute(req,peer_req,issuer,ca,ah,bh,owner,member,email,rpc,check,gateway,root,device,env,binary,stop,member_sibling=None,http_connections=None,new_http_family=None,renew_tokens=None,cloud_memory=None,inspect_access=None):
     assert os.environ.get('AIC_TEST_CLUSTER_LOCAL_COPY')=='1' and issuer.startswith('https://localhost:')
     pg=urllib.parse.urlsplit(os.environ["AIC_TEST_CLUSTER_PG_URL"])
     assert pg.hostname in ("127.0.0.1","localhost") and pg.path=="/aic_cluster_http"
@@ -63,7 +63,7 @@ def execute(req,peer_req,issuer,ca,ah,bh,owner,member,email,rpc,check,gateway,ro
         shared_copy(req,peer_req,issuer,ca,ah,bh,owner,member,email,rpc,check,
             lambda op:{"connections":count(a_node)},lambda op:{"connections":count(b_node)},gateway,
             root,device,root,second_id,second,stop,route_snapshot=route_snapshot,
-            member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens,cloud_memory=cloud_memory)
+            member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens,cloud_memory=cloud_memory,inspect_access=inspect_access)
     except BaseException:
         # Native fixture logs only; no protocol payload or account secret dump.
         for label,log in (("source",root/"native-agent.log"),("destination",second/"native-agent.log")):

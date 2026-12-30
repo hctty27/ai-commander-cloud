@@ -16,7 +16,7 @@ import uuid
 def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
             share_email, rpc, check, control_a, control_b, gateway, root,
             a_device, a_root, b_device, b_root, stop, route_snapshot=None,
-            member_sibling=None, http_connections=None, new_http_family=None, renew_tokens=None, old_cloud_peer=None, cloud_memory=None):
+            member_sibling=None, http_connections=None, new_http_family=None, renew_tokens=None, old_cloud_peer=None, cloud_memory=None,inspect_access=None):
     assert os.geteuid() != 0 and issuer.startswith('https://localhost:')
     assert os.environ.get('AIC_TEST_SHARED_SPACE') == '1' and share_email
     binary = pathlib.Path(os.environ['AIC_SHARED_AGENT_BIN']).resolve()
@@ -256,7 +256,8 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
                 a_device=a_device,a_root=a_root,b_device=b_device,b_root=b_root,main=main,
                 sibling_space=sibling_space,create_space=create_space,add_device=add_device,
                 remove_member=remove_member,listing=listing,usage=usage,wait=wait,
-                http_connections=http_connections,new_http_family=new_http_family,mixed_copy=mixed_copy,old_cloud_peer=old_cloud_peer,renew_access=renew_http_access,cloud_memory=cloud_memory)
+                http_connections=http_connections,new_http_family=new_http_family,mixed_copy=mixed_copy,old_cloud_peer=old_cloud_peer,renew_access=renew_http_access,cloud_memory=cloud_memory,inspect_access=inspect_access)
+            if os.environ.get('AIC_TEST_HTTP_BENCHMARK_ONLY')=='1':return
         else:
             # Existing v0.5.0 compatibility fixture explicitly refuses raw
             # clustered HTTP unless the new synthetic fixture mode is on.
