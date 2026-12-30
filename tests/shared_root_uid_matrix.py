@@ -24,8 +24,13 @@ assert parent.resolve()==parent and stat.S_ISDIR(parent.lstat().st_mode) and par
 run=pathlib.Path("/run"); assert run.resolve()==run and run.lstat().st_uid==0 and run.lstat().st_mode&0o022==0
 root=run/parent.name; artifact=root/"artifact-agent"; exe=root/"installed"/"agent"
 names=("install","pair","runtime","confirm-one","confirm-two","withdraw")
-def safe_root():
+def root_metadata():
     st=root.lstat(); assert root.resolve()==root and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0
+def safe_root():
+    root_metadata()
+    marker=root/".fixture-owner"
+    private(marker)
+    assert marker.read_text()==str(parent)+":"+str(uid), "root fixture ownership marker mismatch"
 def private(path):
     assert path.is_relative_to(root) and path.resolve()==path
     st=path.lstat(); assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0
@@ -57,7 +62,11 @@ def stop_exact(name):
         time.sleep(.05)
     raise RuntimeError("disposable root process did not stop")
 if action=="init":
-    root.mkdir(mode=0o700);safe_root()
+    root.mkdir(mode=0o700);root_metadata()
+    marker=root/".fixture-owner"
+    fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:f.write(str(parent)+":"+str(uid))
+    safe_root()
     digest=args[0];assert len(digest)==64 and all(c in "0123456789abcdef" for c in digest)
     assert binary.resolve()==binary and stat.S_ISREG(binary.lstat().st_mode)
     fd=os.open(artifact,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o700)
@@ -118,6 +127,9 @@ assert parent.resolve()==parent and stat.S_ISDIR(parent.lstat().st_mode) and par
 run=pathlib.Path("/run");assert run.resolve()==run and run.lstat().st_uid==0 and run.lstat().st_mode&0o022==0
 root=run/parent.name;st=root.lstat()
 assert root.resolve()==root and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0
+marker=root/".fixture-owner"; m=marker.lstat()
+assert marker.resolve()==marker and stat.S_ISREG(m.st_mode) and m.st_uid==0 and m.st_mode&0o077==0
+assert marker.read_text()==str(parent)+":"+str(uid)
 assert name in ("install","pair","runtime","confirm-one","confirm-two","withdraw")
 assert exe==(root/"artifact-agent" if name=="install" else root/"installed"/"agent")
 assert exe.resolve()==exe and stat.S_ISREG(exe.lstat().st_mode)
@@ -127,6 +139,7 @@ os.umask(0o077)
 pid_path=root/(name+".pid")
 fd=os.open(pid_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
 with os.fdopen(fd,"w") as f:f.write(str(os.getpid()))
+os.chdir(root)
 os.execv(str(exe),[str(exe),*args])
 '''
 
