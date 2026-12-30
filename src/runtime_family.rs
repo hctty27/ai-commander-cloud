@@ -685,7 +685,9 @@ impl Session {
                 })
                 .map(|_| id));
         }
-        if existing_only { return Ok(None); }
+        if existing_only {
+            return Ok(None);
+        }
         let Ok(memory) = global_memory_budget().reserve(METADATA_BYTES) else {
             return Ok(None);
         };

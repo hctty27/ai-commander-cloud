@@ -214,23 +214,43 @@ impl Runtime {
     // this node from new-connection selection. Recheck a live ready target
     // and the empty non-connection admission slots before every attempt.
     pub(crate) async fn enable_idle_handoff(&self, peer: Uuid) -> Result<bool> {
-        if self.snapshot().phase != Phase::Draining || peer == self.node() || !self.ready_peer(peer).await { return Ok(false); }
+        if self.snapshot().phase != Phase::Draining
+            || peer == self.node()
+            || !self.ready_peer(peer).await
+        {
+            return Ok(false);
+        }
         let mut selected = self.handoff_peer.lock().await;
-        if selected.is_some_and(|existing| existing != peer) { return Ok(false); }
+        if selected.is_some_and(|existing| existing != peer) {
+            return Ok(false);
+        }
         *selected = Some(peer);
         Ok(true)
     }
 
     async fn ready_peer(&self, peer: Uuid) -> bool {
-        self.transport_ready() && self.broker.probe(peer).await.is_ok()
-            && matches!(self.controller.actor().call(move |r| r.peer_ready(peer)).await, Ok(true))
+        self.transport_ready()
+            && self.broker.probe(peer).await.is_ok()
+            && matches!(
+                self.controller
+                    .actor()
+                    .call(move |r| r.peer_ready(peer))
+                    .await,
+                Ok(true)
+            )
     }
 
     pub(crate) async fn idle_handoff_allowed(&self) -> bool {
         let state = self.snapshot();
-        if state.phase != Phase::Draining || state.active[1..].iter().any(|n| *n != 0) { return false; }
-        let Some(peer) = *self.handoff_peer.lock().await else { return false; };
-        if !self.ready_peer(peer).await { return false; }
+        if state.phase != Phase::Draining || state.active[1..].iter().any(|n| *n != 0) {
+            return false;
+        }
+        let Some(peer) = *self.handoff_peer.lock().await else {
+            return false;
+        };
+        if !self.ready_peer(peer).await {
+            return false;
+        }
         let state = self.snapshot();
         state.phase == Phase::Draining && state.active[1..].iter().all(|n| *n == 0)
     }
@@ -251,7 +271,9 @@ impl Runtime {
     }
 
     pub(crate) fn continue_connected(&self, parent: &Guard, work: Work) -> Option<Guard> {
-        if self.snapshot().phase != Phase::Draining || !self.transport_ready() { return None; }
+        if self.snapshot().phase != Phase::Draining || !self.transport_ready() {
+            return None;
+        }
         self.controller.continue_work(parent, work)
     }
 
@@ -580,7 +602,9 @@ pub(crate) struct DeviceLease {
 }
 
 impl DeviceLease {
-    pub(crate) fn continuation_parent(&self) -> Option<Arc<Guard>> { self.guard.clone() }
+    pub(crate) fn continuation_parent(&self) -> Option<Arc<Guard>> {
+        self.guard.clone()
+    }
     pub(crate) fn route(&self) -> Route {
         self.route
     }

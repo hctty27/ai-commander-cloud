@@ -203,7 +203,11 @@ impl Registry {
             &[&node],
         ).map_err(|e| redact_error(e.into()))?;
         if changed == 1 {
-            tx.execute("DELETE FROM aic_cluster.drain_devices WHERE source_node=$1", &[&node]).map_err(|e| redact_error(e.into()))?;
+            tx.execute(
+                "DELETE FROM aic_cluster.drain_devices WHERE source_node=$1",
+                &[&node],
+            )
+            .map_err(|e| redact_error(e.into()))?;
         }
         tx.commit().map_err(|e| redact_error(e.into()))?;
         Ok(changed == 1)

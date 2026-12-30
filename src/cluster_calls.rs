@@ -35,8 +35,25 @@ impl Db {
             "cluster call must use exact authorized metadata"
         );
         let tx = self.conn.unchecked_immediate_transaction()?;
-        if drain_continuation && !matches!(call.tool.as_str(), "read_process_output" | "interact_with_process" | "force_terminate" | "get_more_search_results" | "stop_search" | "read_file" | "list_directory" | "list_sessions" | "list_searches") { return Ok(ClusterAdmission::Unavailable); }
-        if !family_live(&tx, grant)? || !route_live(&tx, grant.account, call.device, route, !drain_continuation)? {
+        if drain_continuation
+            && !matches!(
+                call.tool.as_str(),
+                "read_process_output"
+                    | "interact_with_process"
+                    | "force_terminate"
+                    | "get_more_search_results"
+                    | "stop_search"
+                    | "read_file"
+                    | "list_directory"
+                    | "list_sessions"
+                    | "list_searches"
+            )
+        {
+            return Ok(ClusterAdmission::Unavailable);
+        }
+        if !family_live(&tx, grant)?
+            || !route_live(&tx, grant.account, call.device, route, !drain_continuation)?
+        {
             return Ok(ClusterAdmission::Unavailable);
         }
         let inserted = tx.execute(
