@@ -637,6 +637,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=req(space_path+'/'+space+'/members',headers={'Cookie':A});assert st==200
         member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
         check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
+        check('shared member directory stale browser session header refused before lookup',
+              req(space_path+'/'+space+'/members',headers={'Cookie':A,'X-AIC-CSRF':currentA['csrf']})[0]==200
+              and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
+              and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==404)
+
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
         check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled}))

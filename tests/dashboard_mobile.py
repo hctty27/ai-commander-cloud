@@ -7,11 +7,13 @@ from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
-HTML = (ROOT / "web/index.html").read_text(encoding="utf-8")
-CSS = (ROOT / "web/dashboard.css").read_text(encoding="utf-8")
-JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
-THEME = (ROOT / "web/theme-init.js").read_text(encoding="utf-8")
-ICON = (ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
+# Local-only read-only candidate checkout override; ordinary CI uses its own exact repo.
+ASSET_ROOT=Path(os.environ.get("AIC_TEST_DASHBOARD_ASSET_ROOT",str(ROOT))).resolve()
+HTML = (ASSET_ROOT / "web/index.html").read_text(encoding="utf-8")
+CSS = (ASSET_ROOT / "web/dashboard.css").read_text(encoding="utf-8")
+JS = (ASSET_ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+THEME = (ASSET_ROOT / "web/theme-init.js").read_text(encoding="utf-8")
+ICON = (ASSET_ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
 ORIGIN = "https://dashboard.test"
 WIDTHS = [(320,568),(375,667),(390,844),(430,932),(768,1024)]
 OUT = Path("dashboard-mobile-screenshots")
@@ -74,16 +76,20 @@ def fixture(page):
     return state,requests
 
 def assert_layout(page, label, touch=True):
+    if page.locator("#app").is_visible():
+        mobile=page.evaluate("matchMedia('(max-width: 767px)').matches")
+        expect(page.locator(".mobile-shell" if mobile else ".desktop-shell")).to_have_count(1)
+        expect(page.locator(".desktop-shell" if mobile else ".mobile-shell")).to_have_count(0)
     metrics = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
       const visible = e => !!(e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
-      const selectors = '#app article, #signin, #pair-code, #endpoint, #install-command, button, .login-link';
+      const selectors = '#app article, #signin, #pair-code, #endpoint, #install-command, button, #oidc-link';
       const bad = [...document.querySelectorAll(selectors)].filter(visible).flatMap(e => {
         const box=e.getBoundingClientRect();
         const outside=box.left < -1 || box.right > viewport+1;
         return outside?[e.id || e.textContent || e.tagName]:[];
       });
-      const small = [...document.querySelectorAll('button,.login-link')].filter(visible)
+      const small = [...document.querySelectorAll('button,#oidc-link')].filter(visible)
         .filter(e=>e.getBoundingClientRect().height<43.5 || e.getBoundingClientRect().width<39)
         .map(e=>e.id||e.textContent);
       return {viewport, documentWidth:document.documentElement.scrollWidth,
@@ -93,19 +99,13 @@ def assert_layout(page, label, touch=True):
     assert not metrics["bad"], (label,metrics)
     if touch:
         assert not metrics["small"], (label,metrics)
-    if page.locator("#reload").is_visible():
-        lines=page.evaluate("""() => {
-          const result={};
-          for (const selector of ['#reload [data-i18n="Refresh"]','#device-count']){
-            const element=document.querySelector(selector);
-            const range=document.createRange();
-            range.selectNodeContents(element);
-            result[selector]=[...range.getClientRects()].map(r=>({top:r.top,height:r.height}));
-          }
-          return result;
-        }""")
-        for selector,rects in lines.items():
-            assert len(rects)==1,(label,selector,"label wrapped across lines",rects)
+    if page.locator('#reload').is_visible():
+        expect(page.locator('#reload')).to_have_accessible_name('刷新' if page.locator('html').get_attribute('lang')=='zh-CN' else 'Refresh')
+        assert page.locator('#summary-total').inner_text().isdigit()
+    if page.locator('#app').is_visible():
+        mobile=metrics['viewport']<768
+        assert page.locator('.mobile-shell' if mobile else '.desktop-shell').count()==1
+        assert page.locator('.desktop-shell' if mobile else '.mobile-shell').count()==0
 
 def text_scaling(page):
     # Simulate increased text metrics, without pretending to change the device's OS setting.
@@ -150,7 +150,7 @@ def mobile_matrix(browser, engine, device):
                 if engine=="chromium":
                     assert capabilities["coarse"] and capabilities["maxTouchPoints"]>0,(engine,w,h,capabilities)
                 assert_layout(page,(engine,w,h,expected))
-                page.locator('[data-console-nav="pair"]').tap()
+                page.locator('#add-device').tap()
                 for platform in ("windows","linux"):
                     page.locator("#install-"+platform).tap()
                     assert page.locator("#install-"+platform).get_attribute("aria-pressed")=="true"
@@ -167,7 +167,7 @@ def mobile_matrix(browser, engine, device):
                 assert page.locator("#pair-code").evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")>=16
                 assert page.locator("#pair-code").get_attribute("autocapitalize")=="characters"
                 assert page.locator("#pair-code").get_attribute("spellcheck")=="false"
-                page.locator(".pair-dialog button:visible").filter(has_text="取消" if expected=="zh-CN" else "Cancel").tap()
+                page.locator("dialog button[aria-label=\""+("关闭" if expected=="zh-CN" else "Close")+"\"]").tap()
                 page.locator('[data-console-nav="clients"]').tap()
                 assert page.locator("#endpoint").evaluate("e=>e.readOnly && e.value")==ORIGIN+"/mcp"
                 # Real touch tap on language control followed by reload persistence.
@@ -230,7 +230,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#app").wait_for(state="visible")
     # Touch tap, input focus, and a shrunk viewport approximate the geometry of a keyboard;
     # an actual virtual keyboard cannot be launched by desktop Playwright emulation.
-    page.locator('[data-console-nav="pair"]').tap()
+    page.locator('#add-device').tap()
     page.locator("#pair-open").tap()
     pair=page.locator("#pair-code")
     pair.tap()
@@ -245,7 +245,7 @@ def interaction(browser, engine, device, lang):
     pair.fill(" abcdef123456 ")
     page.locator("#pair-form button").tap()
     page.locator("#pair-confirm").wait_for(state="visible")
-    assert page.locator("#pair-name").inner_text()=="Fixture paired computer · ABCDEF123456"
+    expect(page.locator("#pair-confirm")).to_contain_text("Fixture paired computer");expect(page.locator("#pair-confirm")).to_contain_text("ABCDEF123456");expect(page.locator("#pair-confirm")).to_be_focused()
     assert_layout(page,(engine,lang,"confirm"))
     page.locator("#pair-cancel").tap()
     assert page.locator("#pair-confirm").is_hidden()
@@ -254,38 +254,26 @@ def interaction(browser, engine, device, lang):
     page.locator("#pair-approve").tap()
     assert page.locator("#pair-confirm").is_hidden()
     page.locator("#message").filter(has_text="设备已授权" if lang=="zh-CN" else "Authorized.").wait_for()
-    expect(page.locator(".pair-dialog")).to_be_hidden()
+    expect(page.locator("dialog")).to_be_hidden()
     page.set_viewport_size({"width":844,"height":390})
     assert_layout(page,(engine,lang,"orientation changed"))
     # The app's accessible confirmation is not a browser-native dialog.
     native_dialogs=[]
     page.on("dialog",lambda d:(native_dialogs.append(d.message),d.dismiss()))
     page.locator('[data-console-nav="devices"]').tap()
-    page.locator(".row").filter(has=page.locator(".badge.online")).locator(".device-menu summary").tap()
-    disconnect=page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True)
-    disconnect.tap()
-    expect(page.get_by_role("alertdialog")).to_be_visible()
-    expect(page.locator("#device-action-cancel")).to_be_focused()
-    page.locator("#device-action-cancel").tap()
-    expect(page.get_by_role("alertdialog")).to_be_hidden()
-    expect(disconnect).to_be_focused()
-    assert not [q for q in requests if q[0]=="/device/disconnect"]
-    disconnect.tap()
-    expect(page.get_by_role("alertdialog")).to_be_visible()
-    page.locator("#device-action-confirm").tap()
-    expect(page.get_by_role("alertdialog")).to_be_hidden()
-    disconnect.wait_for(state="hidden")
-    expect(page.locator(".row").nth(0).locator(".device-menu[open]")).to_have_count(0)
-    page.locator(".row").nth(1).locator(".device-menu summary").tap()
-    revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
-    revoke.tap()
-    expect(page.get_by_role("alertdialog")).to_be_visible()
-    page.locator("#device-action-confirm").tap()
-    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    first=page.locator('[data-device=fixture-1] [data-action=device-menu]')
+    first.tap();page.locator('[data-action=disconnect]:visible').tap()
+    expect(page.get_by_role('alertdialog')).to_be_visible();expect(page.locator('#device-action-cancel')).to_be_focused()
+    page.locator('#device-action-cancel').tap();expect(page.get_by_role('alertdialog')).to_be_hidden();expect(first).to_be_focused()
+    assert not [q for q in requests if q[0]=='/device/disconnect']
+    first.tap();page.locator('[data-action=disconnect]:visible').tap();page.locator('#device-action-confirm').tap()
+    expect(page.get_by_role('alertdialog')).to_be_hidden();expect(page.locator('[data-device=fixture-1] .badge-status.offline')).to_be_visible()
+    page.locator('[data-device=fixture-2] [data-action=device-menu]').tap();page.locator('[data-action=revoke]:visible').tap()
+    expect(page.get_by_role('alertdialog')).to_be_visible();page.locator('#device-action-confirm').tap();expect(page.get_by_role('alertdialog')).to_be_hidden()
     assert not native_dialogs,native_dialogs
-    page.locator("#device-count").filter(has_text="1").wait_for()
+    expect(page.locator("#summary-total")).to_have_text("1")
     page.locator("#reload").tap()
-    page.locator("#signout").tap()
+    page.locator("#signout").tap();page.locator("#device-action-confirm").tap()
     page.locator("#signin").wait_for(state="visible")
     assert page.locator("#app").is_hidden() and page.locator("#message").text_content()==""
     assert_layout(page,(engine,lang,"signin landscape"))
@@ -299,6 +287,7 @@ def interaction(browser, engine, device, lang):
     assert [q[2] for q in requests if q[0]=="/device/revoke"]==[{"device_id":"fixture-2"}]
     assert [q[4] for q in requests if q[0]=="/signin/logout"]==["csrf=fixture-csrf&consent_id="]
     for path,method,body,headers,post in requests:
+        if path=="/devices":assert headers.get("x-aic-csrf")=="fixture-csrf"
         if path.startswith("/device/"):
             assert method=="POST" and headers.get("x-aic-csrf")=="fixture-csrf"
     context.close()

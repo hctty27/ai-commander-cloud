@@ -151,6 +151,34 @@ def consent_flow(browser,req,issuer,resource,email,locale,check):
         assert not errors
         check('actual browser email login resumes exact pending consent, no auto approval',True)
     finally:context.close()
+def actual_cross_tab_switch(browser,issuer,first_email,second_email,locale,check):
+    """Actual same-context browser cookie change with distinct server grants."""
+    context,first,errors=setup_context(browser,issuer,locale,390)
+    try:
+        first.goto(issuer+'/')
+        actual_login(context,first,first_email,PASSWORD,locale,390)
+        first.locator('[data-console-nav=clients]').tap()
+        expect(first.locator('.client-name')).to_have_text('Synthetic first-account-only client')
+        before=first.evaluate("fetch('/admin/session',{cache:'no-store'}).then(r=>r.json()).then(s=>s.csrf)")
+        other=context.new_page()
+        other.on('pageerror',lambda error:errors.append(str(error)))
+        other.goto(issuer+'/')
+        expect(other.locator('#app')).to_be_visible()
+        actual_logout(context,other,390)
+        expect(first.locator('#app')).to_be_hidden(timeout=15000)
+        actual_login(context,other,second_email,PASSWORD,locale,390)
+        first.bring_to_front()
+        expect(first.locator('#app')).to_be_visible(timeout=15000)
+        first.locator('[data-console-nav=clients]').tap()
+        expect(first.locator('.client-name')).to_have_text('Synthetic shared client')
+        assert 'Synthetic first-account-only client' not in first.locator('#app').inner_text()
+        after=first.evaluate("fetch('/admin/session',{cache:'no-store'}).then(r=>r.json()).then(s=>s.csrf)")
+        assert before and after and before!=after
+        assert first.evaluate("(old)=>fetch('/account/clients',{headers:{'X-AIC-CSRF':old}}).then(r=>r.status)",before)==401
+        assert not errors,errors
+        check('actual same-browser tab switch shows only new account grants and stale GET header is denied',True)
+    finally:
+        context.close()
 def execute(req,issuer,resource,ca_cert,maildir,check):
     """Independent of WSS/native matrix, after actual account service is ready."""
     assert pathlib.Path(ca_cert).exists() and pathlib.Path(maildir).stat().st_mode&0o777==0o700
@@ -173,6 +201,7 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
                 if os.environ.get('AIC_TENANT_CLIENT_BROWSER_MATRIX')=='1':
                     from tenant_authorized_clients_browser import execute as client_execute
                     client_execute(req,issuer,resource,pa,pb,locale_a,locale_b,check)
+                    actual_cross_tab_switch(browser,issuer,a,b,locale_a,check)
                 pa.locator('[data-console-nav=account]').click()
                 link=pa.get_by_role('button',name=text(locale_a,'Link Google account','绑定 Google 账户'))
                 link.tap();pa.locator('#account-link-email').fill(a);pa.locator('#account-link-password').fill('wrong-password')

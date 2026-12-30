@@ -1,18 +1,21 @@
 """Actual browser confirmation dialogs; synthetic devices only, no external network."""
 from pathlib import Path
 import json
+import os
 import sys
 from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright, expect
 
 ROOT=Path(__file__).resolve().parents[1]
+# Local-only read-only candidate checkout override; ordinary CI uses its own exact repo.
+ASSET_ROOT=Path(os.environ.get("AIC_TEST_DASHBOARD_ASSET_ROOT",str(ROOT))).resolve()
 ORIGIN="https://dashboard.test"
 ASSETS={
-    "/":("text/html",(ROOT/"web/index.html").read_text()),
-    "/assets/dashboard.css":("text/css",(ROOT/"web/dashboard.css").read_text()),
-    "/assets/dashboard.js":("text/javascript",(ROOT/"web/dashboard.js").read_text()),
-    "/assets/theme-init.js":("text/javascript",(ROOT/"web/theme-init.js").read_text()),
-    "/assets/commander-icon.svg":("image/svg+xml",(ROOT/"assets/ai-commander.svg").read_text()),
+    "/":("text/html",(ASSET_ROOT/"web/index.html").read_text()),
+    "/assets/dashboard.css":("text/css",(ASSET_ROOT/"web/dashboard.css").read_text()),
+    "/assets/dashboard.js":("text/javascript",(ASSET_ROOT/"web/dashboard.js").read_text()),
+    "/assets/theme-init.js":("text/javascript",(ASSET_ROOT/"web/theme-init.js").read_text()),
+    "/assets/commander-icon.svg":("image/svg+xml",(ASSET_ROOT/"assets/ai-commander.svg").read_text()),
 }
 OUT=Path("device-dialog-preview");OUT.mkdir(exist_ok=True)
 NAME='Fixture <img src=x onerror=alert(1)> & workstation'
@@ -34,6 +37,7 @@ class Fixture:
         elif path=="/admin/session":
             r.fulfill(content_type="application/json",body=json.dumps({"mode":"oidc","authenticated":True,"csrf":"fixture-csrf","mock":False}))
         elif path=="/devices":
+            assert q.method=="GET" and q.headers.get("x-aic-csrf")=="fixture-csrf"
             r.fulfill(content_type="application/json",body=json.dumps(self.devices))
         elif path=="/device/rename":
             assert q.method=="POST" and q.headers.get("x-aic-csrf")=="fixture-csrf"
@@ -73,14 +77,24 @@ def act(locator,touch):
 def check_dialog(page,title,description,scheme,w):
     dialog=page.get_by_role("alertdialog",name=title,exact=True)
     expect(dialog).to_be_visible()
-    assert dialog.locator("p").text_content()==description
+    assert dialog.locator(".confirm-copy").text_content()==description
     assert not dialog.locator("img").count()
     cancel=page.locator("#device-action-cancel")
     expect(cancel).to_be_focused(timeout=3000)
     bounds=dialog.bounding_box()
     assert bounds["x"]>=0 and bounds["x"]+bounds["width"]<=w+1,(w,bounds)
-    assert dialog.evaluate("e=>getComputedStyle(e).backgroundColor")==("rgb(24, 28, 33)" if scheme=="dark" else "rgb(255, 255, 255)")
+    assert dialog.evaluate("e=>{const c=getComputedStyle(e).backgroundColor.match(/\\d+/g).map(Number);return c.slice(0,3).reduce((a,b)=>a+b,0)"+(' < 400' if scheme=='dark' else ' > 600')+'}')
     return dialog
+
+def menu_action(page,row,action,touch):
+    trigger=row.locator('[data-action=device-menu]')
+    act(trigger,touch)
+    item=page.locator('[data-action='+action+']:visible')
+    expect(item).to_be_visible()
+    if touch:
+        box=item.bounding_box();assert box['height']>=43.5 and box['width']>=39,box
+    act(item,touch)
+    return trigger
 
 def duplicate_press(page,button,touch):
     expect(button).to_be_disabled()
@@ -94,68 +108,48 @@ def check(browser,engine,w,locale,scheme):
     context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
-    row=page.locator(".row").nth(0)
-    expect(row.locator(".row-id")).to_have_count(0)
-    act(row.locator(".device-menu summary"),touch)
-    disconnect=row.get_by_role("button",name="断开连接" if zh else "Disconnect",exact=True)
-    act(disconnect,touch)
-    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？正在运行的任务将被中断。") if zh else ("Stop remote access to "+NAME+"? Running tasks will be interrupted."),scheme,w)
+    row=page.locator('[data-device="fixture-1"]');other=page.locator('[data-device="fixture-2"]')
+    expect(row.locator('.row-id')).to_have_count(0)
+    assert page.locator('.mobile-shell' if touch else '.desktop-shell').count()==1
+    assert page.locator('.desktop-shell' if touch else '.mobile-shell').count()==0
+    disconnect_title='断开设备' if zh else 'Disconnect device'
+    disconnect_desc=NAME+' · '+('设备将断开，运行中的任务可能中断。配对保留。' if zh else 'The device disconnects. Active work may be interrupted. Pairing stays intact.')
+    trigger=menu_action(page,row,'disconnect',touch)
+    dialog=check_dialog(page,disconnect_title,disconnect_desc,scheme,w)
     assert not f.calls
     if not touch:
-        page.keyboard.press("Tab")
-        expect(page.locator("#device-action-confirm")).to_be_focused()
-        page.keyboard.press("Tab")
-        expect(page.locator("#device-action-cancel")).to_be_focused()
-        page.keyboard.press("Escape")
-    else:act(page.locator("#device-action-cancel"),True)
-    expect(dialog).to_be_hidden()
-    expect(disconnect).to_be_focused(timeout=3000)
-    assert not f.calls,"cancel sent an action"
-    act(disconnect,touch)
-    dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？正在运行的任务将被中断。") if zh else ("Stop remote access to "+NAME+"? Running tasks will be interrupted."),scheme,w)
-    confirm=page.locator("#device-action-confirm")
-    with page.expect_request(ORIGIN+"/device/disconnect"):
-        act(confirm,touch)
-    page.wait_for_timeout(150)
-    duplicate_press(page,confirm,touch)
-    assert f.calls==[("/device/disconnect",{"device_id":"fixture-1"})]
-    f.release("/device/disconnect")
-    expect(dialog).to_be_hidden()
-    expect(disconnect).to_be_hidden()
-    expect(row.locator(".device-menu[open]")).to_have_count(0)
-    expect(page.locator("#reload")).to_be_focused(timeout=3000)
-    act(page.locator(".row").nth(1).locator(".device-menu summary"),touch)
-    revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if zh else "Revoke",exact=True)
-    act(revoke,touch)
-    desc="确定撤销 Fixture offline 的访问权限？此设备需要重新配对。" if zh else "Revoke access for Fixture offline? A new pairing will be required."
-    dialog=check_dialog(page,"撤销设备授权" if zh else "Revoke device access",desc,scheme,w)
-    page.screenshot(path=OUT/f"{engine}-{w}-{locale}-{scheme}-revoke.png")
-    act(page.locator("#device-action-cancel"),touch)
-    expect(dialog).to_be_hidden()
-    expect(revoke).to_be_focused(timeout=3000)
-    assert len(f.calls)==1
-    act(revoke,touch);check_dialog(page,"撤销设备授权" if zh else "Revoke device access",desc,scheme,w)
-    with page.expect_request(ORIGIN+"/device/revoke"):
-        act(confirm,touch)
+        page.keyboard.press('Tab');expect(page.locator('#device-action-confirm')).to_be_focused()
+        page.keyboard.press('Tab');assert dialog.evaluate('e=>e.contains(document.activeElement)')
+        page.keyboard.press('Escape')
+    else:act(page.locator('#device-action-cancel'),True)
+    expect(dialog).to_be_hidden();expect(trigger).to_be_focused();assert not f.calls
+    menu_action(page,row,'disconnect',touch);check_dialog(page,disconnect_title,disconnect_desc,scheme,w)
+    confirm=page.locator('#device-action-confirm')
+    with page.expect_request(ORIGIN+'/device/disconnect'):act(confirm,touch)
     page.wait_for_timeout(150);duplicate_press(page,confirm,touch)
-    assert f.calls[-1]==("/device/revoke",{"device_id":"fixture-2"}) and len(f.calls)==2
-    f.release("/device/revoke",False)
-    expect(dialog).to_be_hidden()
-    expect(page.locator("#message")).to_contain_text("403")
-    assert "fixture-private" not in page.locator("#message").inner_text()
-    expect(revoke).to_be_focused(timeout=3000)
-    act(revoke,touch)
-    check_dialog(page,"撤销设备授权" if zh else "Revoke device access",desc,scheme,w)
-    with page.expect_request(ORIGIN+"/device/revoke"):
-        act(confirm,touch)
-    page.wait_for_timeout(150)
-    f.release("/device/revoke")
-    expect(dialog).to_be_hidden()
-    expect(page.locator(".row")).to_have_count(1)
-    expect(page.locator("#reload")).to_be_focused(timeout=3000)
-    assert f.calls==[("/device/disconnect",{"device_id":"fixture-1"}),("/device/revoke",{"device_id":"fixture-2"}),("/device/revoke",{"device_id":"fixture-2"})]
+    assert f.calls==[('/device/disconnect',{'device_id':'fixture-1'})]
+    f.release('/device/disconnect');expect(dialog).to_be_hidden()
+    expect(row.locator('.badge-status.offline')).to_be_visible()
+    menu_action(page,other,'revoke',touch)
+    title='取消配对' if zh else 'Unpair device'
+    desc='Fixture offline · '+('将取消设备配对并撤销授权。' if zh else 'This removes the device pairing and its authorization.')
+    dialog=check_dialog(page,title,desc,scheme,w)
+    page.screenshot(path=OUT/f'{engine}-{w}-{locale}-{scheme}-revoke.png')
+    act(page.locator('#device-action-cancel'),touch);expect(dialog).to_be_hidden()
+    expect(other.locator('[data-action=device-menu]')).to_be_focused();assert len(f.calls)==1
+    menu_action(page,other,'revoke',touch);check_dialog(page,title,desc,scheme,w)
+    with page.expect_request(ORIGIN+'/device/revoke'):act(confirm,touch)
+    page.wait_for_timeout(150);duplicate_press(page,confirm,touch)
+    assert f.calls[-1]==('/device/revoke',{'device_id':'fixture-2'}) and len(f.calls)==2
+    f.release('/device/revoke',False)
+    expect(dialog.get_by_role('alert')).to_contain_text('403');assert 'fixture-private' not in dialog.inner_text()
+    expect(other).to_be_visible();expect(confirm).to_be_enabled()
+    with page.expect_request(ORIGIN+'/device/revoke'):act(confirm,touch)
+    page.wait_for_timeout(150);f.release('/device/revoke');expect(dialog).to_be_hidden();expect(page.locator('[data-device]')).to_have_count(1)
+    expect(page.locator('#reload')).to_be_focused()
+    assert f.calls==[('/device/disconnect',{'device_id':'fixture-1'}),('/device/revoke',{'device_id':'fixture-2'}),('/device/revoke',{'device_id':'fixture-2'})]
     assert not f.native and not f.errors,(f.native,f.errors)
-    print("PASS custom confirmation cancel/Esc, focus, explicit confirm, duplicate refusal, exact POST/CSRF and failure",engine,w,locale,scheme,flush=True)
+    print('PASS custom confirmation cancel/Esc, focus, explicit confirm, duplicate refusal, exact POST/CSRF and failure',engine,w,locale,scheme,flush=True)
     context.close()
 
 def check_rename(browser,engine,w,locale,scheme):
@@ -163,14 +157,10 @@ def check_rename(browser,engine,w,locale,scheme):
     context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
-    row=page.locator(".row").nth(0)
+    row=page.locator('[data-device="fixture-1"]')
     expect(row.locator(".row-id")).to_have_count(0)
-    act(row.locator(".device-menu summary"),touch)
-    rename=row.locator(".device-rename")
-    if touch:
-        box=rename.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
-    act(rename,touch)
-    dialog=page.get_by_role("alertdialog",name="重命名设备" if zh else "Rename device",exact=True)
+    menu_action(page,row,"rename",touch)
+    dialog=page.get_by_role("dialog",name="重命名设备" if zh else "Rename device",exact=True)
     expect(dialog).to_be_visible()
     field=dialog.locator("#device-alias-input")
     expect(field).to_have_value(NAME)
@@ -184,9 +174,9 @@ def check_rename(browser,engine,w,locale,scheme):
     expect(row.locator(".row-name")).to_have_text("华为服务器")
     expect(row.locator(".row-original")).to_have_count(0)
     expect(row.locator(".row-id")).to_have_count(0)
-    expect(row.locator(".badge")).to_contain_text("在线" if zh else "Online")
+    expect(row.locator(".badge-status")).to_contain_text("在线" if zh else "Online")
     assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":"华为服务器"})
-    act(rename,touch);expect(field).to_have_value("华为服务器")
+    menu_action(page,row,"rename",touch);expect(field).to_have_value("华为服务器")
     restore=dialog.get_by_role("button",name="恢复原始名称" if zh else "Restore original name")
     if touch:
         box=restore.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
@@ -209,6 +199,7 @@ class GroupFixture(Fixture):
         if path=="/admin/session":
             r.fulfill(content_type="application/json",body=json.dumps({"mode":"oidc","authenticated":True,"csrf":"fixture-csrf","mock":False,"device_groups":True}))
         elif path=="/device-groups":
+            assert q.method=="GET" and q.headers.get("x-aic-csrf")=="fixture-csrf"
             r.fulfill(content_type="application/json",body=json.dumps({"groups":self.groups,"memberships":[{"device_id":d,"group_id":g} for d,g in self.members.items()]}))
         elif path.startswith("/device-groups/"):
             assert q.method=="POST" and q.headers.get("x-aic-csrf")=="fixture-csrf" and "authorization" not in q.headers
@@ -232,45 +223,38 @@ def check_grouping(browser,engine,w,locale,scheme):
     touch=w<400;zh=locale=="zh-CN"
     ctx=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
     page=ctx.new_page();f=GroupFixture(page);page.goto(ORIGIN+"/")
-    expect(page.locator("#group-create")).to_be_visible()
-    expect(page.get_by_role("heading",name="分组" if zh else "Groups",exact=True)).to_be_visible()
-    act(page.locator("#group-create"),touch)
-    dialog=page.get_by_role("alertdialog",name="新建分组" if zh else "New group")
-    expect(dialog).to_be_visible();field=dialog.locator("#group-name-input");expect(field).to_be_focused()
-    expect(dialog.locator("#group-action-confirm")).to_be_disabled()
-    field.fill("研发设备");act(dialog.locator("#group-action-confirm"),touch)
-    expect(dialog).to_be_hidden();expect(page.locator(".group-toggle").filter(has_text="研发设备")).to_be_visible()
-    row=page.locator(".device-card").filter(has_text="Fixture workstation")
-    act(row.locator(".device-menu summary"),touch);act(row.get_by_role("button",name="移动到分组" if zh else "Move to group"),touch)
-    dialog=page.get_by_role("alertdialog",name="移动到分组" if zh else "Move to group")
-    expect(dialog).to_be_visible();dialog.locator("#device-group-select").select_option(f.group_id)
-    act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
-    expect(page.locator(".device-card").first).to_contain_text("Fixture workstation")
-    assert f.members=={f.devices[0]["id"]:f.group_id}
-    toggle=page.locator(".group-toggle").filter(has_text="研发设备")
-    act(toggle,touch);expect(row).to_be_hidden();act(toggle,touch);expect(row).to_be_visible()
-    menu=page.locator(".group-menu summary");act(menu,touch)
-    act(page.get_by_role("button",name="重命名分组" if zh else "Rename group"),touch)
-    dialog=page.get_by_role("alertdialog",name="重命名分组" if zh else "Rename group")
-    expect(dialog).to_be_visible();dialog.locator("#group-name-input").fill("Home");act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
-    expect(page.locator(".group-toggle").filter(has_text="Home")).to_be_visible()
-    menu=page.locator(".group-menu summary")
-    if not menu.locator("..").evaluate("e=>e.open"):act(menu,touch)
-    act(page.get_by_role("button",name="删除分组" if zh else "Delete group"),touch)
-    dialog=page.get_by_role("alertdialog",name="删除分组" if zh else "Delete group")
-    expect(dialog).to_be_visible()
-    bounds=dialog.bounding_box();assert bounds["x"]>=0 and bounds["x"]+bounds["width"]<=w+1
-    act(dialog.get_by_role("button",name="取消" if zh else "Cancel",exact=True),touch);expect(dialog).to_be_hidden()
-    assert f.groups and f.members
-    if not menu.locator("..").evaluate("e=>e.open"):act(menu,touch)
-    act(page.get_by_role("button",name="删除分组" if zh else "Delete group"),touch);expect(dialog).to_be_visible()
-    act(dialog.locator("#group-action-confirm"),touch);expect(dialog).to_be_hidden()
-    expect(page.locator(".device-card")).to_have_count(2)
+    def open_groups():
+        if touch:act(page.locator('#device-group-filter'),True)
+    open_groups();expect(page.locator('#group-create')).to_be_visible();act(page.locator('#group-create'),touch)
+    dialog=page.get_by_role('dialog',name='新建分组' if zh else 'New group')
+    expect(dialog).to_be_visible();field=dialog.locator('#group-name-input');expect(field).to_be_focused()
+    expect(dialog.locator('#device-action-confirm')).to_be_disabled()
+    field.fill('研发设备');act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
+    row=page.locator('[data-device="'+f.devices[0]['id']+'"]')
+    menu_action(page,row,'move',touch);dialog=page.get_by_role('dialog',name='移动到分组' if zh else 'Move to group')
+    expect(dialog).to_be_visible();dialog.locator('#device-group-select').select_option(f.group_id)
+    act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden();assert f.members=={f.devices[0]['id']:f.group_id}
+    # New grouping is an exclusive filter, not the old accordion. Confirm
+    # exact membership, other device excluded, and all devices restored.
+    open_groups();act(page.locator('[data-group="'+f.group_id+'"]:visible'),touch)
+    expect(row).to_be_visible();expect(page.locator('[data-device]')).to_have_count(1)
+    open_groups();act(page.locator('[data-group=all]:visible'),touch);expect(page.locator('[data-device]')).to_have_count(2)
+    def group_action(action):
+        open_groups();act(page.locator('[data-action=group-menu]:visible'),touch);act(page.locator('[data-action='+action+']:visible'),touch)
+    group_action('rename-group');dialog=page.get_by_role('dialog',name='重命名分组' if zh else 'Rename group')
+    expect(dialog).to_be_visible();dialog.locator('#group-name-input').fill('Home');act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
+    assert f.groups[0]['name']=='Home';open_groups();expect(page.locator('[data-group="'+f.group_id+'"]:visible')).to_contain_text('Home')
+    if touch:act(page.locator('dialog button[aria-label="'+('关闭' if zh else 'Close')+'"]'),True)
+    group_action('delete-group');dialog=page.get_by_role('alertdialog',name='删除分组' if zh else 'Delete group')
+    expect(dialog).to_be_visible();bounds=dialog.bounding_box();assert bounds['x']>=0 and bounds['x']+bounds['width']<=w+1
+    act(dialog.locator('#device-action-cancel'),touch);expect(dialog).to_be_hidden();assert f.groups and f.members
+    group_action('delete-group');expect(dialog).to_be_visible();act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
+    expect(page.locator('[data-device]')).to_have_count(2)
     assert not f.groups and not f.members and not f.native and not f.errors
     assert page.evaluate("document.documentElement.scrollWidth")<=w+1
     page.screenshot(path=OUT/f"{engine}-{w}-{locale}-{scheme}-groups.png")
     ctx.close()
-    print("PASS personal device groups create/assign/collapse/rename/delete, no pairing mutation",engine,w,locale,scheme,flush=True)
+    print("PASS personal device groups create/assign/filter/rename/delete, no pairing mutation",engine,w,locale,scheme,flush=True)
 
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")

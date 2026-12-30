@@ -27,7 +27,7 @@ export function useSession(onInvalidate:()=>void,onEnter:(signal:AbortSignal,epo
    let res:Response,data:any
    try{res=await fetch(path,opts);ensure(e);try{data=await res.json()}catch{ensure(e);throw new UiError('Unexpected response')}ensure(e)}
    catch(err){ensure(e);throw err}finally{l.cleanup()}
-   if(!res.ok){if(res.status===401&&mode.value==='oidc'){const recover=ready.value&&signedIn.value;reset();if(recover&&activeReport)void init(activeReport,false);throw new StaleSession()}if(path==='/device/update'&&res.status===409&&data?.error==='update_busy')throw new UiError('Device has active tasks. Wait and manually retry the update.',{status:409});throw new UiError('Request failed: {status}',{status:res.status})}
+   if(!res.ok){if(mode.value==='oidc'&&(res.status===401||(method==='GET'&&res.status===403&&data?.error==='invalid_session'))){const recover=ready.value&&signedIn.value;reset();if(recover&&activeReport)void init(activeReport,false);throw new StaleSession()}if(path==='/device/update'&&res.status===409&&data?.error==='update_busy')throw new UiError('Device has active tasks. Wait and manually retry the update.',{status:409});throw new UiError('Request failed: {status}',{status:res.status})}
    return data
  }
  function scheduleRenew(s:unknown){renewAt=typeof s==='number'&&Number.isSafeInteger(s)&&s>=0&&s<=604800?Date.now()+s*1000:Infinity}

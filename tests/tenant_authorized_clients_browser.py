@@ -19,7 +19,7 @@ def callback_listener():
             states=values.get('state',[]);codes=values.get('code',[])
             valid=parsed.path=='/callback' and len(states)==1 and len(codes)==1 and states[0]==received.get('expected') and bool(codes[0])
             if valid:received['code']=codes[0]
-            body=b'<p id="synthetic-callback">Synthetic callback complete</p>' if valid else b'<p>Synthetic callback rejected</p>'
+            body=b'<!doctype html><style>body{font:16px DejaVu Sans,Arial,sans-serif}p{min-height:20px}</style><p id="synthetic-callback">Synthetic callback complete</p>' if valid else b'<p>Synthetic callback rejected</p>'
             self.send_response(200 if valid else 400)
             self.send_header('Content-Type','text/html')
             self.send_header('Cache-Control','no-store')
@@ -73,7 +73,7 @@ def authorize(page,req,issuer,resource,client):
         except AssertionError:
             # No tokens, states, cookies, query values or raw body in diagnostics.
             print('CALLBACK DIAGNOSTIC',len(actual_posts),[status for status,_ in responses],urllib.parse.urlparse(page.url).path,flush=True)
-            raise
+            raise AssertionError('Synthetic callback did not display') from None
         assert actual_posts==[True],'actual explicit consent HTTP POST must occur exactly once'
         for status,location in responses:
             assert status in (302,303),'actual consent approval did not redirect'

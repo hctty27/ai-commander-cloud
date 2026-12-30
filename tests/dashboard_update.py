@@ -36,7 +36,13 @@ def scenario(browser, language, width):
                 return handler.fulfill(status=409,content_type='application/json',body=json.dumps({'error':'update_busy'}))
             body = {'status': 'requested', 'version': offer['version']}
             del device['update']
-            device['update_progress']={'id':offer['id'],'version':offer['version'],'phase':'updating'}
+            if len(posts)==3:
+                # Older server may report the authenticated new Agent version
+                # but no separate attempt progress receipt.
+                device.pop('update_progress',None)
+                device['release_version']=offer['version']
+            else:
+                device['update_progress']={'id':offer['id'],'version':offer['version'],'phase':'updating'}
             return handler.fulfill(status=202,content_type='application/json',body=json.dumps(body))
         else:
             errors.append(path)
@@ -89,6 +95,23 @@ def scenario(browser, language, width):
     device['update_progress']['phase']='success'
     expect(page.locator('.device-card').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('更新成功' if language=='zh-CN' else 'Updated successfully',timeout=10000)
     assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired,'background':True}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id'],'background':True})]
+    if width==320 and language=='en-US':
+        # Accepted exact offer + authenticated reported version provides a
+        # temporary fallback success; every read must NOT reset its deadline.
+        offer.update(id='01234567-1234-4123-8123-0123456789ab',version='v0.3.2')
+        device['update']=offer
+        page.locator('#reload').click();expect(button).to_be_visible()
+        button.click();confirm.click()
+        indicator=page.locator('.device-card').filter(has_text='Demo').locator('.update-indicator')
+        expect(indicator).to_have_attribute('data-phase','success',timeout=10000)
+        page.wait_for_timeout(2700)
+        page.locator('#reload').click()
+        expect(indicator).to_have_attribute('data-phase','success')
+        page.wait_for_timeout(2700)
+        page.locator('#reload').click()
+        expect(indicator).to_have_count(0)
+        assert posts[-1]==('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id'],'background':True}) and len(posts)==3
+        print('PASS bounded fallback update success expiry under repeated refresh',browser.browser_type.name,flush=True)
     assert not errors, errors
     context.close()
     print('PASS update UI', browser.browser_type.name, language, width, flush=True)

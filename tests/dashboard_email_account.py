@@ -22,7 +22,7 @@ def fixture(page,initial=None,enabled=True,registration=True):
         if url==GOOGLE:
             assert state['link']=='safe'
             state['calls'].append(('google-navigation','GET',None,None))
-            return r.fulfill(content_type='text/html',body='<p id="provider">Synthetic provider handoff</p>')
+            return r.fulfill(content_type='text/html',body='<!doctype html><style>body{font:16px DejaVu Sans,Arial,sans-serif}p{min-height:20px}</style><p id="provider">Synthetic provider handoff</p>')
         if not url.startswith(ORIGIN+'/'):
             state['errors'].append(('external request',url));return r.abort()
         path=url.removeprefix(ORIGIN)
@@ -34,7 +34,7 @@ def fixture(page,initial=None,enabled=True,registration=True):
         if path=='/authorize/resume?consent_id='+CONSENT:
             assert state['account']
             state['calls'].append((path,q.method,None,None))
-            return r.fulfill(content_type='text/html',body='<!doctype html><html><head><meta charset="utf-8"></head><body><p id="pending-consent">Synthetic pending consent, not approved</p></body></html>')
+            return r.fulfill(content_type='text/html',body='<!doctype html><html><head><meta charset="utf-8"><style>body{font:16px DejaVu Sans,Arial,sans-serif}p{min-height:20px}</style></head><body><p id="pending-consent">Synthetic pending consent, not approved</p></body></html>')
         body=q.post_data_json if q.method=='POST' and q.headers.get('content-type','').startswith('application/json') else q.post_data
         csrf=q.headers.get('x-aic-csrf')
         state['calls'].append((path,q.method,body,csrf))

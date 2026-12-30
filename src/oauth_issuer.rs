@@ -2991,6 +2991,40 @@ fn render_consent_template(values: &[(&str, &str)]) -> String {
     html
 }
 
+#[test]
+fn consent_template_never_reinterprets_client_display_markers() {
+    let mock = html_escape("{{CONTROLS}}<client&name>");
+    let values = [
+        ("LANG", "en"),
+        ("TITLE", "t"),
+        ("ICON", ""),
+        ("BADGE", "b"),
+        ("HEADING", "h"),
+        ("LEAD", "l"),
+        ("APPLICATION", "a"),
+        ("CLIENT", mock.as_str()),
+        ("RESOURCE_LABEL", "r"),
+        ("RESOURCE", "r"),
+        ("REDIRECT_LABEL", "d"),
+        ("REDIRECT", "d"),
+        ("PERMISSION_LABEL", "p"),
+        ("PERMISSION", "p"),
+        ("CONTROLS", "<form></form>"),
+        ("EXPIRY", "e"),
+    ];
+    let html = render_consent_template(&values);
+    assert_eq!(html.matches("<form>").count(), 1);
+    assert!(html.contains(mock.as_str()));
+    assert!(html.contains("&#123;&#123;CONTROLS&#125;&#125;&lt;client&amp;name&gt;"));
+    assert!(!html.contains("<client"));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_LANGUAGE,
+        "zh-CN,zh;q=0.9,en;q=0.8".parse().unwrap(),
+    );
+    assert!(chinese_consent(&headers));
+}
+
 fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Response {
     let (client, redirect, tenant_csrf) = {
         let mut i = s.inner.lock().unwrap();

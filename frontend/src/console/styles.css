@@ -42,3 +42,13 @@ code{font-family:"DejaVu Sans Mono","Liberation Mono",Consolas,Menlo,"Segoe UI",
 @media(max-width:767px){.mobile-brand{width:100%;min-width:0;max-width:100%}.mobile-brand .brand{min-width:0;flex:1 1 auto;overflow:hidden}.mobile-brand .brand .brand-icon{flex:none}.mobile-brand .brand>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mobile-brand-spacer{flex:0 1 0;margin-left:auto}}
 
 @media(max-width:767px){dialog button,dialog input,dialog select{min-height:44px}dialog .icon-btn,dialog #copy-install{min-width:44px}dialog .os-tabs button{flex:1 1 0;min-width:0}dialog .text-button{min-height:44px}}
+
+@media(max-width:767px),(pointer:coarse){#install-linux,#install-windows{min-height:44px}dialog button,dialog input,dialog select{min-height:44px}dialog .icon-btn,dialog #copy-install{min-width:44px}}
+@media(pointer:coarse){.desktop-shell .icon-btn,.desktop-shell .locale-trigger,.desktop-shell .theme-trigger{min-width:44px;min-height:44px}.desktop-shell button:not(.icon-btn),.desktop-shell select,.desktop-shell input{min-height:44px}}
+
+/* Prevent iOS focus zoom without enlarging fine-pointer desktop controls. */
+@media(max-width:767px),(pointer:coarse){dialog input,dialog select,dialog textarea,.mobile-shell input,.mobile-shell select,.auth-page input{font-size:16px}dialog #pair-code{font-size:16px}}
+
+@media(max-width:767px),(pointer:coarse){dialog .modal-surface button,#pair-open,#verify-device,#pair-approve,#pair-cancel,#device-action-confirm,#device-action-cancel{min-height:44px}dialog .modal-body input,dialog .modal-body select,dialog .modal-body textarea{font-size:16px}}
+
+@media(max-width:767px),(pointer:coarse){.toast .icon-btn{min-width:44px;min-height:44px}}
