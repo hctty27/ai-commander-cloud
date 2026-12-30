@@ -158,6 +158,24 @@ impl<'a> SharedSpaces<'a> {
         store.cluster_binding_current(owner, device, grant, route)
     }
 
+    /// Native consent exchanges already carry the exact authenticated route.
+    /// In cluster mode the mutation holds request/receipt locks (where
+    /// applicable) and the physical device/route/binding fence through commit.
+    /// A heartbeat can advance the route lease between those checks; using the
+    /// generic SERIALIZABLE snapshot would abort a valid native probe and close
+    /// its socket. READ COMMITTED locking reads recheck the current exact
+    /// generation/fence after waiting, without retrying a mutation or relaxing
+    /// any receipt predicate. Browser and non-cluster writes retain their
+    /// existing transaction isolation.
+    fn native_mutation_transaction(&self) -> Result<crate::storage::Transaction<'_>> {
+        if self.native_route.is_some() {
+            if let Some(tx) = self.conn.cluster_authority_transaction()? {
+                return Ok(tx);
+            }
+        }
+        self.conn.unchecked_immediate_transaction()
+    }
+
     /// Shared access readers lock the membership/space/request/receipt before
     /// physical device/route rows. Mutations must acquire the same exact
     /// request then receipt before native_guard, never device then request.
@@ -624,7 +642,7 @@ impl<'a> SharedSpaces<'a> {
         owner: AccountId,
         revoke: &NativeMemberRevoke,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !self.native_guard(
             &tx,
             owner,
@@ -682,7 +700,7 @@ impl<'a> SharedSpaces<'a> {
         if !request.valid() || request.owner_account_id != owner.as_uuid() {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !self.native_guard(
             &tx,
             owner,
@@ -839,7 +857,7 @@ impl<'a> SharedSpaces<'a> {
         {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !Self::lock_share_mutation(
             &tx,
             consent.space_id,
@@ -1222,7 +1240,7 @@ impl<'a> SharedSpaces<'a> {
         {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         let _ = Self::lock_share_mutation(
             &tx,
             consent.space_id,
@@ -1354,7 +1372,7 @@ impl<'a> SharedSpaces<'a> {
         epoch: Uuid,
         now: i64,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_immediate_transaction()?;
+        let tx = self.native_mutation_transaction()?;
         if !Self::owner(&tx, space, actor)?
             || !Self::lock_share_mutation(&tx, space, actor, device, epoch)?
         {
