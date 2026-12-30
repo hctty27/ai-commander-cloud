@@ -110,8 +110,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     def launch(env,bind=addr):
         p=subprocess.Popen([str(BIN/'server'),bind,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
+        # An empty Web channel is valid; its watcher may announce the embedded
+        # fallback before the server's readiness marker. Accept only that
+        # exact diagnostic in this explicitly configured synthetic fixture.
+        if env.get('AIC_WEB_RELEASE_ROOT') and marker.strip()=='Web activation unavailable; retaining last verified dashboard or embedded fallback':
+            marker=p.stdout.readline()
         expected='named HTTPS private-proxy candidate' if routed_fixture else 'named HTTPS loopback candidate'
-        assert expected in marker,'named tenant startup failed'
+        if expected not in marker:
+            p.terminate();p.wait(timeout=8)
+            raise AssertionError('named tenant startup failed: '+marker.strip()[:240])
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)

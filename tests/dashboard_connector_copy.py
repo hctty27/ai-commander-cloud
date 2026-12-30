@@ -60,10 +60,16 @@ def check(browser,engine,origin,local,width,locale):
     expect(copy.locator('span[aria-live="polite"]')).to_have_text("已复制" if zh else "Copied")
     assert page.locator("#message").text_content()==""
     assert page.evaluate("window.__connectorCopied")==origin+"/mcp"
-    assert page.locator('[data-client-guide]').count()==7
+    assert page.locator('[data-client-guide]').count()==10
     expect(page.locator('[data-client-guide=chatgpt]')).to_have_attribute('aria-pressed','true')
     assert page.locator('#copy-client-prompt').count()==0
-    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('workbuddy','streamableHttp')]:
+    for manual,link in [('gemini','https://gemini.google.com/apps'),('claude-web','https://claude.ai/settings/connectors')]:
+        page.locator(f'[data-client-guide={manual}]').click()
+        assert page.locator('#copy-client-prompt').count()==0
+        expect(page.locator('.client-guide-top a')).to_have_attribute('href',link)
+    page.locator('[data-client-guide=chatgpt]').click()
+    assert page.locator('.client-group').count()==2
+    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('gemini-cli','gemini mcp add'),('workbuddy','streamableHttp')]:
         selected=page.locator(f'[data-client-guide={client}]');selected.tap() if touch else selected.click()
         expect(selected).to_have_attribute('aria-pressed','true')
         prompt=page.locator('#copy-client-prompt');prompt.tap() if touch else prompt.click()

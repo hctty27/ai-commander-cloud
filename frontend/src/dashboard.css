@@ -205,8 +205,10 @@ body[data-console="ready"] main { align-items:start; }
 #copy-endpoint { color:var(--accent); }
 #copy-endpoint:hover { background:var(--tint); }
 #endpoint-notice { margin-top:10px; }
-.client-picker { display:flex; flex-wrap:wrap; gap:7px; margin-bottom:16px; }
-.client-choice { border:1px solid var(--rule); background:var(--paper); color:var(--muted); font-size:13px; font-weight:600; padding:7px 11px; border-radius:8px; min-height:36px; white-space:nowrap; }
+.client-groups { display:grid; gap:12px; margin-bottom:16px; }
+.client-group h3 { margin:0 0 7px; font-size:12px; font-weight:650; color:var(--muted); }
+.client-picker { display:flex; flex-wrap:wrap; gap:7px; }
+.client-choice { border:1px solid var(--rule); background:var(--paper); color:var(--muted); font-size:13px; font-weight:600; padding:7px 11px; border-radius:8px; min-height:44px; min-width:44px; white-space:nowrap; }
 .client-choice:hover { color:var(--ink); background:var(--soft); }
 .client-choice[aria-pressed=true] { color:var(--accent); background:var(--tint); border-color:var(--accent); }
 .client-guide-panel { display:grid;gap:13px; padding:16px; background:var(--soft); border:1px solid var(--rule); border-radius:10px; margin-bottom:20px; min-width:0; }

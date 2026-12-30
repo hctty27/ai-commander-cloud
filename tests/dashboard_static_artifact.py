@@ -63,11 +63,17 @@ def exercise(browser, output, manifest, width):
     page.locator('[data-console-nav=clients]').click()
     expect(page.locator('#connector-panel')).to_be_visible()
     expect(page.locator('#endpoint')).to_have_value(ORIGIN+'/mcp')
-    assert page.locator('[data-client-guide]').count()==7
+    assert page.locator('[data-client-guide]').count()==10
     expect(page.locator('[data-client-guide=chatgpt]')).to_have_attribute('aria-pressed','true')
     assert page.locator('#copy-client-prompt').count()==0
+    for manual,link in [('gemini','https://gemini.google.com/apps'),('claude-web','https://claude.ai/settings/connectors')]:
+        page.locator(f'[data-client-guide={manual}]').click()
+        assert page.locator('#copy-client-prompt').count()==0
+        expect(page.locator('.client-guide-top a')).to_have_attribute('href',link)
+    page.locator('[data-client-guide=chatgpt]').click()
+    assert page.locator('.client-group').count()==2
     expect(page.get_by_role('link',name='打开 ChatGPT 插件 ↗')).to_have_attribute('href','https://chatgpt.com/plugins')
-    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('workbuddy','streamableHttp')]:
+    for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('gemini-cli','gemini mcp add'),('workbuddy','streamableHttp')]:
         choice=page.locator(f'[data-client-guide={client}]')
         choice.click()
         expect(choice).to_have_attribute('aria-pressed','true')

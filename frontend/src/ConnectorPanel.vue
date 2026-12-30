@@ -5,6 +5,7 @@ import { clients, guide, setupPrompt, type ClientKind } from './client-guides'
 const props=defineProps<{locale:string;endpoint:string;local:boolean;translate:(key:string)=>string;copy:(value:string,kind:'url'|'prompt'|'command')=>Promise<boolean>}>()
 const t=(key:string)=>{void props.locale;return props.translate(key)}
 const selected=ref<ClientKind>('chatgpt')
+const groups=[{label:'Manual setup',clients:clients.filter(c=>c.manual)},{label:'AI-assisted setup',clients:clients.filter(c=>!c.manual)}]
 const current=computed(()=>guide(selected.value,props.endpoint,props.locale==='zh-CN'))
 const prompt=computed(()=>setupPrompt(selected.value,props.endpoint,props.locale==='zh-CN'))
 const manualPrompt=ref(false)
@@ -15,10 +16,15 @@ watch(()=>props.endpoint,resetCopy)
 watch([selected,()=>props.endpoint,()=>props.locale],()=>{manualPrompt.value=false;promptCopy.resetCopy();commandCopy.resetCopy()})
 </script>
 <template>
-  <div class="client-picker" role="group" :aria-label="t('Select AI client')">
-    <button v-for="client in clients" :key="client.id" type="button" class="client-choice"
+  <div class="client-groups" :aria-label="t('Select AI client')">
+    <div v-for="group in groups" :key="group.label" class="client-group" role="group" :aria-label="t(group.label)">
+      <h3>{{ t(group.label) }}</h3>
+      <div class="client-picker">
+    <button v-for="client in group.clients" :key="client.id" type="button" class="client-choice"
       :data-client-guide="client.id" :aria-pressed="selected===client.id"
       @click="selected=client.id">{{ client.id==='other'?t('Other'):client.name }}</button>
+      </div>
+    </div>
   </div>
   <section class="client-guide-panel" :aria-label="t('Connection guide')">
     <template v-if="current.ai">
@@ -44,7 +50,7 @@ watch([selected,()=>props.endpoint,()=>props.locale],()=>{manualPrompt.value=fal
     </template>
     <div v-else class="client-guide-top">
       <strong>{{ t('Manual setup') }}</strong>
-      <a v-if="current.open" class="button primary" :href="current.open" target="_blank" rel="noopener noreferrer">{{ t('Open ChatGPT Plugins') }} ↗</a>
+      <a v-if="current.open" class="button primary" :href="current.open" target="_blank" rel="noopener noreferrer">{{ t(current.openLabel||'Official client documentation') }} ↗</a>
     </div>
     <ol class="guide-steps">
       <li v-for="step in current.steps" :key="step">{{ step }}</li>
