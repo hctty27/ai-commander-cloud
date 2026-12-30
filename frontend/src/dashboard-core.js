@@ -37,6 +37,8 @@ const zh={
   "Updating…":"正在更新…",
   "Update result unconfirmed":"更新结果未确认",
   "Updated successfully":"更新成功",
+  "Update declined":"更新被拒绝",
+  "Device has active tasks":"设备有任务正在执行",
   "Device actions for {name}":"{name} 的操作",
   "Client actions for {name}":"{name} 的操作",
   "Device status filter":"设备状态筛选",
@@ -301,6 +303,7 @@ async function request(path,method='GET',body,signal,epoch=sessionEpoch){
  const linked=combineSignal(signal);
  const opts={method,headers,cache:'no-store',credentials:mode==='oidc'?'same-origin':'omit',signal:linked.signal};
  if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}
+ if(path==='/device/update'&&method==='POST'&&body?.background===true)opts.keepalive=true;
  let res,data;
  try{
    res=await fetch(path,opts);ensureSession(epoch);
@@ -376,7 +379,7 @@ async function deviceAction(kind,d){
    let outcome='unknown';
    const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),30000);
    try{
-    const result=await request('/device/update','POST',{device_id:d.id,offer_id:d.update.id},controller.signal,epoch);
+    const result=await request('/device/update','POST',{device_id:d.id,offer_id:d.update.id,background:true},controller.signal,epoch);
     if(result?.status!=='requested'||result.version!==d.update.version)throw new UiError('Unexpected response');
     outcome='requested';
    }catch(error){

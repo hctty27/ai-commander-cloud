@@ -3,7 +3,7 @@ import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } fro
 import type {Group,Groups,GroupAction} from './device-groups'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; reconnecting?: boolean; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
+type Device = { update_progress?: {id:string;version:string;phase:string}; update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; reconnecting?: boolean; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -19,24 +19,37 @@ const props = defineProps<{
   groupAction: (kind:GroupAction,payload:Record<string,unknown>)=>Promise<string|null>
 }>()
 const pending = reactive(new Set<string>())
-type UpdatePhase='requesting'|'waiting'|'unknown'|'success'
-const updates=reactive(new Map<string,{version:string;phase:UpdatePhase}>())
+type UpdatePhase='requesting'|'waiting'|'unknown'|'success'|'busy'|'rejected'
+const updates=reactive(new Map<string,{version:string;phase:UpdatePhase;server?:boolean}>())
 const timers=new Map<string,ReturnType<typeof setTimeout>>()
 function clearUpdate(id:string){clearTimeout(timers.get(id));timers.delete(id);updates.delete(id)}
 function clearUpdates(){for(const id of [...updates.keys()])clearUpdate(id);pending.clear()}
 onUnmounted(clearUpdates)
 function updating(id:string){const phase=updates.get(id)?.phase;return phase==='requesting'||phase==='waiting'}
 function checkUpdates(){
+ // Authoritative progress survives reloads, navigation and device reconnect.
+ const phases:Record<string,UpdatePhase>={updating:'waiting',unknown:'unknown',success:'success',busy:'busy',rejected:'rejected'}
+ for(const device of props.devices){
+  const progress=device.update_progress
+  if(!progress||typeof progress.version!=='string'||!/^v\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(progress.version)||!Object.prototype.hasOwnProperty.call(phases,progress.phase))continue
+  const phase=phases[progress.phase]
+  clearTimeout(timers.get(device.id));timers.delete(device.id)
+  updates.set(device.id,{version:progress.version,phase,server:true})
+ }
  for(const [id,state] of updates){
   const device=props.devices.find(d=>d.id===id)
-  if(!device){clearUpdate(id);continue}
-  if((state.phase==='waiting'||state.phase==='unknown')&&device.status==='online'&&device.release_version===state.version){
+  if(!device || (state.server&&!device.update_progress)){clearUpdate(id);continue}
+  if(!state.server&&(state.phase==='waiting'||state.phase==='unknown')&&device.status==='online'&&device.release_version===state.version){
    clearTimeout(timers.get(id));updates.set(id,{version:state.version,phase:'success'})
    timers.set(id,setTimeout(()=>clearUpdate(id),5000))
   }
  }
 }
-watch(()=>props.devices,checkUpdates)
+watch(()=>props.devices,checkUpdates,{immediate:true})
+function updateLabel(id:string){
+ const phase=updates.get(id)?.phase
+ return updating(id)?'Updating…':phase==='success'?'Updated successfully':phase==='busy'?'Device has active tasks':phase==='rejected'?'Update declined':'Update result unconfirmed'
+}
 function scheduleUnknown(id:string,version:string){
  clearTimeout(timers.get(id))
  timers.set(id,setTimeout(()=>{const state=updates.get(id);if(state?.version===version&&state.phase==='waiting')updates.set(id,{version,phase:'unknown'});timers.delete(id)},120000))
@@ -127,7 +140,7 @@ async function execute() {
     pending.add(k);updates.set(id,{version,phase:'requesting'});closeSelection()
     try{
       const result=await props.perform('update',item.device)
-      if(session!==props.groupSession||!updates.has(id))return
+      if(session!==props.groupSession||!updates.has(id)||updates.get(id)?.server)return
       if(result==='requested'){updates.set(id,{version,phase:'waiting'});scheduleUnknown(id,version);checkUpdates()}
       else if(result==='rejected')clearUpdate(id)
       else updates.set(id,{version,phase:'unknown'})
@@ -268,7 +281,7 @@ async function saveGroup(){
           <div class="row-name-line"><span class="row-name">{{ device.device_name }}</span></div>
           <div class="row-version"><span class="device-platform-name">{{ device.platform==='windows'?'Windows':device.platform==='linux'?'Linux':label('OS not reported') }} · </span><span class="version-label">{{ release(device).label }}</span></div>
           <div v-if="device.status !== 'online'" class="subtle">{{ lastConnection(device) }}</div>
-          <span v-if="updates.has(device.id)" class="update-indicator" :data-phase="updates.get(device.id)?.phase" role="status"><i v-if="updating(device.id)" class="row-spinner" aria-hidden="true"></i>{{ label(updating(device.id)?'Updating…':updates.get(device.id)?.phase==='success'?'Updated successfully':'Update result unconfirmed') }}</span>
+          <span v-if="updates.has(device.id)" class="update-indicator" :data-phase="updates.get(device.id)?.phase" role="status"><i v-if="updating(device.id)" class="row-spinner" aria-hidden="true"></i>{{ label(updateLabel(device.id)) }}</span>
           <button v-if="offer(device) && !updating(device.id) && updates.get(device.id)?.phase!=='success'" type="button" class="device-update update-inline" :disabled="pending.has(key('update',device.id)) || updating(device.id)" @click="ask('update',device,$event)">{{ label('Update to {version}',{version:device.update?.version}) }}</button>
           <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
         </div>

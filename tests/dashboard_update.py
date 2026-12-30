@@ -35,6 +35,8 @@ def scenario(browser, language, width):
                 return handler.fulfill(status=409,content_type='application/json',body=json.dumps({'error':'update_busy'}))
             body = {'status': 'requested', 'version': offer['version']}
             del device['update']
+            device['update_progress']={'id':offer['id'],'version':offer['version'],'phase':'updating'}
+            return handler.fulfill(status=202,content_type='application/json',body=json.dumps(body))
         else:
             errors.append(path)
             return handler.abort()
@@ -69,7 +71,7 @@ def scenario(browser, language, width):
     confirm.evaluate('(b)=>{b.click(); b.click()}')
     expect(page.locator('#message')).to_have_text('设备有任务正在执行，请等待任务结束后手动更新。' if language=='zh-CN' else 'Device has active tasks. Wait and manually retry the update.')
     expect(button).to_have_count(1)
-    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired})]
+    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired,'background':True})]
     # Busy never automatically retries. Reopen the current fresh offer and
     # explicitly confirm only after the simulated active task has ended.
     page.wait_for_timeout(300)
@@ -79,9 +81,13 @@ def scenario(browser, language, width):
     confirm.evaluate('(b)=>{b.click(); b.click()}')
     expect(button).to_have_count(0)
     expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
+    page.reload()
+    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
+    assert len(posts)==2
     device['release_version']=offer['version']
+    device['update_progress']['phase']='success'
     expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('更新成功' if language=='zh-CN' else 'Updated successfully',timeout=10000)
-    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id']})]
+    assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired,'background':True}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id'],'background':True})]
     assert not errors, errors
     context.close()
     print('PASS update UI', browser.browser_type.name, language, width, flush=True)

@@ -197,6 +197,7 @@ struct Device {
     token_hash: [u8; 32],
     revoked: bool,
     conn: Option<Connection>,
+    update_attempt: Option<web_update::Attempt>,
     binding: Option<crate::device_binding::DeviceBinding>,
     // Last valid authenticated ready connection claim, advisory only.
     platform: Option<DevicePlatform>,
@@ -536,6 +537,7 @@ impl Relay {
                         token_hash: d.hash,
                         revoked: d.revoked,
                         conn: None,
+                        update_attempt: None,
                         binding: d.binding,
                         platform: d.platform,
                     },
@@ -979,7 +981,8 @@ impl Relay {
                 }
             }
         }
-        let mut result = json!(
+        let mut result =
+            json!(
             i.devices
                 .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)
@@ -1008,6 +1011,13 @@ impl Relay {
                             )
                         }) {
                             row["manual_update_version"] = json!(version);
+                        }
+                    }
+                    if let Some(attempt) = d.update_attempt.as_ref() {
+                        let running = d.wire_ready().then(|| d.conn.as_ref())
+                            .flatten().and_then(|conn| conn.release_version.as_deref());
+                        if let Some(progress) = attempt.summary(running) {
+                            row["update_progress"] = progress;
                         }
                     }
                     if !(d.wire_ready() && d.conn.is_some()) {
@@ -3432,6 +3442,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                 token_hash: digest(&tok),
                 revoked: false,
                 conn: None,
+                update_attempt: None,
                 binding: Some(binding),
                 platform: None,
             },
@@ -3489,6 +3500,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             token_hash: digest(&tok),
             revoked: false,
             conn: None,
+            update_attempt: None,
             binding: None,
             platform: None,
         },
@@ -7031,6 +7043,7 @@ mod device_release_notice_tests {
                         token_hash: digest(token),
                         revoked: false,
                         conn: None,
+                        update_attempt: None,
                         binding: None,
                         platform: None,
                     },
@@ -7239,6 +7252,7 @@ mod dormant_client_binding_tests {
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                         stop,
                     }),
+                    update_attempt: None,
                     binding: Some(b),
                     platform: None,
                 },
@@ -7448,6 +7462,7 @@ mod stale_wire_pending_tests {
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
                             stop,
                         }),
+                        update_attempt: None,
                         binding: Some(grant),
                         platform: None,
                     },
