@@ -10,6 +10,10 @@ mod runtime_family;
 mod shared_device_http;
 #[path = "shared_runtime.rs"]
 mod shared_runtime;
+/// Browser metadata uses the exact same runtime capability gate.
+pub(crate) fn shared_device_sharing_available() -> bool {
+    shared_runtime::enabled()
+}
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;

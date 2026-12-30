@@ -32,7 +32,7 @@ fn result(result: anyhow::Result<Option<Value>>) -> Response {
 
 async fn list(State(s): State<AuthorizationServer>, h: HeaderMap) -> Response {
     result(s.shared_spaces_action(&h, false, |store, actor| {
-        Ok(json!({"spaces":store.list(actor)?,"device_sharing_available":false}))
+        Ok(json!({"spaces":store.list(actor)?,"device_sharing_available":crate::relay::shared_device_sharing_available()}))
     }))
 }
 

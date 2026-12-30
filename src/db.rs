@@ -352,6 +352,67 @@ impl Db {
         )
     }
 
+    /// Browser member projection, called only after the exact space membership
+    /// and durable consent have been checked. Return public display metadata,
+    /// never pairing credentials, original hostname behind an alias or groups.
+    pub(crate) fn tenant_shared_public_device(
+        &self,
+        owner: AccountId,
+        device: Uuid,
+        expected: &crate::wire::AccessGrant,
+    ) -> Result<Option<(String, Option<DevicePlatform>)>> {
+        self.checked_tenant()?;
+        let row = self.conn.query_row(
+            "SELECT COALESCE(a.alias,d.name),p.platform,b.client_id,b.grant_id,b.epoch,b.access_mode,b.runtime_contract
+             FROM devices d JOIN device_bindings b ON b.device_id=d.id
+             LEFT JOIN device_aliases a ON a.device_id=d.id
+             LEFT JOIN device_platforms p ON p.device_id=d.id
+             WHERE d.id=?1 AND d.account_id=?2 AND d.revoked=0
+               AND b.wire_pending=0 AND b.runtime_contract IS NOT NULL",
+            params![device.to_string(), owner.db()],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            )),
+        ).optional()?;
+        let Some((name, platform, client, grant, epoch, mode, contract)) = row else {
+            return Ok(None);
+        };
+        let mode = match mode.as_str() {
+            "full_current_account_v1" => crate::wire::AccessMode::FullCurrentAccountV1,
+            "full_linux_root_v1" => crate::wire::AccessMode::FullLinuxRootV1,
+            _ => anyhow::bail!("invalid durable share device mode"),
+        };
+        let grant_id = Uuid::parse_str(&grant)?;
+        ensure!(
+            grant_id.to_string() == grant,
+            "invalid durable share grant identity"
+        );
+        let binding = DeviceBinding::restored_mode(
+            client,
+            grant_id,
+            epoch.try_into()?,
+            false,
+            mode,
+            Some(&contract),
+        )?;
+        if !binding.is_account_wide()
+            || !binding.runtime_activated()
+            || binding.access_grant().as_ref() != Some(expected)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            name,
+            platform.as_deref().and_then(DevicePlatform::parse),
+        )))
+    }
+
     pub(crate) fn tenant_device_revoked(
         &self,
         account: AccountId,
@@ -1351,5 +1412,76 @@ mod full_pending_transaction_tests {
         );
         drop(db);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shared_browser_metadata_tests {
+    use super::*;
+    use crate::{oauth_db::AuthDb, wire::AccessMode};
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn exact_durable_shared_metadata_is_public_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aic-shared-browser-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let legacy = LegacyConfig {
+            auth_identity: &[1; 32],
+            relay_identity: &[2; 32],
+            session_binding: &[3; 32],
+            oidc_issuer: "https://oidc.example.invalid",
+            oidc_subject: "owner",
+            oauth_subject: "owner",
+            static_client: "fixture-client",
+            static_redirect: "http://127.0.0.1:7777/callback",
+        };
+        let (mut auth, prep) =
+            AuthDb::open_tenant_prepare(&dir.join("auth.sqlite"), &legacy, 1000)?;
+        let (mut db, marker) = Db::open_tenant_prepare(&dir.join("relay.sqlite"), &prep, &legacy)?;
+        let ready = auth.finish_tenant(&db, &prep, &marker, &legacy)?;
+        db.set_tenant_ready(&ready)?;
+        let owner = ready.legacy_account();
+        let foreign = AccountId::new();
+        let id = Uuid::new_v4();
+        let hash = [23; 32];
+        let mut binding =
+            DeviceBinding::new_account_mode(Uuid::new_v4(), 1, AccessMode::FullCurrentAccountV1)?;
+        let grant = binding.access_grant().context("fixture grant missing")?;
+        db.tenant_insert_full_pending(owner, id, "private-hostname", &hash, &binding, "{}")?;
+        assert!(db.tenant_shared_public_device(owner, id, &grant)?.is_none());
+        binding.mark_runtime_activated();
+        db.tenant_activate_full_runtime(owner, id, &hash, &binding, "{}")?;
+        assert!(db.tenant_save_device_platform(owner, id, &hash, DevicePlatform::Linux)?);
+        db.save_device_alias(Some(owner), id, Some("Public alias"))?;
+        assert_eq!(
+            db.tenant_shared_public_device(owner, id, &grant)?,
+            Some(("Public alias".into(), Some(DevicePlatform::Linux)))
+        );
+        assert!(
+            db.tenant_shared_public_device(foreign, id, &grant)?
+                .is_none()
+        );
+        assert!(
+            db.tenant_shared_public_device(owner, Uuid::new_v4(), &grant)?
+                .is_none()
+        );
+        let changed =
+            DeviceBinding::new_account_mode(Uuid::new_v4(), 1, AccessMode::FullCurrentAccountV1)?
+                .access_grant()
+                .context("changed fixture grant missing")?;
+        assert!(
+            db.tenant_shared_public_device(owner, id, &changed)?
+                .is_none()
+        );
+        assert!(db.tenant_revoke_self(owner, id, &hash, "{}")?);
+        assert!(db.tenant_shared_public_device(owner, id, &grant)?.is_none());
+        Ok(())
     }
 }
