@@ -86,19 +86,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
-          ref: 670ae966699e39b24f662827cc6015ad85b2b128
+          ref: 63714700b41309da860d0ddab93c3b1f86328b39
           path: fixture-shared-space-agent
           persist-credentials: false
       - name: Actual shared-space delegated native WSS and local interactive consent (isolated SQLite fixture)
         run: |
           set -euo pipefail
-          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = 670ae966699e39b24f662827cc6015ad85b2b128
+          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = 63714700b41309da860d0ddab93c3b1f86328b39
           CARGO_TARGET_DIR="$PWD/target" cargo clean --locked --manifest-path fixture-shared-space-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-shared-space-agent/Cargo.toml --bin agent
           cp target/debug/agent target/debug/shared-space-agent
           sha256sum target/debug/shared-space-agent
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
           AIC_TEST_SHARED_SPACE=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+
+      - name: Actual isolated Linux UID0 shared native WSS and root withdrawal
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test "$(sudo -n -- /usr/bin/id -u)" = 0
+          test "$(git -C fixture-shared-space-agent rev-parse HEAD)" = 63714700b41309da860d0ddab93c3b1f86328b39
+          AIC_TEST_SHARED_SPACE=1 AIC_TEST_ROOT_SHARED=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" python3 tests/tenant_account_http.py
 
       - uses: actions/checkout@v4
         with:
