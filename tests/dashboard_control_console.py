@@ -14,7 +14,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,126)]
-    state={'spaces':[],'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    state={'spaces':[],'pending':[],'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -34,6 +34,17 @@ def exercise(browser,locale,width):
             assert r.request.headers.get('x-aic-csrf')=='fixture'
             assert r.request.post_data_json=={'email':'fixture@example.invalid'}
             body={'token':'A'*43,'sent':False,'expires_in':900}
+        elif path=='/shared-spaces/'+GROUP+'/device-requests':
+            if r.request.method=='POST':
+                assert r.request.headers.get('x-aic-csrf')=='fixture'
+                assert r.request.post_data_json=={'device_id':TARGET}
+                state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000}]
+                body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':False}
+            else:body={'requests':state['pending'],'device_sharing_available':False}
+        elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
+            assert r.request.headers.get('x-aic-csrf')=='fixture'
+            assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}
+            state['pending']=[];body={'cancelled':True}
         elif path=='/account/clients':body={'clients':[]}
         elif path=='/account/usage':body=state['usage']
         elif path=='/devices':body=rows
@@ -100,8 +111,15 @@ def exercise(browser,locale,width):
     expect(page.locator('.shared-space-row')).to_have_count(1)
     expect(page.locator('.shared-space-detail h2')).to_have_text('Synthetic shared space')
     page.locator('#space-email').fill('fixture@example.invalid')
-    page.locator('.shared-space-detail form button').click()
+    page.locator('form').filter(has=page.locator('#space-email')).locator('button').click()
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
+    page.locator('#share-device').select_option(TARGET)
+    page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
+    expect(page.locator('.pending-label')).to_have_count(1)
+    expect(page.locator('.shared-member').filter(has_text='Update workstation')).to_be_visible()
+    page.locator('.shared-member').filter(has_text='Update workstation').locator('button').click()
+    page.locator('.shared-confirm button').first.click()
+    expect(page.locator('.pending-label')).to_have_count(0)
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
     page.screenshot(path=OUT/(prefix+'-spaces.png'),animations='disabled')
     page.locator('[data-console-nav=devices]').click()
