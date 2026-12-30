@@ -24,8 +24,8 @@ authorization {
   users: [
     { user: "aicfixture", password: "disposable-only-not-production",
       permissions: {
-        publish: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "_INBOX.>"],
-        subscribe: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "_INBOX.>"]
+        publish: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "aic.cluster.v1.http.*", "_INBOX.>"],
+        subscribe: ["aic.cluster.v1.node.*", "aic.cluster.v1.call.*", "aic.cluster.v1.http.*", "_INBOX.>"]
       }
     }
   ]

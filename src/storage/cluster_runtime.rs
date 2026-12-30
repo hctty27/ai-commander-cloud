@@ -1,13 +1,14 @@
 //! Runtime wiring for the PostgreSQL registry and authenticated NATS broker.
 //! It owns the node heartbeat and per-device leases independently of socket
 //! traffic, so a long file/terminal operation cannot starve its route renewal.
-pub(crate) use super::broker::InboundForward;
+pub(crate) use super::broker::{InboundForward, InboundHttp};
 use super::{
     LEASE_SECONDS, PostgresConfig, Route,
     actor::Actor,
     broker::Broker,
     controller::Controller,
     forward::ForwardRequest,
+    http::{HttpForward, HttpReply},
     lifecycle::{Guard, Phase, Work},
     transient::FlowKey,
 };
@@ -344,6 +345,35 @@ impl Runtime {
         self.broker.answer_forward(inbound, result).await
     }
 
+    pub(crate) async fn subscribe_http(&self) -> Result<async_nats::Subscriber> {
+        self.broker.subscribe_http().await
+    }
+
+    pub(crate) async fn forward_http(&self, request: &HttpForward) -> Result<HttpReply> {
+        let _guard = self.admit(Work::Flow)
+            .ok_or_else(|| anyhow::anyhow!("cluster HTTP source unavailable"))?;
+        ensure!(self.flow_owner(request.key).await? == Some(request.to), "cluster HTTP route unavailable");
+        self.broker.forward_http(request).await
+    }
+
+    pub(crate) fn decode_http(&self, msg: async_nats::Message) -> Option<InboundHttp> {
+        self.broker.decode_http(msg)
+    }
+
+    // Keep this guard through the real issuer handler and the reply. A route
+    // record alone does not prove the original authorization or permit work.
+    pub(crate) async fn hold_forwarded_http(&self, request: &HttpForward) -> Option<Guard> {
+        request.validate(self.node()).ok()?;
+        if !self.peer_live(request.from).await.ok()? || self.flow_owner(request.key).await.ok()? != Some(self.node()) {
+            return None;
+        }
+        self.hold_flow(request.key).await
+    }
+
+    pub(crate) async fn answer_http(&self, inbound: InboundHttp, reply: HttpReply) -> Result<()> {
+        self.broker.answer_http(inbound, reply).await
+    }
+
     pub(crate) async fn peer_live(&self, node: Uuid) -> Result<bool> {
         self.controller
             .actor()
@@ -582,9 +612,10 @@ mod tests {
         receipt?;
         assert_eq!(response?, serde_json::json!({"fixture":"forwarded"}));
         use super::super::transient::FlowKind;
+        let consent_secret = crate::wire::secret();
         let consent = FlowKey {
             kind: FlowKind::Consent,
-            hash: crate::wire::digest(&crate::wire::secret()),
+            hash: crate::wire::digest(&consent_secret),
         };
         let code = FlowKey {
             kind: FlowKind::AuthorizationCode,
@@ -601,6 +632,36 @@ mod tests {
         assert!(!b.register_flow(consent, Some(account), ttl).await?);
         let handler = a.hold_flow(consent).await.unwrap();
         assert!(a.begin_drain(b.node()).await?);
+        // A real authenticated NATS request carries the same validated flow
+        // through an already-draining recipient; cookies remain separate.
+        let mut http_sub = a.subscribe_http().await?;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", axum::http::HeaderValue::from_static("fixture.example"));
+        let http = HttpForward::new(
+            b.node(), a.node(), &axum::http::Method::GET,
+            &format!("/authorize/resume?consent_id={consent_secret}").parse()?,
+            &headers, axum::body::Bytes::new(),
+        )?;
+        let (http_response, receipt) = tokio::join!(b.forward_http(&http), async {
+            let message = tokio::time::timeout(Duration::from_secs(3), http_sub.next())
+                .await?.ok_or_else(|| anyhow::anyhow!("HTTP subscription closed"))?;
+            let inbound = a.decode_http(message)
+                .ok_or_else(|| anyhow::anyhow!("invalid HTTP fixture"))?;
+            let _guard = a.hold_forwarded_http(&inbound.request).await
+                .ok_or_else(|| anyhow::anyhow!("HTTP flow continuation denied"))?;
+            assert_eq!(inbound.request.key, consent);
+            let mut headers = axum::http::HeaderMap::new();
+            headers.append("set-cookie", axum::http::HeaderValue::from_static("a=one"));
+            headers.append("set-cookie", axum::http::HeaderValue::from_static("b=two"));
+            let reply = HttpReply::new(&inbound.request, axum::http::StatusCode::OK,
+                &headers, axum::body::Bytes::from_static(b"fixture"))?;
+            a.answer_http(inbound, reply).await
+        });
+        receipt?;
+        let (status, headers, body) = http_response?.validate(&http)?;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 2);
+        assert_eq!(&body[..], b"fixture");
         assert!(!a.register_flow(alien, Some(account), ttl).await?);
         assert!(!b.continue_flow(consent, code, Some(account), ttl).await?);
         assert!(a.continue_flow(consent, code, Some(account), ttl).await?);

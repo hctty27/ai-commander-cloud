@@ -31,6 +31,9 @@ mod controller;
 #[path = "cluster_lifecycle.rs"]
 pub(crate) mod lifecycle;
 
+#[path = "cluster_http.rs"]
+pub(crate) mod http;
+
 #[path = "cluster_transient.rs"]
 pub(crate) mod transient;
 

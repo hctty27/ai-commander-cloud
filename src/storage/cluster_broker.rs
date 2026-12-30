@@ -2,6 +2,7 @@
 //! The broker transports transient requests/replies only. Exact original
 //! authorization and fenced native dispatch remain receiver responsibilities.
 use super::forward::{ForwardReply, ForwardRequest, MAX_FORWARD_BYTES};
+use super::http::{HttpForward, HttpReply, MAX_HTTP_WIRE};
 use anyhow::{Context, Result, ensure};
 use async_nats::{Client, ConnectOptions, Subscriber};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,15 @@ fn subject(node: Uuid) -> String {
 
 fn forward_subject(node: Uuid) -> String {
     format!("aic.cluster.v1.call.{node}")
+}
+
+fn http_subject(node: Uuid) -> String {
+    format!("aic.cluster.v1.http.{node}")
+}
+
+pub(crate) struct InboundHttp {
+    reply: async_nats::Subject,
+    pub(crate) request: HttpForward,
 }
 
 pub(crate) struct InboundForward {
@@ -190,6 +200,59 @@ impl Broker {
             .flush()
             .await
             .map_err(|_| anyhow::anyhow!("cluster forward reply flush failed"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn subscribe_http(&self) -> Result<Subscriber> {
+        let sub = self.client.subscribe(http_subject(self.node)).await
+            .map_err(|_| anyhow::anyhow!("cluster HTTP subscription failed"))?;
+        self.client.flush().await
+            .map_err(|_| anyhow::anyhow!("cluster HTTP subscription flush failed"))?;
+        Ok(sub)
+    }
+
+    pub(crate) async fn forward_http(&self, request: &HttpForward) -> Result<HttpReply> {
+        ensure!(self.connected() && request.from == self.node, "cluster HTTP source unavailable");
+        request.validate(request.to)?;
+        let body = serde_json::to_vec(request)
+            .map_err(|_| anyhow::anyhow!("invalid cluster HTTP request"))?;
+        ensure!(body.len() <= MAX_HTTP_WIRE, "invalid cluster HTTP request size");
+        // The external OIDC exchange may take longer than a native ping.
+        // A timeout is uncertain, and must never automatically replay.
+        let message = self.client.send_request(
+            http_subject(request.to),
+            async_nats::Request::new().timeout(Some(Duration::from_secs(20))).payload(body.into()),
+        ).await.map_err(|_| anyhow::anyhow!("cluster HTTP outcome uncertain; do not retry automatically"))?;
+        ensure!(message.payload.len() <= MAX_HTTP_WIRE, "invalid cluster HTTP reply size");
+        let reply: HttpReply = serde_json::from_slice(&message.payload)
+            .map_err(|_| anyhow::anyhow!("invalid cluster HTTP reply"))?;
+        reply.validate(request)?;
+        Ok(reply)
+    }
+
+    pub(crate) fn decode_http(&self, message: async_nats::Message) -> Option<InboundHttp> {
+        if message.subject.as_str() != http_subject(self.node) || message.payload.len() > MAX_HTTP_WIRE {
+            return None;
+        }
+        let reply = message.reply?;
+        if !reply.as_str().starts_with("_INBOX.") {
+            return None;
+        }
+        let request: HttpForward = serde_json::from_slice(&message.payload).ok()?;
+        request.validate(self.node).ok()?;
+        Some(InboundHttp { reply, request })
+    }
+
+    pub(crate) async fn answer_http(&self, inbound: InboundHttp, reply: HttpReply) -> Result<()> {
+        ensure!(inbound.request.to == self.node, "wrong cluster HTTP destination");
+        reply.validate(&inbound.request)?;
+        let body = serde_json::to_vec(&reply)
+            .map_err(|_| anyhow::anyhow!("invalid cluster HTTP reply"))?;
+        ensure!(body.len() <= MAX_HTTP_WIRE, "invalid cluster HTTP reply size");
+        self.client.publish(inbound.reply, body.into()).await
+            .map_err(|_| anyhow::anyhow!("cluster HTTP reply failed"))?;
+        self.client.flush().await
+            .map_err(|_| anyhow::anyhow!("cluster HTTP reply flush failed"))?;
         Ok(())
     }
 

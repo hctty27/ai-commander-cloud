@@ -2062,6 +2062,121 @@ fn form(h: &HeaderMap, body: &Bytes) -> Option<HashMap<String, String>> {
     }
     parameters(body)
 }
+// The dispatch and receiving nodes must derive the same hashed routing key
+// from the original request using the issuer's own duplicate-aware parser.
+// A route lookup is not authorization; only the original handler may approve.
+pub(crate) fn cluster_route_key(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<crate::storage::cluster_transient::FlowKey> {
+    use crate::storage::cluster_transient::{FlowKey, FlowKind};
+
+    let (kind, key) = match (method.as_str(), uri.path()) {
+        ("GET", "/signin/callback") if body.is_empty() => {
+            let p = parameters(uri.query()?.as_bytes())?;
+            (FlowKind::OidcState, p.get("state")?.clone())
+        }
+        ("GET", "/signin/start" | "/authorize/resume") if body.is_empty() => {
+            let p = parameters(uri.query()?.as_bytes())?;
+            if !exactly(&p, &["consent_id"]) {
+                return None;
+            }
+            (FlowKind::Consent, p.get("consent_id")?.clone())
+        }
+        ("POST", "/authorize/browser-decision" | "/signin/logout") => {
+            let p = form(headers, body)?;
+            (FlowKind::Consent, p.get("consent_id")?.clone())
+        }
+        ("POST", "/token") => {
+            let p = form(headers, body)?;
+            if getp(&p, "grant_type") != "authorization_code" {
+                return None;
+            }
+            (FlowKind::AuthorizationCode, p.get("code")?.clone())
+        }
+        _ => return None,
+    };
+    // All current issuer-generated keys are URL-safe. Do not accept arbitrary
+    // strings or turn malformed inputs into routable request identities.
+    if key.is_empty() || key.len() > 4096 || !urlsafe(&key) {
+        return None;
+    }
+    Some(FlowKey {
+        kind,
+        hash: digest(&key),
+    })
+}
+
+#[cfg(test)]
+mod cluster_route_tests {
+    use super::*;
+    use axum::http::{Method, Uri};
+    use crate::storage::cluster_transient::FlowKind;
+
+    #[test]
+    fn recognized_routes_use_original_parser_and_exact_kind() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let key = |method: Method, uri: &str, body: &'static str| {
+            cluster_route_key(
+                &method,
+                &uri.parse::<Uri>().unwrap(),
+                &headers,
+                &Bytes::from_static(body.as_bytes()),
+            )
+        };
+        let consent = key(Method::GET, "/signin/start?consent_id=abc", "").unwrap();
+        assert_eq!(consent.kind, FlowKind::Consent);
+        assert_eq!(consent.hash, digest("abc"));
+        assert_eq!(
+            Some(consent),
+            key(Method::GET, "/authorize/resume?consent_id=abc", "")
+        );
+        assert_eq!(
+            Some(consent),
+            key(
+                Method::POST,
+                "/authorize/browser-decision",
+                "consent_id=abc&csrf=proof&decision=allow",
+            )
+        );
+        assert_eq!(
+            key(Method::GET, "/signin/callback?state=abc&code=external", "")
+                .unwrap()
+                .kind,
+            FlowKind::OidcState
+        );
+        assert_eq!(
+            key(
+                Method::POST,
+                "/token",
+                "grant_type=authorization_code&code=abc",
+            )
+            .unwrap()
+            .kind,
+            FlowKind::AuthorizationCode
+        );
+        for (method, uri, body) in [
+            (Method::GET, "/signin/start?consent_id=abc&consent_id=other", ""),
+            (Method::GET, "/signin/start?consent_id=abc&extra=1", ""),
+            (Method::GET, "/signin/callback?state=abc&state=other", ""),
+            (Method::GET, "/signin/callback?state=abc%2Fdef", ""),
+            (Method::GET, "/authorize/resume/extra?consent_id=abc", ""),
+            (Method::POST, "/token", "grant_type=refresh_token&code=abc"),
+            (Method::GET, "/token?grant_type=authorization_code&code=abc", ""),
+            (Method::POST, "/token", "grant_type=authorization_code&code=abc&code=other"),
+            (Method::POST, "/account/login", "consent_id=abc"),
+        ] {
+            assert!(key(method, uri, body).is_none(), "unexpected routable path");
+        }
+    }
+}
+
 fn pkce_verifier(v: &str) -> bool {
     (43..=128).contains(&v.len()) && urlsafe(v)
 }
