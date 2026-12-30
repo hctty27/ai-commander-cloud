@@ -175,6 +175,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if scope is not None:form['scope']=scope
         return req('/token',form=form,headers=headers)
     def anti_matrix(cs,csrf,strict_client,strict_refresh,backend):
+        google_callback='https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-synthetic-a'
+        google_other='https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-synthetic-b'
+        google_client=anti_registration([google_callback])
+        google_ident,google_csrf,google_params,google_verifier=consent(cs,google_client,google_callback)
+        status,_,header=decide(cs,google_ident,google_csrf);assert status in (302,303)
+        assert header['Location'].startswith(google_callback+'?')
+        google_code=urllib.parse.parse_qs(urllib.parse.urlparse(header['Location']).query)['code'][0]
+        google_form={'grant_type':'authorization_code','client_id':google_client,'redirect_uri':google_callback,'resource':resource,'code':google_code,'code_verifier':google_verifier}
+        check(backend+' Gemini callback exact binding rejects another user-bound URI',req('/token',form={**google_form,'redirect_uri':google_other})[0]==400)
+        google_access,google_refresh=exchange(cs,google_client,consent(cs,google_client,google_callback))
+        check(backend+' Gemini dynamic DCR callback and PKCE code exchange',introspect(google_access)['active'])
+        for bad in ['https://oauth-redirect.googleusercontent.com.evil.invalid/r/synthetic','https://oauth-redirect.googleusercontent.com/r/x?next=evil','https://oauth-redirect.googleusercontent.com/r/x/y']:
+            check(backend+' rejects unauthorized Gemini-like redirect',req('/register',obj={'redirect_uris':[bad],'token_endpoint_auth_method':'none'})[0]==400)
         one=anti_registration(anti_callbacks+[unrelated_callback])
         two=anti_registration([anti_callbacks[1]])
         ordinary=anti_registration([unrelated_callback])

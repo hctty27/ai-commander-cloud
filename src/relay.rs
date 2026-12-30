@@ -6457,7 +6457,21 @@ fn present_read_advisory(tool: &str, result: &mut Value, warning: Value) {
 
 impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let icon = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                include_bytes!("../assets/ai-commander.svg")
+            )
+        );
+        config.server_info.title = Some("AI Commander".into());
+        config.server_info.icons = Some(vec![
+            rmcp::model::Icon::new(icon)
+                .with_mime_type("image/svg+xml")
+                .with_sizes(vec!["any".into()]),
+        ]);
+        config
     }
     async fn list_tools(
         &self,

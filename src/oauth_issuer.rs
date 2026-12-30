@@ -785,7 +785,7 @@ fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String])
                 })
         });
     }
-    if application_type != "web" || !https_redirects.iter().any(|v| v == raw) {
+    if application_type != "web" {
         return false;
     }
     Url::parse(raw).is_ok_and(|u| {
@@ -796,7 +796,36 @@ fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String])
             && u.fragment().is_none()
             && u.query().is_none()
             && u.as_str() == raw
+            && (https_redirects.iter().any(|v| v == raw) || gemini_callback(&u))
     })
+}
+
+// Google's Connected Apps Platform documents these exact redirect hosts and
+// /r/ and /a/ paths. Dynamic user-bound identifiers vary per registration.
+// This admits only the registration URI, never a wildcard redirect at
+// authorization or token exchange; the registrar still stores ExactUrl.
+fn gemini_callback(url: &Url) -> bool {
+    if url.port().is_some()
+        || !matches!(
+            url.host_str(),
+            Some(
+                "oauth-redirect.googleusercontent.com"
+                    | "oauth-redirect-sandbox.googleusercontent.com"
+                    | "oauth-redirect-test.googleusercontent.com"
+            )
+        )
+    {
+        return false;
+    }
+    let path = url.path();
+    let Some(id) = path.strip_prefix("/r/").or_else(|| path.strip_prefix("/a/")) else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 fn registered(
     c: &RegisteredClient,
@@ -2065,7 +2094,7 @@ async fn register_client(
     let application_type = p.application_type.unwrap_or_else(|| {
         // OAuth web clients may omit the optional application_type field.
         // Only infer web when all supplied redirects are HTTPS and still
-        // require the explicit exact allowlist before creating a client.
+        // require a configured exact redirect or a supported platform pattern.
         if !p.redirect_uris.is_empty() && p.redirect_uris.iter().all(|r| r.starts_with("https://"))
         {
             "web".into()
@@ -2671,6 +2700,7 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         )
     };
     html = html.replace("{{CONTROLS}}", &controls);
+    html = html.replace("{{ICON}}", include_str!("../assets/ai-commander.svg"));
     let destination = Url::parse(&redirect)
         .expect("validated URL")
         .origin()
@@ -3397,6 +3427,34 @@ mod tests {
             redirect_uri: "http://127.0.0.1:9999/cb".parse().unwrap(),
             until: Utc::now() + Duration::minutes(5),
             extensions: Default::default(),
+        }
+    }
+    #[test]
+    fn gemini_dynamic_redirects_remain_exact_and_platform_scoped() {
+        for host in [
+            "oauth-redirect.googleusercontent.com",
+            "oauth-redirect-sandbox.googleusercontent.com",
+            "oauth-redirect-test.googleusercontent.com",
+        ] {
+            for path in ["r", "a"] {
+                let raw = format!("https://{host}/{path}/synthetic-user_bound-123");
+                assert!(valid_redirect(&raw, "web", &[]));
+                assert!(!valid_redirect(&raw, "native", &[]));
+            }
+        }
+        for raw in [
+            "https://oauth-redirect.googleusercontent.com.evil.invalid/r/test",
+            "https://evil.invalid/r/test",
+            "http://oauth-redirect.googleusercontent.com/r/test",
+            "https://oauth-redirect.googleusercontent.com:8443/r/test",
+            "https://oauth-redirect.googleusercontent.com/r/",
+            "https://oauth-redirect.googleusercontent.com/r/x/y",
+            "https://oauth-redirect.googleusercontent.com/r/x%2Fy",
+            "https://oauth-redirect.googleusercontent.com/r/x?next=test",
+            "https://oauth-redirect.googleusercontent.com/r/x#fragment",
+            "https://oauth-redirect.googleusercontent.com/z/test",
+        ] {
+            assert!(!valid_redirect(raw, "web", &[]), "{raw}");
         }
     }
     #[test]
