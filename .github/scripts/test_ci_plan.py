@@ -1,5 +1,5 @@
 import unittest
-from ci_plan import Evidence, choose, frontend_only, policy_changed, proof, successful_jobs
+from ci_plan import Evidence, choose, frontend_only, policy_changed, proof, successful_jobs, signed_update_changed
 
 
 class PlanTests(unittest.TestCase):
@@ -7,6 +7,11 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(frontend_only(["frontend/src/DeviceList.vue", "web/dashboard.js.br", "tests/dashboard_control_console.py", "release.version", "docs/releases/cloud-v1.md"]))
         for path in ("Cargo.toml", "src/relay.rs", ".github/workflows/ci.yml", ".github/scripts/ci_plan.py", "frontend/package-lock.json", "tests/tenant_relay_matrix.py", "web/new.js"):
             self.assertFalse(frontend_only(["frontend/src/DeviceList.vue", path]), path)
+
+    def test_signed_update_path(self):
+        self.assertTrue(signed_update_changed(["src/web_update.rs"]))
+        self.assertTrue(signed_update_changed(["tests/tenant_relay_matrix.py"]))
+        self.assertFalse(signed_update_changed(["frontend/src/DeviceList.vue", "src/storage.rs"]))
 
     def test_event_and_release_gates(self):
         self.assertEqual(choose("pull_request", "branch", True, Evidence()), Evidence(False, True, True))

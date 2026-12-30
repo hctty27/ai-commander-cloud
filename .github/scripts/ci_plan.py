@@ -27,6 +27,10 @@ def frontend_only(paths):
     )
 
 
+def signed_update_changed(paths):
+    return any(p in {"src/web_update.rs", "tests/tenant_relay_matrix.py"} for p in paths)
+
+
 def policy_changed(paths):
     return any(path.startswith(WORKFLOWS) for path in paths)
 
@@ -138,11 +142,14 @@ def main():
     event = os.environ["GITHUB_EVENT_NAME"]
     ref_type = os.environ.get("GITHUB_REF_TYPE", "")
     only_ui = False
+    signed_update = False
     verified = Evidence()
     try:
         if event == "pull_request":
             payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-            only_ui = frontend_only(changed(payload["pull_request"]["base"]["sha"], "HEAD"))
+            paths = changed(payload["pull_request"]["base"]["sha"], "HEAD")
+            only_ui = frontend_only(paths)
+            signed_update = signed_update_changed(paths)
         elif event == "push":
             sha = git("rev-parse", "HEAD")
             parents = git("show", "-s", "--format=%P", sha).split()
@@ -158,12 +165,13 @@ def main():
         # all checks if GitHub or local metadata cannot prove reuse.
         print(f"CI evidence unavailable ({type(error).__name__}); running full checks.")
         only_ui = False
+        signed_update = event == "pull_request"
         verified = Evidence()
     plan = choose(event, ref_type, only_ui, verified)
     print(f"Scope frontend-only={only_ui}; verified exact PR={verified}; execute={plan}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"tree={git('rev-parse','HEAD^{tree}')}",file=output)
-        for key, value in (("cloud", plan.cloud), ("frontend", plan.frontend), ("browser", plan.browser)):
+        for key, value in (("cloud", plan.cloud), ("frontend", plan.frontend), ("browser", plan.browser), ("signed_update", signed_update)):
             print(f"{key}={str(value).lower()}", file=output)
 
 

@@ -42,6 +42,71 @@ pub(super) struct Offer {
     busy: bool,
     tx: mpsc::Sender<RequestUpdate>,
 }
+// One attempt lives with the device, not the HTTP request or Vue instance.
+#[derive(Clone)]
+pub(super) struct Attempt {
+    id: Uuid,
+    version: String,
+    state: Arc<Mutex<(Phase, Instant)>>,
+    started: Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Working,
+    Handoff,
+    Busy,
+    Rejected,
+    Unknown,
+    Success,
+}
+impl Attempt {
+    fn new(offer: &Offer) -> Self {
+        Self {
+            id: offer.id,
+            version: offer.release.version().canonical(),
+            state: Arc::new(Mutex::new((Phase::Working, Instant::now()))),
+            started: Instant::now(),
+        }
+    }
+    fn set(&self, phase: Phase) {
+        let mut state = self.state.lock().unwrap();
+        *state = (phase, Instant::now());
+    }
+    pub(super) fn summary(&self, running: Option<&str>) -> Option<Value> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.0, Phase::Working | Phase::Handoff | Phase::Unknown)
+            && running == Some(self.version.as_str())
+        {
+            *state = (Phase::Success, Instant::now());
+        } else if matches!(state.0, Phase::Working | Phase::Handoff)
+            && self.started.elapsed() >= Duration::from_secs(120)
+        {
+            *state = (Phase::Unknown, Instant::now());
+        }
+        let (phase, changed) = *state;
+        let label = match phase {
+            Phase::Working | Phase::Handoff => "updating",
+            Phase::Busy => "busy",
+            Phase::Rejected => "rejected",
+            Phase::Unknown => "unknown",
+            Phase::Success => "success",
+        };
+        let retention = if phase == Phase::Success { 10 } else { 300 };
+        (changed.elapsed() < Duration::from_secs(retention)).then(|| {
+            json!({"id":self.id,"version":self.version,"phase":label})
+        })
+    }
+}
+struct AttemptGuard(Attempt);
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.0 == Phase::Working {
+            *state = (Phase::Unknown, Instant::now());
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RequestDisposition {
     Requested,
@@ -53,6 +118,7 @@ pub(super) struct RequestUpdate {
     offer: Offer,
     headers: HeaderMap,
     done: oneshot::Sender<RequestDisposition>,
+    attempt: AttemptGuard,
 }
 
 fn eligible(
@@ -260,6 +326,8 @@ impl Offer {
 pub(super) struct Selection {
     device_id: Uuid,
     offer_id: Uuid,
+    #[serde(default)]
+    background: bool,
 }
 
 pub(super) async fn request(
@@ -311,16 +379,25 @@ pub(super) async fn request(
                     return Some((version, false));
                 }
                 let tx = offer.tx.clone();
+                let attempt = Attempt::new(&offer);
+                let guard = AttemptGuard(attempt.clone());
                 audit_for(i, scope, Some(id), "device_update", None, "requested");
                 if !i.healthy {
                     return None;
                 }
-                tx.try_send(RequestUpdate {
+                let device = i.devices.get_mut(&id)?;
+                device.update_attempt = Some(attempt.clone());
+                if let Err(error) = tx.try_send(RequestUpdate {
                     offer,
                     headers,
                     done,
-                })
-                .ok()?;
+                    attempt: guard,
+                }) {
+                    let request = error.into_inner();
+                    device.conn.as_mut()?.update.as_mut()?.finish_current(&request.offer, true)?;
+                    attempt.set(Phase::Rejected);
+                    return None;
+                }
                 Some((version, true))
             })
         })
@@ -330,6 +407,13 @@ pub(super) async fn request(
     };
     if !started {
         return status(StatusCode::CONFLICT, "update_busy");
+    }
+    if selection.background {
+        // Enqueued after exact owner/device/offer checks. The native socket
+        // worker now owns the attempt; dropping the HTTP response is harmless.
+        let mut accepted = private_json(json!({"status":"requested","version":version}));
+        *accepted.status_mut() = StatusCode::ACCEPTED;
+        return accepted;
     }
     // A sent commit is not an installation success. Only a subsequent
     // authenticated connection can report the new running version.
@@ -426,11 +510,11 @@ pub(super) async fn exchange(
         offer,
         headers,
         done,
+        attempt,
     } = request;
     let release = &offer.release;
     let authorized = || {
-        !done.is_closed()
-            && now() < release.expires_at()
+        now() < release.expires_at()
             && s.admin_post(&headers) == Some(scope)
             && s.with_current_runtime(stamp, |_| Some(())).is_some()
     };
@@ -465,6 +549,7 @@ pub(super) async fn exchange(
             outcome: UpdateOutcome::Busy,
         } if offer.busy && echoed == intent && authorized() => {
             settle(s, stamp, scope, &offer, true, Some("busy"))?;
+            attempt.0.set(Phase::Busy);
             let _ = done.send(RequestDisposition::Busy);
             return Some(());
         }
@@ -473,6 +558,7 @@ pub(super) async fn exchange(
             outcome: UpdateOutcome::Rejected,
         } if echoed == intent => {
             settle(s, stamp, scope, &offer, false, Some("rejected"))?;
+            attempt.0.set(Phase::Rejected);
             let _ = done.send(RequestDisposition::Rejected);
             return Some(());
         }
@@ -495,6 +581,7 @@ pub(super) async fn exchange(
     if !offer.busy {
         // Exact backwards-compatible legacy handoff behavior.
         settle(s, stamp, scope, &offer, false, None)?;
+        attempt.0.set(Phase::Handoff);
         let _ = done.send(RequestDisposition::Requested);
         return Some(());
     }
@@ -508,6 +595,7 @@ pub(super) async fn exchange(
             outcome: UpdateOutcome::Busy,
         }) if echoed == intent && authorized() => {
             settle(s, stamp, scope, &offer, true, Some("busy"))?;
+            attempt.0.set(Phase::Busy);
             let _ = done.send(RequestDisposition::Busy);
             Some(())
         }
@@ -516,12 +604,14 @@ pub(super) async fn exchange(
             outcome: UpdateOutcome::Rejected,
         }) if echoed == intent => {
             settle(s, stamp, scope, &offer, false, Some("rejected"))?;
+            attempt.0.set(Phase::Rejected);
             let _ = done.send(RequestDisposition::Rejected);
             Some(())
         }
         CommitResponse::Closed => {
             // A closed verified handoff is only a requested update, not
             // installation success. The subsequent version is authoritative.
+            attempt.0.set(Phase::Handoff);
             let _ = done.send(RequestDisposition::Requested);
             None
         }
@@ -533,6 +623,27 @@ pub(super) async fn exchange(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn attempt_progress_is_independent_of_browser_and_requires_exact_running_version() {
+        let attempt = Attempt {
+            id: Uuid::new_v4(),
+            version: "v0.4.5".into(),
+            state: Arc::new(Mutex::new((Phase::Working, Instant::now()))),
+            started: Instant::now(),
+        };
+        let observer = attempt.clone();
+        let guard = AttemptGuard(attempt);
+        assert_eq!(observer.summary(None).unwrap()["phase"], "updating");
+        assert_eq!(observer.summary(Some("v0.4.4")).unwrap()["phase"], "updating");
+        guard.0.set(Phase::Handoff);
+        drop(guard);
+        assert_eq!(observer.summary(None).unwrap()["phase"], "updating");
+        assert_eq!(observer.summary(Some("v0.4.5")).unwrap()["phase"], "success");
+        observer.set(Phase::Working);
+        drop(AttemptGuard(observer.clone()));
+        assert_eq!(observer.summary(None).unwrap()["phase"], "unknown");
+    }
 
     #[test]
     fn busy_requires_exact_singleton_legacy_and_new_capabilities() {
