@@ -7,16 +7,6 @@ mod attachment;
 use crate::oauth_issuer::TransferGrant;
 use crate::resources;
 use crate::shared_spaces::{MemberDeviceAccess, SharedSpaces};
-use ai_commander_protocol::{
-    runtime_family::{FamilyStamp, RuntimeFamilyAuthority},
-    shared_file_transfer::{
-        SHARED_FILE_TRANSFER_HEADER, SHARED_FILE_TRANSFER_VERSION,
-        SHARED_TRANSFER_CONTROL_MAX_FRAME, SharedTransferBinding, SharedTransferBinaryChunk,
-        SharedTransferFrame, parse_shared_transfer_frame,
-    },
-};
-use futures_util::Sink;
-use std::pin::Pin;
 use crate::wire::{
     DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, DirectStatus,
     FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -27,17 +17,27 @@ use crate::wire::{
     PUBLIC_DIRECT_FILE_TRANSFER_HEADER, PUBLIC_DIRECT_FILE_TRANSFER_VERSION,
     public_direct_addresses, public_direct_ip,
 };
+use ai_commander_protocol::{
+    runtime_family::{FamilyStamp, RuntimeFamilyAuthority},
+    shared_file_transfer::{
+        SHARED_FILE_TRANSFER_HEADER, SHARED_FILE_TRANSFER_VERSION,
+        SHARED_TRANSFER_CONTROL_MAX_FRAME, SharedTransferBinaryChunk, SharedTransferBinding,
+        SharedTransferFrame, parse_shared_transfer_frame,
+    },
+};
 use attachment::Spool;
 use axum::{
     body::Body,
     extract::Path,
     http::{HeaderValue, header},
 };
+use futures_util::Sink;
 use resources::{
     IDLE_LEASE, Lease, METADATA_BYTES, MemoryBudget, MemoryReservation, ScratchSpaceUnavailable,
     WORKING_BYTES,
 };
 use sha2::{Digest, Sha256};
+use std::pin::Pin;
 use std::{
     net::IpAddr,
     os::unix::fs::FileExt,
@@ -496,7 +496,9 @@ fn shared_endpoint(
     let (_, shared) = shared_runtime::exact_device(i, access.owner, &stamp)?;
     if !c.transfer_shared
         || !c.transfer_extended
-        || !access.consent.matches_device(&FamilyStamp::from_stamp(&stamp))
+        || !access
+            .consent
+            .matches_device(&FamilyStamp::from_stamp(&stamp))
         || !shared.current(&access.consent)
     {
         return None;
@@ -558,9 +560,17 @@ fn exact_queue(
                 return None;
             }
             if !cleanup {
-                let rows = store?.member_device_access(grant.account, Some(ep.stamp.device_id()), Some(access.space.id)).ok()?;
+                let rows = store?
+                    .member_device_access(
+                        grant.account,
+                        Some(ep.stamp.device_id()),
+                        Some(access.space.id),
+                    )
+                    .ok()?;
                 if !rows.iter().any(|row| row == access)
-                    || !access.consent.matches_device(&FamilyStamp::from_stamp(&ep.stamp))
+                    || !access
+                        .consent
+                        .matches_device(&FamilyStamp::from_stamp(&ep.stamp))
                     || !shared.current(&access.consent)
                 {
                     return None;
@@ -573,14 +583,23 @@ fn exact_queue(
     }
 }
 fn all_current(i: &Inner, store: Option<&SharedSpaces<'_>>, e: &Entry) -> bool {
-    e.endpoints.iter().all(|ep| exact_queue(i, store, &e.grant, ep, false).is_some())
+    e.endpoints
+        .iter()
+        .all(|ep| exact_queue(i, store, &e.grant, ep, false).is_some())
 }
 impl Entry {
     fn delegated(&self) -> bool {
-        self.endpoints.iter().any(|ep| matches!(ep.authority, EndpointAuthority::Delegated { .. }))
+        self.endpoints
+            .iter()
+            .any(|ep| matches!(ep.authority, EndpointAuthority::Delegated { .. }))
     }
     fn binding(&self, ep: &Endpoint) -> Result<Option<SharedTransferBinding>> {
-        let EndpointAuthority::Delegated { access, role, binding_id } = &ep.authority else {
+        let EndpointAuthority::Delegated {
+            access,
+            role,
+            binding_id,
+        } = &ep.authority
+        else {
             return Ok(None);
         };
         let binding = SharedTransferBinding {
@@ -592,7 +611,10 @@ impl Entry {
                 oauth_family_id: self.grant.family,
             },
             member_epoch: access.member_epoch,
-            transfer_id: *self.native_id.get().context("native transfer not scheduled")?,
+            transfer_id: *self
+                .native_id
+                .get()
+                .context("native transfer not scheduled")?,
             role: *role,
             binding_id: *binding_id,
         };
@@ -608,23 +630,41 @@ impl Entry {
         new: bool,
         f: impl FnOnce(&Inner) -> Result<R>,
     ) -> Result<Option<R>> {
-        let issuer = relay.pairing_issuer.as_ref().context("authorization unavailable")?;
+        let issuer = relay
+            .pairing_issuer
+            .as_ref()
+            .context("authorization unavailable")?;
         let check = |store: Option<&SharedSpaces<'_>>| -> Result<Option<R>> {
-            let i = relay.inner.lock().map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+            let i = relay
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
             if !all_current(&i, store, self)
-                || (new && !self.endpoints.iter().all(|ep| {
-                    i.devices.get(&ep.stamp.device_id()).and_then(|d| d.conn.as_ref())
-                        .is_some_and(|c| !c.update.as_ref().is_some_and(web_update::ConnectionUpdates::in_flight))
-                }))
+                || (new
+                    && !self.endpoints.iter().all(|ep| {
+                        i.devices
+                            .get(&ep.stamp.device_id())
+                            .and_then(|d| d.conn.as_ref())
+                            .is_some_and(|c| {
+                                !c.update
+                                    .as_ref()
+                                    .is_some_and(web_update::ConnectionUpdates::in_flight)
+                            })
+                    }))
             {
                 return Ok(None);
             }
             f(&i).map(Some)
         };
         if self.delegated() {
-            return Ok(issuer.with_shared_runtime_grant(&self.grant, |store| check(Some(store)))?.flatten());
+            return Ok(issuer
+                .with_shared_runtime_grant(&self.grant, |store| check(Some(store)))?
+                .flatten());
         }
-        Ok(issuer.with_transfer_grant(&self.grant, || check(None))?.transpose()?.flatten())
+        Ok(issuer
+            .with_transfer_grant(&self.grant, || check(None))?
+            .transpose()?
+            .flatten())
     }
     fn not_cancelled(&self) -> bool {
         !self.cancelled.load(Ordering::Acquire) && self.deadline() > Instant::now()
@@ -697,7 +737,11 @@ impl Entry {
     }
     fn current(&self, relay: &Relay, new: bool) -> bool {
         self.not_cancelled()
-            && self.with_authority(relay, new, |_| Ok(self.not_cancelled())).ok().flatten() == Some(true)
+            && self
+                .with_authority(relay, new, |_| Ok(self.not_cancelled()))
+                .ok()
+                .flatten()
+                == Some(true)
     }
     fn status(&self) -> Value {
         let mut value = self.state.lock().unwrap().status(self.id);
@@ -740,8 +784,14 @@ impl Entry {
         self.with_authority(relay, false, |i| {
             // Both endpoint membership rows and local receipts were already
             // checked in this same fence. The queue is for this generation.
-            Ok(self.not_cancelled().then(|| exact_queue(i, None, &self.grant, ep, true)).flatten())
-        }).ok().flatten().flatten()
+            Ok(self
+                .not_cancelled()
+                .then(|| exact_queue(i, None, &self.grant, ep, true))
+                .flatten())
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
 }
 impl Relay {
@@ -771,11 +821,17 @@ impl Relay {
         if source_space.is_none() && destination_space.is_none() {
             // Keep the original path for own-to-own, including agents without
             // delegated-transfer capability or the shared feature disabled.
-            let owned = issuer.with_transfer_grant(grant, || {
-                let i = self.inner.lock().ok()?;
-                Some((scoped_endpoint(&i, grant, source_id)?.0,
-                      scoped_endpoint(&i, grant, destination_id)?.0))
-            }).ok().flatten().flatten();
+            let owned = issuer
+                .with_transfer_grant(grant, || {
+                    let i = self.inner.lock().ok()?;
+                    Some((
+                        scoped_endpoint(&i, grant, source_id)?.0,
+                        scoped_endpoint(&i, grant, destination_id)?.0,
+                    ))
+                })
+                .ok()
+                .flatten()
+                .flatten();
             if owned.is_some() || !shared_runtime::enabled() {
                 return owned;
             }
@@ -783,12 +839,33 @@ impl Relay {
         if !shared_runtime::enabled() {
             return None;
         }
-        issuer.with_shared_runtime_grant(grant, |store| {
-            let i = self.inner.lock().map_err(|_| anyhow::anyhow!("relay unavailable"))?;
-            let source = resolve_endpoint(&i, store, grant, source_id, source_space, FileTransferRole::Source)?;
-            let dest = resolve_endpoint(&i, store, grant, destination_id, destination_space, FileTransferRole::Destination)?;
-            Ok(source.zip(dest))
-        }).ok().flatten().flatten()
+        issuer
+            .with_shared_runtime_grant(grant, |store| {
+                let i = self
+                    .inner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+                let source = resolve_endpoint(
+                    &i,
+                    store,
+                    grant,
+                    source_id,
+                    source_space,
+                    FileTransferRole::Source,
+                )?;
+                let dest = resolve_endpoint(
+                    &i,
+                    store,
+                    grant,
+                    destination_id,
+                    destination_space,
+                    FileTransferRole::Destination,
+                )?;
+                Ok(source.zip(dest))
+            })
+            .ok()
+            .flatten()
+            .flatten()
     }
     fn reserve_transfer(
         &self,
@@ -849,7 +926,8 @@ impl Relay {
         let period = self.usage_period(entry.grant.account)?;
         let accepted = entry
             .with_authority(self, true, |i| {
-                i.tenant_db()?.reserve_usage(entry.grant.account, period, entry.id)
+                i.tenant_db()?
+                    .reserve_usage(entry.grant.account, period, entry.id)
             })?
             .context("transfer grant unavailable")?;
         if !accepted {
@@ -985,9 +1063,16 @@ async fn send_step_frame(
         tokio::time::timeout_at(deadline, socket.send(frame)).await??;
         return Ok(true);
     }
-    tokio::time::timeout_at(deadline, std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx))).await??;
+    tokio::time::timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
+    )
+    .await??;
     let admitted = if cleanup {
-        let i = relay.inner.lock().map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+        let i = relay
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
         if exact_queue(&i, None, &e.grant, ep, true).is_none() {
             false
         } else {
@@ -1001,19 +1086,29 @@ async fn send_step_frame(
             }
             Pin::new(&mut *socket).start_send(frame)?;
             Ok(true)
-        })?.unwrap_or(false)
+        })?
+        .unwrap_or(false)
     };
     if admitted {
         tokio::time::timeout_at(deadline, socket.flush()).await??;
     }
     Ok(admitted)
 }
-fn control_message(binding: Option<&SharedTransferBinding>, request: &FileTransferRequest) -> Result<Message> {
+fn control_message(
+    binding: Option<&SharedTransferBinding>,
+    request: &FileTransferRequest,
+) -> Result<Message> {
     let raw = if let Some(binding) = binding {
-        let frame = SharedTransferFrame::Request { binding: binding.clone(), request: request.clone() };
+        let frame = SharedTransferFrame::Request {
+            binding: binding.clone(),
+            request: request.clone(),
+        };
         ensure!(frame.valid(), "invalid shared transfer request");
         let raw = serde_json::to_string(&frame)?;
-        ensure!(raw.len() <= SHARED_TRANSFER_CONTROL_MAX_FRAME, "shared transfer frame bound");
+        ensure!(
+            raw.len() <= SHARED_TRANSFER_CONTROL_MAX_FRAME,
+            "shared transfer frame bound"
+        );
         raw
     } else {
         let raw = serde_json::to_string(request)?;
@@ -1030,10 +1125,14 @@ fn decode_control(binding: Option<&SharedTransferBinding>, raw: &[u8]) -> Result
     if let Some(binding) = binding {
         let frame = parse_shared_transfer_frame(raw).map_err(anyhow::Error::msg)?;
         return match frame {
-            SharedTransferFrame::Progress { binding: echoed, progress } if &echoed == binding =>
-                Ok(TransferControl::Progress(progress)),
-            SharedTransferFrame::Response { binding: echoed, response } if &echoed == binding =>
-                Ok(TransferControl::Response(response)),
+            SharedTransferFrame::Progress {
+                binding: echoed,
+                progress,
+            } if &echoed == binding => Ok(TransferControl::Progress(progress)),
+            SharedTransferFrame::Response {
+                binding: echoed,
+                response,
+            } if &echoed == binding => Ok(TransferControl::Response(response)),
             _ => anyhow::bail!("shared transfer response binding mismatch"),
         };
     }
@@ -1111,15 +1210,28 @@ pub(super) async fn execute_step(
                 };
                 (control_message(binding.as_ref(), request)?, read)
             }
-            TransferCommand::Write { context, offset, data } => {
+            TransferCommand::Write {
+                context,
+                offset,
+                data,
+            } => {
                 let frame = match binding.as_ref() {
                     Some(binding) => SharedTransferBinaryChunk::encode(
-                        FileTransferBinaryKind::WriteChunk, binding, context, *offset, data,
+                        FileTransferBinaryKind::WriteChunk,
+                        binding,
+                        context,
+                        *offset,
+                        data,
                     ),
                     None => FileTransferBinaryChunk::encode_with_capacity(
-                        FileTransferBinaryKind::WriteChunk, context, *offset, data, extended,
+                        FileTransferBinaryKind::WriteChunk,
+                        context,
+                        *offset,
+                        data,
+                        extended,
                     ),
-                }.map_err(|_| anyhow::anyhow!("invalid binary request"))?;
+                }
+                .map_err(|_| anyhow::anyhow!("invalid binary request"))?;
                 (Message::Binary(frame.into()), None)
             }
         };
@@ -1180,14 +1292,18 @@ pub(super) async fn execute_step(
                     let chunk = if let Some(binding) = binding.as_ref() {
                         let envelope = SharedTransferBinaryChunk::decode(&bytes)
                             .map_err(|_| anyhow::anyhow!("invalid shared binary response"))?;
-                        ensure!(envelope.matches(binding), "shared binary response binding mismatch");
+                        ensure!(
+                            envelope.matches(binding),
+                            "shared binary response binding mismatch"
+                        );
                         envelope.chunk
                     } else {
                         FileTransferBinaryChunk::decode_with_capacity(&bytes, extended)
                             .map_err(|_| anyhow::anyhow!("invalid binary response"))?
                     };
                     ensure!(
-                        !original_seen && chunk.context == *ctx
+                        !original_seen
+                            && chunk.context == *ctx
                             && chunk.kind == FileTransferBinaryKind::ReadChunk
                             && chunk.offset == offset
                             && chunk.payload.len() == limit as usize,
@@ -1210,7 +1326,9 @@ pub(super) async fn execute_step(
                         }
                     }
                     if let Some(session) = shared_families.as_mut() {
-                        if session.control_text(text.as_bytes())? { continue; }
+                        if session.control_text(text.as_bytes())? {
+                            continue;
+                        }
                     }
                     let reply = match decode_control(binding.as_ref(), text.as_bytes())? {
                         TransferControl::Progress(frame) => {
@@ -1218,10 +1336,17 @@ pub(super) async fn execute_step(
                                 anyhow::bail!("unexpected transfer progress")
                             };
                             ensure!(
-                                !original_seen && extended
+                                !original_seen
+                                    && extended
                                     && advancing_hash_progress(
-                                        &frame, request, progress,
-                                        if extended { FILE_TRANSFER_MAX_NATIVE_BYTES } else { STREAM_MAX },
+                                        &frame,
+                                        request,
+                                        progress,
+                                        if extended {
+                                            FILE_TRANSFER_MAX_NATIVE_BYTES
+                                        } else {
+                                            STREAM_MAX
+                                        },
                                         d.entry.state.lock().unwrap().size,
                                     ),
                                 "transfer progress mismatch"
@@ -1245,7 +1370,8 @@ pub(super) async fn execute_step(
                     };
                     if cancel_context.as_ref() == Some(&reply.context) {
                         ensure!(
-                            !cancel_seen && reply.result.valid_with_capacity(extended)
+                            !cancel_seen
+                                && reply.result.valid_with_capacity(extended)
                                 && matches!(&reply.result, Res::Cancelled | Res::Finished { .. }),
                             "exact cancel acknowledgement unavailable"
                         );
@@ -1253,15 +1379,18 @@ pub(super) async fn execute_step(
                         continue;
                     }
                     ensure!(
-                        !original_seen && reply.context == *ctx
+                        !original_seen
+                            && reply.context == *ctx
                             && reply.result.valid_with_capacity(extended)
-                            && expected_read.is_none_or(|_| matches!(&reply.result, Res::Error { .. })),
+                            && expected_read
+                                .is_none_or(|_| matches!(&reply.result, Res::Error { .. })),
                         "transfer response context mismatch"
                     );
                     if let Some((_, total)) = progress {
                         ensure!(
                             match &reply.result {
-                                Res::Opened { size, .. } | Res::Finished { size, .. } => *size == total,
+                                Res::Opened { size, .. } | Res::Finished { size, .. } =>
+                                    *size == total,
                                 Res::Error { .. } => true,
                                 _ => false,
                             },
@@ -1299,9 +1428,9 @@ pub(super) async fn execute_step(
     {
         *recoverable = true;
     }
-    let cancelled_exactly = outcome.as_ref().is_some_and(|r|
-        r.as_ref().err().is_some_and(|e| e.is::<OriginCancelled>())
-    );
+    let cancelled_exactly = outcome
+        .as_ref()
+        .is_some_and(|r| r.as_ref().err().is_some_and(|e| e.is::<OriginCancelled>()));
     let r = outcome.and_then(Result::ok);
     let alive = r.is_some() || cancelled_exactly;
     if delegated_copy && !cleanup {
@@ -1505,22 +1634,38 @@ fn audit_transfer(relay: &Relay, e: &Entry, outcome: &str) {
                 "completed"
             } else if e.state.lock().is_ok_and(|s| s.phase == "commit_uncertain") {
                 "interrupted"
-            } else if e.with_authority(relay, false, |_| Ok(())).ok().flatten().is_none() {
+            } else if e
+                .with_authority(relay, false, |_| Ok(()))
+                .ok()
+                .flatten()
+                .is_none()
+            {
                 "revoked"
             } else {
                 "failed"
             };
             let recorded = issuer.with_shared_device_runtime(|store| {
                 for ep in &e.endpoints {
-                    if let EndpointAuthority::Delegated { access, role, binding_id } = &ep.authority {
+                    if let EndpointAuthority::Delegated {
+                        access,
+                        role,
+                        binding_id,
+                    } = &ep.authority
+                    {
                         let tool = match role {
                             FileTransferRole::Source => "copy_device_file.source",
                             FileTransferRole::Destination => "copy_device_file.destination",
                         };
                         store.record_runtime_audit(
-                            access, e.grant.account, *binding_id, e.id,
+                            access,
+                            e.grant.account,
+                            *binding_id,
+                            e.id,
                             RuntimeFamilyAuthority::client_digest(&e.grant.client_id),
-                            e.grant.family, tool, terminal, chrono::Utc::now().timestamp(),
+                            e.grant.family,
+                            tool,
+                            terminal,
+                            chrono::Utc::now().timestamp(),
                         )?;
                     }
                 }
@@ -2149,23 +2294,31 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             // A transfer ID or old result is not authority. Revoked member,
             // share, OAuth family or changed generation denies both status
             // and cancel (internal cleanup is independent of this API).
-            let status = e.with_authority(relay, false, |_| {
-                if name == "cancel_file_transfer" {
-                    let mut state = e.state.lock().unwrap();
-                    if state.active() {
-                        e.cancel();
-                        if state.phase != "finishing" {
-                            state.phase = "cancelling";
+            let status = e
+                .with_authority(relay, false, |_| {
+                    if name == "cancel_file_transfer" {
+                        let mut state = e.state.lock().unwrap();
+                        if state.active() {
+                            e.cancel();
+                            if state.phase != "finishing" {
+                                state.phase = "cancelling";
+                            }
                         }
                     }
-                }
-                let status = e.status();
-                if status["phase"] == "queued" && name == "file_transfer_status" && e.not_cancelled() {
-                    e.advance();
-                }
-                Ok(status)
-            }).ok().flatten();
-            return status.map(result).unwrap_or_else(|| fail("transfer unavailable"));
+                    let status = e.status();
+                    if status["phase"] == "queued"
+                        && name == "file_transfer_status"
+                        && e.not_cancelled()
+                    {
+                        e.advance();
+                    }
+                    Ok(status)
+                })
+                .ok()
+                .flatten();
+            return status
+                .map(result)
+                .unwrap_or_else(|| fail("transfer unavailable"));
         }
         if !e.live(relay) && !e.cancelled.load(Ordering::Acquire) {
             let mut state = e.state.lock().unwrap();
@@ -2248,24 +2401,32 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         ) {
             return fail("invalid transfer arguments");
         }
-        let (Some(source_id), Some(destination_id)) =
-            (exact_id(&a, "sourceDeviceId"), exact_id(&a, "destinationDeviceId"))
-        else {
+        let (Some(source_id), Some(destination_id)) = (
+            exact_id(&a, "sourceDeviceId"),
+            exact_id(&a, "destinationDeviceId"),
+        ) else {
             return fail("transfer endpoints unavailable");
         };
         let optional_space = |key| match a.get(key) {
             Some(_) => exact_id(&a, key).map(Some),
             None => Some(None),
         };
-        let (Some(source_space), Some(destination_space)) =
-            (optional_space("sourceSpaceId"), optional_space("destinationSpaceId"))
-        else {
+        let (Some(source_space), Some(destination_space)) = (
+            optional_space("sourceSpaceId"),
+            optional_space("destinationSpaceId"),
+        ) else {
             return fail("invalid shared space selector");
         };
-        let Some((source, dest)) =
-            relay.copy_endpoints(&grant, source_id, source_space, destination_id, destination_space)
-        else {
-            return fail("transfer endpoints unavailable or ambiguous; use exact shared-space UUIDs");
+        let Some((source, dest)) = relay.copy_endpoints(
+            &grant,
+            source_id,
+            source_space,
+            destination_id,
+            destination_space,
+        ) else {
+            return fail(
+                "transfer endpoints unavailable or ambiguous; use exact shared-space UUIDs",
+            );
         };
         let (Some(src), Some(dst)) = (path_arg(&a, "sourcePath"), path_arg(&a, "destinationPath"))
         else {
@@ -2281,7 +2442,11 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             Err(error) => return reserve_error(error),
         };
         let status = if e.delegated() {
-            match e.with_authority(relay, false, |_| Ok(e.status())).ok().flatten() {
+            match e
+                .with_authority(relay, false, |_| Ok(e.status()))
+                .ok()
+                .flatten()
+            {
                 Some(status) => status,
                 None => {
                     e.cancel();

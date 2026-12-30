@@ -4534,7 +4534,8 @@ async fn agent(
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
         let share_runtime = family_runtime && shared_runtime::negotiated(&h);
-        let transfer_shared = transfers && extended && share_runtime && file_transfer::shared_negotiated(&h);
+        let transfer_shared =
+            transfers && extended && share_runtime && file_transfer::shared_negotiated(&h);
         let frame_max = if share_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME + 4096
         } else if family_runtime {
