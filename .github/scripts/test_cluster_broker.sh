@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fixture=$(mktemp -d)
+cid=
+cleanup() {
+  if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+  rm -rf "$fixture"
+}
+trap cleanup EXIT
+# Synthetic localhost CA and server certificate, no production secrets.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$fixture/ca.key" -out "$fixture/ca.crt" \
+  -days 1 -subj '/CN=AI Commander disposable broker CA' >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -keyout "$fixture/server.key" -out "$fixture/server.csr" \
+  -subj '/CN=localhost' >/dev/null 2>&1
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$fixture/extensions"
+openssl x509 -req -in "$fixture/server.csr" -CA "$fixture/ca.crt" -CAkey "$fixture/ca.key" \
+  -CAcreateserial -out "$fixture/server.crt" -days 1 -extfile "$fixture/extensions" >/dev/null 2>&1
+cat > "$fixture/nats.conf" <<'CONF'
+port: 4222
+tls { cert_file: "/fixture/server.crt", key_file: "/fixture/server.key", timeout: 3 }
+authorization {
+  users: [
+    { user: "aicfixture", password: "disposable-only-not-production",
+      permissions: {
+        publish: ["aic.cluster.v1.node.*", "_INBOX.>"],
+        subscribe: ["aic.cluster.v1.node.*", "_INBOX.>"]
+      }
+    }
+  ]
+}
+CONF
+cid="$(docker run -d --rm --user "$(id -u):$(id -g)" -p 127.0.0.1::4222 \
+  -v "$fixture:/fixture:ro" nats:2.12-alpine -c /fixture/nats.conf)"
+port="$(docker port "$cid" 4222/tcp | awk -F: 'NR==1 {print $NF}')"
+test "$port" -gt 0
+for i in $(seq 1 30); do
+  if python3 -c "import socket; socket.create_connection(('127.0.0.1', $port),1).close()" 2>/dev/null; then break; fi
+  sleep 1
+done
+export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
+export AIC_TEST_NATS_USER="aicfixture"
+export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
+export AIC_TEST_NATS_CA="$fixture/ca.crt"
+cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture

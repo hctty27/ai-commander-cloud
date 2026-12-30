@@ -68,6 +68,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
+      # Temporary dependency-resolution proof on this exact development PR:
+      # produce the proposed lockfile and formatting diff, but DO NOT allow
+      # the workflow to pass until both are reviewed and committed to source.
+      - name: Resolve candidate NATS dependency and formatter patch
+        if: github.head_ref == 'feat/cluster-foundation'
+        run: |
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/resolved-metadata.json"
+          cargo fmt --all
+          git diff -- Cargo.lock src/storage.rs src/storage/cluster.rs src/storage/cluster_actor.rs src/storage/cluster_controller.rs src/storage/cluster_dispatch.rs src/storage/cluster_broker.rs src/storage/cluster_lifecycle.rs src/storage/cluster_transient.rs > "$RUNNER_TEMP/cluster-lock-format.patch"
+          mkdir "$RUNNER_TEMP/cluster-resolution"
+          cp Cargo.lock "$RUNNER_TEMP/cluster-lock-format.patch" "$RUNNER_TEMP/cluster-resolution/"
+      - uses: actions/upload-artifact@v4
+        if: github.head_ref == 'feat/cluster-foundation'
+        with:
+          name: cluster-reviewed-resolution
+          path: ${{ runner.temp }}/cluster-resolution
+          if-no-files-found: error
+      - name: Require committed dependency and formatting
+        if: github.head_ref == 'feat/cluster-foundation'
+        run: git diff --exit-code -- Cargo.lock src/storage.rs src/storage
       - name: Check formatting and run Cloud tests
         run: |
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/cloud-metadata.json"
@@ -82,6 +102,8 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
+      - name: Real TLS-authenticated NATS peer fixture
+        run: bash .github/scripts/test_cluster_broker.sh
 
       - uses: actions/checkout@v4
         with:

@@ -44,6 +44,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring","std",
 url = { version = "2" }
 ai-commander-protocol = { git = "https://github.com/hctty27/ai-commander.git", rev = "ca33701f797d2eddf4fb159dafc2fdbcff51b78d", features = ["tls-client", "official-update"] }
 postgres = { version = "0.19", default-features = false }
+async-nats = { version = "=0.53.0", default-features = false, features = ["ring", "server_2_10", "server_2_11", "server_2_12"] }
 bytes = { version = "1", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 webpki-roots = "1"

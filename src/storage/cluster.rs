@@ -10,6 +10,9 @@ use anyhow::{Result, ensure};
 use postgres::{Client, GenericClient};
 use uuid::Uuid;
 
+#[path = "cluster_broker.rs"]
+mod broker;
+
 #[path = "cluster_actor.rs"]
 mod actor;
 

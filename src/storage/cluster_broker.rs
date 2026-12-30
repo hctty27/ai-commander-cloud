@@ -1,0 +1,164 @@
+//! Authenticated, TLS-verified node-addressed NATS Core control plane.
+//! Data-plane commands and results are deliberately not broker messages yet:
+//! first prove exact peer identity, fencing and bounded transport behavior.
+use anyhow::{Context, Result, ensure};
+use async_nats::{Client, ConnectOptions, Subscriber};
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, time::Duration};
+use uuid::Uuid;
+
+const MAX_CONTROL_BYTES: usize = 4096;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub(crate) struct Broker {
+    client: Client,
+    node: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    version: u8,
+    id: Uuid,
+    from: Uuid,
+    to: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeReply {
+    version: u8,
+    id: Uuid,
+    from: Uuid,
+    to: Uuid,
+}
+
+fn subject(node: Uuid) -> String {
+    format!("aic.cluster.v1.node.{node}")
+}
+
+impl Broker {
+    // No embedded credentials or unverified cleartext broker. Use a dedicated
+    // operator-provisioned NATS account with scoped publish/subscribe ACLs.
+    // Secrets and raw connection errors are never surfaced to callers.
+    pub(crate) async fn connect(
+        node: Uuid,
+        endpoint: &str,
+        user: String,
+        password: String,
+        ca: PathBuf,
+    ) -> Result<Self> {
+        ensure!(!node.is_nil(), "invalid broker node");
+        let parsed = url::Url::parse(endpoint).context("invalid broker endpoint")?;
+        ensure!(
+            parsed.scheme() == "tls"
+                && parsed.host_str().is_some()
+                && parsed.port().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && matches!(parsed.path(), "" | "/"),
+            "broker endpoint requires explicit TLS and no embedded credentials"
+        );
+        ensure!(!user.is_empty() && !password.is_empty(), "broker credentials required");
+        let client = ConnectOptions::with_user_and_password(user, password)
+            .name(format!("aic-cloud-{node}"))
+            .require_tls(true)
+            .add_root_certificates(ca)
+            .ignore_discovered_servers()
+            .connection_timeout(REQUEST_TIMEOUT)
+            .request_timeout(Some(REQUEST_TIMEOUT))
+            .subscription_capacity(128)
+            .client_capacity(128)
+            .connect(endpoint)
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster broker authentication or TLS failed"))?;
+        Ok(Self { client, node })
+    }
+
+    pub(crate) async fn subscribe(&self) -> Result<Subscriber> {
+        let sub = self.client.subscribe(subject(self.node)).await
+            .map_err(|_| anyhow::anyhow!("cluster broker subscription failed"))?;
+        self.client.flush().await.map_err(|_| anyhow::anyhow!("cluster broker flush failed"))?;
+        Ok(sub)
+    }
+
+    // Probe is safe to repeat, but a timeout is reported explicitly. An
+    // internal probe is not evidence of account/device authorization.
+    pub(crate) async fn probe(&self, destination: Uuid) -> Result<()> {
+        ensure!(!destination.is_nil() && destination != self.node, "invalid probe destination");
+        let request = Probe { version: 1, id: Uuid::new_v4(), from: self.node, to: destination };
+        let body = serde_json::to_vec(&request)?;
+        let response = self.client.request(subject(destination), body.into()).await
+            .map_err(|_| anyhow::anyhow!("cluster peer unavailable or outcome unknown"))?;
+        ensure!(response.payload.len() <= MAX_CONTROL_BYTES, "invalid peer reply size");
+        let reply: ProbeReply = serde_json::from_slice(&response.payload)?;
+        ensure!(
+            reply.version == 1 && reply.id == request.id && reply.from == destination
+                && reply.to == self.node,
+            "wrong cluster peer reply"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn answer_probe(&self, message: async_nats::Message) -> Result<bool> {
+        if message.subject.as_str() != subject(self.node)
+            || message.payload.len() > MAX_CONTROL_BYTES
+        {
+            return Ok(false);
+        }
+        let Some(reply) = message.reply else { return Ok(false); };
+        // Accept only NATS inbox response subjects, not arbitrary control topics.
+        if !reply.as_str().starts_with("_INBOX.") {
+            return Ok(false);
+        }
+        let Ok(probe) = serde_json::from_slice::<Probe>(&message.payload) else {
+            return Ok(false);
+        };
+        if probe.version != 1 || probe.id.is_nil() || probe.to != self.node
+            || probe.from.is_nil() || probe.from == self.node
+        {
+            return Ok(false);
+        }
+        let body = serde_json::to_vec(&ProbeReply {
+            version: 1, id: probe.id, from: self.node, to: probe.from,
+        })?;
+        self.client.publish(reply, body.into()).await
+            .map_err(|_| anyhow::anyhow!("cluster broker reply failed"))?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    // This ignored test is run against a disposable real TLS/auth NATS
+    // server in CI, never against production.
+    #[tokio::test]
+    #[ignore = "requires disposable TLS/authenticated NATS fixture"]
+    async fn authenticated_broker_exact_peer() -> Result<()> {
+        let endpoint = std::env::var("AIC_TEST_NATS_ENDPOINT")?;
+        let user = std::env::var("AIC_TEST_NATS_USER")?;
+        let password = std::env::var("AIC_TEST_NATS_PASSWORD")?;
+        let ca = PathBuf::from(std::env::var_os("AIC_TEST_NATS_CA").context("fixture CA missing")?);
+        let bad = Broker::connect(Uuid::new_v4(), &endpoint, user.clone(), "invalid-synthetic-password".into(), ca.clone()).await;
+        assert!(bad.is_err());
+        let a = Broker::connect(Uuid::new_v4(), &endpoint, user.clone(), password.clone(), ca.clone()).await?;
+        let b = Broker::connect(Uuid::new_v4(), &endpoint, user, password, ca).await?;
+        let mut sub = b.subscribe().await?;
+        let peer = b.node;
+        let server = tokio::spawn(async move {
+            let message = sub.next().await.context("fixture subscription stopped")?;
+            ensure!(b.answer_probe(message).await?, "fixture probe rejected");
+            Ok::<_, anyhow::Error>(())
+        });
+        a.probe(peer).await?;
+        server.await??;
+        assert!(a.probe(Uuid::new_v4()).await.is_err());
+        Ok(())
+    }
+}
