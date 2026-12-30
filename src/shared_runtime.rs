@@ -18,8 +18,8 @@ use ai_commander_protocol::{
     },
 };
 use anyhow::Context;
-use std::{collections::BTreeMap, pin::Pin};
 use futures_util::Sink;
+use std::{collections::BTreeMap, pin::Pin};
 
 pub(super) fn enabled() -> bool {
     cfg!(debug_assertions)
@@ -164,7 +164,10 @@ fn with_current_shared<R>(
     stamp: &FullRuntimeStamp,
     f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
 ) -> Result<Option<R>> {
-    let issuer = s.pairing_issuer.as_ref().context("shared authorization unavailable")?;
+    let issuer = s
+        .pairing_issuer
+        .as_ref()
+        .context("shared authorization unavailable")?;
     Ok(issuer
         .with_shared_runtime_grant(actor, |store| {
             if !store
@@ -193,7 +196,10 @@ fn current(
     access: &MemberDeviceAccess,
     stamp: &FullRuntimeStamp,
 ) -> bool {
-    with_current_shared(s, actor, access, stamp, |_| Ok(())).ok().flatten().is_some()
+    with_current_shared(s, actor, access, stamp, |_| Ok(()))
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 pub(super) fn extend_listing(s: &Relay, access: &Access, mut rows: Value, args: &Value) -> Value {
@@ -285,7 +291,10 @@ pub(super) fn conflicts_owned_selection(
     let Some(actor) = access.grant.as_ref() else {
         return false;
     };
-    if device.and_then(Value::as_str).is_some_and(|raw| Uuid::parse_str(raw).is_ok()) {
+    if device
+        .and_then(Value::as_str)
+        .is_some_and(|raw| Uuid::parse_str(raw).is_ok())
+    {
         return false;
     }
     let Ok(rows) = candidates(s, actor, None, None) else {
@@ -571,9 +580,11 @@ pub(super) async fn synchronize(
     }
     // Process at most one pending prompt and one active receipt per turn. This
     // prevents a large shared-space set from monopolizing the device socket.
-    let pending = probes.iter().find(|p| p.expected.is_none() && Some(p.request.share_epoch)==*pending_epoch)
-        .or_else(||probes.iter().find(|p|p.expected.is_none()));
-    *pending_epoch = pending.map(|p|p.request.share_epoch);
+    let pending = probes
+        .iter()
+        .find(|p| p.expected.is_none() && Some(p.request.share_epoch) == *pending_epoch)
+        .or_else(|| probes.iter().find(|p| p.expected.is_none()));
+    *pending_epoch = pending.map(|p| p.request.share_epoch);
     let active: Vec<_> = probes.iter().filter(|p| p.expected.is_some()).collect();
     let confirmed = if active.is_empty() {
         None
@@ -616,17 +627,20 @@ pub(super) async fn synchronize(
             match decision.as_ref() {
                 Some(SharedSpaceConsentDecision::Approved { consent, .. }) => {
                     if !decision.as_ref().unwrap().matches_request(&probe.request)
-                        || probe.expected.as_ref().is_some_and(|expected| expected != consent) {
+                        || probe
+                            .expected
+                            .as_ref()
+                            .is_some_and(|expected| expected != consent)
+                    {
                         receipts.remove(&probe.request.share_epoch);
                         anyhow::bail!("shared consent receipt identity changed");
                     }
                     if store.activate_device_consent(
-                            owner,
-                            &current_stamp,
-                            decision.as_ref().unwrap(),
-                            chrono::Utc::now().timestamp(),
-                        )?
-                    {
+                        owner,
+                        &current_stamp,
+                        decision.as_ref().unwrap(),
+                        chrono::Utc::now().timestamp(),
+                    )? {
                         receipts.insert(consent.share_epoch, consent.clone());
                     } else {
                         receipts.remove(&probe.request.share_epoch);
@@ -687,8 +701,13 @@ async fn send_fenced(
     frame: Frame,
     audit_start: bool,
 ) -> Result<bool> {
-    if call.reply.as_ref().is_none_or(|reply|reply.is_closed()) { return Ok(false); }
-    let env = SharedRuntimeEnvelope { shared: binding.clone(), frame };
+    if call.reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+        return Ok(false);
+    }
+    let env = SharedRuntimeEnvelope {
+        shared: binding.clone(),
+        frame,
+    };
     ensure!(env.valid(), "invalid delegated outbound frame");
     let raw = serde_json::to_string(&env)?;
     // Await readiness before taking the issuer/store/relay locks. start_send
@@ -696,12 +715,16 @@ async fn send_fenced(
     tokio::time::timeout(
         Duration::from_secs(3),
         std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)),
-    ).await??;
+    )
+    .await??;
     let admitted = with_current_shared(s, &call.actor, &call.access, stamp, |store| {
-        if audit_start { audit_record(store, call, binding.lease_id, "started")?; }
+        if audit_start {
+            audit_record(store, call, binding.lease_id, "started")?;
+        }
         Pin::new(&mut *socket).start_send(Message::Text(raw.into()))?;
         Ok(())
-    })?.is_some();
+    })?
+    .is_some();
     if admitted {
         tokio::time::timeout(Duration::from_secs(3), socket.flush()).await??;
     }
@@ -722,20 +745,28 @@ pub(super) async fn execute(
     mut call: SharedCall,
     open_sequence: u64,
 ) -> Result<()> {
-    let actor=call.actor.account;
-    let id=call.id;
-    let lease_id=Uuid::new_v4();
-    if call.reply.as_ref().is_none_or(|r|r.is_closed()) || !current(s,&call.actor,&call.access,stamp) {
-        reject_queued(s,call);return Ok(());
+    let actor = call.actor.account;
+    let id = call.id;
+    let lease_id = Uuid::new_v4();
+    if call.reply.as_ref().is_none_or(|r| r.is_closed())
+        || !current(s, &call.actor, &call.access, stamp)
+    {
+        reject_queued(s, call);
+        return Ok(());
     }
-    let binding=SharedFamilyBinding{
-        stamp:FamilyStamp::from_stamp(stamp),
-        consent:call.access.consent.clone(),
-        actor:RuntimeFamilyAuthority{account_id:actor.as_uuid(),client_id_digest:RuntimeFamilyAuthority::client_digest(&call.actor.client_id),oauth_family_id:call.actor.family},
-        member_epoch:call.access.member_epoch,lease_id,
+    let binding = SharedFamilyBinding {
+        stamp: FamilyStamp::from_stamp(stamp),
+        consent: call.access.consent.clone(),
+        actor: RuntimeFamilyAuthority {
+            account_id: actor.as_uuid(),
+            client_id_digest: RuntimeFamilyAuthority::client_digest(&call.actor.client_id),
+            oauth_family_id: call.actor.family,
+        },
+        member_epoch: call.access.member_epoch,
+        lease_id,
     };
-    let mut consumed=false;
-    let mut outcome="denied";
+    let mut consumed = false;
+    let mut outcome = "denied";
     let result:Result<Value>=async{
         if !send_fenced(s,socket,stamp,&call,&binding,Frame::Open{stamp:binding.stamp.clone(),
             authority:binding.actor.clone(),lease_id,open_sequence},false).await?{
@@ -788,37 +819,47 @@ pub(super) async fn execute(
             }
         }
     }.await;
-    if call.metered { settle(s,actor,id,consumed); }
-    let mut reply=call.reply.take();
+    if call.metered {
+        settle(s, actor, id, consumed);
+    }
+    let mut reply = call.reply.take();
     match result {
-        Ok(value) if consumed && matches!(outcome,"completed"|"failed")=>{
+        Ok(value) if consumed && matches!(outcome, "completed" | "failed") => {
             // The actual device result must not cross the revocation fence.
             // Audit and oneshot publication share the same synchronous lock
             // scope as the current exact member/OAuth check.
-            let published=with_current_shared(s,&call.actor,&call.access,stamp,|store|{
-                audit_record(store,&call,lease_id,outcome)?;
-                if let Some(tx)=reply.take(){let _=tx.send(value);}
+            let published = with_current_shared(s, &call.actor, &call.access, stamp, |store| {
+                audit_record(store, &call, lease_id, outcome)?;
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(value);
+                }
                 Ok(())
             });
-            if !matches!(&published,Ok(Some(()))){
-                let message=if matches!(&published,Ok(None)){
-                    let _=audit_shared(s,&call,lease_id,"revoked");
+            if !matches!(&published, Ok(Some(()))) {
+                let message = if matches!(&published, Ok(None)) {
+                    let _ = audit_shared(s, &call, lease_id, "revoked");
                     "shared authorization revoked; output discarded"
-                }else{
+                } else {
                     "shared audit unavailable; output withheld"
                 };
-                if let Some(tx)=reply.take(){let _=tx.send(fail(message));}
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(fail(message));
+                }
             }
             Ok(())
         }
-        Ok(value)=>{
-            let _=audit_shared(s,&call,lease_id,outcome);
-            if let Some(tx)=reply.take(){let _=tx.send(value);}
+        Ok(value) => {
+            let _ = audit_shared(s, &call, lease_id, outcome);
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(value);
+            }
             Ok(())
         }
-        Err(error)=>{
-            let _=audit_shared(s,&call,lease_id,"interrupted");
-            if let Some(tx)=reply.take(){let _=tx.send(fail("shared transport interrupted; outcome uncertain"));}
+        Err(error) => {
+            let _ = audit_shared(s, &call, lease_id, "interrupted");
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(fail("shared transport interrupted; outcome uncertain"));
+            }
             Err(error)
         }
     }
