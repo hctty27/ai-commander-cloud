@@ -126,6 +126,22 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            def quota(headers):
+                st,body,_=req('/account/usage',headers=headers)
+                assert st==200
+                return body
+            before_a=quota(Aheaders);before_b=quota(Bheaders)
+            assert before_a['limit']==10000 and before_b['limit']==10000
+            assert req('/account/usage')[0]==401
+            check('MCP usage is free and shows the authenticated account',json.loads(message(tool(A2,'get_monthly_usage',{})))==before_a and quota(Aheaders)==before_a)
+            check('successful native file read consumes exactly one account call',
+                  not complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})).get('isError',False)
+                  and quota(Aheaders)['used']==before_a['used']+1 and quota(Bheaders)==before_b)
+            complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'absent-quota-test')}))
+            check('known device error also consumes a call',quota(Aheaders)['used']==before_a['used']+2)
+            assert tool(A2,'read_file',{'deviceId':b,'path':str(br/'proof.txt')}).get('isError',False)
+            check('foreign device failure is not billed',quota(Aheaders)['used']==before_a['used']+2 and quota(Bheaders)==before_b)
+
             if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
                 from pathlib import Path
                 stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()

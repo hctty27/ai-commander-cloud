@@ -73,3 +73,20 @@ relay path for compatibility.
 
 The migration command intentionally refuses to overwrite or merge an existing
 PostgreSQL schema. Test it with disposable copies before a production cutover.
+
+## Monthly usage
+
+Cloud's per-account allowance is 10,000 completed remote tool calls per calendar
+month, anchored to the account creation timestamp (UTC). It counts confirmed
+device errors as well as successful operations; no historical calls are charged.
+The relay reserves one slot at admission so concurrent clients cannot exceed the
+allowance, then settles once at completion. Uncertain or interrupted calls release
+the reservation. The original admission period owns the reservation even if its
+completion crosses the next anniversary. A restart frees interrupted reservations.
+Local MCP, device listing, status/result polling, cancellation and internal file
+transfer chunks do not consume the allowance. A single complete logical transfer
+uses one slot. An account entitlement row with a zero limit represents an unlimited
+allowance, reserved for a future billing integration; no payment system is enabled.
+
+The usage tables contain only account IDs, period boundaries, counts, and active
+reservation IDs. They are included in the existing SQLite-to-PostgreSQL migration.

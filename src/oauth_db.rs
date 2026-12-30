@@ -207,6 +207,14 @@ impl AuthDb {
         );
         Ok(())
     }
+    pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
+        self.checked_tenant()?;
+        self.conn.query_row(
+            "SELECT created FROM local_accounts WHERE id=?1",
+            [account.db()],
+            |r| r.get(0),
+        )
+    }
     pub(crate) fn with_accounts<R>(
         &mut self,
         f: impl FnOnce(&mut AccountStore<'_>) -> Result<R>,

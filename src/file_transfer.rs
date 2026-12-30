@@ -57,6 +57,7 @@ struct Entry {
     lease: Mutex<Lease>,
     capability: Mutex<Capability>,
     native_started: AtomicBool,
+    usage_started: AtomicBool,
     native_id: OnceLock<Uuid>,
     request_sequence: Arc<AtomicU64>,
     _metadata: MemoryReservation,
@@ -645,6 +646,7 @@ impl Relay {
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&key)),
             native_started: AtomicBool::new(false),
+            usage_started: AtomicBool::new(false),
             native_id: OnceLock::new(),
             request_sequence: self.file_transfers.request_sequence.clone(),
             _metadata: metadata,
@@ -668,10 +670,29 @@ impl Relay {
             entry.admissible(self),
             "device transfer authority unavailable or update pending"
         );
+        let period = self.usage_period(entry.grant.account)?;
+        let accepted = self
+            .pairing_issuer
+            .as_ref()
+            .context("authorization unavailable")?
+            .with_transfer_grant(&entry.grant, || {
+                let i = self.inner.lock().unwrap();
+                ensure!(
+                    i.healthy && all_current(&i, &entry),
+                    "transfer authority unavailable"
+                );
+                i.tenant_db()?
+                    .reserve_usage(entry.grant.account, period, entry.id)
+            })?
+            .context("transfer grant unavailable")??;
+        if !accepted {
+            return Err(crate::usage::Exhausted(period.end).into());
+        }
         entries.insert(entry.id, entry.clone());
         drop(entries);
         let store = self.file_transfers.clone();
         let expiring = entry.clone();
+        let meter = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(expiring.deadline())).await;
@@ -680,6 +701,9 @@ impl Relay {
                 }
             }
             expire_entry(&store, &expiring);
+            if !expiring.usage_started.load(Ordering::Acquire) {
+                settle_transfer_usage(&meter, &expiring, false);
+            }
         });
         Ok((entry, key))
     }
@@ -1195,7 +1219,25 @@ async fn reserve_work(relay: &Relay, e: &Entry) -> Result<MemoryReservation> {
         }
     }
 }
+fn settle_transfer_usage(relay: &Relay, e: &Entry, consumed: bool) {
+    if let Ok(mut i) = relay.inner.lock() {
+        if i.tenant_db()
+            .and_then(|db| db.settle_usage(e.grant.account, e.id, consumed))
+            .is_err()
+        {
+            i.healthy = false;
+        }
+    }
+}
+fn reserve_error(error: anyhow::Error) -> Value {
+    if let Some(limit) = error.downcast_ref::<crate::usage::Exhausted>() {
+        monthly_limit_error(limit.0)
+    } else {
+        fail("transfer capacity or authority unavailable")
+    }
+}
 async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output = Result<()>>) {
+    e.usage_started.store(true, Ordering::Release);
     audit_transfer(&relay, &e, "started");
     let prior = e.state.lock().unwrap().phase;
     e.phase("queued");
@@ -1215,6 +1257,14 @@ async fn run(relay: Relay, e: Arc<Entry>, work: impl std::future::Future<Output 
         } else {
             Err(anyhow::anyhow!("queued transfer unavailable"))
         };
+    let consumed = match &result {
+        Ok(()) => true,
+        Err(error) => {
+            (error.is::<NativeTransferFailure>() || error.is::<PeerFileLimit>())
+                && !e.cancelled.load(Ordering::Acquire)
+        }
+    };
+    settle_transfer_usage(&relay, &e, consumed);
     if let Err(error) = result {
         let prior = e.state.lock().unwrap().phase;
         let terminal = if prior == "finishing" {
@@ -1749,6 +1799,13 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             }
         }
         let mut status = e.status();
+        if matches!(
+            status["phase"].as_str(),
+            Some("cancelled" | "authorization_lost" | "failed")
+        ) && !e.usage_started.load(Ordering::Acquire)
+        {
+            settle_transfer_usage(relay, &e, false);
+        }
         if status["phase"] == "queued" && name == "file_transfer_status" && e.live(relay) {
             // An exact authenticated caller still waiting is real demand;
             // a raw link or background heartbeat cannot keep a queue alive.
@@ -1805,13 +1862,14 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
         else {
             return fail("invalid native paths");
         };
-        let Ok((e, _)) = relay.reserve_transfer(
+        let (e, _) = match relay.reserve_transfer(
             grant,
             vec![source, dest],
             "preparing",
             "download.bin".into(),
-        ) else {
-            return fail("transfer capacity or authority unavailable");
+        ) {
+            Ok(v) => v,
+            Err(error) => return reserve_error(error),
         };
         let (r, entry) = (relay.clone(), e.clone());
         tokio::spawn(async move {
@@ -1866,11 +1924,11 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             else {
                 return fail(&attachment::provider_rejection(raw_url));
             };
-            let Ok((e, _)) =
-                relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into())
-            else {
-                return fail("transfer capacity or authority unavailable");
-            };
+            let (e, _) =
+                match relay.reserve_transfer(grant, vec![ep], "receiving", "download.bin".into()) {
+                    Ok(v) => v,
+                    Err(error) => return reserve_error(error),
+                };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
                 run(r.clone(), entry.clone(), async {
@@ -1891,10 +1949,14 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
             if !fields(&a, &["deviceId", "path", "overwrite"]) {
                 return fail("invalid upload arguments");
             }
-            let Ok((e, key)) =
-                relay.reserve_transfer(grant, vec![ep], "waiting_upload", "download.bin".into())
-            else {
-                return fail("transfer capacity or authority unavailable");
+            let (e, key) = match relay.reserve_transfer(
+                grant,
+                vec![ep],
+                "waiting_upload",
+                "download.bin".into(),
+            ) {
+                Ok(v) => v,
+                Err(error) => return reserve_error(error),
             };
             // Native destination is held only in this exact one-file entry,
             // not accepted back from the HTTP data sender.
@@ -1914,9 +1976,9 @@ pub(super) async fn call(relay: &Relay, grant: TransferGrant, name: &str, a: Val
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or("download.bin")),
             );
-            let Ok((e, key)) = relay.reserve_transfer(grant, vec![ep], "preparing", filename)
-            else {
-                return fail("transfer capacity or authority unavailable");
+            let (e, key) = match relay.reserve_transfer(grant, vec![ep], "preparing", filename) {
+                Ok(v) => v,
+                Err(error) => return reserve_error(error),
             };
             let (r, entry) = (relay.clone(), e.clone());
             tokio::spawn(async move {
@@ -2426,6 +2488,7 @@ mod tests {
             lease: Mutex::new(Lease::new(Instant::now())),
             capability: Mutex::new(Capability::new(&secret())),
             native_started: AtomicBool::new(false),
+            usage_started: AtomicBool::new(false),
             native_id: OnceLock::new(),
             request_sequence: Arc::new(AtomicU64::new(0)),
             _metadata: Arc::new(MemoryBudget::default())

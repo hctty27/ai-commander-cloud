@@ -278,7 +278,9 @@ enum ConnectionStop {
 }
 #[derive(Debug)]
 enum DispatchReply {
+    // Only an authenticated agent response consumes the allowance.
     Result(Value),
+    Refused(Value),
     Interrupted,
 }
 impl From<Value> for DispatchReply {
@@ -569,6 +571,7 @@ impl Relay {
                         db.tenant_save_call(account, &call)?;
                     }
                 }
+                db.recover_usage()?;
             } else {
                 for mut record in db.calls()? {
                     if !record.terminal() {
@@ -844,6 +847,7 @@ impl Relay {
             )
             .route("/admin/session", get(admin_session_status))
             .route("/admin/session/renew", post(admin_session_renew))
+            .route("/account/usage", get(account_usage_http))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(oauth_metadata),
@@ -1335,12 +1339,33 @@ impl Relay {
             "structuredContent": {"status":"review_unavailable","tool_name":tool,"device_id":device}
         })
     }
+    fn usage_period(&self, account: AccountId) -> Result<crate::usage::Period> {
+        let auth = self
+            .pairing_issuer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("account identity unavailable"))?
+            .auth_db()
+            .ok_or_else(|| anyhow::anyhow!("account database unavailable"))?;
+        let created = auth
+            .lock()
+            .map_err(|_| anyhow::anyhow!("account database unavailable"))?
+            .account_created(account)?;
+        crate::usage::Period::current(created, chrono::Utc::now().timestamp())
+    }
+    fn account_usage(&self, account: AccountId) -> Result<crate::usage::Usage> {
+        let period = self.usage_period(account)?;
+        let i = self.inner.lock().unwrap();
+        i.tenant_db()?.usage(account, period)
+    }
     fn remember(i: &mut Inner, c: OwnedCall) -> bool {
+        Self::remember_metered(i, c, None)
+    }
+    fn remember_metered(i: &mut Inner, c: OwnedCall, consumed: Option<bool>) -> bool {
         let saved = match c.scope {
             Scope::Fixture => i.db.as_ref().map_or(Ok(()), |db| db.save_call(&c)),
             Scope::Tenant(account) => i
                 .tenant_db()
-                .and_then(|db| db.tenant_save_call(account, &c)),
+                .and_then(|db| db.tenant_save_call_metered(account, &c, consumed)),
         };
         if saved.is_err() {
             i.healthy = false;
@@ -1776,6 +1801,17 @@ impl Relay {
         {
             return fail("tool not enabled in isolated preview");
         }
+        let quota_period = if access.grant.is_some() && crate::usage::metered_tool(&tool) {
+            let Scope::Tenant(account) = access.scope else {
+                return fail("authenticated account required");
+            };
+            match self.usage_period(account) {
+                Ok(p) => Some(p),
+                Err(_) => return fail("monthly usage unavailable; nothing ran"),
+            }
+        } else {
+            None
+        };
         let job = Job {
             id: approval.as_ref().map_or_else(Uuid::new_v4, |r| r.id),
             tool: tool.clone(),
@@ -1879,11 +1915,11 @@ impl Relay {
                 let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
                     return Err(fail("database disk pressure; call was not dispatched"));
                 };
-                match i
-                    .tenant_db()
-                    .and_then(|db| db.tenant_insert_call(account, &record))
-                {
-                    Ok(true) => {
+                match i.tenant_db().and_then(|db| match quota_period {
+                    Some(period) => db.tenant_insert_call_metered(account, &record, period),
+                    None => db.tenant_insert_call(account, &record).map(Some),
+                }) {
+                    Ok(Some(true)) => {
                         i.calls.insert(id, OwnedCall { scope, record });
                         i.call_resources.insert(
                             id,
@@ -1894,7 +1930,12 @@ impl Relay {
                             }),
                         );
                     }
-                    Ok(false) => return Err(fail("call ID already used; nothing ran")),
+                    Ok(None) => {
+                        return Err(monthly_limit_error(
+                            quota_period.expect("metered admission").end,
+                        ));
+                    }
+                    Ok(Some(false)) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {
                         i.healthy = false;
                         return Err(fail("could not persist call; not dispatched"));
@@ -2142,9 +2183,14 @@ impl Relay {
             .and_then(|r| r)
         };
         let _retained_memory = retained_memory;
-        let interrupted = c.family_runtime && !matches!(&result, Ok(DispatchReply::Result(_)));
+        let device_completed = matches!(&result, Ok(DispatchReply::Result(_)));
+        let interrupted = c.family_runtime
+            && !matches!(
+                &result,
+                Ok(DispatchReply::Result(_) | DispatchReply::Refused(_))
+            );
         let mut result = match result {
-            Ok(DispatchReply::Result(v)) => v,
+            Ok(DispatchReply::Result(v) | DispatchReply::Refused(v)) => v,
             _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
         };
         let mut encoded = serde_json::to_vec(&result).ok();
@@ -2182,6 +2228,7 @@ impl Relay {
                     value.take().unwrap(),
                     true,
                     interrupted,
+                    device_completed,
                     prepared.take(),
                     &self.result_cache,
                 ))
@@ -2204,6 +2251,7 @@ impl Relay {
                 fail("runtime authorization changed"),
                 false,
                 interrupted,
+                device_completed,
                 None,
                 &self.result_cache,
             );
@@ -2219,6 +2267,7 @@ impl Relay {
                 value.take().unwrap(),
                 true,
                 interrupted,
+                device_completed,
                 prepared.take(),
                 &self.result_cache,
             )
@@ -2234,6 +2283,7 @@ impl Relay {
             fail("device authorization changed"),
             false,
             interrupted,
+            device_completed,
             None,
             &self.result_cache,
         )
@@ -2247,6 +2297,7 @@ impl Relay {
         result: Value,
         authorization_current: bool,
         interrupted: bool,
+        device_completed: bool,
         prepared: Option<PreparedResult>,
         result_cache: &Arc<ResultCache>,
     ) -> Value {
@@ -2298,7 +2349,9 @@ impl Relay {
         } else {
             record.result = Some(result.clone());
         }
-        let saved = Self::remember(i, record);
+        let consumed = (record.origin.is_some() && crate::usage::metered_tool(tool))
+            .then_some(device_completed);
+        let saved = Self::remember_metered(i, record, consumed);
         if saved {
             if let (Some(authority), Some(data)) = (cache_authority, prepared) {
                 result_cache.insert(id, authority, data);
@@ -2766,6 +2819,29 @@ const WINDOWS_V010_PIPE_SCRIPT: &str = concat!(
 async fn install_windows_v010() -> Response {
     web_asset("text/plain; charset=utf-8", WINDOWS_V010_PIPE_SCRIPT)
 }
+fn monthly_limit_error(reset: i64) -> Value {
+    let date = chrono::DateTime::from_timestamp(reset, 0)
+        .map(|v| v.to_rfc3339())
+        .unwrap_or_else(|| reset.to_string());
+    let mut value = fail(&format!(
+        "Monthly tool call allowance reached. New metered calls resume at {date}. Usage and cancellation remain available."
+    ));
+    value["structuredContent"] = json!({"code":"monthly_usage_limit","resets_at":reset});
+    value
+}
+async fn account_usage_http(State(s): State<Relay>, h: HeaderMap) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_get(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "authenticated account required");
+    };
+    match s.account_usage(account) {
+        Ok(value) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(value),
+        )
+            .into_response(),
+        Err(_) => status(StatusCode::SERVICE_UNAVAILABLE, "monthly usage unavailable"),
+    }
+}
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
     let mut value = if s.tenant {
         let mock = s
@@ -2785,7 +2861,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
                 "session_renew_after":(p.expires()-chrono::Utc::now().timestamp()-86400).max(0),
-                "authorized_clients":true,"device_groups":true,
+                "authorized_clients":true,"device_groups":true,"monthly_usage":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
             None => {
@@ -4655,7 +4731,7 @@ async fn agent_conn(
                 if dispatch.reply.is_closed(){continue;}
                 let expected=dispatch.job.id;
                 let shutdown=dispatch.job.tool=="shutdown";
-                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(fail("call no longer authorized").into());continue;}
+                if dispatch.access.scope!=scope||!s.mark_executing_scoped(id,generation,expected,&dispatch.access){let _=dispatch.reply.send(DispatchReply::Refused(fail("call no longer authorized")));continue;}
                 let result=tokio::select! {
                     biased;
                     _=stop_rx.changed()=>None,
@@ -4674,7 +4750,7 @@ async fn agent_conn(
                             break;
                         }
                     }
-                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked").into());break;}
+                    _=>{let _=dispatch.reply.send(DispatchReply::Refused(fail("agent call failed or revoked")));break;}
                 }
             }
         }
@@ -4764,18 +4840,18 @@ async fn full_runtime_conn(
                 // A runtime job is freshly constructed from the authenticated
                 // connection stamp, never parsed from caller authority fields.
                 if dispatch.access.scope!=scope || dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
-                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime").into());
+                    let _ = dispatch.reply.send(DispatchReply::Refused(fail("tool unavailable in current full-account runtime")));
                     continue;
                 }
                 let family_lease = if let Some(session)=families.as_mut() {
                     match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
                         Ok(Some(lease))=>Some(lease),
-                        Ok(None)=>{ let _=dispatch.reply.send(fail("runtime family unavailable or capacity exhausted; nothing ran").into()); continue; }
-                        Err(error)=>{ recoverable=runtime_family::transport_lost(&error); let _=dispatch.reply.send(fail("runtime family handshake interrupted; nothing ran").into()); break; }
+                        Ok(None)=>{ let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family unavailable or capacity exhausted; nothing ran"))); continue; }
+                        Err(error)=>{ recoverable=runtime_family::transport_lost(&error); let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family handshake interrupted; nothing ran"))); break; }
                     }
                 } else { None };
                 if !s.mark_runtime_executing_scoped(&stamp, expected, &dispatch.access) {
-                    let _ = dispatch.reply.send(fail("call no longer authorized").into());
+                    let _ = dispatch.reply.send(DispatchReply::Refused(fail("call no longer authorized")));
                     if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                         authorization_lost = true;
                         break;
@@ -4791,7 +4867,7 @@ async fn full_runtime_conn(
                     args: dispatch.job.args,
                 };
                 if transcript.check_job(&job).is_err() {
-                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran").into());
+                    let _ = dispatch.reply.send(DispatchReply::Refused(fail("runtime job stamp or replay invalid; nothing ran")));
                     break;
                 }
                 let reply = if let (Some(session),Some(lease))=(families.as_mut(),family_lease) {
@@ -4822,14 +4898,14 @@ async fn full_runtime_conn(
                         // worker separately checks again while persisting.
                         if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
                             authorization_lost = true;
-                            let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("device runtime authorization changed; execution outcome uncertain; not retried").into()});
+                            let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{DispatchReply::Refused(fail("device runtime authorization changed; execution outcome uncertain; not retried"))});
                             break;
                         }
                         let _ = dispatch.reply.send(r.result.into());
                     }
                     _ => {
                         if recoverable && let (Some(session),Some(lease))=(families.as_mut(),family_lease) { session.discard_uncertain(lease); }
-                        let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried").into()});
+                        let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{DispatchReply::Refused(fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried"))});
                         break;
                     }
                 }
@@ -4927,6 +5003,7 @@ fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
         | "get_file_info"
         | "get_recent_tool_calls"
         | "get_usage_stats"
+        | "get_monthly_usage"
         | "get_config"
         | "list_searches"
         | "get_more_search_results"
@@ -5666,6 +5743,14 @@ impl ServerHandler for Mcp {
         if ctx
             .extensions
             .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<AuthenticatedClient>())
+            .is_some_and(|a| matches!(a.0.scope, Scope::Tenant(_)))
+        {
+            r.tools.push(tool("get_monthly_usage","Read this authenticated account's monthly remote tool call allowance, remaining calls and reset time. This tool is free.",json!({}),vec![]));
+        }
+        if ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
             .and_then(|p| p.extensions.get::<file_transfer::TransferCaller>())
             .is_some()
         {
@@ -5692,6 +5777,13 @@ impl ServerHandler for Mcp {
         };
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
+            "get_monthly_usage" => match access.scope {
+                Scope::Tenant(account) => match self.0.account_usage(account) {
+                    Ok(usage) => ok(serde_json::to_string(&usage).unwrap_or_default()),
+                    Err(_) => fail("monthly usage unavailable"),
+                },
+                Scope::Fixture => fail("monthly usage requires an authenticated Cloud account"),
+            },
             "list_devices" => {
                 let rows = self.0.list_mcp_scoped(&access);
                 if rows["isError"] == true {

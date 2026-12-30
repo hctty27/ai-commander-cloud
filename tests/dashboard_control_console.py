@@ -14,7 +14,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,126)]
-    state={'update':None,'posts':[]}
+    state={'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -22,8 +22,9 @@ def exercise(browser,locale,width):
             name=path.split('/')[-1];file=ROOT/'web'/name
             if name=='commander-icon.svg':file=ROOT/'assets/ai-commander.svg'
             if file.exists():return r.fulfill(path=str(file))
-        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','google_link_available':True,'authorized_clients':True}
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','monthly_usage':True,'google_link_available':True,'authorized_clients':True}
         elif path=='/account/clients':body={'clients':[]}
+        elif path=='/account/usage':body=state['usage']
         elif path=='/devices':body=rows
         elif path=='/device-groups':body={'groups':[{'id':GROUP,'name':'Engineering'}],'memberships':[{'device_id':row['id'],'group_id':GROUP} for row in rows[:60]]}
         elif path=='/device/update':
@@ -60,6 +61,18 @@ def exercise(browser,locale,width):
     expect(page.locator('.filter-empty')).to_be_visible()
     page.locator('#device-status-filter').select_option('all')
     page.locator('#device-search').fill('')
+    page.locator('[data-console-nav=usage]').click()
+    expect(page.locator('#usage-content')).to_be_visible()
+    expect(page.locator('#usage-used')).to_have_text('8,200')
+    expect(page.locator('#usage-warning')).to_be_visible()
+    expect(page.locator('#usage-progress')).to_have_attribute('value','82')
+    expect(page.locator('#usage-reserved')).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+    page.screenshot(path=OUT/(prefix+'-usage.png'),animations='disabled')
+    state['usage']={'used':0,'reserved':0,'limit':10000,'remaining':10000,'period_start':1790378400,'resets_at':1792970400}
+    expect(page.locator('#usage-used')).to_have_text('0',timeout=10000)
+    expect(page.locator('#usage-warning')).to_be_hidden()
+    page.locator('[data-console-nav=devices]').click()
     page.locator('[data-console-nav=pair]').click();expect(page.locator('#pair-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-pair.png'),animations='disabled')
     expect(page.locator('.device-card').first).to_be_hidden()

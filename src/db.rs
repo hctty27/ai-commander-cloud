@@ -183,6 +183,7 @@ impl Db {
         let marker = migrate_relay(&mut db.conn, prepared, cfg)?;
         db.conn
             .execute_batch(include_str!("storage/sql/device_groups.sql"))?;
+        db.conn.execute_batch(crate::usage::SCHEMA)?;
         // Existing expression index also supports deferred result keyset pages.
         db.conn.execute_schema(
             "CREATE INDEX IF NOT EXISTS tenant_results ON remote_calls(account_id,json_extract(record_json,'$.deferred'),created,id) WHERE status IN ('completed','failed','interrupted')",
@@ -458,8 +459,58 @@ impl Db {
             .map(|file| crate::resources::reserve_disk(file, 256 * 1024))
             .transpose()
     }
+    pub(crate) fn usage(
+        &self,
+        account: AccountId,
+        period: crate::usage::Period,
+    ) -> Result<crate::usage::Usage> {
+        self.checked_tenant()?;
+        crate::usage::read(&self.conn, account, period)
+    }
+    pub(crate) fn reserve_usage(
+        &self,
+        account: AccountId,
+        period: crate::usage::Period,
+        id: Uuid,
+    ) -> Result<bool> {
+        self.checked_tenant()?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let accepted = crate::usage::reserve(&tx, account, period, id)?;
+        tx.commit()?;
+        Ok(accepted)
+    }
+    pub(crate) fn settle_usage(&self, account: AccountId, id: Uuid, consumed: bool) -> Result<()> {
+        self.checked_tenant()?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        crate::usage::settle(&tx, account, id, consumed)?;
+        tx.commit()
+    }
+    pub(crate) fn recover_usage(&self) -> Result<()> {
+        self.checked_tenant()?;
+        crate::usage::recover(&self.conn)
+    }
     pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
         self.checked_tenant()?;
+        Self::insert_call_sql(&self.conn, account, c)
+    }
+    pub(crate) fn tenant_insert_call_metered(
+        &self,
+        account: AccountId,
+        c: &RecordedCall,
+        period: crate::usage::Period,
+    ) -> Result<Option<bool>> {
+        self.checked_tenant()?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !crate::usage::reserve(&tx, account, period, c.id)? {
+            return Ok(None);
+        }
+        let inserted = Self::insert_call_sql(&tx, account, c)?;
+        if inserted {
+            tx.commit()?;
+        }
+        Ok(Some(inserted))
+    }
+    fn insert_call_sql(conn: &Connection, account: AccountId, c: &RecordedCall) -> Result<bool> {
         ensure!(c.status == "pending", "expected new call");
         ensure!(
             !c.ephemeral_result || c.result.is_none(),
@@ -468,7 +519,7 @@ impl Db {
         let value = serde_json::to_string(c)?;
         ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
         // A retained review ID is still used even when it is no longer in memory.
-        let inserted = self.conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id)
              SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5)
              ON CONFLICT(id) DO NOTHING",
@@ -476,7 +527,7 @@ impl Db {
         )?;
         if inserted == 0 {
             ensure!(
-                self.conn.query_row(
+                conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND account_id=?2)",
                     params![c.device.to_string(), account.db()],
                     |r| r.get::<_, bool>(0),
@@ -487,14 +538,32 @@ impl Db {
         Ok(inserted == 1)
     }
     pub(crate) fn tenant_save_call(&self, account: AccountId, c: &RecordedCall) -> Result<()> {
+        self.tenant_save_call_metered(account, c, None)
+    }
+    pub(crate) fn tenant_save_call_metered(
+        &self,
+        account: AccountId,
+        c: &RecordedCall,
+        consumed: Option<bool>,
+    ) -> Result<()> {
         self.checked_tenant()?;
+        if let Some(consumed) = consumed {
+            let tx = self.conn.unchecked_immediate_transaction()?;
+            Self::save_call_sql(&tx, account, c)?;
+            crate::usage::settle(&tx, account, c.id, consumed)?;
+            tx.commit()
+        } else {
+            Self::save_call_sql(&self.conn, account, c)
+        }
+    }
+    fn save_call_sql(conn: &Connection, account: AccountId, c: &RecordedCall) -> Result<()> {
         ensure!(
             !c.ephemeral_result || c.result.is_none(),
             "ephemeral payload must not be persisted"
         );
         let value = serde_json::to_string(c)?;
         ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
-        let changed = self.conn.execute(
+        let changed = conn.execute(
             "UPDATE remote_calls SET status=?3,record_json=?4
              WHERE id=?1 AND created=?2 AND account_id=?5 AND device_id=?6
                AND (status=?3 OR status NOT IN ('completed','failed','interrupted'))
