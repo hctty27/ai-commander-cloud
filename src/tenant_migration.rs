@@ -119,7 +119,9 @@ impl TenantReady {
         self.legacy
     }
     pub(crate) fn verify_auth(&self, conn: &Connection) -> Result<()> {
-        let (id,config,phase,version,old):(String,Vec<u8>,String,i64,Vec<u8>)=conn.query_row("SELECT legacy_account,config_digest,phase,version,old_identity FROM tenant_auth_migration WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        // Fetch both mandatory identities in the same database statement;
+        // the full comparison is unchanged and now observes one snapshot.
+        let (id,config,phase,version,old,identity):(String,Vec<u8>,String,i64,Vec<u8>,Vec<u8>)=conn.query_row("SELECT m.legacy_account,m.config_digest,m.phase,m.version,m.old_identity,i.identity FROM tenant_auth_migration m JOIN auth_identity i ON i.id=1 WHERE m.id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
         let old: [u8; 32] = old
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid auth marker"))?;
@@ -128,7 +130,7 @@ impl TenantReady {
                 && config.as_slice() == self.fingerprint
                 && phase == "ready"
                 && version == VERSION
-                && read_identity(conn, true)? == v2_identity("auth", &old, self.legacy),
+                && identity.as_slice() == v2_identity("auth", &old, self.legacy),
             "tenant auth not ready"
         );
         Ok(())

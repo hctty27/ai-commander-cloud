@@ -321,6 +321,7 @@ mod postgres_tests {
     #[ignore = "requires a fresh, disposable PostgreSQL database"]
     fn fresh_postgres_tenant_device_persistence_and_scope() -> Result<()> {
         let cfg = PostgresConfig::from_env()?;
+        pg::exercise_prepared_fences(&cfg)?;
         let legacy = LegacyConfig {
             auth_identity: &[1; 32],
             relay_identity: &[2; 32],
