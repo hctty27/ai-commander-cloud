@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+from http.client import HTTPException
 import json
 import math
 import statistics
@@ -26,7 +27,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
             rpc, check, *, a_device, a_root, b_device, b_root, main,
             sibling_space, create_space, add_device, remove_member, listing,
             usage, wait, http_connections, pg_probe=None, new_http_family=None,
-            mixed_copy=None, old_cloud_peer=None, renew_access=None):
+            mixed_copy=None, old_cloud_peer=None, renew_access=None, cloud_memory=None):
     assert os.environ.get('AIC_TEST_SHARED_HTTP') == '1'
     assert member_sibling and len(http_connections) == 2
     origin = urllib.parse.urlsplit(issuer)
@@ -463,7 +464,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                         errors.append((code,matched));return
                     successful.append(True);started.set();index+=1
                     if finished.wait(.025):break
-            except (OSError,http.client.HTTPException,AssertionError) as exc:
+            except (OSError,HTTPException,AssertionError) as exc:
                 errors.append((type(exc).__name__,False))
             finally:started.set()
         thread=threading.Thread(target=worker,daemon=True);thread.start()
@@ -532,7 +533,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                         family_conn.send(family_payload[half:])
                         response=family_conn.getresponse();assert response.status!=202
                         response.read()
-                    except (OSError,http.client.HTTPException):pass
+                    except (OSError,HTTPException):pass
                     for node in (0,1):
                         denies_bytes(node,family_dl,False,headers(family_dl,fresh))
                         denies_bytes(node,family_up,True,headers(family_up,fresh),b'x')
@@ -572,7 +573,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 response = conn.getresponse()
                 assert response.status != 202
                 response.read()
-            except (OSError, http.client.HTTPException):
+            except (OSError, HTTPException):
                 pass
     finally:
         conn.close()
@@ -602,18 +603,23 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         conn = open_request(0, value, False, fields, timeout=30)
         measured = hashlib.sha256()
         size = 0
+        peak={}
+        def sample_memory():
+            if cloud_memory is not None:
+                for node,rss in cloud_memory().items():peak[node]=max(peak.get(node,0),rss)
+        sample_memory()
         try:
             response = conn.getresponse()
             assert response.status == 200 and int(response.getheader('Content-Length')) == total
             while True:
                 part = response.read(CHUNK)
                 if not part: break
-                size += len(part); measured.update(part)
+                size += len(part); measured.update(part); sample_memory()
         finally:
             conn.close()
         assert size == total
         elapsed=time.monotonic()-began
-        return measured.hexdigest(),elapsed,size/CHUNK/elapsed
+        return measured.hexdigest(),elapsed,size/CHUNK/elapsed,peak
 
     fresh_access()
     personal = actor_tool(0, 'download_device_file', {'deviceId': b_device, 'path': str(large)}, owner)
@@ -630,9 +636,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         for mode in (('shared','personal') if index%2==0 else ('personal','shared')):
             fresh_access()
             value,fields=(dl,headers(dl)) if mode=='shared' else (personal,[('Authorization',personal['authorization_header'])])
-            actual,elapsed,rate=measure_download(value,fields)
+            actual,elapsed,rate,peak=measure_download(value,fields)
             assert actual==expected_hash, ('32 MiB exact benchmark hash',mode,index)
-            timings[mode].append((elapsed,rate))
+            timings[mode].append((elapsed,rate,peak))
             # Keep exact original sibling grant live under its own capability;
             # validity here is an independent check, not a benchmark sample.
             for retained_grant,retained_payload in retained:
@@ -642,7 +648,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         elapsed=sorted(x[0] for x in samples);rates=[x[1] for x in samples]
         print('MEASURE same-host 32MiB HTTP download',mode,'n',len(samples),
               'P50 seconds',round(statistics.median(elapsed),3),'P95 seconds',round(elapsed[math.ceil(.95*len(elapsed))-1],3),
-              'P50 MiB/s',round(statistics.median(rates),2),'raw seconds',[round(x,3) for x in elapsed],flush=True)
+              'P50 MiB/s',round(statistics.median(rates),2),'raw seconds',[round(x,3) for x in elapsed],
+              'sampled peak Cloud RSS MiB', {node:round(max(x[2].get(node,0) for x in samples)/1024,2) for node in ('a','b')}
+              if all(x[2] for x in samples) else 'unavailable',flush=True)
     check('32 MiB cross-node shared and personal HTTP download each exact SHA in three samples',
           all(len(x)==3 for x in timings.values()))
     fresh_access()
@@ -662,7 +670,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                     part = response.read(CHUNK)
                     if not part: break
                     read += len(part)
-            except (OSError, http.client.HTTPException):
+            except (OSError, HTTPException):
                 pass
     finally:
         conn.close()
