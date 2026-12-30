@@ -111,7 +111,7 @@ jobs:
           cp target/debug/agent target/debug/file-transfer-v1-agent
           sha256sum target/debug/file-transfer-v1-agent
           test "$(sha256sum target/debug/file-transfer-v1-agent | cut -d' ' -f1)" != "$(sha256sum target/debug/file-transfer-agent | cut -d' ' -f1)"
-      - name: Test fresh PostgreSQL and offline SQLite migration
+      - name: Test fresh PostgreSQL tenancy and cluster authority
         env:
           AIC_POSTGRES_TLS: disable
           AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
@@ -121,10 +121,6 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
-          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
-          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
-          python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
-          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable
@@ -134,6 +130,17 @@ jobs:
           set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_http
           bash .github/scripts/test_cluster_broker.sh
+      - name: Test PostgreSQL and offline SQLite migration plus native matrices
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
+          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
+          python3 .github/scripts/stage_test_agent.py v0.3.9 target/debug/agent
+          AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP

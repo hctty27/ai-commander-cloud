@@ -289,8 +289,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
-            for key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
-                cluster_env[key]=os.environ[key]
+            for env_key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
+                cluster_env[env_key]=os.environ[env_key]
             proc=launch(cluster_env)
             st,_,h=google(old_subject);assert st==303
             A=cookie(h,'__Host-aic_oidc_session')
