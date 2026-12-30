@@ -55,7 +55,7 @@ def scenario(browser,origin,width,preferred,language,stored,capability,want,regi
         assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
     try:
         page.goto(origin+'/')
-        expect(page.locator('#app')).to_be_visible()
+        expect(page.locator('#app')).to_be_visible();page.locator('[data-console-nav="pair"]').click()
         assert page.evaluate(f"localStorage.getItem({json.dumps(KEY)})")==stored
         assert_commands(want)
         other='en' if want=='zh-CN' else 'zh-CN'
@@ -66,7 +66,7 @@ def scenario(browser,origin,width,preferred,language,stored,capability,want,regi
         assert page.evaluate(f"localStorage.getItem({json.dumps(KEY)})")==other
         # Wait for a naturally active authenticated device fetch before reload.
         # Route fixture has already fulfilled it; browser follows actual session on reload.
-        page.reload();expect(page.locator('#app')).to_be_visible()
+        page.reload();expect(page.locator('#app')).to_be_visible();page.locator('[data-console-nav="pair"]').click()
         assert_commands(other)
         assert not errors and set(calls)<={'/admin/session','/devices'}
         print('PASS locale '+want+' -> '+other+' width '+str(width)+' capability '+str(capability),flush=True)

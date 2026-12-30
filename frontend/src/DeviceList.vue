@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import type {Group,Groups,GroupAction} from './device-groups'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
@@ -11,7 +11,7 @@ const props = defineProps<{
   locale: string
   translate: Translate
   version: (device: Device) => VersionInfo
-  perform: (kind: 'disconnect' | 'revoke' | 'update', device: Device) => Promise<void>
+  perform: (kind: 'disconnect' | 'revoke' | 'update', device: Device) => Promise<void|'requested'|'rejected'|'unknown'>
   rename: (device: Device, alias: string | null) => Promise<string | null>
   groups: Groups
   grouping: boolean
@@ -19,6 +19,28 @@ const props = defineProps<{
   groupAction: (kind:GroupAction,payload:Record<string,unknown>)=>Promise<string|null>
 }>()
 const pending = reactive(new Set<string>())
+type UpdatePhase='requesting'|'waiting'|'unknown'|'success'
+const updates=reactive(new Map<string,{version:string;phase:UpdatePhase}>())
+const timers=new Map<string,ReturnType<typeof setTimeout>>()
+function clearUpdate(id:string){clearTimeout(timers.get(id));timers.delete(id);updates.delete(id)}
+function clearUpdates(){for(const id of [...updates.keys()])clearUpdate(id);pending.clear()}
+onUnmounted(clearUpdates)
+function updating(id:string){const phase=updates.get(id)?.phase;return phase==='requesting'||phase==='waiting'}
+function checkUpdates(){
+ for(const [id,state] of updates){
+  const device=props.devices.find(d=>d.id===id)
+  if(!device){clearUpdate(id);continue}
+  if((state.phase==='waiting'||state.phase==='unknown')&&device.status==='online'&&device.release_version===state.version){
+   clearTimeout(timers.get(id));updates.set(id,{version:state.version,phase:'success'})
+   timers.set(id,setTimeout(()=>clearUpdate(id),5000))
+  }
+ }
+}
+watch(()=>props.devices,checkUpdates)
+function scheduleUnknown(id:string,version:string){
+ clearTimeout(timers.get(id))
+ timers.set(id,setTimeout(()=>{const state=updates.get(id);if(state?.version===version&&state.phase==='waiting')updates.set(id,{version,phase:'unknown'});timers.delete(id)},120000))
+}
 const key = (kind: string, id: string) => JSON.stringify([kind, id])
 function label(text: string, values?: Record<string, unknown>) {
   // Explicit reactive locale dependency for translations held by the core.
@@ -56,7 +78,7 @@ const aliasError = ref('')
 const aliasValid = () => [...aliasInput.value.trim()].length <= 64
 let returnTrigger: HTMLElement|null = null
 function ask(kind: Selection['kind'], device: Device, event: MouseEvent) {
-  if (selection.value || busy.value || pending.has(key(kind,device.id))) return
+  if (selection.value || busy.value || pending.has(key(kind,device.id)) || updating(device.id)) return
   returnTrigger = event.currentTarget as HTMLButtonElement
   // Snapshot exactly the device the owner clicked. Never infer an alias from its name.
   if (kind === 'rename') { aliasInput.value = device.device_alias ?? device.device_name; aliasError.value = '' }
@@ -95,6 +117,19 @@ async function execute() {
   if(!current(item))return closeSelection()
   const k=key(item.kind,item.device.id)
   if(pending.has(k))return
+  if(item.kind==='update'){
+    const id=item.device.id,version=item.device.update!.version,session=props.groupSession
+    pending.add(k);updates.set(id,{version,phase:'requesting'});closeSelection()
+    try{
+      const result=await props.perform('update',item.device)
+      if(session!==props.groupSession||!updates.has(id))return
+      if(result==='requested'){updates.set(id,{version,phase:'waiting'});scheduleUnknown(id,version);checkUpdates()}
+      else if(result==='rejected')clearUpdate(id)
+      else updates.set(id,{version,phase:'unknown'})
+    }catch{if(session===props.groupSession&&updates.has(id))updates.set(id,{version,phase:'unknown'})}
+    finally{if(session===props.groupSession)pending.delete(k)}
+    return
+  }
   busy.value=true
   pending.add(k)
   let close = true
@@ -122,18 +157,42 @@ watch(()=>props.devices,()=>{
 
 const collapsed=reactive(new Set<string>())
 const memberships=computed(()=>new Map(props.groups.memberships.map(m=>[m.device_id,m.group_id])))
-const sections=computed(()=>{
- const groups=props.grouping?props.groups.groups:[]
- const known=new Set(groups.map(g=>g.id))
- return [...groups.map(g=>({id:g.id,group:g,devices:props.devices.filter(d=>memberships.value.get(d.id)===g.id)})),
- {id:'ungrouped',group:null,devices:props.devices.filter(d=>!known.has(memberships.value.get(d.id)||''))}]
+const query=ref(''),statusFilter=ref('all'),groupFilter=ref('all'),page=ref(1)
+const pageSize=50
+const selectedGroups=computed(()=>props.grouping?props.groups.groups:[])
+const filteredSections=computed(()=>{
+ const groups=selectedGroups.value,q=query.value.trim().toLocaleLowerCase(props.locale)
+ const rows=[...groups.map(group=>({id:group.id,group,devices:[] as Device[]})),{id:'ungrouped',group:null,devices:[] as Device[]}]
+ const byId=new Map(rows.map(row=>[row.id,row])),ungrouped=byId.get('ungrouped')!
+ for(const device of props.devices){
+  const section=byId.get(memberships.value.get(device.id)||'')??ungrouped
+  if(groupFilter.value!=='all'&&section.id!==groupFilter.value)continue
+  if(statusFilter.value!=='all'&&(statusFilter.value==='online'?device.status!=='online':device.status==='online'))continue
+  if(q&&![device.device_name,device.platform,section.group?.name??label('Ungrouped')].some(v=>typeof v==='string'&&v.toLocaleLowerCase(props.locale).includes(q)))continue
+  section.devices.push(device)
+ }
+ return rows.filter(s=>groupFilter.value==='all'||s.id===groupFilter.value)
 })
+const filteredCount=computed(()=>filteredSections.value.reduce((n,s)=>n+s.devices.length,0))
+const pageCount=computed(()=>Math.max(1,Math.ceil(filteredCount.value/pageSize)))
+const filtering=computed(()=>query.value.trim()!==''||statusFilter.value!=='all'||groupFilter.value!=='all')
+const sections=computed(()=>{
+ const from=(page.value-1)*pageSize,to=from+pageSize;let start=0
+ return filteredSections.value.flatMap(section=>{
+  const count=section.devices.length,deviceRows=section.devices.slice(Math.max(0,from-start),Math.max(0,to-start))
+  start+=count
+  return deviceRows.length||(!count&&!filtering.value&&page.value===1&&section.group)||(!count&&groupFilter.value===section.id)?[{...section,devices:deviceRows,count}]:[]
+ })
+})
+watch([query,statusFilter,groupFilter],()=>{page.value=1})
+watch(pageCount,n=>{if(page.value>n)page.value=n})
+watch(selectedGroups,g=>{if(groupFilter.value!=='all'&&groupFilter.value!=='ungrouped'&&!g.some(row=>row.id===groupFilter.value))groupFilter.value='all'})
 const groupSelection=shallowRef<{kind:GroupAction;group?:Group;device?:Device;session:number}|null>(null)
 const groupInput=ref(''), groupTarget=ref(''),groupError=ref(''),groupBusy=ref(false)
 let groupTrigger:HTMLElement|null=null
 const groupNameValid=()=>!!groupInput.value.trim()&&[...groupInput.value.trim()].length<=64
 function askGroup(kind:GroupAction,event:MouseEvent,group?:Group,device?:Device){
- if(!props.grouping||selection.value||groupSelection.value||groupBusy.value)return
+ if(!props.grouping||selection.value||groupSelection.value||groupBusy.value||(device&&updating(device.id)))return
  groupTrigger=event.currentTarget as HTMLElement;groupInput.value=group?.name||'';groupTarget.value=device?memberships.value.get(device.id)||'':'';
  groupError.value='';groupSelection.value={kind,group,device,session:props.groupSession}
 }
@@ -141,7 +200,7 @@ function closeGroup(){
  const trigger=groupTrigger;groupTrigger=null;groupSelection.value=null
  void nextTick(()=>setTimeout(()=>{if(groupSelection.value)return; if(trigger?.isConnected&&trigger.getClientRects().length)trigger.focus();else document.getElementById('group-create')?.focus()},0))
 }
-watch(()=>props.groupSession,()=>{groupSelection.value=null;groupTrigger=null;groupBusy.value=false;collapsed.clear()})
+watch(()=>props.groupSession,()=>{groupSelection.value=null;groupTrigger=null;groupBusy.value=false;collapsed.clear();query.value='';statusFilter.value='all';groupFilter.value='all';page.value=1;clearUpdates()})
 watch(()=>props.grouping,enabled=>{if(!enabled&&!groupBusy.value)closeGroup()})
 function groupFocus(event:Event){if(groupSelection.value?.kind!=='delete'){event.preventDefault();void nextTick(()=>document.getElementById(groupSelection.value?.kind==='assign'?'device-group-select':'group-name-input')?.focus())}}
 async function saveGroup(){
@@ -160,6 +219,11 @@ async function saveGroup(){
 }
 </script>
 <template>
+  <div class="device-filterbar">
+    <label class="search-field" for="device-search"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input id="device-search" v-model="query" type="search" :placeholder="label('Search devices')" :aria-label="label('Search devices')" autocomplete="off"/></label>
+    <select id="device-status-filter" v-model="statusFilter" :aria-label="label('Device status filter')"><option value="all">{{ label('All statuses') }}</option><option value="online">{{ label('Online') }}</option><option value="offline">{{ label('Offline') }}</option></select>
+    <select v-if="grouping && selectedGroups.length" id="device-group-filter" v-model="groupFilter" :aria-label="label('Device group filter')"><option value="all">{{ label('All groups') }}</option><option value="ungrouped">{{ label('Ungrouped') }}</option><option v-for="group in selectedGroups" :key="group.id" :value="group.id">{{ group.name }}</option></select>
+  </div>
   <div v-if="grouping" class="group-toolbar">
     <h2>{{ label('Groups') }}</h2>
     <button id="group-create" type="button" class="ghost" @click="askGroup('create',$event)"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{ label('New group') }}</button>
@@ -175,11 +239,12 @@ async function saveGroup(){
     </svg>
     <p>{{ label('No devices yet. Pair a device to get started.') }}</p>
   </div>
+  <p v-else-if="filtering && filteredCount===0" class="filter-empty">{{ label('No matching devices') }}</p>
   <template v-for="section in sections" :key="section.id">
     <div v-if="grouping && groups.groups.length && (section.group || section.devices.length)" class="group-header">
-      <button type="button" class="group-toggle" :aria-expanded="!collapsed.has(section.id)" @click="collapsed.has(section.id)?collapsed.delete(section.id):collapsed.add(section.id)">
+      <button type="button" class="group-toggle" :aria-expanded="filtering || !collapsed.has(section.id)" @click="collapsed.has(section.id)?collapsed.delete(section.id):collapsed.add(section.id)">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="collapsed.has(section.id)?'m9 6 6 6-6 6':'m6 9 6 6 6-6'"/></svg>
-        <span>{{ section.group?.name || label('Ungrouped') }}</span><span class="group-number">{{ section.devices.length }}</span>
+        <span>{{ section.group?.name || label('Ungrouped') }}</span><span class="group-number">{{ section.count }}</span>
       </button>
       <details v-if="section.group" class="compact-menu group-menu">
         <summary :aria-label="label('Group actions for {name}',{name:section.group.name})">⋯</summary>
@@ -189,7 +254,7 @@ async function saveGroup(){
         </div>
       </details>
     </div>
-    <template v-if="!grouping || !groups.groups.length || !collapsed.has(section.id)">
+    <template v-if="!grouping || !groups.groups.length || filtering || !collapsed.has(section.id)">
     <p v-if="section.group && !section.devices.length" class="group-empty">{{ label('No devices in this group') }}</p>
     <div v-for="device in section.devices" :key="device.id" class="row device-card">
       <div class="row-info">
@@ -198,29 +263,31 @@ async function saveGroup(){
           <div class="row-name-line"><span class="row-name">{{ device.device_name }}</span></div>
           <div class="row-version"><span class="device-platform-name">{{ device.platform==='windows'?'Windows':device.platform==='linux'?'Linux':label('OS not reported') }} · </span><span class="version-label">{{ release(device).label }}</span></div>
           <div v-if="device.status !== 'online'" class="subtle">{{ lastConnection(device) }}</div>
-          <span v-if="offer(device)" class="version-status">{{ label('Update to {version}', {version:device.update?.version}) }}</span>
+          <span v-if="updates.has(device.id)" class="update-indicator" :data-phase="updates.get(device.id)?.phase" role="status"><i v-if="updating(device.id)" class="row-spinner" aria-hidden="true"></i>{{ label(updating(device.id)?'Updating…':updates.get(device.id)?.phase==='success'?'Updated successfully':'Update result unconfirmed') }}</span>
+          <button v-if="offer(device) && !updating(device.id) && updates.get(device.id)?.phase!=='success'" type="button" class="device-update update-inline" :disabled="pending.has(key('update',device.id)) || updating(device.id)" @click="ask('update',device,$event)">{{ label('Update to {version}',{version:device.update?.version}) }}</button>
           <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
         </div>
       </div>
       <span class="badge" :class="{ online: device.status === 'online' }">{{ label(device.status === 'online' ? 'Online' : device.reconnecting === true ? 'Offline · Reconnecting' : 'Offline') }}</span>
       <details class="compact-menu device-menu">
-        <summary :aria-label="label('Device details for {name}',{name:device.device_name})" :title="label('Device details')">⋯</summary>
+        <summary :aria-label="label('Device actions for {name}',{name:device.device_name})" :title="label('Actions')">⋯</summary>
         <div class="compact-menu-content">
-          <div class="row-original">{{ label('Original name: {name}', {name:device.original_device_name || device.device_name}) }}</div>
-          <div class="row-id">{{ device.id }}</div>
           <a v-if="release(device).href" class="version-update" :href="release(device).href" target="_blank" rel="noreferrer">{{ release(device).link }}</a>
           <div class="device-menu-actions">
-            <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}',{name:device.device_name})" :disabled="pending.has(key('rename',device.id))" @click="ask('rename',device,$event)">{{ label('Rename device') }}</button>
-            <button v-if="grouping && groups.groups.length" type="button" class="quiet" @click="askGroup('assign',$event,undefined,device)">{{ label('Move to group') }}</button>
-            <button v-if="offer(device)" type="button" class="quiet device-update" :disabled="pending.has(key('update',device.id))" @click="ask('update',device,$event)">{{ label('Update to {version}',{version:device.update?.version}) }}</button>
-            <button v-if="device.status === 'online'" type="button" class="quiet" :disabled="pending.has(key('disconnect',device.id))" @click="ask('disconnect',device,$event)">{{ label('Disconnect') }}</button>
-            <button type="button" class="quiet danger" :disabled="pending.has(key('revoke',device.id))" @click="ask('revoke',device,$event)">{{ label('Revoke') }}</button>
+            <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}',{name:device.device_name})" :disabled="pending.has(key('rename',device.id)) || updating(device.id)" @click="ask('rename',device,$event)">{{ label('Rename device') }}</button>
+            <button v-if="grouping && groups.groups.length" type="button" class="quiet" :disabled="updating(device.id)" @click="askGroup('assign',$event,undefined,device)">{{ label('Move to group') }}</button>
+            <button v-if="device.status === 'online'" type="button" class="quiet" :disabled="pending.has(key('disconnect',device.id)) || updating(device.id)" @click="ask('disconnect',device,$event)">{{ label('Disconnect') }}</button>
+            <button type="button" class="quiet danger" :disabled="pending.has(key('revoke',device.id)) || updating(device.id)" @click="ask('revoke',device,$event)">{{ label('Revoke') }}</button>
           </div>
         </div>
       </details>
     </div>
     </template>
   </template>
+  <div v-if="pageCount>1" class="device-pagination">
+    <span>{{ label('{from}–{to} of {total}',{from:(page-1)*pageSize+1,to:Math.min(page*pageSize,filteredCount),total:filteredCount}) }}</span>
+    <button class="ghost" type="button" :disabled="page===1" @click="page--">{{ label('Previous page') }}</button><button class="ghost" type="button" :disabled="page===pageCount" @click="page++">{{ label('Next page') }}</button>
+  </div>
   <AlertDialogRoot :open="selection!==null" @update:open="dialogOpen">
     <AlertDialogPortal>
       <AlertDialogOverlay class="device-dialog-overlay"/>

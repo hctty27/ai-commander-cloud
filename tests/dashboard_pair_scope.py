@@ -56,7 +56,7 @@ def check(page,locale,w,engine):
     zh=locale=='zh-CN'
     calls,errors=fixture(page)
     page.goto(ORIGIN+'/')
-    page.locator('#app').wait_for(state='visible')
+    page.locator('#app').wait_for(state='visible');page.locator('[data-console-nav=pair]').click()
     code=page.locator('#pair-code')
     panel=page.locator('#pair-confirm')
     approve=page.locator('#pair-approve')

@@ -65,11 +65,13 @@ with sync_playwright() as p:
  page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
  assert page.locator('#device-count').inner_text()=='2 台设备'
- assert page.get_by_text('在线',exact=True).is_visible()
+ assert page.locator('.badge.online').inner_text()=='在线'
+ page.locator('[data-console-nav=clients]').click()
  page.locator('#copy-endpoint').click()
  expect(page.locator('#copy-endpoint')).to_have_text('已复制')
  assert page.locator('#message').text_content()==''
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
+ page.locator('[data-console-nav=pair]').click()
  # Both short versioned commands copy in full, remain localized, and do not fetch scripts.
  for locale, width in [('zh-CN',320),('en',390),('en',768),('en',1280)]:
   page.locator('#language-trigger').click()
@@ -116,6 +118,7 @@ with sync_playwright() as p:
  page.screenshot(path='aic-dashboard-zh-mobile.png',full_page=True)
  page.set_viewport_size({'width':320,'height':700})
  assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ page.locator('[data-console-nav=devices]').click()
  native_dialogs=[]
  page.on('dialog', lambda dialog:(native_dialogs.append(dialog.message),dialog.dismiss()))
  page.locator('.row').filter(has=page.locator('.badge.online')).locator('.device-menu summary').click()

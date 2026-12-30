@@ -92,6 +92,7 @@ def authorize(page,req,issuer,resource,client):
     expect(page.locator('#app')).to_be_visible()
     return body['refresh_token']
 def expected_names(page,names):
+    page.locator('[data-console-nav=clients]').click()
     card=page.locator('#authorized-clients')
     expect(card).to_be_visible()
     expect(card.locator('.client-row')).to_have_count(len(names))
@@ -112,8 +113,8 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     row=ca.locator('.client-row').filter(has_text=shared_name)
     assert row.count()==1
     row.locator('summary').tap() if pa.viewport_size['width']<400 else row.locator('summary').click()
-    expect(row.locator('.client-id').first).to_have_text(shared[0])
-    expect(row.locator('.client-id').nth(1)).to_have_text(shared[1])
+    expect(row.locator('.client-id')).to_have_count(0)
+    assert shared[0] not in row.inner_text()
     assert row.locator('a').count()==0
     check('actual browser account-specific grant list, declared names and exact callback identity',True)
     row.locator('.client-revoke').click()

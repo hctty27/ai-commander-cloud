@@ -78,7 +78,7 @@ def check_dialog(page,title,description,scheme,w):
     expect(cancel).to_be_focused(timeout=3000)
     bounds=dialog.bounding_box()
     assert bounds["x"]>=0 and bounds["x"]+bounds["width"]<=w+1,(w,bounds)
-    assert dialog.evaluate("e=>getComputedStyle(e).backgroundColor")==("rgb(27, 30, 44)" if scheme=="dark" else "rgb(255, 255, 255)")
+    assert dialog.evaluate("e=>getComputedStyle(e).backgroundColor")==("rgb(24, 28, 33)" if scheme=="dark" else "rgb(255, 255, 255)")
     return dialog
 
 def duplicate_press(page,button,touch):
@@ -94,7 +94,7 @@ def check(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
-    expect(row.locator(".row-id")).to_be_hidden()
+    expect(row.locator(".row-id")).to_have_count(0)
     act(row.locator(".device-menu summary"),touch)
     disconnect=row.get_by_role("button",name="断开连接" if zh else "Disconnect",exact=True)
     act(disconnect,touch)
@@ -162,7 +162,7 @@ def check_rename(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
-    expect(row.locator(".row-id")).to_be_hidden()
+    expect(row.locator(".row-id")).to_have_count(0)
     act(row.locator(".device-menu summary"),touch)
     rename=row.locator(".device-rename")
     if touch:
@@ -180,8 +180,8 @@ def check_rename(browser,engine,w,locale,scheme):
     act(dialog.locator("#device-action-confirm"),touch)
     expect(dialog).to_be_hidden()
     expect(row.locator(".row-name")).to_have_text("华为服务器")
-    expect(row.locator(".row-original")).to_contain_text(NAME)
-    expect(row.locator(".row-id")).to_have_text("fixture-1")
+    expect(row.locator(".row-original")).to_have_count(0)
+    expect(row.locator(".row-id")).to_have_count(0)
     expect(row.locator(".badge")).to_contain_text("在线" if zh else "Online")
     assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":"华为服务器"})
     act(rename,touch);expect(field).to_have_value("华为服务器")

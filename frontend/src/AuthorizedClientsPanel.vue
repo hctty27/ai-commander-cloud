@@ -61,22 +61,17 @@ watch(()=>props.rows,rows=>{if(selection.value&&!rows.some(row=>row.client_id===
       <div v-for="row in rows" :key="row.client_id" class="client-row">
         <svg class="client-mark icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="m8 12 2.5 2.5L16 9"/></svg>
         <div class="client-row-main">
-          <div class="client-name">{{ name(row) }}</div>
+          <div class="client-name" :title="label('Unverified client name')">{{ name(row) }}</div>
           <span class="subtle client-expiry" v-if="row.expires_at!==null">{{ label(row.grant_family_count>1?'Latest expiry: {time}':'Expires {time}',{time:date(row.expires_at)}) }} · {{ label('{days} days remaining',{days:remaining(row.expires_at)}) }}</span>
           <span class="subtle" v-else>{{ label('Authorization expiry unknown') }}</span>
           <div v-if="time(row)!==null" class="subtle client-authorized-time">{{ label('Authorized at {time}',{time:time(row)}) }}</div>
         </div>
         <span class="badge online">{{ label('Authorized') }}</span>
         <details class="client-row-details compact-menu">
-          <summary :aria-label="label('Client details for {name}',{name:name(row)})" :title="label('Client details')">⋯</summary>
+          <summary :aria-label="label('Client actions for {name}',{name:name(row)})" :title="label('Actions')">⋯</summary>
           <div class="compact-menu-content">
-            <span class="subtle">{{ label('Unverified client name') }}</span>
-            <span class="subtle">{{ label('Client ID') }}</span>
-            <code class="client-id">{{ row.client_id }}</code>
-            <span class="subtle">{{ label('Active callbacks') }}</span>
-            <code v-for="uri in row.active_redirect_uris" :key="uri" class="client-id">{{ uri }}</code>
             <div v-for="grant in row.grant_families" :key="grant.id" class="client-grant">
-              <code class="client-id">{{ grant.redirect_uri }}</code>
+              <span v-if="row.grant_family_count>1" class="subtle grant-target">{{ grant.redirect_uri }}</span>
               <span class="subtle">{{ label('Expires {time}',{time:date(grant.expires_at)}) }}</span>
               <button type="button" class="quiet client-extend" :disabled="busy||remaining(grant.expires_at)===0" @click="askExtend(row,grant,$event)">{{ label('Extend authorization') }}</button>
             </div>

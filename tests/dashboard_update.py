@@ -51,7 +51,6 @@ def scenario(browser, language, width):
     expect(page.locator('.row').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
     expect(button).to_have_text('更新至 v0.3.1' if language == 'zh-CN' else 'Update to v0.3.1')
     assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
-    page.locator('.row').filter(has_text='Demo').locator('.device-menu summary').click()
     button.click()
     expect(page.locator('.device-dialog')).to_contain_text('Demo')
     page.locator('#device-action-cancel').click()
@@ -75,11 +74,13 @@ def scenario(browser, language, width):
     # explicitly confirm only after the simulated active task has ended.
     page.wait_for_timeout(300)
     assert len(posts)==1 and offer['id']!=retired
-    if not button.is_visible():page.locator('.row').filter(has_text='Demo').locator('.device-menu summary').click()
     button.click()
     expect(confirm).to_be_visible()
     confirm.evaluate('(b)=>{b.click(); b.click()}')
     expect(button).to_have_count(0)
+    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('正在更新' if language=='zh-CN' else 'Updating')
+    device['release_version']=offer['version']
+    expect(page.locator('.row').filter(has_text='Demo').locator('.update-indicator')).to_contain_text('更新成功' if language=='zh-CN' else 'Updated successfully',timeout=10000)
     assert posts == [('POST','synthetic',{'device_id':device['id'],'offer_id':retired}),('POST','synthetic',{'device_id':device['id'],'offer_id':offer['id']})]
     assert not errors, errors
     context.close()
