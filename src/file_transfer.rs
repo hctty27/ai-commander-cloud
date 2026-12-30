@@ -731,7 +731,8 @@ impl Entry {
         cleanup: bool,
     ) -> Option<mpsc::Sender<TransferDispatch>> {
         if cleanup {
-            return exact_queue(&relay.inner.lock().ok()?, None, &self.grant, ep, true);
+            let inner = relay.inner.lock().ok()?;
+            return exact_queue(&inner, None, &self.grant, ep, true);
         }
         if !self.not_cancelled() {
             return None;

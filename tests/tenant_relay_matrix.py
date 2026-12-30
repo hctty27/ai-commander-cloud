@@ -548,6 +548,39 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('cross-space delegated process and search handles are denied',
                     scoped(second[0],'read_process_output',{'pid':first_pid,'timeout_ms':100}).get('isError',False) and
                     scoped(second[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
+                # Revoke a separate exact shared membership after actual binary
+                # data reached the destination stage. The other two spaces and
+                # owner/member personal connections must remain usable.
+                revoke_space=create_share('Synthetic transfer revoke fixture')
+                confirm_local(ar)
+                await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
+                big=ar/'shared-revoke-source.bin'
+                with big.open('wb') as f:f.truncate(256*1024*1024+43)
+                target=br/'shared-revoke-target.bin'
+                started=tool(Btoken,'copy_device_file',copy_args(a,big,b,target,src_space=revoke_space[0]))
+                assert not started.get('isError',False)
+                mid=json.loads(message(started))['transfer_id']
+                observed_data=False
+                deadline=time.monotonic()+100
+                while time.monotonic()<deadline:
+                    state=tool(Btoken,'file_transfer_status',{'transferId':mid})
+                    assert not state.get('isError',False)
+                    state=json.loads(message(state))
+                    if state['phase']=='transferring' and 0<state['bytes_transferred']<state['size']:
+                        observed_data=True;break
+                    assert state['phase'] not in ('completed','failed','cancelled','interrupted'),state['phase']
+                    time.sleep(.05)
+                assert observed_data,'fixture did not reach active staged write'
+                assert req(revoke_space[1]+'/remove',obj={'account_id':revoke_space[4]},headers=Aheaders)[0]==200
+                check('shared transfer member revocation removes status and cancel authority',
+                    tool(Btoken,'file_transfer_status',{'transferId':mid}).get('isError',False) and
+                    tool(Btoken,'cancel_file_transfer',{'transferId':mid}).get('isError',False))
+                assert not target.exists()
+                await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==2)
+                check('revoked active shared transfer preserves unrelated owner and sibling spaces',
+                    first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
+                    alive(first_pid) and alive(second_pid) and a in listing(A2) and b in listing(Btoken) and not target.exists())
+                assert req(revoke_space[2]+'/cancel',obj={'device_id':a,'share_epoch':revoke_space[3]},headers=Aheaders)[0]==200
                 # Remove first membership during a real foreground invocation.
                 # This path is synthetic and only writes a disposable marker.
                 from concurrent.futures import ThreadPoolExecutor
