@@ -8,7 +8,7 @@ class Gateway:
         assert pathlib.Path(ca).parent==self.root
         cfg=self.root/'gateway.cfg'
         cfg.write_text(f"""global
-    stats socket /fixture/gateway.sock mode 600 level operator
+    stats socket /fixture/gateway.sock mode 600 level admin
 defaults
     mode tcp
     timeout connect 2s
@@ -33,6 +33,13 @@ backend cloud
             logs=subprocess.run(['docker','logs',self.cid],capture_output=True,text=True,timeout=10)
             print('Disposable gateway diagnostics:',logs.stderr[-1500:],flush=True)
             self.close();raise
+    def admin_state(self,server,state):
+        assert server in ('a','b') and state in ('drain','ready')
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2);s.connect(str(self.socket));s.sendall(f'set server cloud/{server} state {state}\n'.encode());s.shutdown(socket.SHUT_WR)
+            raw=s.makefile('rb').read(4096)
+        assert not raw.strip(),raw[:400]
+        self.wait(server,'DRAIN' if state=='drain' else 'UP')
     def statuses(self):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(2);s.connect(str(self.socket));s.sendall(b'show stat\n');s.shutdown(socket.SHUT_WR)

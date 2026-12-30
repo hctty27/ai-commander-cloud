@@ -38,6 +38,13 @@ pub(crate) fn transfer_path(method: &Method, path: &str) -> Option<Uuid> {
     (!id.is_nil() && raw == id.to_string()).then_some(id)
 }
 
+// This private capability path is never selected by public transfer routing.
+fn copy_path(method: &Method, path: &str) -> bool {
+    if method != Method::POST {return false;}
+    let Some((raw, operation))=path.strip_prefix("/file-transfer/internal-copy/").and_then(|p|p.split_once('/')) else {return false;};
+    matches!(operation,"data"|"finish"|"abort") && Uuid::parse_str(raw).is_ok_and(|id| !id.is_nil() && raw==id.to_string())
+}
+
 pub(super) struct PeerData {
     tls: TlsConnector,
     server_name: ServerName<'static>,
@@ -77,12 +84,28 @@ impl PeerData {
         request: Request<Body>,
         guard: crate::storage::ClusterGuard,
     ) -> Result<Response<Body>> {
+        ensure!(transfer_path(request.method(),request.uri().path()).is_some(),"invalid transfer data path");
+        self.forward_inner(addr,request,guard).await
+    }
+
+    pub(super) async fn forward_copy(
+        &self,
+        addr: SocketAddr,
+        request: Request<Body>,
+        guard: crate::storage::ClusterGuard,
+    ) -> Result<Response<Body>> {
+        ensure!(copy_path(request.method(),request.uri().path()),"invalid copy data path");
+        self.forward_inner(addr,request,guard).await
+    }
+
+    async fn forward_inner(
+        &self,
+        addr: SocketAddr,
+        request: Request<Body>,
+        guard: crate::storage::ClusterGuard,
+    ) -> Result<Response<Body>> {
         ensure!(private_endpoint(addr), "invalid cluster data endpoint");
-        ensure!(
-            transfer_path(request.method(), request.uri().path()).is_some()
-                && request.uri().query().is_none(),
-            "invalid cluster data path"
-        );
+        ensure!(request.uri().query().is_none(),"invalid cluster data query");
         ensure!(
             request.headers().get_all(header::HOST).iter().count() <= 1,
             "invalid cluster data host"

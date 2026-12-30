@@ -193,6 +193,18 @@ impl Registry {
         Ok(row.is_some())
     }
 
+    pub(crate) fn copy_data_endpoint(&mut self, sink: CopySink, grant: &TransferGrant) -> Result<Option<std::net::SocketAddr>> {
+        if sink.source.route.node!=self.node || !self.copy_sink_current(sink,grant)? {return Ok(None);}
+        let row=self.client.query_opt(
+            "SELECT http_endpoint FROM aic_cluster.nodes WHERE id=$1 AND expires_at>clock_timestamp() AND phase IN ('ready','draining')",
+            &[&sink.destination.route.node.to_string()],
+        ).map_err(|e| redact_error(e.into()))?;
+        let Some(endpoint)=row.and_then(|r| r.get::<_,Option<String>>(0)) else {return Ok(None);};
+        let addr=endpoint.parse()?;
+        ensure!(super::data::private_endpoint(addr),"invalid copy data endpoint");
+        Ok(Some(addr))
+    }
+
     // Only the exact destination incarnation may close its child. Keep the
     // tombstone to prevent a second staging open after uncertain completion.
     pub(crate) fn retire_copy_sink(&mut self, sink: CopySink) -> Result<bool> {

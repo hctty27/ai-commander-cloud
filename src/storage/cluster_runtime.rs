@@ -501,6 +501,24 @@ impl Runtime {
         self.controller.actor().call(move |r| r.retire_copy_sink(sink)).await
     }
 
+    pub(crate) async fn forward_copy_open(&self, request: &ForwardRequest, _guard: Guard) -> Result<serde_json::Value> {
+        ensure!(request.from==self.node() && request.tool=="_cluster_copy_sink_open","invalid copy control");
+        self.broker.forward(request).await
+    }
+
+    pub(crate) async fn forward_copy_data(
+        &self,
+        sink: CopySink,
+        grant: crate::oauth_issuer::TransferGrant,
+        request: axum::http::Request<axum::body::Body>,
+        guard: Guard,
+    ) -> Result<axum::http::Response<axum::body::Body>> {
+        let addr=self.controller.actor().call(move |r|r.copy_data_endpoint(sink,&grant)).await?
+            .ok_or_else(||anyhow::anyhow!("copy destination route lost"))?;
+        self.peer_data.get().ok_or_else(||anyhow::anyhow!("cluster data plane unavailable"))?
+            .forward_copy(addr,request,guard).await
+    }
+
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
         let _guard = self
             .admit(Work::Call)

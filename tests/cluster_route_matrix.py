@@ -183,6 +183,76 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             upload=json.loads(pending['content'][0]['text'])
             stopped=rpc(peer_req,owner,'cancel_file_transfer',{'transferId':upload['transfer_id']})
             check('cluster prepared upload cancelled on peer without file effects',json.loads(stopped['content'][0]['text'])['phase']=='cancelled' and not (root/'pending-upload.bin').exists())
+            if gateway:
+                # Force only new connections onto B at the disposable gateway;
+                # existing A TCP connections remain alive. The second actual
+                # native agent is independently installed and paired.
+                second_root=root/'second-native';second_root.mkdir(mode=0o700)
+                second_prefix=second_root/'installed'
+                second_pair=None;second_agent=None
+                try:
+                    installed=subprocess.run([str(binary),'install','--prefix',str(second_prefix),'--sha256',sha,'--relay',issuer,'--root',str(second_root),'--name','cluster-native-sink','--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],env=env,capture_output=True,timeout=30)
+                    assert installed.returncode==0,'second native fixture install refused'
+                    second_exe=second_prefix/'agent'
+                    second_pair=subprocess.Popen([str(second_exe),'remote','--pair-os-user','--prefix',str(second_prefix)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+                    buf=b'';until=time.monotonic()+20
+                    while time.monotonic()<until:
+                        readable,_,_=select.select([second_pair.stdout],[],[],max(0,until-time.monotonic()))
+                        assert readable and second_pair.poll() is None,'second native pairing ended early'
+                        buf+=os.read(second_pair.stdout.fileno(),4096)
+                        codes=re.findall(rb'^Pairing code: ([A-F0-9]{12})\r?$',buf,re.MULTILINE)
+                        if codes:break
+                    assert len(codes)==1
+                    code=codes[0].decode()
+                    assert peer_req('/device/verify',obj={'user_code':code},headers=ah)[0]==200
+                    assert peer_req('/device/approve',obj={'user_code':code},headers=ah)[0]==200
+                    second_pair.communicate(timeout=20);assert second_pair.returncode==0
+                    other=json.loads((second_prefix/'os-user-pair.json').read_text())['device_id']
+                    assert other!=device
+                    gateway.admin_state('a','drain')
+                    try:
+                        second_agent=subprocess.Popen([str(second_exe),'remote','--run-os-user','--prefix',str(second_prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        ready(peer_req,other)
+                        check('cross-copy native endpoints are on different Cloud nodes',control_a('status')['connections']==1 and control_b('status')['connections']==1)
+                    finally:gateway.admin_state('a','ready')
+                    data=root/'copy-source.bin'
+                    payload=(b'\x00\xffcluster-native-copy\x80'*262144)+b'exact-tail'
+                    data.write_bytes(payload)
+                    copied=second_root/'copied.bin'
+                    returned=root/'returned.bin'
+                    def copy_file(requester,src_device,src,dst_device,dst,expected):
+                        args={'sourceDeviceId':src_device,'sourcePath':str(src),'destinationDeviceId':dst_device,'destinationPath':str(dst)}
+                        result=rpc(requester,owner,'copy_device_file',args)
+                        assert not result.get('isError'),result
+                        transfer_id=json.loads(result['content'][0]['text'])['transfer_id']
+                        check('remote copy status remains exact-family only',rpc(req,sibling,'file_transfer_status',{'transferId':transfer_id}).get('isError',False) and rpc(peer_req,foreign,'file_transfer_status',{'transferId':transfer_id}).get('isError',False))
+                        until=time.monotonic()+30
+                        while time.monotonic()<until:
+                            status=rpc(requester,owner,'file_transfer_status',{'transferId':transfer_id})
+                            assert not status.get('isError'),status
+                            state=json.loads(status['content'][0]['text'])
+                            if state['phase'] in ('completed','failed','commit_uncertain','cancelled'):break
+                            time.sleep(.1)
+                        assert state['phase']==expected,state
+                        return state
+                    began=time.monotonic()
+                    state=copy_file(peer_req,device,data,other,copied,'completed')
+                    check('real cross-owner native copy A to B exact byte and SHA',copied.read_bytes()==payload and data.read_bytes()==payload and state['sha256']==hashlib.sha256(payload).hexdigest() and state['transport']=='relay')
+                    state=copy_file(req,other,copied,device,returned,'completed')
+                    check('real cross-owner native copy B to A exact byte and SHA',returned.read_bytes()==payload and state['sha256']==hashlib.sha256(payload).hexdigest())
+                    print('MEASURE two cross-node native copies seconds',round(time.monotonic()-began,3),flush=True)
+                    state=copy_file(peer_req,device,data,other,copied,'failed')
+                    check('cross-copy preserves existing destination',copied.read_bytes()==payload and state['failure']=='destination_conflict_or_exists')
+                    missing=second_root/'missing-parent'/'file.bin'
+                    state=copy_file(req,device,data,other,missing,'failed')
+                    check('cross-copy missing parent is explicit and never created',state['failure']=='destination_path_not_found' and not missing.parent.exists())
+                    check('internal copy control has no public MCP admission',rpc(req,owner,'_cluster_copy_sink_open',{}).get('isError',False))
+                finally:
+                    for p in (second_agent,second_pair):
+                        if p is not None and p.poll() is None:stop(p)
+                    until=time.monotonic()+15
+                    while time.monotonic()<until and control_b('status')['connections']!=0:time.sleep(.1)
+                check('second synthetic native stops without disturbing A',control_a('status')['connections']==1 and control_b('status')['connections']==0)
             # Native agent is connected only to node A. All requests below
             # enter node B via the exact TLS host with a different backend socket.
             result=rpc(peer_req,owner,'read_file',{'deviceId':'cluster-native-fixture','path':str(path)})

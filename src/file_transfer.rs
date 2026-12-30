@@ -17,6 +17,8 @@ use crate::wire::{
     public_direct_addresses, public_direct_ip,
 };
 use attachment::Spool;
+#[path = "cluster_copy.rs"]
+mod cluster_copy;
 use axum::{
     body::Body,
     extract::Path,
@@ -164,6 +166,7 @@ impl TransferState {
 }
 pub(super) struct TransferStore {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    copy_sinks: Mutex<HashMap<Uuid, Arc<cluster_copy::RemoteSink>>>,
     memory: Arc<MemoryBudget>,
     transfer_sequence: AtomicU64,
     request_sequence: Arc<AtomicU64>,
@@ -173,14 +176,9 @@ impl TransferStore {
     // silently shorten its existing lifetime by stopping the coordinator.
     pub(super) fn live_count(&self) -> Option<usize> {
         let now = Instant::now();
-        Some(
-            self.entries
-                .lock()
-                .ok()?
-                .values()
-                .filter(|e| e.deadline() > now)
-                .count(),
-        )
+        let entries=self.entries.lock().ok()?;
+        let sinks=self.copy_sinks.lock().ok()?;
+        Some(entries.values().filter(|e|e.deadline()>now).count()+sinks.len())
     }
 
     // Admission and owner update share the existing registry -> issuer ->
@@ -191,10 +189,11 @@ impl TransferStore {
         f: impl FnOnce(bool) -> R,
     ) -> Option<R> {
         let entries = self.entries.lock().ok()?;
+        let sinks=self.copy_sinks.lock().ok()?;
         let active = entries.values().any(|e| {
             e.endpoints.iter().any(|ep| ep.stamp.device_id() == device)
                 && e.state.lock().map_or(true, |state| state.active())
-        });
+        }) || sinks.values().any(|sink|sink.device()==device);
         Some(f(active))
     }
 }
@@ -202,6 +201,7 @@ impl Default for TransferStore {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            copy_sinks: Mutex::new(HashMap::new()),
             memory: resources::global_memory_budget(),
             transfer_sequence: AtomicU64::new(0),
             request_sequence: Arc::new(AtomicU64::new(0)),
@@ -1909,12 +1909,19 @@ pub(super) fn transfer_id(name: &str, args: &Value) -> Option<Uuid> {
     }
 }
 
+pub(super) fn is_cluster_copy_open(name:&str)->bool {cluster_copy::is_open(name)}
+
+pub(super) async fn receive_cluster_copy(relay:&Relay,request:&crate::storage::cluster_forward::ForwardRequest,grant:TransferGrant)->Value{
+    cluster_copy::receive_open(relay,request,grant).await
+}
+
 pub(super) async fn call(
     relay: &Relay,
     grant: TransferGrant,
     name: &str,
     a: Value,
     forwarded: Option<(Uuid, crate::storage::ClusterRoute)>,
+    credential: Option<[u8;32]>,
 ) -> Value {
     let Some(origin) = https_origin(relay).map(str::to_owned) else {
         return fail("file transfer requires named HTTPS Cloud");
@@ -2018,15 +2025,27 @@ pub(super) async fn call(
         else {
             return fail("source device does not support this transfer");
         };
-        let Some(dest) =
-            exact_id(&a, "destinationDeviceId").and_then(|id| relay.transfer_endpoint(&grant, id))
-        else {
-            return fail("destination device does not support this transfer");
-        };
+        let Some(dest_id)=exact_id(&a,"destinationDeviceId") else {return fail("invalid destination device");};
         let (Some(src), Some(dst)) = (path_arg(&a, "sourcePath"), path_arg(&a, "destinationPath"))
         else {
             return fail("invalid native paths");
         };
+        if let Some(cluster)=relay.cluster.as_ref() {
+            let Ok(Some(route))=cluster.lookup(grant.account,dest_id).await else {return fail("destination device not paired, revoked or offline");};
+            if route.node!=cluster.node() {
+                let Some(digest)=credential else {return fail("cluster copy authorization unavailable");};
+                let dest=crate::storage::cluster_runtime::CopyEndpoint{device:dest_id,route};
+                let (e,_)=match relay.reserve_transfer(grant,vec![source],"preparing","download.bin".into(),forwarded).await {
+                    Ok(v)=>v,Err(error)=>return reserve_error(error),
+                };
+                let (r,entry)=(relay.clone(),e.clone());
+                tokio::spawn(async move {
+                    run(r.clone(),entry.clone(),cluster_copy::copy_worker_remote(&r,&entry,src,dst,dest,digest)).await
+                });
+                return result(e.status());
+            }
+        }
+        let Some(dest)=relay.transfer_endpoint(&grant,dest_id) else {return fail("destination device does not support this transfer");};
         let (e, _) = match relay
             .reserve_transfer(
                 grant,
@@ -2517,6 +2536,9 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
 pub(super) fn routes() -> Router<Relay> {
     Router::new()
         .route("/file-transfer/upload/{id}", post(http_upload))
+        .route("/file-transfer/internal-copy/{id}/data",post(cluster_copy::http_data))
+        .route("/file-transfer/internal-copy/{id}/finish",post(cluster_copy::http_finish))
+        .route("/file-transfer/internal-copy/{id}/abort",post(cluster_copy::http_abort))
         .route(
             "/file-transfer/download/{id}",
             get(http_download).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),

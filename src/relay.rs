@@ -2343,7 +2343,7 @@ impl Relay {
         args: Value,
     ) -> Value {
         let Some(cluster) = self.cluster.as_ref() else {
-            return file_transfer::call(self, grant, name, args, None).await;
+            return file_transfer::call(self, grant, name, args, None, None).await;
         };
         if access.scope != Scope::Tenant(grant.account) || access.grant.as_ref() != Some(&grant) {
             return fail("authenticated file transfer family required");
@@ -2368,7 +2368,7 @@ impl Relay {
         };
         if route.node == cluster.node() {
             let identity = (!status).then(|| (Uuid::new_v4(), route));
-            return file_transfer::call(self, grant, name, args, identity).await;
+            return file_transfer::call(self, grant, name, args, identity, access.forward_digest).await;
         }
         let Some(credential) = access.forward_digest else {
             return fail("cluster file transfer authorization unavailable");
@@ -2412,6 +2412,11 @@ impl Relay {
         let Some(grant) = grant.filter(|grant| grant.family == request.family) else {
             return fail("forwarded authorization unavailable; nothing ran");
         };
+        // Internal copy control exists only on authenticated node ingress.
+        // No public MCP descriptor or ordinary dispatch admits this name.
+        if file_transfer::is_cluster_copy_open(&request.tool) {
+            return file_transfer::receive_cluster_copy(self,request,grant).await;
+        }
         let access = Access {
             scope: Scope::Tenant(account),
             client: Some(request.client.clone()),
@@ -2436,7 +2441,7 @@ impl Relay {
                 {
                     return fail("transfer unavailable");
                 }
-                return file_transfer::call(self, grant, &request.tool, request.args.clone(), None)
+                return file_transfer::call(self, grant, &request.tool, request.args.clone(), None, None)
                     .await;
             }
             if file_transfer::target_device(&request.tool, &request.args) != Some(request.device)
@@ -2450,6 +2455,7 @@ impl Relay {
                 &request.tool,
                 request.args.clone(),
                 Some((request.id, request.route)),
+                Some(request.credential_digest),
             )
             .await;
         }
