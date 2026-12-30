@@ -7,52 +7,71 @@ on:
   workflow_call:
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      cloud: ${{ steps.scope.outputs.cloud }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      browser: ${{ steps.scope.outputs.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify CI plan regression cases
+        run: python3 .github/scripts/test_ci_plan.py
+      - id: scope
+        name: Resolve changed scope and exact successful PR evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_plan.py
+      - name: Source tree ${{ steps.scope.outputs.tree }}
+        env:
+          EXPECTED_TREE: ${{ steps.scope.outputs.tree }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
   integration-dashboard:
+    needs: plan
+    if: needs.plan.outputs.browser == 'true'
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.62.0-noble@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+      options: --ipc=host
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.24.0'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - working-directory: frontend
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- web/dashboard.js web/dashboard.css web/dashboard.js.gz web/dashboard.js.br web/dashboard.css.gz web/dashboard.css.br web/dashboard_etags.rs
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
       - name: Browser language, preference and exact clipboard commands
         run: |
           python -m pip install playwright==1.62.0
-          python -m playwright install --with-deps chromium webkit
           python tests/dashboard_update.py
           python tests/dashboard_installer_locale.py
 
   dashboard-browser:
+    needs: plan
+    if: needs.plan.outputs.browser == 'true'
     strategy:
       fail-fast: false
       matrix:
         engine: [chromium, webkit]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.62.0-noble@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+      options: --ipc=host
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
-      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
       - name: Scalable device console and asynchronous update
         run: python3 -u tests/dashboard_control_console.py ${{ matrix.engine }}
       - name: Slow session, early theme and accessible theme controls
