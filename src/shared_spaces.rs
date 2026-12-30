@@ -251,10 +251,49 @@ impl<'a> SharedSpaces<'a> {
         email: &EmailAddress,
         now: i64,
     ) -> Result<Option<String>> {
+        Ok(self
+            .invite_with_delivery(space, actor, email, now, false)?
+            .map(|(token, _, _)| token))
+    }
+
+    /// An email attempt is a separate opt-in side effect. Reserve its abuse
+    /// allowance in the same serializable transaction as the exact invitation:
+    /// concurrent clicks cannot create multiple deliveries to a recipient.
+    /// Existing code-only invitations remain available as the safe fallback.
+    pub(crate) fn invite_with_delivery(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        email: &EmailAddress,
+        now: i64,
+        request_delivery: bool,
+    ) -> Result<Option<(String, i64, bool)>> {
         let tx = self.conn.unchecked_immediate_transaction()?;
         if !Self::owner(&tx, space, actor)? {
             return Ok(None);
         }
+        let delivery_allowed = if request_delivery {
+            // Count issued invitations, even if the provider failed or the
+            // invitation was revoked. No sender reset, replay, or raw token
+            // persistence is needed. The allowance is scoped to this owner.
+            let recent: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM shared_space_invites i
+                 JOIN shared_spaces s ON s.id=i.space_id
+                 WHERE s.owner_account_id=?1 AND i.created>?2",
+                params![actor.db(), now.saturating_sub(600)],
+                |r| r.get(0),
+            )?;
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM shared_space_invites i
+                 JOIN shared_spaces s ON s.id=i.space_id
+                 WHERE s.owner_account_id=?1 AND i.email=?2 AND i.created>?3)",
+                params![actor.db(), email.as_str(), now.saturating_sub(60)],
+                |r| r.get(0),
+            )?;
+            recent < 20 && !duplicate
+        } else {
+            false
+        };
         let raw = secret();
         let expiry = now
             .checked_add(INVITE_SECONDS)
@@ -278,7 +317,7 @@ impl<'a> SharedSpaces<'a> {
         )?;
         Self::audit(&tx, space, actor, None, "invite", now)?;
         tx.commit()?;
-        Ok(Some(raw))
+        Ok(Some((raw, expiry, delivery_allowed)))
     }
 
     pub(crate) fn accept(&self, actor: AccountId, raw: &str, now: i64) -> Result<Option<Uuid>> {
@@ -776,6 +815,9 @@ impl<'a> SharedSpaces<'a> {
         Ok(rows)
     }
 
+    /// Accept a negative-only receipt assertion from the current authenticated
+    /// native generation. Exact durable tombstones permit loss-of-ACK retry,
+    /// including after a new epoch replaces the old request row.
     pub(crate) fn revoke_local_consent(
         &self,
         owner: AccountId,
@@ -783,45 +825,90 @@ impl<'a> SharedSpaces<'a> {
         consent: &SharedDeviceConsent,
         now: i64,
     ) -> Result<bool> {
-        if consent.owner_account_id != owner.as_uuid() || !consent.matches_device(current) {
+        if !consent.valid()
+            || consent.owner_account_id != owner.as_uuid()
+            || !consent.matches_device(current)
+        {
             return Ok(false);
         }
         let tx = self.conn.unchecked_immediate_transaction()?;
-        let current_json: Option<String> = tx
-            .query_row(
-                "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
-                [consent.share_epoch.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(current_json) = current_json else {
-            return Ok(false);
-        };
-        if serde_json::from_str::<SharedDeviceConsent>(&current_json)? != *consent {
+        let epoch = consent.share_epoch.to_string();
+        let existing: Option<String> = tx.query_row(
+            "SELECT receipt_json FROM shared_space_revoked_consents WHERE share_epoch=?1",
+            [&epoch],
+            |r| r.get(0),
+        ).optional()?;
+        if let Some(existing) = existing {
+            if serde_json::from_str::<SharedDeviceConsent>(&existing)? != *consent {
+                return Ok(false);
+            }
+            // Native has now independently proved the exact negative state;
+            // any browser-originated outbox for this receipt is also satisfied.
+            tx.execute(
+                "DELETE FROM shared_space_device_revocations WHERE share_epoch=?1 AND owner_account_id=?2 AND device_id=?3",
+                params![epoch,owner.db(),consent.device_id.to_string()],
+            )?;
+            tx.execute(
+                "DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1 AND owner_account_id=?2 AND device_id=?3",
+                params![epoch,owner.db(),consent.device_id.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        let current_json: Option<String> = tx.query_row(
+            "SELECT receipt_json FROM shared_space_device_consents WHERE share_epoch=?1",
+            [&epoch],
+            |r| r.get(0),
+        ).optional()?;
+        if current_json.as_ref().is_some_and(|raw| {
+            serde_json::from_str::<SharedDeviceConsent>(raw).ok().as_ref() != Some(consent)
+        }) {
             return Ok(false);
         }
-        let changed = tx.execute(
+        let requested: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_device_requests WHERE space_id=?1 AND device_id=?2 AND owner_account_id=?3 AND share_epoch=?4)",
+            params![consent.space_id.to_string(),consent.device_id.to_string(),owner.db(),epoch],
+            |r| r.get(0),
+        )?;
+        let queued: Option<Option<String>> = tx.query_row(
+            "SELECT receipt_json FROM shared_space_device_revocations WHERE space_id=?1 AND device_id=?2 AND owner_account_id=?3 AND share_epoch=?4",
+            params![consent.space_id.to_string(),consent.device_id.to_string(),owner.db(),epoch],
+            |r| r.get(0),
+        ).optional()?;
+        if !requested && queued.is_none() {
+            return Ok(false);
+        }
+        if let Some(Some(raw)) = queued {
+            if serde_json::from_str::<SharedDeviceConsent>(&raw)? != *consent {
+                return Ok(false);
+            }
+        }
+        // An exact pending request may have been locally approved and then
+        // withdrawn before the approval reaches Cloud. A negative receipt can
+        // permanently close that request, but never creates a positive grant.
+        tx.execute(
+            "INSERT INTO shared_space_revoked_consents(share_epoch,space_id,device_id,owner_account_id,receipt_json,revoked)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![epoch,consent.space_id.to_string(),consent.device_id.to_string(),owner.db(),
+                serde_json::to_string(consent)?,now],
+        )?;
+        tx.execute(
             "UPDATE shared_space_device_requests SET revoked=?1
              WHERE space_id=?2 AND device_id=?3 AND owner_account_id=?4
                AND share_epoch=?5 AND revoked IS NULL",
-            params![
-                now,
-                consent.space_id.to_string(),
-                consent.device_id.to_string(),
-                owner.db(),
-                consent.share_epoch.to_string()
-            ],
-        )? == 1;
-        if !changed {
-            return Ok(false);
-        }
-        tx.execute(
-            "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
-            [consent.share_epoch.to_string()],
+            params![now,consent.space_id.to_string(),consent.device_id.to_string(),owner.db(),epoch],
         )?;
         tx.execute(
-            "DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1",
-            [consent.share_epoch.to_string()],
+            "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
+            [&epoch],
+        )?;
+        tx.execute(
+            "DELETE FROM shared_space_device_revocations WHERE share_epoch=?1 AND owner_account_id=?2 AND device_id=?3",
+            params![epoch,owner.db(),consent.device_id.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM shared_space_member_runtime_revocations WHERE share_epoch=?1 AND owner_account_id=?2 AND device_id=?3",
+            params![epoch,owner.db(),consent.device_id.to_string()],
         )?;
         Self::consent_audit(&tx, owner, consent, "local_revoke", now)?;
         tx.commit()?;
@@ -874,6 +961,17 @@ impl<'a> SharedSpaces<'a> {
                  SELECT r.share_epoch,r.space_id,r.device_id,r.owner_account_id,s.name,c.receipt_json,?1
                  FROM shared_space_device_requests r JOIN shared_spaces s ON s.id=r.space_id
                  LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+                 WHERE r.share_epoch=?2 AND r.owner_account_id=?3
+                 ON CONFLICT(share_epoch) DO NOTHING",
+                params![now,epoch.to_string(),actor.db()],
+            )?;
+            // Retain the exact previous receipt beyond the outbox ACK and
+            // request-epoch replacement, so a local withdrawal retry cannot
+            // be confused with a newly shared device.
+            tx.execute(
+                "INSERT INTO shared_space_revoked_consents(share_epoch,space_id,device_id,owner_account_id,receipt_json,revoked)
+                 SELECT r.share_epoch,r.space_id,r.device_id,r.owner_account_id,c.receipt_json,?1
+                 FROM shared_space_device_requests r JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
                  WHERE r.share_epoch=?2 AND r.owner_account_id=?3
                  ON CONFLICT(share_epoch) DO NOTHING",
                 params![now,epoch.to_string(),actor.db()],
@@ -1214,6 +1312,10 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     );
     let sibling = approved.iter().find(|c| c.space_id == two).unwrap();
     assert!(store.revoke_local_consent(owner, &stamp, sibling, 16)?);
+    assert!(store.revoke_local_consent(owner, &stamp, sibling, 17)?);
+    let mut forged = sibling.clone();
+    forged.local_consent_id = Uuid::new_v4();
+    assert!(!store.revoke_local_consent(owner, &stamp, &forged, 17)?);
     assert!(
         store
             .member_device_access(member, Some(device), None)?

@@ -428,14 +428,20 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('actual local consent exposes one shared device with exact space and no private owner groups',
                     visible['ownership']=='shared' and [x['id'] for x in visible['shared_spaces']]==[first[0]] and
                     'group_id' not in visible and 'group_name' not in visible)
-                result=tool(Btoken,'read_file',{'deviceId':'tenant-A','path':str(ar/'proof.txt')})
+                def unpack_shared(token,result):
+                    result=complete(token,result)
+                    state=result.get('structuredContent') or {}
+                    if state.get('status') in ('completed','failed','denied','revoked','interrupted') and state.get('result') is not None:
+                        return state['result']
+                    return result
+                result=unpack_shared(Btoken,tool(Btoken,'read_file',{'deviceId':'tenant-A','path':str(ar/'proof.txt')}))
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
-                exact=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                exact=unpack_shared(Btoken,tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))
                 check('real member exact device UUID uses same delegated authorization',not exact.get('isError',False) and sa in message(exact))
                 def scoped(space,name,args=None,token=Btoken):
                     return tool(token,name,{'deviceId':a,'space_id':space,**(args or {})})
                 def good(space,name,args=None,token=Btoken):
-                    result=scoped(space,name,args,token)
+                    result=unpack_shared(token,scoped(space,name,args,token))
                     assert not result.get('isError',False),name
                     return result
                 def owned_pids(space,token=Btoken):
@@ -446,6 +452,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                         return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].strip().split()[0]!='Z'
                     except (FileNotFoundError,ProcessLookupError):
                         return False
+                delayed=scoped(first[0],'start_process',{'command':'printf shared-async-fixture; sleep 2','timeout_ms':1500})
+                call_id=(delayed.get('structuredContent') or {}).get('call_id')
+                check('shared foreground call returns asynchronous exact call ID after short wait',bool(call_id) and delayed['structuredContent']['status']=='pending')
+                check('shared deferred result cannot be queried by owner OAuth or foreign member client',
+                    tool(A2,'get_tool_result',{'call_id':call_id}).get('isError',False) and
+                    (not other_member_token or tool(other_member_token,'get_tool_result',{'call_id':call_id}).get('isError',False)))
+                completed=complete(Btoken,delayed)
+                check('shared asynchronous result rechecks exact member authority and returns actual native output',
+                    completed['structuredContent']['status']=='completed' and 'shared-async-fixture' in message(completed))
                 destination=ar/'shared-native-write.txt'
                 good(first[0],'write_file',{'path':str(destination),'content':'synthetic delegated write'})
                 check('real shared member file write executes in exact owner OS scope',destination.read_text()=='synthetic delegated write')
@@ -497,7 +512,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     running=pool.submit(scoped,first[0],'start_process',{'command':command,'timeout_ms':6000})
                     await_condition(entry.exists,seconds=6)
                     assert req(first[1]+'/remove',obj={'account_id':first[4]},headers=Aheaders)[0]==200
-                    withdrawn=running.result(timeout=12)
+                    withdrawn=unpack_shared(Btoken,running.result(timeout=12))
                     check('exact in-flight shared revocation withholds foreground reply',withdrawn.get('isError',False))
                 await_condition(lambda:not alive(first_pid),seconds=10)
                 check('member removal stops first space background process without sibling impact',
@@ -506,7 +521,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 remaining=listing(Btoken).get(a,{})
                 check('exact membership removal preserves independent shared space listing',
                     [x['id'] for x in remaining.get('shared_spaces',[])]==[second[0]])
-                sibling_result=tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')})
+                sibling_result=unpack_shared(Btoken,tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))
                 if sa not in message(sibling_result):
                     allowed=('shared authorization revoked','shared authorization changed','shared local consent or capacity unavailable',
                         'shared transport interrupted','shared native invocation unavailable','shared device busy','shared runtime disconnected',
@@ -535,6 +550,65 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 st,new,_=req(second[2],obj={'device_id':a},headers=Aheaders);assert st==200 and new['share_epoch']!=second[3]
                 check('new share epoch requires new local approval',a not in listing(Btoken))
                 assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':new['share_epoch']},headers=Aheaders)[0]==200
+                # Native owner may also revoke an already approved exact
+                # space from the installed local CLI, including while offline.
+                def local_revoke(space):
+                    import pty
+                    prefix=ar/'installed'
+                    master,slave=pty.openpty()
+                    proc=subprocess.Popen([str(prefix/'agent'),'share','revoke'],stdin=slave,stdout=slave,stderr=slave,
+                        env={**env,'LC_ALL':'C','LANG':'C'},close_fds=True)
+                    os.close(slave)
+                    def read_until(needle):
+                        buf=b'';deadline=time.monotonic()+8
+                        while needle not in buf:
+                            ready,_,_=select.select([master],[],[],max(0,deadline-time.monotonic()))
+                            assert ready and proc.poll() is None
+                            buf+=os.read(master,4096)
+                            assert len(buf)<16000
+                        return buf
+                    try:
+                        menu=read_until(b'Select a share to revoke')
+                        rows=re.findall(rb'^([0-9]+)\. [^\r\n]+ \('+space.encode()+rb'\)\r?$',menu,re.MULTILINE)
+                        assert len(rows)==1
+                        os.write(master,rows[0]+b'\n')
+                        read_until(b'Type yes to revoke')
+                        os.write(master,b'yes\n')
+                        assert proc.wait(timeout=8)==0
+                    finally:
+                        if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
+                        os.close(master)
+                def local_pending(epoch):
+                    try:
+                        rows=json.loads((ar/'installed'/'shared-space-withdrawals.json').read_text())['withdrawals']
+                        return next((row['pending'] for row in rows if row['receipt']['consent']['share_epoch']==epoch),None)
+                    except (FileNotFoundError,ValueError,KeyError):return None
+                third=create_share('Synthetic local withdrawal online')
+                confirm_local(ar)
+                await_condition(lambda:a in listing(Btoken))
+                third_pid=good(third[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
+                local_revoke(third[0])
+                await_condition(lambda:not alive(third_pid),seconds=5)
+                await_condition(lambda:a not in listing(Btoken))
+                await_condition(lambda:local_pending(third[3]) is False)
+                check('local native owner withdrawal cancels exact member process, Cloud ACKs durable receipt and personal devices remain',
+                    not alive(third_pid) and a in listing(A2) and b in listing(Btoken) and a not in listing(Btoken) and local_pending(third[3]) is False)
+                fourth=create_share('Synthetic local withdrawal offline')
+                confirm_local(ar)
+                await_condition(lambda:a in listing(Btoken))
+                ap.terminate();ap.wait(timeout=10)
+                await_condition(lambda:a not in listing(Btoken))
+                local_revoke(fourth[0])
+                check('offline exact native withdrawal is durable and pending Cloud sync',local_pending(fourth[3]) is True)
+                # The local authorization tombstone is restored before shared
+                # admissions; the same paired owner process reconnects.
+                prefix=ar/'installed'
+                ap=subprocess.Popen([str(prefix/'agent'),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                processes.append(ap)
+                wait_ready(Aheaders,a)
+                await_condition(lambda:local_pending(fourth[3]) is False)
+                check('same device reconnect acknowledges offline shared withdrawal without restoring member access',
+                    a in listing(A2) and a not in listing(Btoken) and local_pending(fourth[3]) is False)
                 assert req('/device-groups/delete',obj={'group_id':private_group['id']},headers=Aheaders)[0]==200
             # Group metadata must not change the actual native identity or MCP scope.
             def gp(action,payload,headers=Aheaders):return req('/device-groups/'+action,obj=payload,headers=headers)[:2]

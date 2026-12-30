@@ -143,3 +143,13 @@ CREATE TABLE IF NOT EXISTS shared_space_member_runtime_revocations(
     PRIMARY KEY(share_epoch,member_account_id,member_epoch)
 );
 CREATE INDEX IF NOT EXISTS shared_space_member_runtime_revocation_owner ON shared_space_member_runtime_revocations(owner_account_id,device_id,created);
+
+-- Exact negative local receipts remain after ACK and epoch replacement.
+CREATE TABLE IF NOT EXISTS shared_space_revoked_consents(
+    share_epoch TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    device_id TEXT NOT NULL,
+    owner_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    receipt_json TEXT NOT NULL,
+    revoked BIGINT NOT NULL
+);

@@ -126,6 +126,7 @@ pub struct Relay {
     call_scheduler: Arc<call_scheduler::FairCalls>,
     result_cache: Arc<ResultCache>,
     runtime_families: Arc<runtime_family::Registry>,
+    shared_results: Arc<shared_runtime::results::Registry>,
 }
 struct CallResources {
     _memory: MemoryReservation,
@@ -463,6 +464,7 @@ impl Relay {
             call_scheduler: Arc::new(call_scheduler::FairCalls::default()),
             result_cache: Arc::new(ResultCache::default()),
             runtime_families: Arc::new(runtime_family::Registry::default()),
+            shared_results: Arc::new(shared_runtime::results::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -4997,6 +4999,7 @@ async fn full_runtime_conn(
             let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
         }
     }
+    s.shared_results.purge_generation(id, generation);
     disconnect(&s, id, scope, generation);
 }
 async fn runtime_exchange(socket: &mut WebSocket, job: FullRuntimeJob) -> Result<FullRuntimeReply> {
@@ -5891,7 +5894,10 @@ impl ServerHandler for Mcp {
                 .0
                 .recent_deferred_scoped(a["limit"].as_u64().unwrap_or(20) as usize, &access),
             "get_tool_result" => match a["call_id"].as_str().and_then(|id| id.parse().ok()) {
-                Some(id) => self.0.call_result_scoped(id, &access),
+                Some(id) => {
+                    let result = shared_runtime::enabled().then(|| self.0.shared_results.get(&self.0, &access, id)).flatten();
+                    result.unwrap_or_else(|| self.0.call_result_scoped(id, &access))
+                }
                 None => fail("invalid call_id"),
             },
             name if ALL_LOCAL.contains(&name)

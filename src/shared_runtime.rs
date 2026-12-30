@@ -21,6 +21,10 @@ use anyhow::Context;
 use futures_util::Sink;
 use std::{collections::BTreeMap, pin::Pin};
 
+#[path = "shared_call_results.rs"]
+pub(super) mod results;
+use results::{Completion, Outcome};
+
 pub(super) fn enabled() -> bool {
     cfg!(debug_assertions)
         && std::env::var("AIC_NAMED_HTTPS_MODE").ok().as_deref() == Some("fixture")
@@ -67,7 +71,7 @@ pub(super) struct SharedCall {
     pub id: Uuid,
     pub tool: String,
     pub args: Value,
-    pub reply: Option<oneshot::Sender<Value>>,
+    pub result: Arc<results::Entry>,
     _memory: MemoryReservation,
     metered: bool,
 }
@@ -420,29 +424,31 @@ pub(super) async fn maybe_call(
             Err(_) => return Some(fail("account usage unavailable")),
         }
     }
-    let (tx, rx) = oneshot::channel();
+    let entry = match s.shared_results.create(call_id, actor.clone(), row.access.clone(), row.stamp.clone()) {
+        Ok(entry) => entry,
+        Err(_) => {
+            if metered { settle(s, actor.account, call_id, false); }
+            return Some(fail("shared result capacity unavailable; nothing ran"));
+        }
+    };
     let call = SharedCall {
         actor: actor.clone(),
         access: row.access,
         id: call_id,
         tool: tool.to_owned(),
         args,
-        reply: Some(tx),
+        result: entry.clone(),
         _memory: memory,
         metered,
     };
     if row.queue.try_send(call).is_err() {
+        s.shared_results.discard(&entry);
         if metered {
             settle(s, actor.account, call_id, false);
         }
         return Some(fail("shared device busy; nothing ran"));
     }
-    Some(
-        match tokio::time::timeout(Duration::from_secs(20), rx).await {
-            Ok(Ok(value)) => value,
-            _ => fail("shared request interrupted; outcome unknown; not automatically retried"),
-        },
-    )
+    Some(s.shared_results.short_wait(s, &entry).await)
 }
 
 fn settle(s: &Relay, actor: AccountId, id: Uuid, consumed: bool) {
@@ -459,9 +465,11 @@ pub(super) fn reject_queued(s: &Relay, call: SharedCall) {
     if call.metered {
         settle(s, call.actor.account, call.id, false);
     }
-    if let Some(reply) = call.reply {
-        let _ = reply.send(fail("shared runtime disconnected; nothing ran"));
-    }
+    s.shared_results.finish(s, &call.result, Completion {
+        value: fail("shared runtime disconnected; nothing ran"),
+        outcome: Outcome::Denied,
+        uncertain: false,
+    });
 }
 
 fn audit_record(
@@ -509,6 +517,45 @@ async fn receive_text(socket: &mut WebSocket) -> Result<String> {
     }
 }
 
+/// Native local withdrawal is polled on the same serialized socket path
+/// as consent probes, never unsolicited during an ordinary owner's job.
+async fn poll_local_revoke(
+    s: &Relay,
+    socket: &mut WebSocket,
+    stamp: &FullRuntimeStamp,
+    owner: AccountId,
+) -> Result<()> {
+    let current_stamp = FamilyStamp::from_stamp(stamp);
+    send_json(socket, &SharedConsentFrame::LocalRevokePoll { stamp: current_stamp.clone() }).await?;
+    let raw = tokio::time::timeout(Duration::from_secs(3), receive_text(socket)).await??;
+    let frame = parse_shared_consent(raw.as_bytes()).map_err(anyhow::Error::msg)?;
+    match frame {
+        SharedConsentFrame::LocalRevokeNone { stamp: echoed } if echoed == current_stamp => Ok(()),
+        SharedConsentFrame::LocalRevoke { consent, stamp: echoed }
+            if echoed == current_stamp && consent.owner_account_id == owner.as_uuid() => {
+            let issuer = s.pairing_issuer.as_ref().context("shared authorization unavailable")?;
+            let acknowledged = issuer.with_shared_device_runtime(|store| {
+                let i = s.inner.lock().unwrap();
+                let Some((_, connection)) = exact_device(&i, owner, stamp) else {
+                    return Ok(false);
+                };
+                let accepted = store.revoke_local_consent(owner, &current_stamp, &consent, chrono::Utc::now().timestamp())?;
+                if accepted {
+                    connection.receipts.lock().map_err(|_| anyhow::anyhow!("shared receipt state unavailable"))?
+                        .remove(&consent.share_epoch);
+                }
+                Ok(accepted)
+            })?;
+            if acknowledged {
+                s.shared_results.purge_share(consent.space_id, consent.share_epoch);
+                send_json(socket, &SharedConsentFrame::LocalRevokeAck { consent, stamp: current_stamp }).await?;
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("unexpected local shared withdrawal frame"),
+    }
+}
+
 /// One short probe exchange. The local UI responds pending immediately;
 /// an owner must explicitly confirm the exact ticket before receipt approval.
 pub(super) async fn synchronize(
@@ -524,6 +571,7 @@ pub(super) async fn synchronize(
         .as_ref()
         .context("shared authorization unavailable")?;
     let current_stamp = FamilyStamp::from_stamp(stamp);
+    poll_local_revoke(s, socket, stamp, owner).await?;
     let (member_revocations, revocations, probes) = issuer.with_shared_device_runtime(|store| {
         let i = s.inner.lock().unwrap();
         if exact_device(&i, owner, stamp).is_none() {
@@ -559,6 +607,8 @@ pub(super) async fn synchronize(
             let i = s.inner.lock().unwrap();
             if exact_device(&i, owner, stamp).is_some() {
                 store.acknowledge_native_member_revocation(owner, revoke)?;
+                let member=AccountId::from_db(&revoke.member_account.to_string())?;
+                s.shared_results.purge_member(revoke.consent.space_id,member,revoke.member_epoch);
             }
             Ok(())
         })?;
@@ -605,6 +655,7 @@ pub(super) async fn synchronize(
                     .map_err(|_| anyhow::anyhow!("shared receipt state unavailable"))?
                     .remove(&revoke.request.share_epoch);
                 store.acknowledge_native_revocation(owner, &revoke.request)?;
+                s.shared_results.purge_share(revoke.request.space_id,revoke.request.share_epoch);
             }
             Ok(())
         })?;
@@ -905,6 +956,7 @@ async fn send_authorized(
     access: &MemberDeviceAccess,
     binding: &SharedFamilyBinding,
     frame: Frame,
+    pending: Option<&Arc<results::Entry>>,
     before_send: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<()>,
 ) -> Result<bool> {
     let admission = matches!(&frame, Frame::Open { .. } | Frame::Job { .. });
@@ -920,11 +972,18 @@ async fn send_authorized(
     )
     .await??;
     let admitted = with_current_shared(s, actor, access, stamp, admission, |store| {
-        before_send(store)?;
-        Pin::new(&mut *socket).start_send(Message::Text(raw.into()))?;
-        Ok(())
-    })?
-    .is_some();
+        let admit = || {
+            before_send(store)?;
+            Pin::new(&mut *socket).start_send(Message::Text(raw.into()))?;
+            Ok(())
+        };
+        if let Some(entry) = pending {
+            Ok(s.shared_results.while_pending(entry, admit)?.is_some())
+        } else {
+            admit()?;
+            Ok(true)
+        }
+    })?.unwrap_or(false);
     if admitted {
         tokio::time::timeout(Duration::from_secs(3), socket.flush()).await??;
     }
@@ -939,7 +998,7 @@ async fn send_fenced(
     frame: Frame,
     audit_start: bool,
 ) -> Result<bool> {
-    if call.reply.as_ref().is_none_or(|reply| reply.is_closed()) {
+    if !s.shared_results.is_pending(&call.result) {
         return Ok(false);
     }
     send_authorized(
@@ -950,6 +1009,7 @@ async fn send_fenced(
         &call.access,
         binding,
         frame,
+        Some(&call.result),
         |store| {
             if audit_start {
                 audit_record(store, call, binding.lease_id, "started")?;
@@ -997,6 +1057,7 @@ async fn refresh_entry(
             lease: entry.lease.clone(),
             renewal_sequence: seq,
         },
+        None,
         |_| Ok(()),
     )
     .await?;
@@ -1032,12 +1093,12 @@ pub(super) async fn execute(
     socket: &mut WebSocket,
     stamp: &FullRuntimeStamp,
     session: &mut Session,
-    mut call: SharedCall,
+    call: SharedCall,
     open_sequence: u64,
 ) -> Result<()> {
     let actor = call.actor.account;
     let id = call.id;
-    if call.reply.as_ref().is_none_or(|r| r.is_closed())
+    if !s.shared_results.is_pending(&call.result)
         || !current(s, &call.actor, &call.access, stamp)
     {
         reject_queued(s, call);
@@ -1053,9 +1114,11 @@ pub(super) async fn execute(
             if call.metered {
                 settle(s, actor, id, false);
             }
-            if let Some(reply) = call.reply.take() {
-                let _ = reply.send(fail("shared local consent or capacity unavailable"));
-            }
+            s.shared_results.finish(s, &call.result, Completion {
+                value: fail("shared local consent or capacity unavailable"),
+                outcome: Outcome::Denied,
+                uncertain: false,
+            });
             return Ok(());
         }
         Err(error) => {
@@ -1101,7 +1164,7 @@ pub(super) async fn execute(
         loop {
             tokio::select! {
                 _ = check.tick() => {
-                    if !entry.current(s, stamp) {
+                    if !entry.current(s, stamp) || !s.shared_results.is_pending(&call.result) {
                         close_lease(socket, &entry.binding, entry.lease.clone(), Some(sequence)).await?;
                         outcome = "revoked";
                         return Ok(fail("shared authorization revoked; outcome uncertain"));
@@ -1134,29 +1197,31 @@ pub(super) async fn execute(
     if call.metered {
         settle(s, actor, id, consumed);
     }
-    let mut reply = call.reply.take();
     match result {
         Ok(value) if consumed && matches!(outcome, "completed" | "failed") => {
-            let published =
-                with_current_shared(s, &call.actor, &call.access, stamp, false, |store| {
-                    audit_record(store, &call, lease_id, outcome)?;
-                    Ok(reply.take().is_some_and(|tx| tx.send(value).is_ok()))
-                });
-            if matches!(&published, Ok(Some(_))) && retain {
-                session.entries.insert(key, entry);
-            } else {
-                // A disappeared HTTP waiter is not revocation. Retire only
-                // when the authorization/audit fence itself fails.
-                close_lease(socket, &entry.binding, entry.lease, None).await?;
-                let message = if matches!(&published, Ok(None)) {
-                    let _ = audit_shared(s, &call, lease_id, "revoked");
-                    "shared authorization revoked; output discarded"
-                } else {
-                    "shared audit unavailable or caller disconnected; output withheld"
+            // The audit fence precedes the independent fenced memory registry
+            // publication; polling never reads ordinary owner call results.
+            let audited = with_current_shared(s, &call.actor, &call.access, stamp, false, |store| {
+                audit_record(store, &call, lease_id, outcome)
+            });
+            if matches!(&audited, Ok(Some(()))) && retain {
+                let delivery = Completion {
+                    value,
+                    outcome: if outcome == "completed" { Outcome::Completed } else { Outcome::Failed },
+                    uncertain: false,
                 };
-                if let Some(tx) = reply.take() {
-                    let _ = tx.send(fail(message));
+                let published = s.shared_results.finish(s, &call.result, delivery);
+                if published || current(s, &call.actor, &call.access, stamp) {
+                    session.entries.insert(key, entry);
+                } else {
+                    close_lease(socket, &entry.binding, entry.lease, None).await?;
                 }
+            } else {
+                close_lease(socket, &entry.binding, entry.lease, None).await?;
+                if matches!(&audited, Ok(None)) {
+                    let _ = audit_shared(s, &call, lease_id, "revoked");
+                }
+                s.shared_results.discard(&call.result);
             }
             Ok(())
         }
@@ -1165,16 +1230,23 @@ pub(super) async fn execute(
             if retain {
                 session.entries.insert(key, entry);
             }
-            if let Some(tx) = reply.take() {
-                let _ = tx.send(value);
-            }
+            let status = match outcome {
+                "revoked" => Outcome::Revoked,
+                "interrupted" => Outcome::Interrupted,
+                _ => Outcome::Denied,
+            };
+            s.shared_results.finish(s, &call.result, Completion {
+                value, outcome: status, uncertain: matches!(status, Outcome::Interrupted | Outcome::Revoked),
+            });
             Ok(())
         }
         Err(error) => {
             let _ = audit_shared(s, &call, lease_id, "interrupted");
-            if let Some(tx) = reply.take() {
-                let _ = tx.send(fail("shared transport interrupted; outcome uncertain"));
-            }
+            s.shared_results.finish(s, &call.result, Completion {
+                value: fail("shared transport interrupted; outcome uncertain"),
+                outcome: Outcome::Interrupted,
+                uncertain: true,
+            });
             Err(error)
         }
     }

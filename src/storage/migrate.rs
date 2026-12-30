@@ -187,6 +187,10 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "shared_space_revoked_consents",
+        &["share_epoch", "space_id", "device_id", "owner_account_id", "receipt_json", "revoked"],
+    ),
+    (
         "shared_space_runtime_audit",
         &[
             "id",
@@ -353,6 +357,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
+        if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
+            expected.retain(|v| v != "shared_space_revoked_consents");
+        }
         if !actual
             .iter()
             .any(|v| v == "shared_space_member_runtime_revocations")

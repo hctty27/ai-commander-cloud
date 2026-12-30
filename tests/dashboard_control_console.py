@@ -32,7 +32,7 @@ def exercise(browser,locale,width):
         elif path=='/account/shared-spaces/'+GROUP+'/members':body={'members':[]}
         elif path=='/account/shared-spaces/'+GROUP+'/invite':
             assert r.request.headers.get('x-aic-csrf')=='fixture'
-            assert r.request.post_data_json=={'email':'fixture@example.invalid'}
+            assert r.request.post_data_json=={'email':'fixture@example.invalid','send_email':True,'locale':'zh-CN' if locale.startswith('zh') else 'en'}
             body={'token':'A'*43,'sent':False,'expires_in':900}
         elif path=='/shared-spaces/'+GROUP+'/device-requests':
             if r.request.method=='POST':
@@ -113,6 +113,7 @@ def exercise(browser,locale,width):
     page.locator('#space-email').fill('fixture@example.invalid')
     page.locator('form').filter(has=page.locator('#space-email')).locator('button').click()
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
+    expect(page.locator('.shared-space-form [role=status]')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
     page.locator('#share-device').select_option(TARGET)
     page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
     expect(page.locator('.pending-label')).to_have_count(1)
