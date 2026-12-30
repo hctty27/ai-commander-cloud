@@ -113,7 +113,7 @@ def exercise(browser,locale,width):
     page.locator('#space-email').fill('fixture@example.invalid')
     page.locator('form').filter(has=page.locator('#space-email')).locator('button').click()
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
-    expect(page.locator('.shared-space-form [role=status]')).to_contain_text('邮件未发送' if locale.startswith('zh') else 'Email not sent')
+    expect(page.locator('.shared-space-form [role=status]')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
     page.locator('#share-device').select_option(TARGET)
     page.locator('form').filter(has=page.locator('#share-device')).locator('button').click()
     expect(page.locator('.pending-label')).to_have_count(1)
