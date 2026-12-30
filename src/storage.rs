@@ -498,7 +498,15 @@ mod postgres_tests {
         cluster::exercise_dispatch_quota_race(&cfg, other, quota_devices)?;
         let actual_device = Uuid::new_v4();
         relay.tenant_insert_device(owner, actual_device, "actual-call-fixture", &[5; 32], "{}")?;
-        cluster::exercise_actual_db_calls(&cfg, &mut auth, &relay, owner, other, actual_device, legacy.oauth_subject)?;
+        cluster::exercise_actual_db_calls(
+            &cfg,
+            &mut auth,
+            &relay,
+            owner,
+            other,
+            actual_device,
+            legacy.oauth_subject,
+        )?;
 
         drop(relay);
         drop(auth);

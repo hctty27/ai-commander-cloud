@@ -28,14 +28,13 @@ impl Db {
         self.checked_tenant()?;
         ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
         ensure!(
-            call.ephemeral_result && call.result.is_none()
+            call.ephemeral_result
+                && call.result.is_none()
                 && call.origin.as_ref() == Some(&CallOrigin::from_grant(grant)),
             "cluster call must use exact authorized metadata"
         );
         let tx = self.conn.unchecked_immediate_transaction()?;
-        if !family_live(&tx, grant)?
-            || !route_live(&tx, grant.account, call.device, route, true)?
-        {
+        if !family_live(&tx, grant)? || !route_live(&tx, grant.account, call.device, route, true)? {
             return Ok(ClusterAdmission::Unavailable);
         }
         let inserted = tx.execute(
@@ -80,30 +79,32 @@ impl Db {
         self.checked_tenant()?;
         ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
         ensure!(
-            call.ephemeral_result && call.result.is_none()
+            call.ephemeral_result
+                && call.result.is_none()
                 && call.origin.as_ref() == Some(&CallOrigin::from_grant(grant)),
             "cluster call must use exact authorized metadata"
         );
         let tx = self.conn.unchecked_immediate_transaction()?;
-        if !family_live(&tx, grant)?
-            || !route_live(&tx, grant.account, call.device, route, false)?
+        if !family_live(&tx, grant)? || !route_live(&tx, grant.account, call.device, route, false)?
         {
             return Ok(false);
         }
-        let meter = tx.query_row(
-            "SELECT metered FROM aic_cluster.dispatches
+        let meter = tx
+            .query_row(
+                "SELECT metered FROM aic_cluster.dispatches
              WHERE id=?1 AND account_id=?2 AND device_id=?3 AND node_id=?4
                AND generation=?5 AND fence=?6 AND phase='admitted' FOR UPDATE",
-            params![
-                call.id.to_string(),
-                grant.account.db(),
-                call.device.to_string(),
-                route.node.to_string(),
-                route.generation.to_string(),
-                route.fence
-            ],
-            |row| row.get::<_, bool>(0),
-        ).optional()?;
+                params![
+                    call.id.to_string(),
+                    grant.account.db(),
+                    call.device.to_string(),
+                    route.node.to_string(),
+                    route.generation.to_string(),
+                    route.fence
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
         let Some(metered) = meter else {
             return Ok(false);
         };
@@ -116,7 +117,11 @@ impl Db {
             if let Some(consumed) = consumed {
                 crate::usage::settle(&tx, grant.account, call.id, consumed)?;
             }
-            let phase = if call.outcome_uncertain { "uncertain" } else { "settled" };
+            let phase = if call.outcome_uncertain {
+                "uncertain"
+            } else {
+                "settled"
+            };
             ensure!(
                 tx.execute(
                     "UPDATE aic_cluster.dispatches SET phase=?2,settled_at=clock_timestamp()
@@ -150,32 +155,48 @@ impl Db {
         ).optional()?.is_some() {
             return Ok(false);
         }
-        let meter = tx.query_row(
-            "SELECT metered FROM aic_cluster.dispatches WHERE id=?1 AND account_id=?2
+        let meter = tx
+            .query_row(
+                "SELECT metered FROM aic_cluster.dispatches WHERE id=?1 AND account_id=?2
                AND device_id=?3 AND node_id=?4 AND generation=?5 AND fence=?6
                AND phase='admitted' FOR UPDATE",
-            params![id.to_string(), account.db(), device.to_string(), route.node.to_string(),
-                route.generation.to_string(), route.fence],
-            |row| row.get::<_,bool>(0),
-        ).optional()?;
-        let Some(metered) = meter else { return Ok(false); };
+                params![
+                    id.to_string(),
+                    account.db(),
+                    device.to_string(),
+                    route.node.to_string(),
+                    route.generation.to_string(),
+                    route.fence
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        let Some(metered) = meter else {
+            return Ok(false);
+        };
         let mut call = tx.query_row(
             "SELECT record_json,id,device_id,created,status FROM remote_calls
              WHERE id=?1 AND account_id=?2 AND device_id=?3",
-            params![id.to_string(),account.db(),device.to_string()],
+            params![id.to_string(), account.db(), device.to_string()],
             Self::read_call,
         )?;
-        ensure!(call.ephemeral_result && !call.terminal(),"invalid orphan call metadata");
+        ensure!(
+            call.ephemeral_result && !call.terminal(),
+            "invalid orphan call metadata"
+        );
         call.interrupt();
-        Self::save_call_sql(&tx,account,&call)?;
+        Self::save_call_sql(&tx, account, &call)?;
         if metered {
-            crate::usage::settle(&tx,account,id,false)?;
+            crate::usage::settle(&tx, account, id, false)?;
         }
-        ensure!(tx.execute(
-            "UPDATE aic_cluster.dispatches SET phase='uncertain',settled_at=clock_timestamp()
+        ensure!(
+            tx.execute(
+                "UPDATE aic_cluster.dispatches SET phase='uncertain',settled_at=clock_timestamp()
              WHERE id=?1 AND phase='admitted'",
-            [id.to_string()],
-        )?==1,"orphan dispatch changed");
+                [id.to_string()],
+            )? == 1,
+            "orphan dispatch changed"
+        );
         tx.commit()?;
         Ok(true)
     }
@@ -186,15 +207,22 @@ impl Db {
 // with a concurrent DELETE/revocation on another process. No bearer
 // credential is copied or written during this check.
 fn family_live(conn: &Connection, grant: &TransferGrant) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT t.family FROM aic_auth.auth_tokens t JOIN aic_auth.tenant_oauth_subjects s
+    Ok(conn
+        .query_row(
+            "SELECT t.family FROM aic_auth.auth_tokens t JOIN aic_auth.tenant_oauth_subjects s
           ON s.subject=t.oauth_subject AND s.account_id=t.account_id
          WHERE t.account_id=?1 AND t.client_id=?2 AND t.family=?3
            AND t.kind IN(0,1) AND t.expires>floor(extract(epoch from clock_timestamp()))
          ORDER BY t.kind LIMIT 1 FOR SHARE OF t",
-        params![grant.account.db(), grant.client_id.as_str(), grant.family.to_string()],
-        |row| row.get::<_, String>(0),
-    ).optional()?.is_some())
+            params![
+                grant.account.db(),
+                grant.client_id.as_str(),
+                grant.family.to_string()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some())
 }
 
 fn route_live(
@@ -215,11 +243,15 @@ fn route_live(
     if phase.as_deref() != Some("ready") && (new_work || phase.as_deref() != Some("draining")) {
         return Ok(false);
     }
-    if conn.query_row(
-        "SELECT id FROM devices WHERE id=?1 AND account_id=?2 AND revoked=0 FOR UPDATE",
-        [device.as_str(), account.as_str()],
-        |row| row.get::<_, String>(0),
-    ).optional()?.is_none() {
+    if conn
+        .query_row(
+            "SELECT id FROM devices WHERE id=?1 AND account_id=?2 AND revoked=0 FOR UPDATE",
+            [device.as_str(), account.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_none()
+    {
         return Ok(false);
     }
     Ok(conn.query_row(

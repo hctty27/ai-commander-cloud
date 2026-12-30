@@ -68,15 +68,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-      # Development candidate only: print the exact formatter patch before
-      # tests so formatting cannot hide independent runtime failures. The
-      # final check still rejects a modified tree, and this step is removed
-      # once the candidate is formatted and committed.
-      - name: Print candidate formatter patch
-        if: github.head_ref == 'feat/cluster-foundation'
-        run: |
-          cargo fmt --all
-          git diff -- src/storage.rs src/storage src/db.rs src/cluster_calls.rs
       - name: Check formatting and run Cloud tests
         run: |
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/cloud-metadata.json"
@@ -162,9 +153,6 @@ jobs:
           ! python3 .github/scripts/activate_agent.py activate --platform windows --version v0.3.10 --bundle "$d/channel.tar.gz" --root "$d/releases"
           test ! -e "$d/releases/windows"
 
-      - name: Require committed Rust formatting
-        if: github.head_ref == 'feat/cluster-foundation'
-        run: git diff --exit-code -- src/storage.rs src/storage src/db.rs src/cluster_calls.rs
 
 
   frontend:
