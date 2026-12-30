@@ -436,10 +436,29 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 path='/signin/callback?'+urllib.parse.urlencode({'state':op['state'],'code':nonce})
                 st,_,h=peer_req(path,headers={'Cookie':flow+'; '+B})
                 check('cluster account link callback preserves exact local account',st==303 and h['Location']=='/?linked=google' and session(B)['authenticated'] and session(A)['authenticated'])
+                def replace_sealed_node(which,expected):
+                    # Only this disposable fixture's exact sealed process
+                    # can be replaced. Ports and trusted TLS identity stay
+                    # fixed; the new registry incarnation has a fresh ID.
+                    global proc,peer,a_socket,b_socket
+                    assert gateway and which in ('a','b')
+                    old,old_socket,bind=(proc,a_socket,addr) if which=='a' else (peer,b_socket,f'127.0.0.1:{peer_port}')
+                    status=control(old_socket,'status')
+                    assert status['node']==expected and status['phase']=='sealed' and old.poll() is None,status
+                    stop(old)
+                    new_socket=td/f'{which}-replacement.sock'
+                    new=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(new_socket)},bind)
+                    if which=='a':proc,a_socket=new,new_socket
+                    else:peer,b_socket=new,new_socket
+                    new_status=control(new_socket,'status')
+                    assert new_status['node']!=expected and new_status['ready'],new_status
+                    gateway.wait(which,'UP')
+                    return new_status
                 from cluster_route_matrix import execute as cluster_execute
                 cluster_execute(req,peer_req,lambda:peer,stop,
                                 issuer,resource,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,client,check,
-                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req)
+                                lambda op,peer=None:control(a_socket,op,peer),lambda op,peer=None:control(b_socket,op,peer),gateway,gateway_req,
+                                replace_sealed_node if gateway else None)
             finally:
                 if gateway:gateway.close()
                 if peer.poll() is None:stop(peer)

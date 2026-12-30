@@ -3,7 +3,7 @@ All credentials and files are disposable; only the synthetic fixture calls this.
 """
 import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
-def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None):
+def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -61,6 +61,45 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             ready(req,device)
             ready(peer_req,device)
+            if gateway:
+                assert replace_node is not None
+                # A fresh native session has no cached user results or
+                # transfer status leases. Exercise both real replacements
+                # without shortening any production TTL. The busy-work
+                # proof later exercises the same operator on live handles.
+                before=(prefix/'os-user-pair.json').read_bytes()
+                pid=agent.pid
+                def roll(label,source,dest,status_source,status_dest):
+                    old=status_source('status');other=status_dest('status')
+                    assert old['connections']==1 and other['connections']==0,(old,other)
+                    check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
+                    gateway.wait(source,'DOWN');gateway.wait(dest,'UP')
+                    check(f'{label}: permit exact idle handoff',status_source('handoff',other['node'])['ok'])
+                    until=time.monotonic()+30
+                    while time.monotonic()<until:
+                        src=status_source('status');dst=status_dest('status')
+                        if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0:break
+                        time.sleep(.15)
+                    check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
+                    until=time.monotonic()+15
+                    while time.monotonic()<until:
+                        finished=status_source('finish',other['node'])
+                        if finished['ok']:break
+                        time.sleep(.2)
+                    assert finished['ok'] and finished['phase']=='sealed',finished
+                    fresh=replace_node(source,old['node'])
+                    check(f'{label}: exact sealed process replaced by ready incarnation',fresh['node']!=old['node'] and fresh['ready'] and status_dest('status')['connections']==1)
+                # Also cancel a real drain before any handoff is admitted.
+                a=control_a('status');b=control_b('status')
+                check('cancel proof starts drain on connected A',control_a('begin',b['node'])['ok'])
+                gateway.wait('a','DOWN')
+                back=control_a('cancel',b['node'])
+                gateway.wait('a','UP')
+                check('cancel restores A without changing native connection',back['ok'] and back['ready'] and back['connections']==1 and agent.pid==pid and agent.poll() is None)
+                roll('rolling A to B','a','b',control_a,control_b)
+                roll('rolling B to replacement A','b','a',control_b,control_a)
+                ready(gateway_req,device)
+                check('full A-B-A replacement preserves pairing and same native process',agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before and control_a('status')['connections']==1 and control_b('status')['connections']==0)
             # A separate disposable pairing issued by B is polled and
             # approved through A. Original PKCE, tenant and one-time proofs
             # remain mandatory and no device credential is logged.
