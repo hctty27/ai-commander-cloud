@@ -176,6 +176,18 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         return all(actor_tool(node, action, {'transferId': value['transfer_id']}, token).get('isError', False)
                    for node in (0, 1) for action in ('file_transfer_status', 'cancel_file_transfer'))
 
+    def cancel_ready(value,node,token,fields):
+        # A ready download deliberately retains a non-migratable spool and
+        # permits further Range reads. Once this fixture has finished every
+        # byte assertion, use the exact actor to close its own ready lease;
+        # never force a cluster guard or rely on expiry during later drain.
+        result=actor_tool(node,'cancel_file_transfer',{'transferId':value['transfer_id']},token)
+        assert not result.get('isError',False)
+        closed=json.loads(result['content'][0]['text'])
+        assert closed['phase']=='cancelled'
+        for ingress in (0,1):
+            denies_bytes(ingress,value,False,fields+[('Range','bytes=0-255')])
+
     def owner_used():
         result = actor_tool(0, 'get_monthly_usage', {}, owner)
         assert not result.get('isError', False)
@@ -285,6 +297,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                   if all(x[2] for x in samples) else 'unavailable',flush=True)
         check('32 MiB cross-node shared and personal HTTP download each exact SHA in matched samples',
               all(len(x)==samples_count for x in timings.values()))
+        fresh_access()
+        cancel_ready(personal,1,owner,[('Authorization',personal['authorization_header'])])
+        check('fixture closes its completed personal benchmark download and old link no longer serves bytes',True)
     # Local-only Python harness selection, never passed to the Cloud child.
     # The full hosted matrix always runs all security assertions and 3 samples.
     if os.environ.get('AIC_TEST_HTTP_BENCHMARK_ONLY')=='1':
@@ -296,6 +311,8 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         dl=grant(0,b_device,large,'download_device_file',main[0])
         phase(dl,'ready',1)
         benchmark(dl,large,total,[],1)
+        fresh_access()
+        cancel_ready(dl,1,member,headers(dl))
         return
 
     # Model the exact legacy v0.5.0 registry writer, not a running old
@@ -358,6 +375,8 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         legacy_live('ready')
         check('mixed legacy registry preserves actual personal cross-node raw download',
               code == 200 and body == legacy_payload)
+        cancel_ready(personal,0,owner,[('Authorization',personal['authorization_header'])])
+        check('fixture closes exact personal legacy-registry ready download before later drain',True)
         renew_legacy()
         mixed_copy()
         legacy_live('ready')
@@ -422,12 +441,14 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 response=old_conn.getresponse();assert response.status==200 and response.read(65536)==legacy_payload
             finally:old_conn.close()
             check('actual legacy ingress preserves personal raw download',True)
+            cancel_ready(personal,0,owner,[('Authorization',personal['authorization_header'])])
+            check('fixture closes exact old-ingress personal ready download before old peer drain',True)
             mixed_copy(old_req,'actual')
         check('actual v0.5.0 peer sealed by its own operator before new grants resume',
               query(f"SELECT phase FROM aic_cluster.nodes WHERE id='{old_id}'")=='stopped')
         # The previously admitted download was never replayed or mutated.
         # Cancel exact lease after old peer retires, then new actual grants.
-        actor_tool(0,'cancel_file_transfer',{'transferId':existing['transfer_id']})
+        cancel_ready(existing,0,member,headers(existing))
 
     # Both nodes host distinct real native devices. A has two consent epochs;
     # omitting spaceId MUST be denied, not guessed by the ingress.
@@ -736,3 +757,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
           a_device in listing(req, owner) and b_device in listing(peer_req, owner)
           and main[0] in {s['id'] for s in listing(req, member)[a_device]['shared_spaces']}
           and sibling_space[0] in {s['id'] for s in listing(peer_req, member)[a_device]['shared_spaces']})
+    fresh_access()
+    for value,_ in retained:
+        cancel_ready(value,0,member,headers(value))
+    check('fixture closes completed independent shared ready downloads before later rolling handoff',True)

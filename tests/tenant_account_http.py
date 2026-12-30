@@ -938,7 +938,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             after=introspect(next_access)
             check('long-running fixture rotates short access token, preserves exact durable family and account',
                   after['active'] and all(after.get(key)==expected.get(key) for key in keys)
-                  and clients(owner)[client]['grant_families']==before and next_refresh!=refresh_token)
+                  and clients(owner)[client]['grant_families']==before and next_refresh!=refresh_token
+                  and next_access!=token and not introspect(token)['active'])
+            print('Synthetic fixture access renewal: previously active',bool(current.get('active')),
+                  'prior seconds remaining',max(0,current.get('exp',0)-int(time.time())),flush=True)
             return next_access,next_refresh
         def revoke_client(cs,csrf,client,origin=issuer):
             return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
@@ -1020,7 +1023,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check(backend+' actual shared invitation delivery preserves verified database transaction',True)
         check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
         anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
-        if pg_url:scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
+        if pg_url:
+            oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
+            A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,240)
+            scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'PostgreSQL migrated registry',scalable_clients)
+            A2,A2refresh=renew_fixture_access(A2,A2refresh,shared,A,ai,240)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         if pg_url and os.environ.get('AIC_TEST_RUNTIME_FAMILY')=='1':
@@ -1046,12 +1053,30 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
 
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
-            same_member_family=exchange(B,shared)[0] if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1' else None
+            # The real PG migration/pagination + routed provider matrix can
+            # legitimately exceed the normal short token TTL. Refresh only
+            # at logical operation boundaries using the original durable
+            # OAuth family; never change TTL or replay a failed operation.
+            same_member_family,same_member_refresh=(exchange(B,shared) if os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1' else (None,None))
+            sibling_identity=introspect(same_member_family) if same_member_family else None
+            relay_families=[
+                [A2,A2refresh,shared,A,ai],
+                [Btoken,Brefresh,shared,B,bi],
+                [onlyToken,onlyRefresh,onlyB,B,only_identity],
+            ]
             if same_member_family:
-                primary,sibling=introspect(Btoken),introspect(same_member_family)
-                assert primary['active'] and sibling['active'] and same_member_family!=Btoken
-                assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
+                primary=introspect(Btoken)
+                assert primary['active'] and sibling_identity['active'] and same_member_family!=Btoken
+                assert all(primary[k]==sibling_identity[k] for k in ('account_id','client_id','sub','aud'))
+                relay_families.append([same_member_family,same_member_refresh,shared,B,sibling_identity])
+            def renew_relay_access(include_sibling=True):
+                for row in relay_families[:4 if include_sibling else 3]:
+                    row[0],row[1]=renew_fixture_access(*row,240)
+                return tuple(row[0] for row in relay_families)+(None,)*(4-len(relay_families))
+            A2,Btoken,onlyToken,same_member_family=renew_relay_access()
+            oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,renew_access=renew_relay_access)
+            (A2,A2refresh),(Btoken,Brefresh),(onlyToken,onlyRefresh)=(tuple(row[:2]) for row in relay_families[:3])
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':

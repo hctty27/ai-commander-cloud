@@ -113,11 +113,20 @@ with sync_playwright() as p:
  page.locator('#pair-approve').click();page.get_by_text('设备已授权，正在等待连接。',exact=True).wait_for()
  page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
- page.set_viewport_size({'width':390,'height':844})
- assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ def assert_mobile_layout(width,height):
+  page.set_viewport_size({'width':width,'height':height})
+  # set_viewport_size changes the CSS viewport before the async matchMedia
+  # callback has mounted the Vue mobile shell. Assert the new actual shell
+  # first, then check its settled exact width; inspecting the old desktop
+  # DOM here races a legitimate responsive render on faster CI browsers.
+  expect(page.locator('.mobile-shell')).to_have_count(1)
+  expect(page.locator('.desktop-shell')).to_have_count(0)
+  expect(page.locator('html')).to_have_attribute('lang','zh-CN')
+  page.wait_for_function('(width) => innerWidth === width && document.documentElement.scrollWidth === width',arg=width,timeout=3000)
+  assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ assert_mobile_layout(390,844)
  page.screenshot(path='aic-dashboard-zh-mobile.png',full_page=True)
- page.set_viewport_size({'width':320,'height':700})
- assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ assert_mobile_layout(320,700)
  page.locator('[data-console-nav=devices]').click()
  native_dialogs=[]
  page.on('dialog', lambda dialog:(native_dialogs.append(dialog.message),dialog.dismiss()))
