@@ -10,6 +10,7 @@ import pty
 import re
 import select
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -156,10 +157,18 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
     assert binary.is_relative_to(workspace) or binary.is_relative_to(runner)
     assert binary.is_file() and share_email and str(uuid.UUID(owner_account_id))==owner_account_id
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    sudo = shutil.which('sudo')
-    assert sudo and subprocess.check_output([sudo, '-n', '--', '/usr/bin/id', '-u'], text=True, timeout=10).strip() == '0'
-    python = '/usr/bin/python3'
-    assert pathlib.Path(python).is_file()
+    def trusted_system_binary(name):
+        path=pathlib.Path(name).resolve()
+        assert path.is_relative_to('/usr/bin') and stat.S_ISREG(path.stat().st_mode)
+        for part in (path,*path.parents):
+            metadata=part.lstat()
+            assert metadata.st_uid==0 and metadata.st_mode&0o022==0 and not stat.S_ISLNK(metadata.st_mode)
+        return str(path)
+    sudo=trusted_system_binary('/usr/bin/sudo')
+    python=trusted_system_binary('/usr/bin/python3')
+    trusted_system_binary('/usr/bin/env')
+    trusted_system_binary('/usr/bin/id')
+    assert subprocess.check_output([sudo, '-n', '--', '/usr/bin/id', '-u'], text=True, timeout=10).strip() == '0'
     ah = {'Cookie': A, 'Origin': issuer, 'X-AIC-CSRF': Acsrf}
     bh = {'Cookie': B, 'Origin': issuer, 'X-AIC-CSRF': Bcsrf}
     env = {k: v for k, v in os.environ.items() if not k.startswith('AIC_')} | {
@@ -223,12 +232,24 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
                 return codes[0].decode()
         raise AssertionError('isolated native pairing code unavailable')
 
-    def approve(process):
+    def approve(process, root_mode=False):
         code = pair_code(process)
-        assert req('/device/verify', obj={'user_code': code}, headers=ah)[0] == 200
-        assert req('/device/approve', obj={'user_code': code}, headers=bh)[0] == 404
-        assert req('/device/approve', obj={'user_code': code}, headers=ah)[0] == 200
+        mode='full_linux_root_v1' if root_mode else 'full_current_account_v1'
+        st, verification, _=req('/device/verify', obj={'user_code': code}, headers=ah)
+        assert st == 200 and verification['requested_access']==mode
+        payload={'user_code': code}
+        if root_mode:
+            payload['requested_access']=mode
+        assert req('/device/approve', obj=payload, headers=bh)[0] == 404
+        if root_mode:
+            check('root pairing cannot be approved with omitted or ordinary account scope',
+                  req('/device/approve', obj={'user_code':code}, headers=ah)[0]==400 and
+                  req('/device/approve', obj={'user_code':code,'requested_access':'full_current_account_v1'}, headers=ah)[0]==400)
+        st, approved, _=req('/device/approve', obj=payload, headers=ah)
+        assert st==200 and approved=={'approved':True,'requested_access':mode}
         process.communicate(timeout=25); assert process.returncode == 0
+        if root_mode:
+            check('owner explicitly approves actual native root scope, never foreign or ordinary scope',True)
 
     with tempfile.TemporaryDirectory(prefix='aic-root-shared-fixture-', dir=runner) as td:
         parent = pathlib.Path(td).resolve()
@@ -249,7 +270,7 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
         shares = []
 
         def helper(action, *args):
-            p = subprocess.run([sudo, '-n', '--', python, '-c', ROOT_HELPER, str(parent), str(os.getuid()),
+            p = subprocess.run([sudo, '-n', '--', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', python, '-I', '-c', ROOT_HELPER, str(parent), str(os.getuid()),
                                 str(binary), action, *map(str, args)], capture_output=True, text=True, timeout=30)
             assert p.returncode == 0, 'exact root fixture helper failed: ' + action
             return p.stdout.strip()
@@ -257,7 +278,7 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
         def launch_root(name, program, args, locale='C', **kwargs):
             p = subprocess.Popen([sudo, '-n', '--', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin',
                                   'HOME=' + str(root), 'LC_ALL=' + locale, 'LANG=' + locale, 'AIC_TLS_CA=' + str(ca),
-                                  'AIC_TEST_SHARED_SPACE=1', python, '-c', ROOT_LAUNCH, str(parent),
+                                  'AIC_TEST_SHARED_SPACE=1', python, '-I', '-c', ROOT_LAUNCH, str(parent),
                                   str(os.getuid()), str(binary), digest, name, str(program), *map(str, args)], **kwargs)
             root_processes.append((name, p))
             return p
@@ -334,7 +355,7 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
             assert p.returncode == 0, 'actual UID0 installation refused'
             pair = launch_root('pair', exe, ['remote', '--pair-os-user', '--prefix', prefix],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-            approve(pair)
+            approve(pair, root_mode=True)
             device = helper('receipt')
             uuid.UUID(device); devices.append(device)
             runtime = launch_root('runtime', exe, ['remote', '--run-os-user', '--prefix', prefix],
