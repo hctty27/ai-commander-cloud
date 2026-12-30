@@ -1,0 +1,21 @@
+name: Isolated native HAProxy fixture diagnostic
+on:
+  push:
+    branches: [test/v051-isolated-fixture-haproxy]
+permissions:
+  contents: read
+concurrency:
+  group: v051-isolated-fixture-haproxy-diagnostic
+  cancel-in-progress: true
+jobs:
+  gateway-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact staged official HAProxy in sealed Cloud guest with canonical TLS backends
+        env:
+          AIC_TEST_CLUSTER_GATEWAY: "1"
+        run: bash .github/scripts/test_shared_attachment_routed.sh python3 tests/gateway_native_diagnostic.py
