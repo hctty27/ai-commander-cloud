@@ -126,26 +126,52 @@ impl Runtime {
     }
 
     pub(crate) async fn configure_peer_data(
-        &self, addr: std::net::SocketAddr, issuer: &str, ca: &std::path::Path,
+        &self,
+        addr: std::net::SocketAddr,
+        issuer: &str,
+        ca: &std::path::Path,
     ) -> Result<()> {
-        ensure!(super::data::private_endpoint(addr), "invalid cluster data address");
+        ensure!(
+            super::data::private_endpoint(addr),
+            "invalid cluster data address"
+        );
         let peer = super::data::PeerData::new(issuer, ca)?;
-        ensure!(self.controller.actor().call(move |r| r.publish_http_endpoint(addr)).await?,
-            "cluster data endpoint registration refused");
-        self.peer_data.set(peer).map_err(|_| anyhow::anyhow!("cluster data already configured"))?;
+        ensure!(
+            self.controller
+                .actor()
+                .call(move |r| r.publish_http_endpoint(addr))
+                .await?,
+            "cluster data endpoint registration refused"
+        );
+        self.peer_data
+            .set(peer)
+            .map_err(|_| anyhow::anyhow!("cluster data already configured"))?;
         Ok(())
     }
 
-    pub(crate) async fn transfer_data_owner(&self, id: Uuid) -> Result<Option<(Uuid, std::net::SocketAddr)>> {
-        self.controller.actor().call(move |r| r.transfer_data_owner(id)).await
+    pub(crate) async fn transfer_data_owner(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, std::net::SocketAddr)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.transfer_data_owner(id))
+            .await
     }
 
     pub(crate) async fn forward_transfer_data(
-        &self, addr: std::net::SocketAddr, request: axum::http::Request<axum::body::Body>,
+        &self,
+        addr: std::net::SocketAddr,
+        request: axum::http::Request<axum::body::Body>,
     ) -> Result<axum::http::Response<axum::body::Body>> {
-        let guard = self.admit(Work::Transfer).ok_or_else(|| anyhow::anyhow!("cluster data ingress unavailable"))?;
-        self.peer_data.get().ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
-            .forward(addr, request, guard).await
+        let guard = self
+            .admit(Work::Transfer)
+            .ok_or_else(|| anyhow::anyhow!("cluster data ingress unavailable"))?;
+        self.peer_data
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("cluster data plane unavailable"))?
+            .forward(addr, request, guard)
+            .await
     }
 
     pub(crate) fn transport_ready(&self) -> bool {

@@ -104,7 +104,10 @@ pub(super) async fn route(
         if owner.0 == cluster.node() {
             return next.run(req).await;
         }
-        return cluster.forward_transfer_data(owner.1, req).await.unwrap_or_else(|_| unavailable());
+        return cluster
+            .forward_transfer_data(owner.1, req)
+            .await
+            .unwrap_or_else(|_| unavailable());
     }
     // Only these exact issuer routes participate; never buffer uploads,
     // WebSockets, relay RPCs or other arbitrary requests.

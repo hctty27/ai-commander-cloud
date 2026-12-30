@@ -490,8 +490,11 @@ impl NamedServer {
                 .await?;
                 // The fixture and future operator-provisioned private TLS
                 // peer plane use the same canonical issuer certificate.
-                let peer_ca = std::env::var_os("AIC_TLS_CA").context("cluster fixture TLS CA unavailable")?;
-                runtime.configure_peer_data(self.addr, &self.origin, std::path::Path::new(&peer_ca)).await?;
+                let peer_ca =
+                    std::env::var_os("AIC_TLS_CA").context("cluster fixture TLS CA unavailable")?;
+                runtime
+                    .configure_peer_data(self.addr, &self.origin, std::path::Path::new(&peer_ca))
+                    .await?;
                 crate::relay::Relay::persistent_cluster_tenant(relay_db)?
                     .with_cluster(std::sync::Arc::new(runtime))?
             } else {
