@@ -39,6 +39,15 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+# Docker's host network is not this fixture's Cloud namespace. Stage the
+# approved image bytes before network isolation, then execute HAProxy as the
+# ordinary guest UID in the same namespace as the two real Cloud servers.
+test -z "${AIC_TEST_GATEWAY_NATIVE_ROOT+x}"
+gateway_native=
+if [[ "${AIC_TEST_CLUSTER_GATEWAY:-}" == 1 ]]; then
+  gateway_native="$fixture/haproxy-native"
+  bash .github/scripts/stage_fixture_haproxy.sh "$gateway_native"
+fi
 test ! -L /etc/netns
 if [[ ! -d /etc/netns ]]; then
   sudo -n mkdir /etc/netns
@@ -137,6 +146,9 @@ while IFS= read -r name; do
       test_env+=("$name=${!name}");;
   esac
 done < <(compgen -e)
+if [[ -n "$gateway_native" ]]; then
+  test_env+=("AIC_TEST_GATEWAY_NATIVE_ROOT=$gateway_native")
+fi
 sudo -n ip netns exec "$cloud" sudo -n -u "#$(id -u)" -- env \
   "${test_env[@]}" AIC_TEST_SHARED_ATTACHMENT=1 AIC_SHARED_ATTACHMENT_FIXTURE_DIR="$fixture" \
   SSL_CERT_FILE="$fixture/provider-ca.pem" PYTHONDONTWRITEBYTECODE=1 GITHUB_ACTIONS=true "$@"

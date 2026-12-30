@@ -294,11 +294,31 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
                     cancel_share()
                     wait(lambda:space[0] not in {s['id'] for s in listing(peer_req,member_token).get(a_device,{}).get('shared_spaces',[])})
                 return space[0],revoke,cleanup
-            attachment_execute(start=lambda token,name,args:rpc(peer_req,token,name,args),
-                status=lambda token,name,args:rpc(req,token,name,args),
-                member=member_token,owner=owner_token,other_family=member_sibling,
-                device=a_device,root=a_root,primary=main[0],sibling=sibling_space[0],
-                create_revocable=create_revocable_attachment,check=check)
+            # Use a dedicated real same-account/client OAuth family for the
+            # active provider-body revoke. Keep member_sibling untouched for
+            # the subsequent distributed handle/rolling handoff proofs.
+            assert new_http_family is not None
+            provider_family,_,revoke_provider_family,inspect_provider_family=new_http_family()
+            primary_identity=inspect_provider_family(member_token)
+            extra_identity=inspect_provider_family(provider_family)
+            assert provider_family not in (member_token,member_sibling) and primary_identity['active'] and extra_identity['active']
+            assert all(primary_identity[k]==extra_identity[k] for k in ('account_id','client_id','sub','aud'))
+            def revoke_exact_provider_family():
+                revoke_provider_family()
+                assert not inspect_provider_family(provider_family)['active']
+                assert inspect_provider_family(member_token)['active'] and inspect_provider_family(member_sibling)['active']
+            try:
+                attachment_execute(start=lambda token,name,args:rpc(peer_req,token,name,args),
+                    status=lambda token,name,args:rpc(req,token,name,args),
+                    member=member_token,owner=owner_token,other_family=provider_family,
+                    device=a_device,root=a_root,primary=main[0],sibling=sibling_space[0],
+                    create_revocable=create_revocable_attachment,check=check,
+                    revoke_other_family=revoke_exact_provider_family)
+                check('cross-node provider family revoked while original member and sibling families remain active',
+                    not inspect_provider_family(provider_family)['active'] and inspect_provider_family(member_token)['active']
+                    and inspect_provider_family(member_sibling)['active'])
+            finally:
+                revoke_provider_family()
         if renew_tokens: owner_token,_,member_token,member_sibling=renew_tokens(240)
         provider_denied = a_root / 'cluster-shared-provider-private-denied.bin'
         check('shared provider private URL denied without target mutation',
