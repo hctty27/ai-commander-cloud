@@ -818,7 +818,10 @@ fn gemini_callback(url: &Url) -> bool {
         return false;
     }
     let path = url.path();
-    let Some(id) = path.strip_prefix("/r/").or_else(|| path.strip_prefix("/a/")) else {
+    let Some(id) = path
+        .strip_prefix("/r/")
+        .or_else(|| path.strip_prefix("/a/"))
+    else {
         return false;
     };
     !id.is_empty()
