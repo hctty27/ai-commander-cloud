@@ -17,6 +17,7 @@ pub mod relay;
 mod resources;
 #[allow(dead_code)]
 mod shared_spaces;
+mod shared_space_http;
 mod storage;
 pub mod support;
 mod tenant_migration;

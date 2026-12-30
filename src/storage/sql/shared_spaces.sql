@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS shared_space_audit(
     space_id TEXT NOT NULL REFERENCES shared_spaces(id),
     actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
     target_account_id TEXT REFERENCES local_accounts(id),
-    action TEXT NOT NULL CHECK(action IN ('create','invite','accept','remove','revoke_invite')),
+    action TEXT NOT NULL CHECK(action IN ('create','invite','accept','remove','revoke_invite','leave')),
     created BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shared_space_audit_space ON shared_space_audit(space_id,created,id);

@@ -303,6 +303,27 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('explicit verification sets password',account('/account/verify',{'token':signup,'password':password})[:2]==(200,{'completed':True}))
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
+        space_path='/account/shared-spaces'
+        check('shared spaces requires browser authentication',req(space_path)[0]==403)
+        check('shared space creation requires CSRF',account(space_path,{'name':'Wrong'},cs=A,csrf='wrong')[0]==403)
+        st,b,_=account(space_path,{'name':'Synthetic shared space'},cs=A,csrf=currentA['csrf']);assert st==200
+        space=b['id']
+        check('new shared space visible only to owner',req(space_path,headers={'Cookie':A})[1]['spaces'][0]['id']==space and req(space_path,headers={'Cookie':B})[1]['spaces']==[])
+        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200 and not b['sent']
+        invitation=b['token']
+        check('mail invitation cannot be used by other browser account',account(space_path+'/accept',{'token':invitation},cs=A,csrf=currentA['csrf'])[0]==404)
+        check('exact verified email can consume single-use shared invitation',account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/accept',{'token':invitation},cs=B,csrf=bcsrf)[0]==404)
+        check('member can see shared space but cannot invite',req(space_path,headers={'Cookie':B})[1]['spaces'][0]['role']=='member' and account(space_path+'/'+space+'/invite',{'email':email},cs=B,csrf=bcsrf)[0]==404)
+        st,b,_=req(space_path+'/'+space+'/members',headers={'Cookie':A});assert st==200
+        member_id=b['members'][0]['account_id'];assert b['members'][0]['email']==email
+        check('member cannot read private member email directory',req(space_path+'/'+space+'/members',headers={'Cookie':B})[0]==404)
+        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        pending=b['token']
+        check('owner removes member and revokes outstanding invitation',account(space_path+'/'+space+'/remove',{'account_id':member_id},cs=A,csrf=currentA['csrf'])[0]==200 and req(space_path,headers={'Cookie':B})[1]['spaces']==[] and account(space_path+'/accept',{'token':pending},cs=B,csrf=bcsrf)[0]==404)
+        check('owner cannot leave his own space',account(space_path+'/'+space+'/leave',{},cs=A,csrf=currentA['csrf'])[0]==404)
+        st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
+        check('new invitation creates new membership and member may leave',account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+
         check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
         # Real named HTTPS sessions + exact cookies, synthetic expiry only.
         # GET is read-only; only the same-origin CSRF-gated POST extends the

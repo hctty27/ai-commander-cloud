@@ -10,10 +10,25 @@ use uuid::Uuid;
 
 const INVITE_SECONDS: i64 = 900;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Role {
     Owner,
     Member,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct SpaceSummary {
+    id: Uuid,
+    name: String,
+    role: Role,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct MemberSummary {
+    account_id: Uuid,
+    email: Option<String>,
+    joined: i64,
 }
 
 pub(crate) struct SharedSpaces<'a> {
@@ -31,6 +46,10 @@ impl<'a> SharedSpaces<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch(include_str!("storage/sql/shared_spaces.sql"))?;
         Ok(Self { conn })
+    }
+
+    pub(crate) fn initialized(conn: &'a Connection) -> Self {
+        Self { conn }
     }
 
     fn audit(
@@ -91,6 +110,42 @@ impl<'a> SharedSpaces<'a> {
             |r| r.get(0),
         )?;
         Ok(member.then_some(Role::Member))
+    }
+
+    pub(crate) fn list(&self, actor: AccountId) -> Result<Vec<SpaceSummary>> {
+        self.conn.prepare(
+            "SELECT id,name,'owner' AS role FROM shared_spaces WHERE owner_account_id=?1
+             UNION ALL
+             SELECT s.id,s.name,'member' AS role FROM shared_space_members m
+             JOIN shared_spaces s ON s.id=m.space_id WHERE m.account_id=?1
+             ORDER BY name,id",
+        )?.query_map([actor.db()], |r| {
+            let role: String = r.get(2)?;
+            Ok(SpaceSummary {
+                id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                name: r.get(1)?,
+                role: if role == "owner" { Role::Owner } else { Role::Member },
+            })
+        })?.collect()
+    }
+
+    pub(crate) fn members(&self, space: Uuid, actor: AccountId) -> Result<Option<Vec<MemberSummary>>> {
+        // Only the owner is entitled to see verified member email addresses.
+        if !Self::owner(self.conn, space, actor)? {
+            return Ok(None);
+        }
+        let rows = self.conn.prepare(
+            "SELECT m.account_id,e.email,m.joined FROM shared_space_members m
+             LEFT JOIN local_account_mail e ON e.account_id=m.account_id
+             WHERE m.space_id=?1 ORDER BY m.joined,m.account_id",
+        )?.query_map([space.to_string()], |r| {
+            Ok(MemberSummary {
+                account_id: AccountId::from_db(&r.get::<_, String>(0)?)?.as_uuid(),
+                email: r.get(1)?,
+                joined: r.get(2)?,
+            })
+        })?.collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
     }
 
     // Raw token is returned once, never stored; no live mail is sent here.
@@ -176,6 +231,26 @@ impl<'a> SharedSpaces<'a> {
         Ok(Some(space))
     }
 
+    pub(crate) fn leave(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
+        // Owner cannot leave without transferring ownership (not supported).
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let changed = tx.execute(
+            "DELETE FROM shared_space_members WHERE space_id=?1 AND account_id=?2",
+            params![space.to_string(), actor.db()],
+        )? == 1;
+        if changed {
+            tx.execute(
+                "UPDATE shared_space_invites SET revoked=?1 WHERE space_id=?2
+                 AND consumed IS NULL AND revoked IS NULL
+                 AND email IN (SELECT email FROM local_account_mail WHERE account_id=?3)",
+                params![now, space.to_string(), actor.db()],
+            )?;
+            Self::audit(&tx, space, actor, Some(actor), "leave", now)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub(crate) fn remove(
         &self,
         space: Uuid,
@@ -232,6 +307,9 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert_eq!(store.accept(member, &token, 11)?, Some(space));
     assert!(store.accept(member, &token, 12)?.is_none());
     assert_eq!(store.role(space, member)?, Some(Role::Member));
+    assert_eq!(store.members(space, owner)?.unwrap().len(), 1);
+    assert!(store.members(space, member)?.is_none());
+    assert_eq!(store.list(member)?.len(), 1);
     let token2 = store.invite(two, owner, &mail, 10)?.unwrap();
     assert_eq!(store.accept(member, &token2, 12)?, Some(two));
     let pending = store.invite(space, owner, &mail, 13)?.unwrap();
@@ -240,6 +318,9 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.accept(member, &pending, 16)?.is_none());
     assert!(store.role(space, member)?.is_none());
     assert_eq!(store.role(two, member)?, Some(Role::Member));
+    assert!(store.leave(two, member, 17)?);
+    assert!(store.role(two, member)?.is_none());
+    assert!(!store.leave(two, owner, 17)?);
     let expired = store.invite(space, owner, &mail, 20)?.unwrap();
     assert!(store.accept(member, &expired, 920)?.is_none());
     assert_eq!(store.role(space, owner)?, Some(Role::Owner));

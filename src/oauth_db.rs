@@ -191,6 +191,7 @@ impl AuthDb {
         ready.verify_auth(&self.conn)?;
         // Establish full credential schema before accepting listener.
         AccountStore::open(&mut self.conn)?;
+        crate::shared_spaces::SharedSpaces::new(&self.conn)?;
         self.tenant = Some(ready.clone());
         Ok(ready)
     }
@@ -212,6 +213,14 @@ impl AuthDb {
         );
         Ok(())
     }
+    pub(crate) fn with_shared_spaces<R>(
+        &self,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
+    ) -> Result<R> {
+        self.checked_tenant()?;
+        f(&crate::shared_spaces::SharedSpaces::initialized(&self.conn))
+    }
+
     pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
         self.checked_tenant()?;
         self.conn.query_row(

@@ -89,6 +89,10 @@ const AUTH: &[(&str, &[&str])] = &[
         "local_account_limits",
         &["bucket", "subject", "window", "n", "expires"],
     ),
+    ("shared_spaces", &["id", "owner_account_id", "name", "created", "epoch"]),
+    ("shared_space_members", &["space_id", "account_id", "joined", "epoch"]),
+    ("shared_space_invites", &["token_hash", "space_id", "email", "created", "expires", "consumed", "revoked"]),
+    ("shared_space_audit", &["id", "space_id", "actor_account_id", "target_account_id", "action", "created"]),
 ];
 const RELAY: &[(&str, &[&str])] = &[
     ("relay_identity", &["id", "identity"]),
@@ -223,6 +227,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     }
     if relay && !actual.iter().any(|v| v.starts_with("account_usage_")) {
         expected.retain(|v| !v.starts_with("account_usage_"));
+    }
+    if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
+        expected.retain(|v| !v.starts_with("shared_space"));
     }
     ensure!(actual == expected, "unsupported/missing SQLite tables");
     if relay {
@@ -414,6 +421,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_account_base.sql"),
                 include_str!("sql/tenant_auth_tables.sql"),
                 include_str!("sql/account_schema.sql"),
+                include_str!("sql/shared_spaces.sql"),
                 "DELETE FROM account_credential_schema;",
             ],
             include_str!("sql/tenant_auth_constraints.sql"),
@@ -438,7 +446,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     }
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
-            || table.starts_with("account_usage_"))
+            || table.starts_with("account_usage_") || table.starts_with("shared_space"))
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
                 .exists([*table])?

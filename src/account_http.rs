@@ -585,4 +585,5 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/clients", get(authorized_clients))
         .route("/account/clients/revoke", post(revoke_client))
         .route("/account/clients/extend", post(extend_client))
+        .merge(crate::shared_space_http::routes())
 }

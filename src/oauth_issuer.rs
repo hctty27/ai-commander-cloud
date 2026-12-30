@@ -1132,6 +1132,31 @@ impl AuthorizationServer {
     pub(crate) fn browser_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         self.browser_auth(h).map(|auth| auth.principal)
     }
+    pub(crate) fn shared_spaces_action<R>(
+        &self,
+        h: &HeaderMap,
+        mutation: bool,
+        f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>, AccountId) -> Result<R>,
+    ) -> Result<Option<R>> {
+        // Reauthenticate under the same issuer lock as account mutations.
+        let i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        if mutation {
+            let mut values = h.get_all("x-aic-csrf").iter();
+            let valid = values.next().and_then(|v| v.to_str().ok())
+                .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+                && values.next().is_none();
+            if !same_origin(self, h) || !valid {
+                return Ok(None);
+            }
+        }
+        let db = i.tokens.db.as_ref().context("tenant store unavailable")?
+            .lock().map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        db.with_shared_spaces(|s| f(s, auth.principal.account_id())).map(Some)
+    }
+
     pub(crate) fn browser_post_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         if !same_origin(self, h) {
             return None;
