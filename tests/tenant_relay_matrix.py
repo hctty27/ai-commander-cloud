@@ -495,6 +495,65 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     [x['id'] for x in filtered_name[0]['shared_spaces']]==[second[0]])
                 check('ambiguous multiple-space handle request requires exact space selector',
                     tool(Btoken,'list_sessions',{'deviceId':a}).get('isError',False))
+                # Actual relay copy on independent native endpoints. Use small
+                # synthetic binary and exact selected spaces, not real devices.
+                source_a=ar/'shared-copy-source.bin';source_b=br/'owned-copy-source.bin'
+                source_a.write_bytes(os.urandom(2*1024*1024+71));source_b.write_bytes(os.urandom(1024*1024+17))
+                def copy_args(src_id,src,dst_id,dst,src_space=None,dst_space=None):
+                    args={'sourceDeviceId':src_id,'sourcePath':str(src),'destinationDeviceId':dst_id,'destinationPath':str(dst)}
+                    if src_space:args['sourceSpaceId']=src_space
+                    if dst_space:args['destinationSpaceId']=dst_space
+                    return args
+                def shared_copy(args,src,dst):
+                    result=tool(Btoken,'copy_device_file',args)
+                    assert not result.get('isError',False),'delegated copy refused'
+                    transfer=json.loads(message(result));tid=transfer['transfer_id']
+                    assert tool(A2,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                    assert tool(A2,'cancel_file_transfer',{'transferId':tid}).get('isError',False)
+                    if other_member_token:
+                        assert tool(other_member_token,'file_transfer_status',{'transferId':tid}).get('isError',False)
+                        assert tool(other_member_token,'cancel_file_transfer',{'transferId':tid}).get('isError',False)
+                    deadline=time.monotonic()+40
+                    while time.monotonic()<deadline:
+                        status=tool(Btoken,'file_transfer_status',{'transferId':tid})
+                        assert not status.get('isError',False),'exact delegated status failed'
+                        status=json.loads(message(status))
+                        if status['phase']=='completed':
+                            assert status['transport']=='relay' and dst.read_bytes()==src.read_bytes()
+                            assert status['sha256']==hashlib.sha256(src.read_bytes()).hexdigest()
+                            return tid
+                        assert status['phase'] not in ('failed','cancelled','interrupted'),status['phase']
+                        time.sleep(.1)
+                    raise AssertionError('delegated copy did not finish')
+                check('ambiguous delegated source is rejected without side effect',
+                    tool(Btoken,'copy_device_file',copy_args(a,source_a,b,br/'ambiguous-copy.bin')).get('isError',False) and not (br/'ambiguous-copy.bin').exists())
+                copy_out=br/'shared-to-owned.bin'
+                outbound=shared_copy(copy_args(a,source_a,b,copy_out,src_space=first[0]),source_a,copy_out)
+                check('actual shared to owned binary relay copy verified SHA and exact actor',copy_out.exists())
+                copy_in=ar/'owned-to-shared.bin'
+                shared_copy(copy_args(b,source_b,a,copy_in,dst_space=second[0]),source_b,copy_in)
+                check('actual owned to shared binary relay copy verified SHA',copy_in.exists())
+                c,cr,sc,cp,rc=create('C-shared-copy',Aheaders,Bheaders,A2)
+                st,additional,_=req(second[2],obj={'device_id':c},headers=Aheaders);assert st==200
+                confirm_local(cr);await_condition(lambda:c in listing(Btoken))
+                copy_double=cr/'shared-double.bin'
+                shared_copy(copy_args(a,source_a,c,copy_double,first[0],second[0]),source_a,copy_double)
+                check('actual two independently shared devices relay copy verified SHA',copy_double.exists())
+                def transfer_audit_complete(space,device,operation):
+                    st,audit,_=req(space[1]+'/audit',headers=Aheaders)
+                    return st==200 and any(row['actor_account_id']==space[4] and row['device_id']==device and
+                        row['tool']==operation and row['outcome']=='completed' and
+                        set(row)=={'id','actor_account_id','device_id','tool','outcome','created'} for row in audit['rows'])
+                await_condition(lambda:transfer_audit_complete(first,a,'copy_device_file.source') and
+                    transfer_audit_complete(second,c,'copy_device_file.destination'))
+                check('shared copy audit uses real member identity and distinct endpoint role without file bytes',
+                    transfer_audit_complete(first,a,'copy_device_file.source') and
+                    transfer_audit_complete(second,c,'copy_device_file.destination'))
+
+                assert req(second[2]+'/cancel',obj={'device_id':c,'share_epoch':additional['share_epoch']},headers=Aheaders)[0]==200
+                assert req('/device/revoke',obj={'device_id':c},headers=Aheaders)[0]==200
+                cp.terminate();cp.wait(timeout=10)
+                await_condition(lambda:c not in listing(Btoken))
                 second_pid=good(second[0],'start_process',{'command':'cat','timeout_ms':100})['structuredContent']['pid']
                 check('same actor can retain independent native handle namespaces for two spaces',
                     first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
@@ -502,6 +561,142 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('cross-space delegated process and search handles are denied',
                     scoped(second[0],'read_process_output',{'pid':first_pid,'timeout_ms':100}).get('isError',False) and
                     scoped(second[0],'get_more_search_results',{'sessionId':search_id}).get('isError',False))
+                # Revoke a separate exact shared membership after actual binary
+                # data reached the destination stage. The other two spaces and
+                # owner/member personal connections must remain usable.
+                revoke_space=create_share('Synthetic transfer revoke fixture')
+                confirm_local(ar)
+                await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
+                big=ar/'shared-revoke-source.bin'
+                with big.open('wb') as f:f.truncate(256*1024*1024+43)
+                target=br/'shared-revoke-target.bin'
+                started=tool(Btoken,'copy_device_file',copy_args(a,big,b,target,src_space=revoke_space[0]))
+                assert not started.get('isError',False)
+                mid=json.loads(message(started))['transfer_id']
+                observed_data=False
+                deadline=time.monotonic()+100
+                while time.monotonic()<deadline:
+                    state=tool(Btoken,'file_transfer_status',{'transferId':mid})
+                    assert not state.get('isError',False)
+                    state=json.loads(message(state))
+                    if state['phase']=='transferring' and 0<state['bytes_transferred']<state['size']:
+                        observed_data=True;break
+                    assert state['phase'] not in ('completed','failed','cancelled','interrupted'),state['phase']
+                    time.sleep(.05)
+                assert observed_data,'fixture did not reach active staged write'
+                assert req(revoke_space[1]+'/remove',obj={'account_id':revoke_space[4]},headers=Aheaders)[0]==200
+                check('shared transfer member revocation removes status and cancel authority',
+                    tool(Btoken,'file_transfer_status',{'transferId':mid}).get('isError',False) and
+                    tool(Btoken,'cancel_file_transfer',{'transferId':mid}).get('isError',False))
+                assert not target.exists()
+                await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==2)
+                check('revoked active shared transfer preserves unrelated owner and sibling spaces',
+                    first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
+                    alive(first_pid) and alive(second_pid) and a in listing(A2) and b in listing(Btoken) and not target.exists())
+                assert req(revoke_space[2]+'/cancel',obj={'device_id':a,'share_epoch':revoke_space[3]},headers=Aheaders)[0]==200
+                # Exercise destination-side revocation during the actual
+                # Cloud Finish phase (native hashes staged bytes before commit).
+                # Never expose a successful result to the revoked actor, and
+                # distinguish a possible already-completed atomic commit from
+                # an uncommitted partial file. No replay or destination deletion.
+                finish_space=create_share('Synthetic transfer finish revoke')
+                confirm_local(ar)
+                await_condition(lambda:len(listing(Btoken)[a]['shared_spaces'])==3)
+                finish_source=br/'shared-finish-source.bin'
+                with finish_source.open('wb') as f:f.truncate(256*1024*1024+91)
+                finish_target=ar/'shared-finish-target.bin'
+                finish_started=tool(Btoken,'copy_device_file',copy_args(b,finish_source,a,finish_target,dst_space=finish_space[0]))
+                assert not finish_started.get('isError',False)
+                finish_id=json.loads(message(finish_started))['transfer_id']
+                deadline=time.monotonic()+100
+                seen_finish=False
+                while time.monotonic()<deadline:
+                    state=tool(Btoken,'file_transfer_status',{'transferId':finish_id})
+                    assert not state.get('isError',False)
+                    state=json.loads(message(state))
+                    if state['phase']=='finishing':
+                        seen_finish=True;break
+                    assert state['phase'] not in ('completed','failed','cancelled','interrupted'),state['phase']
+                    time.sleep(.05)
+                assert seen_finish,'fixture did not reach exact Finish phase'
+                assert req(finish_space[1]+'/remove',obj={'account_id':finish_space[4]},headers=Aheaders)[0]==200
+                check('member removed while destination Finish in flight cannot observe status or replay cancellation',
+                    tool(Btoken,'file_transfer_status',{'transferId':finish_id}).get('isError',False) and
+                    tool(Btoken,'cancel_file_transfer',{'transferId':finish_id}).get('isError',False))
+                # Ordinary same-device call queues behind final exact cleanup.
+                # Existing sibling contexts must be preserved through the hash.
+                check('destination Finish revoke preserves unrelated shared handles and personal device scopes',
+                    first_pid in owned_pids(first[0]) and second_pid in owned_pids(second[0]) and
+                    alive(first_pid) and alive(second_pid) and a in listing(A2) and b in listing(Btoken))
+                def hash_file(path):
+                    digest=hashlib.sha256()
+                    with path.open('rb') as f:
+                        while chunk:=f.read(1024*1024):digest.update(chunk)
+                    return digest.hexdigest()
+                # If native atomic rename won the race before revocation,
+                # the owner may observe one complete file, not a partial or
+                # replayed result. Cloud never returns success to old member.
+                check('Finish revocation never leaves a partial committed destination',
+                    not finish_target.exists() or
+                    (finish_target.stat().st_size==finish_source.stat().st_size and hash_file(finish_target)==hash_file(finish_source)))
+                assert req(finish_space[2]+'/cancel',obj={'device_id':a,'share_epoch':finish_space[3]},headers=Aheaders)[0]==200
+                # Delegated resource continuation is exact to the negotiated
+                # native family, not merely the same OS device or account.
+                stream_sample=ar/'shared-stream-sample.txt'
+                stream_sample.write_text('shared stream fixture marker\n'*1000)
+                stream_args={'path':str(stream_sample),'streaming':True,'byteLength':4096}
+                stream_first=good(first[0],'read_file',stream_args)['structuredContent']
+                first_cursor=stream_first['nextCursor']
+                check('shared native streamed file first page returns exact cursor and offset',
+                    bool(first_cursor) and stream_first['byteOffset']==0)
+                if other_member_token:
+                    foreign_cursor=unpack_shared(other_member_token,scoped(first[0],'read_file',stream_args|{'cursor':first_cursor},other_member_token))
+                    check('another OAuth client cannot consume shared file cursor',foreign_cursor.get('isError',False))
+                stream_next=good(first[0],'read_file',stream_args|{'cursor':first_cursor})['structuredContent']
+                check('same member and exact space continues streamed native file at next byte offset',
+                    stream_next['byteOffset']==4096 and bool(stream_next['nextCursor']))
+                first_cursor=stream_next['nextCursor']
+
+                stream_search_root=ar/'shared-stream-search'
+                stream_search_root.mkdir()
+                for n in range(3):
+                    (stream_search_root/f'stream-hit-{n}.txt').write_text('synthetic fixture')
+                stream_search=good(first[0],'start_search',{
+                    'path':str(stream_search_root),'pattern':'stream-hit',
+                    'searchType':'files','streaming':True,
+                })['structuredContent']['sessionId']
+                def search_page(space,search,offset=0,token=Btoken):
+                    return good(space,'get_more_search_results',{
+                        'sessionId':search,'offset':offset,'ackOffset':offset,'length':1,
+                    },token)['structuredContent']
+                first_page={}
+                def first_search_ready():
+                    first_page.update(search_page(first[0],stream_search))
+                    return first_page.get('nextOffset',0)>0
+                await_condition(first_search_ready,seconds=10)
+                search_offset=first_page['nextOffset']
+                if other_member_token:
+                    foreign_search=unpack_shared(other_member_token,scoped(first[0],'get_more_search_results',{
+                        'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                    },other_member_token))
+                    check('other OAuth client cannot continue shared streaming search',foreign_search.get('isError',False))
+                next_page={}
+                def next_search_ready():
+                    next_page.update(search_page(first[0],stream_search,search_offset))
+                    return next_page.get('nextOffset',0)>search_offset
+                await_condition(next_search_ready,seconds=10)
+                check('exact shared family acknowledges and continues native streaming search',
+                    next_page['streaming'] is True and next_page['nextOffset']>search_offset)
+                search_offset=next_page['nextOffset']
+                cross_cursor=unpack_shared(Btoken,scoped(second[0],'read_file',stream_args|{'cursor':first_cursor}))
+                cross_search=unpack_shared(Btoken,scoped(second[0],'get_more_search_results',{
+                    'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                }))
+                check('different shared space cannot consume native cursor or streaming search continuation',
+                    cross_cursor.get('isError',False) and cross_search.get('isError',False))
+                sibling_stream=good(second[0],'read_file',stream_args)['structuredContent']
+                sibling_cursor=sibling_stream['nextCursor']
+                assert sibling_cursor and sibling_cursor!=first_cursor
                 # Remove first membership during a real foreground invocation.
                 # This path is synthetic and only writes a disposable marker.
                 from concurrent.futures import ThreadPoolExecutor
@@ -518,6 +713,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('member removal stops first space background process without sibling impact',
                     not alive(first_pid) and alive(second_pid) and second_pid in owned_pids(second[0]))
 
+                revoked_cursor=unpack_shared(Btoken,scoped(first[0],'read_file',stream_args|{'cursor':first_cursor}))
+                revoked_search=unpack_shared(Btoken,scoped(first[0],'get_more_search_results',{
+                    'sessionId':stream_search,'offset':search_offset,'ackOffset':search_offset,'length':1,
+                }))
+                sibling_next=good(second[0],'read_file',stream_args|{'cursor':sibling_cursor})['structuredContent']
+                check('revoking one shared membership denies its streaming handles but preserves sibling cursor',
+                    revoked_cursor.get('isError',False) and revoked_search.get('isError',False)
+                    and sibling_next['byteOffset']==4096 and bool(sibling_next['nextCursor']))
+                sibling_cursor=sibling_next['nextCursor']
                 remaining=listing(Btoken).get(a,{})
                 check('exact membership removal preserves independent shared space listing',
                     [x['id'] for x in remaining.get('shared_spaces',[])]==[second[0]])
@@ -537,6 +741,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     a not in listing(Btoken) and b in listing(Btoken) and a in listing(A2) and
                     tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False) and
                     sa in message(complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))))
+                check('device-share withdrawal denies remaining streaming continuation',
+                    unpack_shared(Btoken,scoped(second[0],'read_file',stream_args|{'cursor':sibling_cursor})).get('isError',False))
                 def revoked_local():
                     try:
                         saved=json.loads((ar/'installed'/'shared-space-receipts.json').read_text())
@@ -667,8 +873,11 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 st,rows,_=req('/audit',headers=owner)
                 account_key='A' if owner==Aheaders else 'B'
                 other_key='B' if account_key=='A' else 'A'
-                allowed={None,own}|prior_audit_devices[account_key]
-                denied={other}|prior_audit_devices[other_key]
+                # Every expected historical row belongs to an independently
+                # paired synthetic device whose exact immutable owner was
+                # checked by create(); never derive allowlists from audit output.
+                allowed={None}|{did for exact_owner,did in devices if exact_owner==owner}|prior_audit_devices[account_key]
+                denied={did for exact_owner,did in devices if exact_owner==foreign}|prior_audit_devices[other_key]
                 assert allowed.isdisjoint(denied)
                 check('durable browser audit contains only own device',st==200 and isinstance(rows,list) and all(row.get('device') in allowed and row.get('device') not in denied for row in rows) and any(row.get('device')==own for row in rows))
             # Explicit owner-only revoke terminates actual A session, never B

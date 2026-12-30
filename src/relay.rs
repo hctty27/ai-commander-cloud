@@ -271,6 +271,7 @@ struct Connection {
     // Ephemeral authenticated socket observation, not a self-reported IP.
     transfer_public_ip: Option<IpAddr>,
     transfer_extended: bool,
+    transfer_shared: bool,
     resource_streaming: bool,
     family_runtime: bool,
     shared: Option<shared_runtime::SharedConnection>,
@@ -4156,6 +4157,7 @@ async fn full_runtime_handshake(
     direct: bool,
     public_ip: Option<IpAddr>,
     extended: bool,
+    transfer_shared: bool,
     resource_streaming: bool,
     family_runtime: bool,
     share_runtime: bool,
@@ -4398,6 +4400,7 @@ async fn full_runtime_handshake(
             transfer_direct: direct,
             transfer_public_ip: public_ip,
             transfer_extended: extended,
+            transfer_shared,
             resource_streaming,
             family_runtime,
             shared: share_runtime.then(|| shared_runtime::SharedConnection::new(shared_tx)),
@@ -4531,6 +4534,8 @@ async fn agent(
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
         let share_runtime = family_runtime && shared_runtime::negotiated(&h);
+        let transfer_shared =
+            transfers && extended && share_runtime && file_transfer::shared_negotiated(&h);
         let frame_max = if share_runtime {
             ai_commander_protocol::runtime_family::FAMILY_DATA_MAX_FRAME + 4096
         } else if family_runtime {
@@ -4556,6 +4561,7 @@ async fn agent(
                     direct,
                     public_ip,
                     extended,
+                    transfer_shared,
                     resource_streaming,
                     family_runtime,
                     share_runtime,
@@ -4574,6 +4580,9 @@ async fn agent(
         }
         if share_runtime {
             shared_runtime::advertise(&mut response);
+        }
+        if transfer_shared {
+            file_transfer::advertise_shared(&mut response);
         }
         if update_busy {
             response.headers_mut().insert(
@@ -4713,6 +4722,7 @@ async fn agent_conn(
                         transfer_direct: false,
                         transfer_public_ip: None,
                         transfer_extended: false,
+                        transfer_shared: false,
                         resource_streaming: false,
                         family_runtime: false,
                         shared: None,
@@ -4840,6 +4850,7 @@ async fn full_runtime_conn(
                     last_heard = Instant::now();
                     if socket.send(Message::Pong(p)).await.is_err() { recoverable=true; break; }
                 }
+                Some(Ok(Message::Text(text))) if share_runtime && shared_session.control_text(text.as_bytes()).ok()==Some(true) => last_heard=Instant::now(),
                 Some(Ok(Message::Text(text))) if families.as_mut().is_some_and(|session| session.control_text(text.as_bytes()).ok()==Some(true)) => last_heard=Instant::now(),
                 None | Some(Err(_)) => { recoverable=true; break; }
                 Some(Ok(Message::Close(close))) => { recoverable=runtime_family::retryable_close(&close); break; }
@@ -4856,7 +4867,7 @@ async fn full_runtime_conn(
                 }
                 if share_runtime {
                     let (Some(session),Scope::Tenant(owner))=(families.as_mut(),scope)else{break;};
-                    if session.quiesce(&mut socket).await.is_err() {break;}
+                    if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() {break;}
                     if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
                     if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
                 }
@@ -4864,17 +4875,21 @@ async fn full_runtime_conn(
             },
             _ = share_maintenance.tick(), if share_runtime && shared_session.has_entries() => {
                 let Some(session)=families.as_mut() else{break;};
-                if session.quiesce(&mut socket).await.is_err(){break;}
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){break;}
                 if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
             },
             Some(dispatch)=transfer_rx.recv(), if prefer_transfer || rx.is_empty()=>{
                 prefer_transfer=false;
-                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(), &mut recoverable).await{
+                match file_transfer::execute_step(&s,&mut socket,&stamp,dispatch,&mut stop_rx,families.as_mut(),share_runtime.then_some(&mut shared_session), &mut recoverable).await{
                     Some(true)=>last_heard=Instant::now(),Some(false)=>{},None=>break,
                 }
             },
             Some(update) = update_rx.recv() => {
-                if let Some(session)=families.as_mut() { if session.quiesce(&mut socket).await.is_err() { break; } }
+                if let Some(session)=families.as_mut() {
+                    let ready=if share_runtime {shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await}
+                        else {session.quiesce(&mut socket).await};
+                    if ready.is_err(){break;}
+                }
                 let outcome = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => None,
@@ -4886,7 +4901,7 @@ async fn full_runtime_conn(
             }
             Some(call)=shared_rx.recv(), if share_runtime=>{
                 let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
-                if session.quiesce(&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
+                if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
                 let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
                 if shared_runtime::execute(&s,&mut socket,&stamp,&mut shared_session,call,sequence).await.is_err(){break;}
                 last_heard=Instant::now();
@@ -4903,6 +4918,7 @@ async fn full_runtime_conn(
                     continue;
                 }
                 let family_lease = if let Some(session)=families.as_mut() {
+                    if share_runtime && shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err() { break; }
                     match session.open(&s,&mut socket,&stamp,&dispatch.access).await {
                         Ok(Some(lease))=>Some(lease),
                         Ok(None)=>{ let _=dispatch.reply.send(DispatchReply::Refused(fail("runtime family unavailable or capacity exhausted; nothing ran"))); continue; }
@@ -7367,6 +7383,7 @@ mod dormant_client_binding_tests {
                         transfer_direct: false,
                         transfer_public_ip: None,
                         transfer_extended: false,
+                        transfer_shared: false,
                         resource_streaming: false,
                         family_runtime: false,
                         shared: None,
@@ -7578,6 +7595,7 @@ mod stale_wire_pending_tests {
                             transfer_direct: false,
                             transfer_public_ip: None,
                             transfer_extended: false,
+                            transfer_shared: false,
                             resource_streaming: false,
                             family_runtime: false,
                             shared: None,

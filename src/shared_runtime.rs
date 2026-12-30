@@ -58,7 +58,7 @@ impl SharedConnection {
             receipts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-    fn current(&self, consent: &SharedDeviceConsent) -> bool {
+    pub(super) fn current(&self, consent: &SharedDeviceConsent) -> bool {
         self.receipts
             .lock()
             .is_ok_and(|r| r.get(&consent.share_epoch) == Some(consent))
@@ -82,9 +82,10 @@ struct Selection {
     queue: mpsc::Sender<SharedCall>,
     stamp: FullRuntimeStamp,
     platform: Option<DevicePlatform>,
+    resource_streaming: bool,
 }
 
-fn exact_device<'a>(
+pub(super) fn exact_device<'a>(
     i: &'a Inner,
     owner: AccountId,
     stamp: &FullRuntimeStamp,
@@ -137,6 +138,7 @@ fn candidate_live(i: &Inner, c: &MemberDeviceAccess, admission: bool) -> Option<
         queue: shared.queue.clone(),
         stamp: stamp.clone(),
         platform: d.platform,
+        resource_streaming: d.conn.as_ref()?.resource_streaming,
     })
 }
 
@@ -395,6 +397,16 @@ pub(super) async fn maybe_call(
         || !full_runtime_tool(tool, &args)
     {
         return Some(fail("tool unavailable through shared-device authorization"));
+    }
+    // The flag is an immutable negotiated property of this exact generation.
+    // A member's arguments never negotiate it, and the native family kernel
+    // independently checks the same property on every invocation.
+    if crate::local_tool_catalog::requires_resource_streaming(tool, &args)
+        && !row.resource_streaming
+    {
+        return Some(fail(
+            "selected shared device does not support resource streaming; update the Agent",
+        ));
     }
     let bytes = serde_json::to_vec(&args).ok()?.len() as u64;
     let memory = match global_memory_budget()
@@ -861,6 +873,8 @@ struct SharedLease {
     renew_due: Instant,
     job_sequence: u64,
     renew_sequence: u64,
+    pending_renew: Option<(u64, Instant)>,
+    withdraw_sent: Option<Instant>,
     _memory: MemoryReservation,
 }
 impl SharedLease {
@@ -880,6 +894,161 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn has_entries(&self) -> bool {
         !self.entries.is_empty()
+    }
+
+    pub(super) fn has_pending_controls(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.pending_renew.is_some() || e.withdraw_sent.is_some())
+    }
+
+    /// Send shared family controls without consuming any transfer frame.
+    /// The caller must route exact acknowledgement envelopes to control_text.
+    pub(super) async fn drive(
+        &mut self,
+        s: &Relay,
+        socket: &mut WebSocket,
+        stamp: &FullRuntimeStamp,
+    ) -> Result<()> {
+        for entry in self.entries.values_mut() {
+            let now = Instant::now();
+            if let Some(sent) = entry.withdraw_sent {
+                ensure!(
+                    now.duration_since(sent) < Duration::from_secs(5),
+                    "shared withdrawal acknowledgement timed out"
+                );
+                continue;
+            }
+            if !entry.current(s, stamp) {
+                send_shared(
+                    socket,
+                    &entry.binding,
+                    Frame::Withdraw {
+                        lease: entry.lease.clone(),
+                    },
+                )
+                .await?;
+                entry.withdraw_sent = Some(now);
+                continue;
+            }
+            if let Some((_, sent)) = entry.pending_renew {
+                ensure!(
+                    now.duration_since(sent) < Duration::from_secs(5),
+                    "shared renewal acknowledgement timed out"
+                );
+                continue;
+            }
+            if now >= entry.renew_due {
+                let sequence = entry
+                    .renew_sequence
+                    .checked_add(1)
+                    .context("shared renewal sequence exhausted")?;
+                let frame = Frame::Renew {
+                    lease: entry.lease.clone(),
+                    renewal_sequence: sequence,
+                };
+                if send_authorized(
+                    s,
+                    socket,
+                    stamp,
+                    &entry.actor,
+                    &entry.access,
+                    &entry.binding,
+                    frame,
+                    None,
+                    |_| Ok(()),
+                )
+                .await?
+                {
+                    entry.pending_renew = Some((sequence, now));
+                } else {
+                    send_shared(
+                        socket,
+                        &entry.binding,
+                        Frame::Withdraw {
+                            lease: entry.lease.clone(),
+                        },
+                    )
+                    .await?;
+                    entry.withdraw_sent = Some(now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict demultiplexing: only previously issued shared lease controls
+    /// can be consumed here. Ordinary, transfer and consent frames are not
+    /// shared-control acknowledgements.
+    pub(super) fn control_text(&mut self, raw: &[u8]) -> Result<bool> {
+        let Ok(env) = parse_shared_runtime(raw) else {
+            return Ok(false);
+        };
+        let key = self
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.binding.lease_id == env.shared.lease_id)
+            .map(|(key, _)| key.clone())
+            .context("unknown shared control lease")?;
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .context("shared control disappeared")?;
+        ensure!(
+            entry.binding == env.shared,
+            "shared control identity changed"
+        );
+        match env.frame {
+            Frame::Renewed {
+                lease,
+                renewal_sequence,
+            } => {
+                let (seq, sent) = entry
+                    .pending_renew
+                    .take()
+                    .context("unsolicited shared renewal")?;
+                ensure!(
+                    lease == entry.lease && renewal_sequence == seq,
+                    "shared renewal acknowledgement mismatch"
+                );
+                entry.renew_sequence = seq;
+                if entry.withdraw_sent.is_none() {
+                    entry.expires = sent + SHARED_LEASE;
+                    entry.renew_due = sent + SHARED_RENEW;
+                }
+            }
+            Frame::Unavailable {
+                lease,
+                operation: FamilyOperation::Renew,
+                sequence: Some(echoed),
+            } => {
+                let (seq, _) = entry
+                    .pending_renew
+                    .take()
+                    .context("unsolicited shared renewal refusal")?;
+                ensure!(
+                    lease == entry.lease && echoed == seq,
+                    "shared renewal refusal mismatch"
+                );
+                entry.expires = Instant::now();
+            }
+            Frame::Withdrawn { lease }
+            | Frame::Unavailable {
+                lease,
+                operation: FamilyOperation::Withdraw,
+                sequence: None,
+            } => {
+                ensure!(
+                    lease == entry.lease
+                        && entry.withdraw_sent.is_some()
+                        && entry.pending_renew.is_none(),
+                    "shared withdrawal acknowledgement mismatch"
+                );
+                self.entries.remove(&key);
+            }
+            _ => anyhow::bail!("unexpected shared control acknowledgement"),
+        }
+        Ok(true)
     }
 
     /// No outstanding shared control responses escape this exchange. We
@@ -980,10 +1149,32 @@ impl Session {
             renew_due: opened_at + SHARED_RENEW,
             job_sequence: 0,
             renew_sequence: 0,
+            pending_renew: None,
+            withdraw_sent: None,
             _memory: memory,
         };
         refresh_entry(s, socket, stamp, entry, true).await
     }
+}
+
+/// Drain ordinary and shared controls before switching to a strict consent,
+/// job, or update exchange. Neither registry accepts the other's frames.
+pub(super) async fn quiesce_mixed(
+    owner: &mut runtime_family::Session,
+    shared: &mut Session,
+    socket: &mut WebSocket,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while owner.has_pending_controls() || shared.has_pending_controls() {
+        let raw = tokio::time::timeout_at(deadline, receive_text(socket)).await??;
+        if !shared.control_text(raw.as_bytes())? {
+            ensure!(
+                owner.control_text(raw.as_bytes())?,
+                "unexpected control frame before shared exchange"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A synchronous authorization fence at the exact socket admission point.
@@ -1074,6 +1265,10 @@ async fn refresh_entry(
     mut entry: SharedLease,
     for_call: bool,
 ) -> Result<Option<SharedLease>> {
+    ensure!(
+        entry.pending_renew.is_none() && entry.withdraw_sent.is_none(),
+        "shared control must be drained before synchronous exchange"
+    );
     if !entry.current(s, stamp) {
         close_lease(socket, &entry.binding, entry.lease, None).await?;
         return Ok(None);
