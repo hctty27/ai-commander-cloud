@@ -2,6 +2,7 @@
 //! A successful finish permits a separate operator stop; it never exits a
 //! process, kills a device, drops a socket, or migrates a live native handle.
 use crate::{
+    ingress::IngressDrain,
     relay::Relay,
     storage::{ClusterPhase, cluster_runtime::Runtime},
 };
@@ -76,7 +77,13 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
     Ok((listener, file))
 }
 
-async fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) -> Value {
+async fn status(
+    runtime: &Runtime,
+    relay: &Relay,
+    ingress: &IngressDrain,
+    peer: Option<Uuid>,
+    ok: bool,
+) -> Value {
     let state = runtime.snapshot();
     let phase = match state.phase {
         ClusterPhase::Starting => "starting",
@@ -89,7 +96,7 @@ async fn status(runtime: &Runtime, relay: &Relay, peer: Option<Uuid>, ok: bool) 
     let pending_handoffs = runtime.pending_handoffs().await.ok();
     let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
     json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,
-        "connections":state.active[0],"calls":state.active[1],"sessions":state.active[2],
+        "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"calls":state.active[1],"sessions":state.active[2],
         "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
 }
 
@@ -97,6 +104,7 @@ async fn request(
     socket: &mut UnixStream,
     runtime: &Runtime,
     relay: &Relay,
+    ingress: &IngressDrain,
     peer: &mut Option<Uuid>,
     finished: &mut bool,
 ) -> Result<()> {
@@ -113,6 +121,7 @@ async fn request(
         "invalid cluster control request"
     );
     let command: Command = serde_json::from_slice(&line)?;
+    let require_ingress_quiescence = matches!(&command, Command::Finish { .. });
     let ok = match command {
         Command::Status => true,
         Command::Begin { peer: target } => {
@@ -121,6 +130,7 @@ async fn request(
             } else if peer.is_some() || target.is_nil() || target == runtime.node() {
                 false
             } else if runtime.begin_drain(target).await.unwrap_or(false) {
+                ingress.begin();
                 *peer = Some(target);
                 true
             } else {
@@ -141,6 +151,7 @@ async fn request(
                 if relay.cluster_handoff_activity().0 == 0
                     && runtime.cancel_drain().await.unwrap_or(false)
                 {
+                    ingress.cancel();
                     *peer = None;
                     true
                 } else {
@@ -157,7 +168,7 @@ async fn request(
             if *peer != Some(target) {
                 false
             } else if *finished {
-                true
+                runtime.verify_seal_peer(target).await
             } else {
                 let state = runtime.snapshot();
                 let complete = matches!(state.phase, ClusterPhase::Draining | ClusterPhase::Sealed)
@@ -170,13 +181,26 @@ async fn request(
             }
         }
     };
-    let mut reply = serde_json::to_vec(&status(runtime, relay, *peer, ok).await)?;
+    // Keep accepting private peer TLS until all runtime and retained payload
+    // gates are sealed. An accepted response may still be draining in Hyper.
+    let ok = if *finished {
+        ingress.seal();
+        ok && (!require_ingress_quiescence || ingress.quiescent())
+    } else {
+        ok
+    };
+    let mut reply = serde_json::to_vec(&status(runtime, relay, ingress, *peer, ok).await)?;
     reply.push(b'\n');
     tokio::time::timeout(Duration::from_secs(2), socket.write_all(&reply)).await??;
     Ok(())
 }
 
-pub(crate) fn start(path: &Path, relay: Relay, runtime: Arc<Runtime>) -> Result<JoinHandle<()>> {
+pub(crate) fn start(
+    path: &Path,
+    relay: Relay,
+    runtime: Arc<Runtime>,
+    ingress: Arc<IngressDrain>,
+) -> Result<JoinHandle<()>> {
     let (listener, file) = bind(path)?;
     Ok(tokio::spawn(async move {
         let _file = file;
@@ -185,7 +209,15 @@ pub(crate) fn start(path: &Path, relay: Relay, runtime: Arc<Runtime>) -> Result<
         // Only the exact service UID can connect, and only one transition is
         // acted on at a time. Invalid requests never receive private details.
         while let Ok((mut socket, _)) = listener.accept().await {
-            let _ = request(&mut socket, &runtime, &relay, &mut peer, &mut finished).await;
+            let _ = request(
+                &mut socket,
+                &runtime,
+                &relay,
+                &ingress,
+                &mut peer,
+                &mut finished,
+            )
+            .await;
         }
     }))
 }

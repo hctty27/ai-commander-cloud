@@ -607,11 +607,20 @@ impl NamedServer {
         let (router, mut forwarders) = issuer
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
+        let ingress = self
+            .cluster_control
+            .as_ref()
+            .map(|_| crate::ingress::IngressDrain::new());
         if let Some(path) = &self.cluster_control {
             let runtime = control_relay
                 .cluster_runtime()
                 .context("cluster control runtime unavailable")?;
-            match crate::cluster_operator::start(path, control_relay, runtime) {
+            match crate::cluster_operator::start(
+                path,
+                control_relay,
+                runtime,
+                ingress.clone().expect("cluster control ingress"),
+            ) {
                 Ok(task) => forwarders.push(task),
                 Err(error) => {
                     for task in forwarders {
@@ -623,7 +632,16 @@ impl NamedServer {
         }
         drop(cluster_startup);
         let _web_watch = crate::relay::web_channel::start_from_env()?;
-        let served = if self.private_proxy {
+        let served = if let Some(ingress) = ingress {
+            crate::tls::serve_cluster(
+                router,
+                self.addr,
+                "AI Commander clustered named HTTPS on",
+                self.private_proxy,
+                ingress,
+            )
+            .await
+        } else if self.private_proxy {
             crate::tls::serve_named_private_proxy(
                 router,
                 self.addr,

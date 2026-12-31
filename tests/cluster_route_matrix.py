@@ -1,7 +1,7 @@
 """Actual two named HTTPS servers, one native Agent, PostgreSQL and TLS NATS.
 All credentials and files are disposable; only the synthetic fixture calls this.
 """
-import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
+import base64,hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,http.client,ssl,urllib.parse,shlex
 
 def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,owner,sibling,foreign,client,check,control_a,control_b,gateway=None,gateway_req=None,replace_node=None,share_email=None,member_sibling=None,renew_tokens=None,http_connections=None,new_http_family=None,old_cloud_peer=None,cloud_memory=None,inspect_access=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
@@ -89,26 +89,107 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 # proof later exercises the same operator on live handles.
                 before=(prefix/'os-user-pair.json').read_bytes()
                 pid=agent.pid
+                # Persistent HTTPS clients (including Cloudflare Tunnel) are
+                # pinned by TCP passthrough. Exercise the real HAProxy, not an
+                # urllib request that always sends Connection: close. No retry
+                # is permitted for an uncertain/non-idempotent operation.
+                persistent_ingress = hasattr(gateway, 'statuses') and 'ingress_connections' in control_a('status')
+                rolled_markers=[]
+                retained_roll_results=[]
+                roll_path=root/'rolling-markers.txt'
+                roll_path.write_text('')
+                def new_connection():
+                    parsed=urllib.parse.urlsplit(issuer)
+                    return http.client.HTTPSConnection(parsed.hostname, parsed.port, context=ssl.create_default_context(cafile=str(ca)), timeout=10)
+                def send_rpc(conn, token, tool, args, ident):
+                    body=json.dumps({'jsonrpc':'2.0','id':ident,'method':'tools/call','params':{'name':tool,'arguments':args}}).encode()
+                    conn.request('POST','/mcp',body=body,headers={'Content-Type':'application/json','Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+                def recv_rpc(conn, ident):
+                    response=conn.getresponse();raw=response.read().decode()
+                    assert response.status==200, (response.status,raw[:250])
+                    if raw.startswith('data: '):
+                        out=next(json.loads(x[6:]) for x in raw.splitlines() if x.startswith('data: ') and json.loads(x[6:]).get('id')==ident)
+                    else:out=json.loads(raw)
+                    assert out['id']==ident and 'result' in out,raw[:500]
+                    return out['result']
                 def roll(label,source,dest,status_source,status_dest):
                     old=status_source('status');other=status_dest('status')
                     assert old['connections']==1 and other['connections']==0,(old,other)
-                    check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
-                    gateway.wait(source,'DOWN');gateway.wait(dest,'UP')
-                    check(f'{label}: permit exact idle handoff',status_source('handoff',other['node'])['ok'])
-                    until=time.monotonic()+30
-                    while time.monotonic()<until:
-                        src=status_source('status');dst=status_dest('status')
-                        if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0:break
-                        time.sleep(.15)
-                    check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
-                    until=time.monotonic()+15
-                    while time.monotonic()<until:
-                        finished=status_source('finish',other['node'])
-                        if finished['ok']:break
-                        time.sleep(.2)
-                    assert finished['ok'] and finished['phase']=='sealed',finished
-                    fresh=replace_node(source,old['node'])
-                    check(f'{label}: exact sealed process replaced by ready incarnation',fresh['node']!=old['node'] and fresh['ready'] and status_dest('status')['connections']==1)
+                    idle=busy=None
+                    release_gate=None
+                    # Force deterministic source for both persistent TLS sockets,
+                    # then restore peer readiness before starting the drain.
+                    if persistent_ingress:
+                        gateway.admin_state(dest,'drain')
+                        try:
+                            idle=new_connection();send_rpc(idle,owner,'list_devices',{},710);assert not recv_rpc(idle,710).get('isError',False)
+                            assert idle.sock is not None,'fixture did not establish persistent HTTP/1 keep-alive'
+                            busy=new_connection();send_rpc(busy,sibling,'list_devices',{},711);assert not recv_rpc(busy,711).get('isError',False)
+                            assert busy.sock is not None
+                        finally:gateway.admin_state(dest,'ready')
+                        # Admit a native write once, with enough real running time
+                        # to overlap begin/handoff. This file is fixture-owned.
+                        token='planned-'+secrets.token_hex(10)
+                        release_gate=root/(token+'.release')
+                        command='while [ ! -f '+shlex.quote(str(release_gate))+' ]; do sleep 0.05; done; printf "%s\\n" '+shlex.quote(token)+' >> '+shlex.quote(str(roll_path))+' && printf %s '+shlex.quote(token)
+                        send_rpc(busy,sibling,'start_process',{'deviceId':device,'command':command,'timeout_ms':15000},712)
+                        until=time.monotonic()+6
+                        while time.monotonic()<until and status_source('status')['calls']==0:time.sleep(.03)
+                        assert status_source('status')['calls']>0,'in-flight write was not admitted before drain'
+                    try:
+                        check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
+                        gateway.wait(source,'DOWN');gateway.wait(dest,'UP')
+                        if persistent_ingress:
+                            # Idle old HTTP1 is retired by origin, not because
+                            # the fixture killed every TCP socket at the gateway.
+                            idle.sock.settimeout(8)
+                            assert idle.sock.recv(1)==b'', 'old idle TLS keep-alive remained pinned'
+                            check(f'{label}: old idle HTTP keep-alive retired at origin',True)
+                        check(f'{label}: permit exact idle handoff',status_source('handoff',other['node'])['ok'])
+                        if persistent_ingress:
+                            assert status_source('status')['calls']>0,'write did not overlap drain'
+                            release_gate.write_text('release\n')
+                            accepted=recv_rpc(busy,712)
+                            cid=accepted.get('structuredContent',{}).get('call_id')
+                            assert cid,'accepted long write should retain an exact deferred result'
+                            retained_roll_results.append((cid,token))
+                            accepted=completed(gateway_req,sibling,accepted)
+                            assert not accepted.get('isError',False) and token in json.dumps(accepted),accepted
+                            rolled_markers.append(token)
+                            check(f'{label}: accepted write response and native marker survive ingress retirement',roll_path.read_text().splitlines()==rolled_markers)
+                        until=time.monotonic()+30
+                        while time.monotonic()<until:
+                            src=status_source('status');dst=status_dest('status')
+                            if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0:break
+                            time.sleep(.15)
+                        check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
+                        if persistent_ingress:
+                            # New TLS reaches the survivor, including exact marker
+                            # output from the original accepted write. No replay.
+                            result=completed(gateway_req,sibling,rpc(gateway_req,sibling,'read_file',{'deviceId':device,'path':str(roll_path)}))
+                            check(f'{label}: new ingress read sees exact prior marker with no duplicate write',not result.get('isError',False) and all(x in json.dumps(result) for x in rolled_markers) and roll_path.read_text().splitlines()==rolled_markers)
+                        until=time.monotonic()+20
+                        while time.monotonic()<until:
+                            finished=status_source('finish',other['node'])
+                            if finished['ok']:break
+                            time.sleep(.2)
+                        assert finished['ok'] and finished['phase']=='sealed',finished
+                        if persistent_ingress:assert finished['ingress_quiescent'] and finished['ingress_connections']==0,finished
+                        fresh=replace_node(source,old['node'])
+                        check(f'{label}: exact sealed process replaced by ready incarnation',fresh['node']!=old['node'] and fresh['ready'] and status_dest('status')['connections']==1)
+                        if persistent_ingress:
+                            for cid,expected_marker in retained_roll_results:
+                                for ingress in (req,peer_req,gateway_req):
+                                    original=rpc(ingress,sibling,'get_tool_result',{'call_id':cid})
+                                    assert original['structuredContent']['status']=='completed' and expected_marker in json.dumps(original),original
+                                    for denied_token in (owner,foreign):
+                                        denied=rpc(ingress,denied_token,'get_tool_result',{'call_id':cid})
+                                        assert denied.get('isError',False) and expected_marker not in json.dumps(denied),denied
+                            check(f'{label}: original deferred result exact ID survives replacement across ingress and remains family isolated',True)
+                    finally:
+                        if release_gate and not release_gate.exists(): release_gate.write_text('release\n')
+                        if idle:idle.close()
+                        if busy:busy.close()
                 # Also cancel a real drain before any handoff is admitted.
                 a=control_a('status');b=control_b('status')
                 check('cancel proof starts drain on connected A',control_a('begin',b['node'])['ok'])
@@ -398,7 +479,18 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 while read.get('structuredContent',{}).get('status') in ('pending','executing') and time.monotonic()<until:
                     read=rpc(gateway_req,sibling,'get_tool_result',{'call_id':read['structuredContent']['call_id']})
                 check('new gateway request reaches B after actual handoff',not read.get('isError',False) and marker in read['content'][0]['text'])
-                check('old node retains still-live payload leases rather than forcing shutdown',not control_a('finish',b['node'])['ok'])
+                state=control_a('status')
+                finished=control_a('finish',b['node'])
+                if not persistent_ingress or state.get('retained_transfer_statuses') is None or state['retained_transfer_statuses']>0:
+                    check('old node retains non-migratable payload leases rather than forcing shutdown',not finished['ok'])
+                else:
+                    # A migrated result is not a reason to force the old node;
+                    # either explicit quiescent sealing succeeds or real retained
+                    # work remains visible and must finish naturally.
+                    if finished['ok']:
+                        check('eligible result handoff permits exact quiescent finish',finished['phase']=='sealed' and finished['ingress_quiescent'] and finished['connections']==0)
+                    else:
+                        check('unfinished sealed ingress or retained work remains an explicit stop blocker',not finished['ingress_quiescent'] or (finished['retained_results'] or 0)>0 or (finished['retained_transfer_statuses'] or 0)>0 or finished['retained_families']>0)
         finally:
             for process in (agent,pair,peer):
                 if process is not None and process.poll() is None:stop(process)

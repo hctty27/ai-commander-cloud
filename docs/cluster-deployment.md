@@ -116,19 +116,32 @@ connections, calls, sessions, transfers, flows and retained payloads. Use
 the ready second node's **actual current UUID** as `PEER_UUID`, not a service
 name and not a UUID copied before its last restart.
 
-1. Verify both versions use the same cluster protocol epoch and that the peer
-   has capacity. Run `docker exec ai-commander-01 /server cluster-control begin PEER_UUID`.
+1. Verify both versions use the same cluster protocol epoch, peer readiness and capacity.
    Mark gateway backend `cloud/cloud01` as `drain` via its owner-only HAProxy
-   admin socket. Verify new connections go to the ready peer and existing
-   connections are not killed.
+   admin socket **before** beginning origin drain, so reconnecting clients land
+   on the ready peer. Do not use `shutdown sessions server` or a forced health
+   transition that kills existing connections. Then run
+   `docker exec ai-commander-01 /server cluster-control begin PEER_UUID`.
+   Verify that new connections go to the ready peer. A TCP drain alone does not
+   migrate existing HTTPS connections: a newer Cloud incarnation retires idle
+   HTTP/1 keep-alive and HTTP/2 connections with protocol graceful shutdown
+   (GOAWAY), preserves already accepted requests and response bodies, and keeps
+   the private TLS listener reachable for authenticated peer data until sealing.
+   WebSocket/native sessions are separately guarded and are not forcibly closed.
 2. Run `docker exec ai-commander-01 /server cluster-control handoff PEER_UUID`.
    Eligible idle new Agents reconnect with their existing pairings; busy
    native processes, sessions, transfers, local authorization prompts and
    retained results must finish. Old Agents may require a normal manual
    disconnect/reconnect after their work completes; do not force-stop them.
 3. Check status and run `docker exec ai-commander-01 /server cluster-control finish PEER_UUID`.
-   Only an explicit successful `phase: sealed` with zero remaining work
-   permits an operator to stop and replace that container. The CLI itself
+   Only an explicit successful finish with `phase: sealed`, zero remaining work,
+   `ingress_connections: 0` and `ingress_quiescent: true` (newer nodes) permits an
+   operator to stop and replace that container. `ingress_retiring: true` means
+   old HTTP connections are retiring; it does not imply every body/stream has
+   finished. The sealed origin stops accepting transport connections and waits
+   for already accepted work to complete. A refusal after runtime sealing can
+   mean an existing response is still streaming: poll status and finish again;
+   do not stop the process or attempt cancellation after sealing. The CLI itself
    never stops a node or Agent. A refused or uncertain operation is not
    permission to stop it. Check status, or use `cancel PEER_UUID` before
    sealing and restore gateway readiness if the planned update must wait.
@@ -137,11 +150,26 @@ name and not a UUID copied before its last restart.
    Recheck TLS/readiness/current node UUID; restore the gateway backend to
    `ready`. Repeat for the other node using the new UUID.
 
+Mixed-version first rollout: a historical Cloud binary that has no
+`ingress_retiring` / `ingress_quiescent` fields does not implement origin-side
+connection retirement. During that node's first upgrade, drain HAProxy first,
+avoid beginning new work on an existing pinned connection, allow clients to
+reconnect normally, and use that binary's documented stop conditions. A stale
+HTTP/2 tunnel can stay pinned to an old origin until the transport reconnects;
+no new binary can retroactively make an old origin send GOAWAY. Do not describe
+this first mixed-version transition as interruption-free. Once both nodes run
+the new implementation, future planned rolls retire old connections at origin.
+
 Do not roll incompatible protocol epochs together. For an unexpectedly
 interrupted node, the system fences expired generations and reports uncertain
 non-idempotent outcomes rather than replaying commands or inventing results.
 A planned rolling update does not guarantee the survival of a crash, a
-network partition, or a forced container stop.
+network partition, or a forced container stop. An ordinary new tool request
+that has not passed authenticated admission may receive a documented no-effect
+refusal while a device is handing off; distinguish this from an unknown result
+of an admitted call. Never automatically repeat an operation with an uncertain
+outcome. Long-lived streams and native handles can postpone a planned seal;
+there is no arbitrary forced deadline for accepted work.
 
 ## Distribution and frontend
 
