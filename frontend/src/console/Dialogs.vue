@@ -335,7 +335,9 @@ async function enterCode() {
   pairCode.value?.focus()
 }
 async function submit() {
-  if (pending.value) return
+  // A background update dismisses the dialog synchronously. Ignore any
+  // queued duplicate activation before Vue removes the old confirm button.
+  if (!s.dialog || pending.value) return
   clearFieldError()
   const k = d.value.kind
   if (simpleInput.value && !['rename', 'client-alias'].includes(k) && !form.value.trim()) {

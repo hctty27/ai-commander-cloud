@@ -154,11 +154,15 @@ def test_focus_and_queue(browser,engine,scheme):
     for selector in ('[data-console-nav=devices]','[data-status=online]'):
         ele=page.locator(selector)
         ele.click()
-        expect(ele).to_be_focused()
+        # Safari/WebKit does not necessarily focus a button after pointer
+        # activation. Test the pointer style without requiring that behavior,
+        # then use real keyboard navigation to reach the exact same control.
         pointer=ele.evaluate(style_probe)
         assert pointer["visible"] is False,pointer
-        page.keyboard.press("Tab")
-        page.keyboard.press("Shift+Tab")
+        for _ in range(80):
+            page.keyboard.press("Tab")
+            if ele.evaluate("e=>document.activeElement===e"):
+                break
         expect(ele).to_be_focused()
         keys=ele.evaluate(style_probe)
         assert keys["visible"] and keys["shadow"]!=pointer["shadow"] and "inset" in keys["shadow"] and keys["outline"]=="none" and keys["radius"]>=6,(selector,pointer,keys)
