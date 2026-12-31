@@ -83,6 +83,12 @@ def check(browser,engine,origin,local,width,locale):
         direct=page.locator('#copy-client-command');direct.tap() if touch else direct.click()
         expect(direct).to_have_text('已复制' if zh else 'Copied')
         assert command in page.evaluate('window.__connectorCopied')
+        assert page.evaluate('window.__connectorCopied')==page.locator('.guide-command-box pre').text_content()
+        assert page.evaluate('''() => {
+            const command=getComputedStyle(document.querySelector('.guide-command-box'));
+            const address=getComputedStyle(document.querySelector('.endpoint-field'));
+            return ['backgroundImage','backgroundColor','borderColor','borderRadius','padding','gap'].every(k=>command[k]===address[k]);
+        }''')
         assert page.evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1')
     other=page.locator('[data-client-guide=other]');choose_client('other')
     assert page.locator('#copy-client-command').count()==0

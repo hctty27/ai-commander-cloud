@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
 import SpaceDetails from './SpaceDetails.vue'
+import SpaceActions from './SpaceActions.vue'
 import type { ConsoleState } from './state'
 const props = defineProps<{ s: ConsoleState }>()
 const spaceOptions = computed(() =>
@@ -56,15 +57,7 @@ const spaceOptions = computed(() =>
         :placeholder="s.t('No shared spaces', '没有共享空间')"
         :aria-label="s.t('Select space', '选择空间')"
       />
-      <button
-        v-if="s.space"
-        type="button"
-        class="icon-btn border space-picker-more"
-        :aria-label="s.t('Space actions', '空间操作') + ' ' + s.space.name"
-        @click="s.open('space-actions', { space: s.space })"
-      >
-        <Icon name="more" :size="17" />
-      </button>
+      <SpaceActions v-if="s.space" :s="s" :space="s.space" />
     </div>
     <SpaceDetails :s="s" />
   </section>

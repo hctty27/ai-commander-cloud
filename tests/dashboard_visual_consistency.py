@@ -251,9 +251,29 @@ def exercise(browser, width, height, locale, theme, touch=False):
     layout(page, prefix + "-spaces", touch)
     shot(page, prefix, "spaces")
     page.locator(".space-row-action").first.click()
+    page.locator(".space-actions-popover [role=menuitem]").first.click()
     expect(page.locator("dialog[open]")).to_be_visible()
     layout(page, prefix + "-space-confirmation", touch)
     page.keyboard.press("Escape")
+    for trigger, action in [
+        (".space-picker-more", "rename-space"),
+        (".space-picker-more", "delete-space"),
+        (".member-remove", "remove-member"),
+    ]:
+        page.locator(trigger).click()
+        page.locator(f".space-actions-popover [data-action={action}]").click()
+        expect(page.locator("dialog[open]")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("dialog[open]")).to_have_count(0)
+    page.locator("#space-select").click()
+    page.locator(f"[role=menuitemradio][data-value='{MEMBER_SPACE}']").click()
+    expect(page.locator(".member-remove")).to_have_count(0)
+    expect(page.locator("#request-share")).to_have_count(0)
+    page.locator(".space-picker-more").click()
+    page.locator(".space-actions-popover [data-action=leave-space]").click()
+    expect(page.locator("dialog[open]")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
 
     page.locator("[data-console-nav=clients]").click()
     expect(page.locator(".client-row")).to_have_count(2)
@@ -267,6 +287,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     page.locator("#mobile-client-choice").select_option("claude") if width<768 else page.locator("[data-client-guide=claude]").click()
     expect(page.locator("#copy-client-prompt svg[data-icon=copy]")).to_be_visible()
     layout(page, prefix + "-prompt", touch)
+    shot(page, prefix, "copy-fields")
 
     page.locator("[data-console-nav=usage]").click()
     expect(page.locator("#usage-used")).to_have_text("8,200")
