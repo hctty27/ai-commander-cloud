@@ -260,7 +260,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,space,_=account(space_path,{'name':'Google registration isolation fixture'},cs=C2,csrf=csrf_C2);assert st==200
         path=space_path+'/'+space['id']
         check(label+' newly registered Google sibling sees no private space and cannot mutate it',any(v['id']==space['id'] for v in req(space_path,headers={'Cookie':C2})[1]['spaces']) and req(space_path,headers={'Cookie':cs})[1]['spaces']==[] and account(path+'/rename',{'name':'Foreign change'},cs=cs,csrf=session(cs)['csrf'])[0]==404)
-        assert account(path+'/delete',{},cs=C2,csrf=csrf_C2)[0]==200
+        # The signed-old Cloud interoperability run uses its own disposable
+        # database and must keep it free of deletion tombstones until the
+        # obsolete process joins. The new account is synthetic and isolated;
+        # deleting this fixture space here would intentionally block that
+        # later compatibility check. All other matrices still test deletion.
+        if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')!='1':
+            assert account(path+'/delete',{},cs=C2,csrf=csrf_C2)[0]==200
+        else:
+            assert any(v['id']==space['id'] for v in req(space_path,headers={'Cookie':C2})[1]['spaces'])
         denial(google(subject('local-conflict',email),language='zh-CN'), '该邮箱已属于现有账号')
         denial(google(subject('google-conflict',claim_email[first]),language='en'),'existing account')
         check(label+' same local or Google claimed mailbox never auto-links, errors localized',True)
