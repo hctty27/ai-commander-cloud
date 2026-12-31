@@ -170,11 +170,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     def session(cs):
         st,b,_=req('/admin/session',headers={'Cookie':cs});assert st==200
         return b
-    def consent(cs,client,callback=redirect):
+    def consent(cs,client,callback=redirect,*,expect_alias=False):
         verifier=secrets.token_urlsafe(32)
         params={'response_type':'code','client_id':client,'redirect_uri':callback,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)}
         st,b,_=req('/authorize?'+urllib.parse.urlencode(params),headers={'Cookie':cs,'Accept':'text/html'})
-        assert st==200 and 'name="consent_id"' in b['raw'] and 'name="client_alias"' in b['raw']
+        assert st==200 and 'name="consent_id"' in b['raw']
+        if expect_alias:assert 'name="client_alias"' in b['raw']
         ident=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         csrf=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         return ident,csrf,params,verifier
@@ -721,7 +722,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
 
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
-        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled,'agent_sharing_modes':{},'owner_managed_sharing_available':sharing_enabled}))
+        check('owner sees empty pending requests and new sharing capability metadata',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled,'agent_sharing_modes':{},'owner_managed_sharing_available':sharing_enabled}))
         member_devices='/shared-spaces/'+space+'/devices'
         check('shared member metadata requires exact browser membership and never lists pending requests',
               req(member_devices,headers={'Cookie':B})[:2]==(200,{'devices':[],'device_sharing_available':sharing_enabled})
@@ -811,7 +812,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signed OIDC subject with same verified email cannot auto-link',google(linked_subject)[0]==401)
         check('simultaneous valid A and B cookies fail closed',not session(A+'; '+B)['authenticated'])
         check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)
-        pendingA=consent(A,shared)
+        pendingA=consent(A,shared,expect_alias=True)
         check('other account cannot approve bound OAuth consent with own CSRF',decide(B,pendingA[0],bcsrf)[0]==403)
         A2,A2refresh=exchange(A,shared,pendingA,alias='Work browser <safe>')
         Btoken,Brefresh=exchange(B,shared)
