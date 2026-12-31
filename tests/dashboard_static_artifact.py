@@ -64,14 +64,22 @@ def exercise(browser, output, manifest, width):
     page.locator('[data-console-nav=clients]').click()
     expect(page.locator('#connector-panel')).to_be_visible()
     expect(page.locator('#endpoint')).to_have_value(ORIGIN+'/mcp')
+    def choose_client(client):
+        if width<768:
+            picker=page.locator('#mobile-client-choice')
+            expect(picker).to_be_visible()
+            picker.select_option(client)
+            expect(picker).to_have_value(client)
+        else:
+            page.locator(f'[data-client-guide={client}]').click()
     assert page.locator('[data-client-guide]').count()==10
     expect(page.locator('[data-client-guide=chatgpt]')).to_have_attribute('aria-pressed','true')
     assert page.locator('#copy-client-prompt').count()==0
     for manual,link in [('gemini','https://gemini.google.com/apps'),('claude-web','https://claude.ai/settings/connectors')]:
-        page.locator(f'[data-client-guide={manual}]').click()
+        choose_client(manual)
         assert page.locator('#copy-client-prompt').count()==0
         expect(page.locator('.client-guide-top a')).to_have_attribute('href',link)
-    page.locator('[data-client-guide=chatgpt]').click()
+    choose_client('chatgpt')
     assert page.locator('.client-group').count()==2
     # External-link decoration is a shared SVG, not part of the accessible name.
     link=page.get_by_role('link',name='打开 ChatGPT 插件',exact=True)
@@ -79,7 +87,7 @@ def exercise(browser, output, manifest, width):
     expect(link.locator('svg[data-icon=external]')).to_have_attribute('aria-hidden','true')
     for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('gemini-cli','gemini mcp add'),('workbuddy','streamableHttp')]:
         choice=page.locator(f'[data-client-guide={client}]')
-        choice.click()
+        choose_client(client)
         expect(choice).to_have_attribute('aria-pressed','true')
         expect(page.locator('.guide-command-box pre')).to_contain_text(command)
         page.locator('#copy-client-prompt').click()
@@ -89,13 +97,13 @@ def exercise(browser, output, manifest, width):
         page.locator('#copy-client-command').click()
         expect(page.locator('#copy-client-command')).to_have_text('已复制')
         assert command in page.evaluate('window.__guideCopied')
-    page.locator('[data-client-guide=other]').click()
+    choose_client('other')
     assert page.locator('#copy-client-command').count()==0
     page.locator('#copy-client-prompt').click()
     expect(page.locator('#copy-client-prompt')).to_have_text('已复制')
     assert ORIGIN+'/mcp' in page.evaluate('window.__guideCopied')
     page.evaluate('window.__failGuideCopy=true')
-    page.locator('[data-client-guide=opencode]').click()
+    choose_client('opencode')
     page.locator('#copy-client-prompt').click()
     expect(page.locator('#manual-client-prompt')).to_be_visible()
     assert ORIGIN+'/mcp' in page.locator('#manual-client-prompt').input_value()

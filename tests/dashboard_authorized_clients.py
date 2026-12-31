@@ -136,7 +136,7 @@ def check(page,locale,width,engine):
         expect(rows).to_have_count(0)
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     expect(page.locator('[data-console-view=clients]')).to_contain_text('已授权客户端' if zh else 'Authorized clients')
-    assert all(('已授权' if zh else 'Authorized') in text for text in rows.locator('.client-main small').all_inner_texts())
+    assert all(('已授权' if zh else 'Authorized') in text for text in rows.locator('.client-status').all_inner_texts())
     assert card.locator('.client-authorized-time').count()==0
     assert rows.locator('img,script').count()==0
     assert rows.locator('a').count()==0
@@ -147,34 +147,39 @@ def check(page,locale,width,engine):
     assert rows.locator('summary').count()==0
     layout()
     assert rows.nth(0).locator('.client-expiry').is_visible()
-    alias_edit=rows.nth(0).locator('.client-alias-edit')
-    expect(alias_edit).to_be_visible()
-    act(alias_edit);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
+    def action(row, name):
+        act(row.locator('.client-actions-trigger'));item=row.locator('.client-'+name);expect(item).to_be_visible();act(item)
+    action(rows.nth(0),'alias-edit');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     page.locator('#client-alias-input').fill('<img src=x onerror=alert(1)>')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(rows.nth(0).locator('[data-client-alias]')).to_have_text('<img src=x onerror=alert(1)>')
     assert rows.nth(0).locator('img,script').count()==0
     layout()
-    act(alias_edit);page.locator('#client-alias-input').fill('')
+    action(rows.nth(0),'alias-edit');page.locator('#client-alias-input').fill('')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(rows.nth(0).locator('[data-client-alias]')).to_have_text(A['client_name_unverified'])
     assert len([r for r in state['calls'] if r[0]=='/account/clients/alias'])==2
-    extend=rows.nth(0).locator('.client-extend')
-    act(extend);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
+    action(rows.nth(0),'extend');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     def select_days(value):
-        page.locator('#client-extension-days').click()
-        page.locator('[role="menuitemradio"][data-value="'+value+'"]').click()
+        act(page.locator('#client-extension-days'))
+        item=page.locator('[role="menuitemradio"][data-value="'+value+'"]')
+        expect(item).to_be_visible()
+        # Menu stays within the native dialog top layer and can actually be
+        # reached by a pointer/touch, even on a narrow Safari viewport.
+        expect(item).to_be_in_viewport()
+        assert item.evaluate("e=>!!e.closest('#dialog-menu-anchor')")
+        act(item)
     select_days('30')
     assert ('新的到期时间' if zh else 'New expiration') in dialog.inner_text()
     act(page.locator('#device-action-cancel'));expect(dialog).to_be_hidden()
     assert not [r for r in state['calls'] if r[0]=='/account/clients/extend']
-    act(extend);select_days('7')
+    action(rows.nth(0),'extend');select_days('7')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(message).to_have_text('已延长授权' if zh else 'Authorization extended')
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert state['rows']['A'][0]['expires_at']==A['expires_at']+7*86400
-    revoke=rows.nth(0).locator('.client-revoke')
-    act(revoke)
+    revoke=rows.nth(0).locator('.client-actions-trigger')
+    action(rows.nth(0),'revoke')
     modal=page.get_by_role('alertdialog')
     expect(modal).to_be_visible()
     expect(page.locator('#device-action-cancel')).to_be_focused()
@@ -183,17 +188,17 @@ def check(page,locale,width,engine):
     assert not calls()
     act(page.locator('#device-action-cancel'));expect(modal).to_be_hidden();expect(revoke).to_be_focused()
     assert not calls()
-    act(revoke);page.keyboard.press('Escape');expect(modal).to_be_hidden();expect(revoke).to_be_focused()
+    action(rows.nth(0),'revoke');page.keyboard.press('Escape');expect(modal).to_be_hidden();expect(revoke).to_be_focused()
     assert not calls()
     state['revoke_error']=True
-    act(revoke);act(page.locator('#device-action-confirm'))
+    action(rows.nth(0),'revoke');act(page.locator('#device-action-confirm'))
     expect(modal).to_be_visible()
     expect(message).to_have_text('请求失败（HTTP 404）' if zh else 'Request failed: 404')
     act(page.locator('#device-action-cancel'));expect(modal).to_be_hidden()
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
     state['revoke_error']=False
-    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#device-action-confirm'))
+    action(rows.nth(0),'revoke');act(page.locator('#device-action-confirm'))
     expect(modal).to_be_hidden();ready([A2['client_name_unverified']])
     expect(message).to_have_text('已撤销客户端授权' if zh else 'Client authorization revoked')
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
@@ -229,7 +234,7 @@ def check(page,locale,width,engine):
         page.wait_for_timeout(80);expect(app).to_be_visible();ready(names)
         assert message.text_content()==''
     # Revoke the remaining own authorization, real empty; B never changed.
-    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#device-action-confirm'))
+    action(rows.nth(0),'revoke');act(page.locator('#device-action-confirm'))
     expect(card.locator('.client-state')).to_contain_text('暂无已授权客户端。' if zh else 'No authorized clients yet.')
     assert state['rows']['A']==[] and state['rows']['B']==[B] and rows.count()==0
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A2['client_id']},'csrf-A')
@@ -247,12 +252,12 @@ def paged(page,locale,width,engine):
     expect(page.locator('#app')).to_be_visible();act(page.locator('[data-console-nav=clients]'))
     expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']])
     next_label='下一页' if zh else 'Next page';prev_label='上一页' if zh else 'Previous page'
-    expect(rows.locator('.client-grant')).to_have_count(1)
-    act(rows.get_by_role('button',name=next_label))
-    expect(rows.locator('.client-grant')).to_have_count(1)
-    expect(rows.get_by_role('button',name=prev_label)).to_be_visible()
-    act(rows.get_by_role('button',name=prev_label))
-    expect(rows.get_by_role('button',name=next_label)).to_be_visible()
+    expect(card.locator('.client-grant')).to_have_count(1)
+    act(card.locator('.family-page-nav').get_by_role('button',name=next_label))
+    expect(card.locator('.client-grant')).to_have_count(1)
+    expect(card.locator('.family-page-nav').get_by_role('button',name=prev_label)).to_be_visible()
+    act(card.locator('.family-page-nav').get_by_role('button',name=prev_label))
+    expect(card.locator('.family-page-nav').get_by_role('button',name=next_label)).to_be_visible()
     act(card.locator('.client-page-nav').get_by_role('button',name=next_label))
     expect(rows.locator('.client-name')).to_have_text([A2['client_name_unverified']])
     act(card.locator('.client-page-nav').get_by_role('button',name=prev_label))

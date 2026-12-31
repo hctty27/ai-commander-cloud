@@ -264,7 +264,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     expect(page.locator("#connector-panel")).to_be_visible()
     layout(page, prefix + "-connect", touch)
     shot(page, prefix, "connect")
-    page.locator("[data-client-guide=claude]").click()
+    page.locator("#mobile-client-choice").select_option("claude") if width<768 else page.locator("[data-client-guide=claude]").click()
     expect(page.locator("#copy-client-prompt svg[data-icon=copy]")).to_be_visible()
     layout(page, prefix + "-prompt", touch)
 
@@ -314,6 +314,9 @@ def consent_visual(browser, width, height, locale, theme, touch):
     assert alias.get_attribute("required") is None
     alias.fill("Synthetic alias")
     expect(alias).to_have_value("Synthetic alias")
+    page.keyboard.press("Tab")
+    expect(days).to_be_focused()
+    assert days.evaluate("e=>getComputedStyle(e).boxShadow.includes('inset') && getComputedStyle(e).outlineStyle==='none'")
     assert alias.bounding_box()["width"]==days.bounding_box()["width"]
     if touch: assert alias.bounding_box()["height"]>=44 and days.bounding_box()["height"]>=44
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")

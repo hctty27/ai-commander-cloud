@@ -252,7 +252,16 @@ For independently hosted named HTTPS/WSS, preserve the validated TLS, OIDC, exac
 The owner dashboard can display the version tag self-reported by an authenticated
 device connection. This is an advisory label, not proof of the installed binary;
 older clients and ordinary developer builds report no release tag. Offline
-connections do not retain a version claim. The MCP app_version field is unchanged.
+connections do not retain a current version claim. Cluster nodes publish the
+optional tag with the exact authenticated ready connection generation and fence;
+other nodes read the same live observation. During a mixed Cloud rollout, an
+older node without this metadata can still report an unknown version until the
+device reconnects to a supporting node. The existing MCP `app_version` field
+contains the same self-reported tag when known, or null when unknown.
+A device's dynamic signed web-update offer and attempt remain on its owning
+socket node; version visibility is not evidence of an available update. A
+remote cluster row explicitly reports `update_status_available: false` and
+must not imply that the installed version is already the latest.
 The dashboard only compares against explicitly recorded published release tags
 for the same release channel; it does not query a service or automatically
 download or execute updates. The current published preview is

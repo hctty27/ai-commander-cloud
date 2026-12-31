@@ -1,0 +1,160 @@
+/* One glass notification surface at the safe-area viewport top, elevated
+   into the top layer when a native dialog is open. */
+.toast.global-notice {
+  inset: max(12px, env(safe-area-inset-top)) auto auto 50%;
+  margin: 0;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 28px));
+  max-height: 96px;
+  z-index: 160;
+  transform: translateX(-50%);
+  background: var(--glass-opaque, var(--surface));
+  border: 1px solid var(--glass-rim, var(--line));
+  border-radius: 18px;
+  box-shadow: var(--glass-shadow, var(--shadow-pop));
+  outline: 1px solid var(--glass-outline, var(--line-strong));
+  color: var(--ink);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  backdrop-filter: blur(16px) saturate(145%);
+  overflow: visible;
+}
+.toast.global-notice[hidden] {
+  display: none;
+}
+@supports selector(:popover-open) {
+  .toast.global-notice[popover]:not(:popover-open) {
+    display: none;
+  }
+}
+.toast.global-notice > .aic-icon:first-child {
+  flex: none;
+}
+.toast.global-notice.error > .aic-icon:first-child {
+  color: var(--danger);
+}
+.toast.global-notice.ok > .aic-icon:first-child {
+  color: var(--green);
+}
+.toast.global-notice .global-notice-text {
+  overflow-y: auto;
+  max-height: 76px;
+  min-width: 0;
+  pointer-events: auto;
+}
+.toast.global-notice .icon-btn {
+  border-radius: 12px;
+}
+.toast.global-notice::backdrop {
+  background: transparent;
+  pointer-events: none;
+}
+dialog.device-dialog {
+  /* Stable reserved space above dialogs, even while notifications are hidden.
+     A short screen scrolls the dialog body rather than obscuring its header. */
+  inset-block-start: calc(max(12px, env(safe-area-inset-top)) + 110px);
+  inset-block-end: max(12px, env(safe-area-inset-bottom));
+  max-height: calc(
+    100dvh - max(12px, env(safe-area-inset-top)) - 110px - max(12px, env(safe-area-inset-bottom))
+  );
+}
+dialog.device-dialog .modal-surface {
+  max-height: calc(
+    100dvh - max(12px, env(safe-area-inset-top)) - 112px - max(12px, env(safe-area-inset-bottom))
+  );
+}
+#dialog-notice-anchor,
+#dialog-menu-anchor {
+  display: contents;
+}
+
+/* Match the glass material’s optical rim. Keyboard focus is a distinct
+   high-contrast, rounded inset stroke, not a thick blue outside rectangle. */
+:root {
+  --glass-focus-stroke: #456a96;
+  --glass-focus-sheen: rgba(255, 255, 255, 0.85);
+}
+:root,
+:root[data-theme] {
+  --focus-ring: inset 0 0 0 2px var(--glass-focus-stroke), inset 0 0 0 3px var(--glass-focus-sheen);
+  --focus-ring-inset: var(--focus-ring);
+}
+:root[data-theme='dark'] {
+  --glass-focus-stroke: #a5c9fa;
+  --glass-focus-sheen: rgba(10, 18, 32, 0.65);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --glass-focus-stroke: #a5c9fa;
+    --glass-focus-sheen: rgba(10, 18, 32, 0.65);
+    --focus-ring:
+      inset 0 0 0 2px var(--glass-focus-stroke), inset 0 0 0 3px var(--glass-focus-sheen);
+    --focus-ring-inset: var(--focus-ring);
+  }
+}
+:is(button, a, input, textarea, select, [tabindex]):focus:not(:focus-visible) {
+  outline: none;
+}
+:is(button, a, input, textarea, select, [tabindex]):focus-visible,
+.resource-shell .sidebar nav button.active:focus-visible,
+.resource-tabs button.active:focus-visible,
+.primary:focus-visible,
+.danger:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+/* Preserve the normal control radius; only links/unshaped tabs need rounding. */
+a:focus-visible,
+[role='menuitemradio']:focus-visible {
+  border-radius: var(--radius-md);
+}
+.resource-shell .sidebar nav button:focus-visible,
+.resource-tabs button:focus-visible {
+  border-radius: 10px;
+}
+:is(input, textarea, select):focus-visible:not([aria-invalid='true']) {
+  border-color: var(--glass-focus-stroke);
+}
+:is(input, textarea, select, .select-trigger)[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+:is(input, textarea, select, .select-trigger)[aria-invalid='true']:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--danger);
+}
+/* Search focus lives on the enclosing pill, not both pill and input. */
+.search-box:focus-within {
+  border-color: var(--glass-outline);
+  box-shadow: var(--glass-button-shadow);
+}
+.search-box:has(input:focus-visible) {
+  border-color: var(--glass-focus-stroke);
+  box-shadow: var(--focus-ring);
+}
+.search-box input:focus-visible {
+  border-color: transparent;
+  box-shadow: none;
+}
+.locale-option[data-highlighted]:not(:focus-visible) {
+  box-shadow: none;
+}
+@media (forced-colors: active) {
+  :is(button, a, input, textarea, select, [tabindex]):focus-visible,
+  .resource-shell .sidebar nav button.active:focus-visible,
+  .resource-tabs button.active:focus-visible,
+  .primary:focus-visible,
+  .danger:focus-visible,
+  .search-box:has(input:focus-visible),
+  .locale-option[data-highlighted]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .search-box input:focus-visible {
+    outline: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .toast.global-notice {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

@@ -1330,15 +1330,17 @@ impl Relay {
             {
                 continue;
             }
-            let route = routes.get(&device.id);
+            let metadata = routes.get(&device.id);
+            let route = metadata.map(|metadata| &metadata.route);
             let local_exact = route.is_some_and(|route| {
                 route.node == cluster.node() && local_routes.get(&device.id) == Some(route)
             });
             let online = route.is_some_and(|route| route.node != cluster.node() || local_exact);
             let event = latest.get(&device.id);
             // Only the durable owner/account and authenticated ready route
-            // establish identity and online status. Never invent remote
-            // version, task, transfer or update details from a stale cache.
+            // establish identity and online status. Release metadata is
+            // stamped by that exact live route, never inferred from a
+            // previous connection. Dynamic task/update details stay local.
             let mut row = if local_exact {
                 local.get(&device.id).cloned().unwrap_or_else(|| json!({}))
             } else {
@@ -1357,12 +1359,35 @@ impl Relay {
             if let Some(platform) = device.platform {
                 row["platform"] = json!(platform.as_str());
             }
+            let version = online
+                .then(|| metadata.and_then(|m| m.release_version.as_deref()))
+                .flatten();
+            // Override any local snapshot: a stale connection cannot claim
+            // a version when the live registry route does not authenticate it.
+            if let Some(object) = row.as_object_mut() {
+                object.remove("release_version");
+            }
+            if let Some(version) = version {
+                row["release_version"] = json!(version);
+            }
             if access.is_some() {
-                row["app_version"] = Value::Null;
+                row["app_version"] = json!(version);
+                // app_version is the existing MCP field. Do not add a second
+                // field or expose internal route metadata to remote clients.
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("release_version");
+                }
                 row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
                 row["last_connection_event"] = json!(event.map(|entry| entry.outcome.as_str()));
-            } else if !online {
-                row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
+            } else {
+                // Release metadata is cluster-wide, but signed update offers
+                // and attempt state are still owned by the live socket node.
+                // Explicitly distinguish unavailable state from no update.
+                row["update_status_available"] = json!(local_exact);
+                if !online {
+                    row["last_connection_event_at_unix_seconds"] =
+                        json!(event.map(|entry| entry.time));
+                }
             }
             rows.push(row);
         }
@@ -1394,8 +1419,7 @@ impl Relay {
                 }
             }
         }
-        let mut result =
-            json!(
+        let mut result = json!(
             i.devices
                 .iter_mut()
                 .filter(|(_, d)| d.scope == scope && !d.revoked)
@@ -1405,7 +1429,11 @@ impl Relay {
                         "device_name": d.display_name(),
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"}
                     });
-                    if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref())
+                    if let Some(version) = d
+                        .wire_ready()
+                        .then(|| d.conn.as_ref())
+                        .flatten()
+                        .and_then(|c| c.release_version.as_ref())
                     {
                         row["release_version"] = json!(version);
                     }
@@ -1427,8 +1455,11 @@ impl Relay {
                         }
                     }
                     if let Some(attempt) = d.update_attempt.as_ref() {
-                        let running = d.wire_ready().then(|| d.conn.as_ref())
-                            .flatten().and_then(|conn| conn.release_version.as_deref());
+                        let running = d
+                            .wire_ready()
+                            .then(|| d.conn.as_ref())
+                            .flatten()
+                            .and_then(|conn| conn.release_version.as_deref());
                         if let Some(progress) = attempt.summary(running) {
                             row["update_progress"] = progress;
                         }
@@ -1478,7 +1509,7 @@ impl Relay {
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"},
                         "last_connection_event_at_unix_seconds": event.map(|e| e.time),
                         "last_connection_event": event.map(|e| e.outcome.as_str()),
-                        "app_version": Value::Null,
+                        "app_version": d.wire_ready().then(|| d.conn.as_ref()).flatten().and_then(|c| c.release_version.as_deref()),
                     });
                     d.display_metadata(&mut row);
                     if let Some(platform) = d.platform {
@@ -5556,6 +5587,7 @@ async fn full_runtime_handshake(
         platform,
         update_tx,
     );
+    let route_release_version = release_version.clone();
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
@@ -5610,7 +5642,7 @@ async fn full_runtime_handshake(
     if let Some(lease) = &cluster_lease
         && !matches!(
             lease
-                .publish_with_sharing(Some(owner_managed.is_some()))
+                .publish_with_sharing(Some(owner_managed.is_some()), route_release_version)
                 .await,
             Ok(true)
         )
@@ -8681,20 +8713,16 @@ mod device_release_notice_tests {
                 expected
             );
             assert!(row(&rows, other).get("release_version").is_none());
-            assert!(
-                relay
-                    .list_mcp()
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|row| row["app_version"].is_null())
-            );
+            let mcp = relay.list_mcp();
+            assert_eq!(row(&mcp, id)["app_version"].as_str(), expected);
+            assert!(row(&mcp, other)["app_version"].is_null());
             socket.close(None).await.unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 let current = row(&read().await, id);
                 if current["status"] == "offline" {
                     assert!(current.get("release_version").is_none());
+                    assert!(row(&relay.list_mcp(), id)["app_version"].is_null());
                     break;
                 }
                 assert!(Instant::now() < deadline, "connection not cleaned up");

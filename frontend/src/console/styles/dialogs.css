@@ -64,9 +64,6 @@ dialog.device-dialog::backdrop {
   font-size: 13px;
   line-height: 1.5;
 }
-.dialog-toast {
-  z-index: 140;
-}
 .modal-footer {
   display: flex;
   align-items: center;

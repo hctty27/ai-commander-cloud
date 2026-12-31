@@ -57,6 +57,12 @@ pub(crate) struct Route {
     pub(crate) fence: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeviceRouteMetadata {
+    pub(crate) route: Route,
+    pub(crate) release_version: Option<String>,
+}
+
 pub(crate) struct Registry {
     client: Client,
     node: Uuid,
@@ -330,7 +336,8 @@ impl Registry {
             "INSERT INTO aic_cluster.device_routes AS r(device_id,account_id,node_id,generation,fence,expires_at)
             VALUES($1,$2,$3,$4,1,clock_timestamp()+($5::bigint * INTERVAL '1 second'))
             ON CONFLICT(device_id) DO UPDATE SET node_id=EXCLUDED.node_id,generation=EXCLUDED.generation,
-                fence=r.fence+1,expires_at=EXCLUDED.expires_at,ready=FALSE
+                fence=r.fence+1,expires_at=EXCLUDED.expires_at,ready=FALSE,
+                release_seen_generation=NULL,release_seen_fence=NULL,release_version=NULL
             WHERE r.account_id=EXCLUDED.account_id AND r.expires_at<=clock_timestamp()
             RETURNING fence",
             &[&device, &account, &node, &generation_text, &LEASE_SECONDS],
@@ -351,7 +358,7 @@ impl Registry {
         device: Uuid,
         route: Route,
     ) -> Result<bool> {
-        self.publish_with_sharing(account, device, route, None)
+        self.publish_with_sharing(account, device, route, None, None)
     }
 
     pub(crate) fn publish_with_sharing(
@@ -360,7 +367,11 @@ impl Registry {
         device: Uuid,
         route: Route,
         owner_managed_sharing: Option<bool>,
+        release_version: Option<String>,
     ) -> Result<bool> {
+        // A version is display metadata only. Never trust an arbitrary
+        // string or let it affect route admission or update authorization.
+        let release_version = release_version.filter(|v| crate::wire::valid_release_version(v));
         if route.node != self.node {
             return Ok(false);
         }
@@ -377,7 +388,8 @@ impl Registry {
         let changed = tx
             .execute(
                 "UPDATE aic_cluster.device_routes SET ready=TRUE,
-                    sharing_seen_generation=$4,owner_managed_sharing=$6
+                    sharing_seen_generation=$4,owner_managed_sharing=$6,
+                    release_seen_generation=$4,release_seen_fence=$5,release_version=$7
              WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4
                AND fence=$5 AND NOT ready AND expires_at>clock_timestamp()",
                 &[
@@ -387,6 +399,7 @@ impl Registry {
                     &route.generation.to_string(),
                     &route.fence,
                     &owner_managed_sharing,
+                    &release_version,
                 ],
             )
             .map_err(|e| redact_error(e.into()))?;
@@ -449,11 +462,17 @@ impl Registry {
         .transpose()
     }
 
-    pub(crate) fn account_routes(&mut self, account: AccountId) -> Result<Vec<(Uuid, Route)>> {
+    pub(crate) fn account_routes(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<(Uuid, DeviceRouteMetadata)>> {
         let rows = self
             .client
             .query(
-                "SELECT r.device_id,r.node_id,r.generation,r.fence FROM aic_cluster.device_routes r
+                "SELECT r.device_id,r.node_id,r.generation,r.fence,
+                CASE WHEN r.release_seen_generation=r.generation AND r.release_seen_fence=r.fence
+                     THEN r.release_version END
+             FROM aic_cluster.device_routes r
              JOIN aic_cluster.nodes n ON n.id=r.node_id
              JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
              WHERE r.account_id=$1 AND d.revoked=0 AND r.ready AND r.expires_at>clock_timestamp()
@@ -466,10 +485,15 @@ impl Registry {
                 let device = Uuid::parse_str(&row.get::<_, String>(0))?;
                 Ok((
                     device,
-                    Route {
-                        node: Uuid::parse_str(&row.get::<_, String>(1))?,
-                        generation: Uuid::parse_str(&row.get::<_, String>(2))?,
-                        fence: row.get(3),
+                    DeviceRouteMetadata {
+                        route: Route {
+                            node: Uuid::parse_str(&row.get::<_, String>(1))?,
+                            generation: Uuid::parse_str(&row.get::<_, String>(2))?,
+                            fence: row.get(3),
+                        },
+                        release_version: row
+                            .get::<_, Option<String>>(4)
+                            .filter(|v| crate::wire::valid_release_version(v)),
                     },
                 ))
             })
@@ -596,7 +620,21 @@ pub(super) fn exercise_registry(
     assert!(a.activate()?);
     assert!(b.activate()?);
     assert_eq!(a.existing_ready_peers()?, vec![b.node()]);
-    let first = a.claim(owner, device, Uuid::new_v4())?.unwrap();
+    let first = a.claim_pending(owner, device, Uuid::new_v4())?.unwrap();
+    assert!(a.account_routes(owner)?.is_empty());
+    assert!(a.publish_with_sharing(owner, device, first, None, Some("v0.5.2".into()))?);
+    let first_metadata = vec![(
+        device,
+        DeviceRouteMetadata {
+            route: first,
+            release_version: Some("v0.5.2".into()),
+        },
+    )];
+    assert_eq!(a.account_routes(owner)?, first_metadata);
+    assert_eq!(b.account_routes(owner)?, first_metadata);
+    assert!(b.account_routes(other)?.is_empty());
+    assert!(!a.publish_with_sharing(owner, device, first, None, Some("v9.9.9".into()))?);
+    assert_eq!(b.account_routes(owner)?, first_metadata);
     assert_eq!(b.lookup(owner, device)?, Some(first));
     assert_eq!(b.lookup(other, device)?, None);
     assert!(b.claim(other, device, Uuid::new_v4())?.is_none());
@@ -614,7 +652,46 @@ pub(super) fn exercise_registry(
     assert!(a.finish_drain()?);
     assert!(!a.heartbeat()?);
     assert!(!a.cancel_drain()?);
-    let second = b.claim(owner, device, Uuid::new_v4())?.unwrap();
+    // Replay the exact pre-v0.5.4 claim/publication shape: it does not
+    // clear any new columns. Even a reused generation must not inherit
+    // the previous fence's valid version claim on the next owner.
+    let old_generation = first.generation;
+    let second_fence: i64 = b
+        .client
+        .query_one(
+            "UPDATE aic_cluster.device_routes SET node_id=$1,generation=$2,fence=fence+1,
+         expires_at=clock_timestamp()+INTERVAL '30 seconds',ready=FALSE
+         WHERE device_id=$3 AND account_id=$4 AND expires_at<=clock_timestamp() RETURNING fence",
+            &[
+                &b.node().to_string(),
+                &old_generation.to_string(),
+                &device.to_string(),
+                &owner.db(),
+            ],
+        )?
+        .get(0);
+    let second = Route {
+        node: b.node(),
+        generation: old_generation,
+        fence: second_fence,
+    };
+    assert!(a.account_routes(owner)?.is_empty());
+    assert_eq!(b.client.execute(
+        "UPDATE aic_cluster.device_routes SET ready=TRUE,sharing_seen_generation=$2,owner_managed_sharing=NULL
+         WHERE device_id=$1 AND generation=$2 AND fence=$3 AND NOT ready",
+        &[&device.to_string(), &old_generation.to_string(), &second_fence],
+    )?, 1);
+    assert_eq!(
+        a.account_routes(owner)?,
+        vec![(
+            device,
+            DeviceRouteMetadata {
+                route: second,
+                release_version: None
+            }
+        )]
+    );
+    assert_eq!(b.account_routes(owner)?, a.account_routes(owner)?);
     assert!(second.fence > first.fence);
     assert!(!a.renew(owner, device, first)?);
     assert!(!a.release(owner, device, first)?);
@@ -636,7 +713,22 @@ pub(super) fn exercise_registry(
     )?;
     let mut c = Registry::connect(cfg)?;
     assert!(c.activate()?);
-    let third = c.claim(owner, device, Uuid::new_v4())?.unwrap();
+    let third = c.claim_pending(owner, device, Uuid::new_v4())?.unwrap();
+    assert!(a.account_routes(owner)?.is_empty());
+    assert!(c.publish_with_sharing(owner, device, third, None, Some("v0.5.3".into()))?);
+    assert_eq!(
+        a.account_routes(owner)?,
+        vec![(
+            device,
+            DeviceRouteMetadata {
+                route: third,
+                release_version: Some("v0.5.3".into())
+            }
+        )]
+    );
+    assert_eq!(b.account_routes(owner)?, c.account_routes(owner)?);
+    assert!(!b.publish_with_sharing(owner, device, second, None, Some("v9.9.9".into()))?);
+    assert_eq!(a.account_routes(owner)?, c.account_routes(owner)?);
     assert!(third.fence > second.fence);
     assert!(!b.release(owner, device, second)?);
     assert!(c.release(owner, device, third)?);

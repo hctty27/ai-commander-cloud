@@ -7,6 +7,7 @@ export type Device = {
   status: 'online' | 'offline'
   reconnecting?: boolean
   version: string
+  updateStatusAvailable?: boolean
   update?: string
   offerId?: string
   manualVersion?: string

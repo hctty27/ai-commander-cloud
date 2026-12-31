@@ -22,7 +22,9 @@ const el = ref<HTMLDialogElement | null>(null),
   copiedCommand = ref(false),
   copiedInvite = ref(false),
   pairCode = ref<HTMLInputElement | null>(null),
-  pairInvalid = ref(false)
+  pairInvalid = ref(false),
+  simpleInvalid = ref(false),
+  choiceInvalid = ref(false)
 let previousFocus: HTMLElement | null = null
 let copyTimer = 0
 const clearCopy = () => {
@@ -82,7 +84,7 @@ watch(
           ? (v?.space?.name ?? '')
           : (v?.device?.alias ?? v?.device?.name ?? v?.group?.name ?? '')
     choice.value = v?.device?.group || ''
-    error.value = ''
+    clearFieldError()
     step.value = 1
     verified.value = null
     pending.value = false
@@ -222,10 +224,16 @@ const reason = computed(
         'Devices stay paired and are not deleted. Shared access and invitations for this space will be revoked.',
         '设备将保留配对，不会被删除。此空间的共享访问权限和邀请将被撤销。'
       ),
-      'revoke-client': t(
-        'Revoke this client’s authorization? Devices remain paired.',
-        '撤销此客户端的授权？设备配对保留。'
-      ),
+      'revoke-client':
+        d.value.client?.familyCount > 1
+          ? t(
+              'Revoke all authorizations for this client? Devices remain paired.',
+              '撤销此客户端的全部授权？设备配对保留。'
+            )
+          : t(
+              'Revoke this client’s authorization? Devices remain paired.',
+              '撤销此客户端的授权？设备配对保留。'
+            ),
       signout: t('Sign out of this browser session?', '退出当前浏览器会话？')
     })[d.value.kind] || ''
 )
@@ -236,18 +244,39 @@ function describeError(err: unknown) {
       ? s.tr(err.key, err.values)
       : s.tr('Request failed. Please try again.')
 }
-function onPairInput() {
+function clearFieldError() {
+  if (error.value) s.clearNotice(error.value)
   error.value = ''
   pairInvalid.value = false
+  simpleInvalid.value = false
+  choiceInvalid.value = false
+}
+function onPairInput() {
+  clearFieldError()
+}
+function reportError(text: string) {
+  if (!text) return
+  error.value = text
+  s.toast(text, 'error')
+}
+async function simpleError(text: string, choiceField = false) {
+  reportError(text)
+  simpleInvalid.value = !choiceField
+  choiceInvalid.value = choiceField
+  await nextTick()
+  el.value
+    ?.querySelector<HTMLElement>(
+      choiceField ? '#share-device' : '.modal-body label input:not([type=checkbox])'
+    )
+    ?.focus()
 }
 async function verify() {
-  error.value = ''
-  pairInvalid.value = false
+  clearFieldError()
   const code = form.value.trim().toUpperCase()
   if (!/^[0-9A-F]{12}$/.test(code)) {
-    error.value = code
-      ? s.tr('Use the 12-character code (0–9, A–F).')
-      : s.tr('Enter the verification code.')
+    reportError(
+      code ? s.tr('Use the 12-character code (0–9, A–F).') : s.tr('Enter the verification code.')
+    )
     pairInvalid.value = true
     await nextTick()
     pairCode.value?.focus()
@@ -266,7 +295,7 @@ async function verify() {
         document.getElementById('pair-confirm')?.focus()
     }
   } catch (err) {
-    if (s.dialog === target && s.session.epoch === epoch) error.value = describeError(err)
+    if (s.dialog === target && s.session.epoch === epoch) reportError(describeError(err))
   } finally {
     if (s.dialog === target && s.session.epoch === epoch) pending.value = false
   }
@@ -274,7 +303,7 @@ async function verify() {
 async function cancelPairVerification() {
   verified.value = null
   step.value = 2
-  error.value = ''
+  clearFieldError()
   await nextTick()
   pairCode.value?.focus()
 }
@@ -290,7 +319,7 @@ async function approve() {
     if (s.dialog === target && s.session.epoch === epoch) s.close()
   } catch (err) {
     if (s.dialog === target && s.session.epoch === epoch) {
-      error.value = describeError(err)
+      reportError(describeError(err))
       step.value = 2
       await nextTick()
       pairCode.value?.focus()
@@ -301,25 +330,26 @@ async function approve() {
 }
 async function enterCode() {
   step.value = 2
-  error.value = ''
-  pairInvalid.value = false
+  clearFieldError()
   await nextTick()
   pairCode.value?.focus()
 }
 async function submit() {
-  if (pending.value) return
-  error.value = ''
+  // A background update dismisses the dialog synchronously. Ignore any
+  // queued duplicate activation before Vue removes the old confirm button.
+  if (!s.dialog || pending.value) return
+  clearFieldError()
   const k = d.value.kind
   if (simpleInput.value && !['rename', 'client-alias'].includes(k) && !form.value.trim()) {
-    error.value = t('This field is required.', '请输入内容。')
+    await simpleError(t('This field is required.', '请输入内容。'))
     return
   }
   if (k === 'invite' && !/^\S+@\S+\.\S+$/.test(form.value)) {
-    error.value = t('Enter a valid email address.', '请输入有效邮箱。')
+    await simpleError(t('Enter a valid email address.', '请输入有效邮箱。'))
     return
   }
   if (k === 'share-device' && !choice.value) {
-    error.value = t('Choose a device.', '请选择设备。')
+    await simpleError(t('Choose a device.', '请选择设备。'), true)
     return
   }
   const target = d.value,
@@ -364,7 +394,10 @@ async function submit() {
         'rename-space': t('Space renamed', '空间已重命名'),
         'delete-space': t('Space deleted', '空间已删除')
       } as Record<string, string>
-    )[k]
+    )[k],
+    (message) => {
+      if (s.dialog === target && s.session.epoch === epoch) error.value = message
+    }
   )
   if (s.dialog !== target || s.session.epoch !== epoch) return
   pending.value = false
@@ -377,11 +410,10 @@ async function submit() {
     }
     s.close()
     if (k === 'signout') {
-      s.notice = null
+      s.clearNotices()
     }
-  } else if (!result)
-    error.value =
-      s.notice?.kind === 'error' ? s.notice.text : s.tr('Request failed. Please try again.')
+  }
+  // s.action reports server failures using the same global notification queue.
 }
 function openDevice(action: string) {
   s.open(action, { device: d.value.device })
@@ -402,29 +434,8 @@ function groupGo(id: string) {
     aria-modal="true"
     :aria-label="title"
   >
-    <Transition>
-      <div
-        v-if="s.dialog && (error || s.notice?.kind === 'error')"
-        class="toast error dialog-toast"
-        role="alert"
-        aria-live="assertive"
-      >
-        <Icon name="info" :size="18" />{{ error || s.notice?.text
-        }}<button
-          type="button"
-          class="icon-btn"
-          :aria-label="t('Dismiss', '关闭提示')"
-          @click="
-            () => {
-              error = ''
-              if (s.notice?.kind === 'error') s.notice = null
-            }
-          "
-        >
-          <Icon name="close" :size="15" />
-        </button>
-      </div>
-    </Transition>
+    <div id="dialog-notice-anchor"></div>
+    <div id="dialog-menu-anchor"></div>
     <div v-if="s.dialog" class="modal-surface">
       <header class="modal-head">
         <h2>{{ title }}</h2>
@@ -632,12 +643,7 @@ function groupGo(id: string) {
                   spellcheck="false"
                   :placeholder="t('e.g. A1B2C3D4E5F6', '请输入 12 位验证码（0–9 / A–F）')"
                 />
-                <p
-                  v-if="error"
-                  :id="pairInvalid ? 'pair-code-error' : undefined"
-                  class="field-error pair-local-error"
-                  role="alert"
-                >
+                <p v-if="pairInvalid" id="pair-code-error" class="field-error">
                   {{ error }}
                 </p>
               </label>
@@ -736,9 +742,15 @@ function groupGo(id: string) {
                           : 'group-name-input'
               "
               v-model="form"
+              :aria-invalid="simpleInvalid"
+              :aria-describedby="simpleInvalid ? 'dialog-field-error' : undefined"
+              @input="clearFieldError"
               :type="d.kind === 'invite' ? 'email' : 'text'"
               @keydown.enter.prevent="submit"
           /></label>
+          <p v-if="simpleInvalid || choiceInvalid" id="dialog-field-error" class="field-error">
+            {{ error }}
+          </p>
           <button
             v-if="
               (d.kind === 'rename' && d.device.alias) ||
@@ -788,6 +800,9 @@ function groupGo(id: string) {
             <SelectMenu
               :id="d.kind === 'share-device' ? 'share-device' : 'device-group-select'"
               v-model="choice"
+              :invalid="choiceInvalid"
+              :described-by="choiceInvalid ? 'dialog-field-error' : undefined"
+              @update:model-value="clearFieldError"
               block
               align="start"
               :portal="false"

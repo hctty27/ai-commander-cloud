@@ -41,6 +41,10 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
         marker='cluster-forward-'+secrets.token_hex(12)
         path=root/'fixture.txt';path.write_text(marker+'\n')
         try:
+            if os.environ.get('AIC_TEST_VERSIONED_DEVICE_MATRIX') == '1':
+                assert gateway and control_a is not None and control_b is not None
+                from cluster_device_version_matrix import exercise as release_observation
+                release_observation(req,peer_req,rpc,owner,foreign,ah,bh,issuer,ca,gateway,control_a,control_b,check,share_email)
             sha=hashlib.sha256(binary.read_bytes()).hexdigest()
             installed=subprocess.run([str(binary),'install','--prefix',str(prefix),'--sha256',sha,'--relay',issuer,'--root',str(root),'--name','cluster-native-fixture','--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],env=env,capture_output=True,timeout=30)
             assert installed.returncode==0,'native fixture install refused'
@@ -65,6 +69,18 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=native_log or subprocess.DEVNULL,stderr=subprocess.STDOUT if native_log else subprocess.DEVNULL)
             ready(req,device)
             ready(peer_req,device)
+            # The ordinary unversioned native build must not be stamped with
+            # the previous signed fixture's real version or Cargo version.
+            cli_version=subprocess.check_output([str(binary),'version'],text=True).strip()
+            if os.environ.get('GITHUB_ACTIONS')=='true':
+                assert cli_version.endswith(' (development build)'), 'CI native fixture must remain intentionally unversioned'
+            if cli_version.endswith(' (development build)'):
+                for ingress in (req,peer_req):
+                    item=next(d for d in ingress('/devices',headers=ah)[1] if d['id']==device)
+                    assert 'release_version' not in item
+                    item=next(d for d in json.loads(rpc(ingress,owner,'list_devices',{})['content'][0]['text']) if d['id']==device)
+                    assert item['app_version'] is None
+                check('actual unversioned Agent remains unknown from both cluster ingress nodes',True)
             if gateway and control_a is not None:
                 assert replace_node is not None
                 # A fresh native session has no cached user results or

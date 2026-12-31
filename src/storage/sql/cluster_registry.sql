@@ -47,6 +47,15 @@ ALTER TABLE aic_cluster.device_routes
     ADD COLUMN IF NOT EXISTS sharing_seen_generation TEXT;
 ALTER TABLE aic_cluster.device_routes
     ADD COLUMN IF NOT EXISTS owner_managed_sharing BOOLEAN;
+-- Self-reported release metadata belongs to exactly one authenticated live
+-- generation/fence. Old Cloud writes omit these additive columns; their
+-- next claim cannot inherit the previous writer's observation.
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS release_seen_generation TEXT;
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS release_seen_fence BIGINT;
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS release_version TEXT;
 CREATE INDEX IF NOT EXISTS cluster_device_routes_node
     ON aic_cluster.device_routes(node_id);
 -- Planned drain snapshots exact online devices, never credentials or runtime

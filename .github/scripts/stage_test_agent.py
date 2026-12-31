@@ -6,6 +6,7 @@ PINS = {
     "v0.3.10": ("linux-agent-v0.3.10", "fb77359732a9aeaf99ed07875141314b3258986e71283ea4d25888f18e43612e", 6949059),
     "v0.5.0": ("linux-agent-v0.5.0", "9a412a7ab47f2c2d4533b9f4b89eda163dda3f54c7856425fc49cb7d14c7240c", 7693331),
     "v0.5.1": ("linux-agent-v0.5.1", "0876ae608d1af50608ede2e5afbe2b77bcb42f7e5bed6165299e47949f37f078", 7691502),
+    "v0.5.2": ("linux-agent-v0.5.2", "63761fb030c9ef04612c1eebc0bbd9decd19ec5e3da7f34be3e59ba93be9c40a", 7699822),
 }
 version, output = sys.argv[1:]
 tag, digest, size = PINS[version]

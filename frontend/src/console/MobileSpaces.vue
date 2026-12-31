@@ -42,8 +42,7 @@ const spaceOptions = computed(() =>
         <Icon name="refresh" :size="17" />
       </button>
     </div>
-    <p v-if="s.loadState.spaces === 'error'" class="inline-note" role="alert">
-      {{ s.tr('Request failed. Please try again.') }}
+    <p v-if="s.loadState.spaces === 'error'" class="inline-note">
       <button class="text-button" @click="s.refreshSpaces()">{{ s.tr('Try again') }}</button>
     </p>
     <div class="mobile-space-picker">

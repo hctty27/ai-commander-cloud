@@ -50,6 +50,17 @@ defineProps<{ d: Device; s: ConsoleState }>()
       ><Icon name="check" :size="15" /><span class="sr-only">{{
         s.tr('Updated successfully')
       }}</span></span
+    ><small
+      v-if="
+        d.status === 'online' &&
+        d.version !== '—' &&
+        d.updateStatusAvailable === false &&
+        !d.update &&
+        !d.progress &&
+        !d.manualVersion
+      "
+      class="version-status update-status-unknown"
+      >{{ s.t('Update status unavailable', '更新状态未知') }}</small
     >
   </div>
 </template>

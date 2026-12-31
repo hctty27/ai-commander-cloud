@@ -108,7 +108,7 @@ with sync_playwright() as p:
  page.locator('#add-device').click()
  page.locator('#pair-open').click()
  page.locator('#pair-code').fill('badbadbadbad');page.locator('#pair-form button').click()
- page.locator('.dialog-toast').get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
+ page.locator('#message').get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
  assert not page.get_by_text('SECRET NOT FOR DISPLAY',exact=True).count()
  page.locator('#pair-code').fill('abcdef123456');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
