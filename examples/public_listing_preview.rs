@@ -251,7 +251,11 @@ mod preview {
             *response.status_mut() = StatusCode::BAD_REQUEST;
             return response;
         };
-        asset("text/html; charset=utf-8", render(page, locale), Some(locale))
+        asset(
+            "text/html; charset=utf-8",
+            render(page, locale),
+            Some(locale),
+        )
     }
 
     async fn css() -> Response {
@@ -364,7 +368,10 @@ async fn main() -> anyhow::Result<()> {
         "public listing draft accepts only an explicit loopback socket"
     );
     let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("Public listing draft preview: http://{}", listener.local_addr()?);
+    println!(
+        "Public listing draft preview: http://{}",
+        listener.local_addr()?
+    );
     axum::serve(listener, preview::router()).await?;
     Ok(())
 }
