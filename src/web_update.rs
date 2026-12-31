@@ -505,6 +505,12 @@ pub(super) async fn request(
         let Scope::Tenant(account) = scope else {
             return response_for(Outcome::Unauthorized);
         };
+        // Preserve the established explicit Busy response for a newly
+        // arriving browser request on a draining/pinned ingress. Acquire
+        // the real counted admission before any route/capability lookup.
+        let Some(ingress) = cluster.admit(crate::storage::ClusterWork::Session) else {
+            return response_for(Outcome::Busy);
+        };
         let route = match cluster.lookup(account, selection.device_id).await {
             Ok(Some(route)) => route,
             Ok(None) => return response_for(Outcome::Unavailable),
@@ -534,7 +540,7 @@ pub(super) async fn request(
             // durable attempt instead of issuing a second cloud update.
             return response_for(
                 cluster
-                    .forward_web_update(&request)
+                    .forward_web_update(&request, &ingress)
                     .await
                     .unwrap_or(Outcome::Unknown),
             );

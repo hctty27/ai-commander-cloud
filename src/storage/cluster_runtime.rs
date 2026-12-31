@@ -1508,10 +1508,16 @@ impl Runtime {
     pub(crate) async fn forward_web_update(
         &self,
         r: &super::web_update_wire::WebUpdateRequest,
+        parent: &Guard,
     ) -> Result<super::web_update_wire::Outcome> {
-        let _guard = self
+        // The exact authenticated browser request admitted before drain may
+        // complete its one forwarding attempt. Newly arriving work cannot.
+        let Some(_guard) = self
             .admit(Work::Session)
-            .context("cluster web update admission unavailable")?;
+            .or_else(|| self.continue_connected(parent, Work::Session))
+        else {
+            return Ok(super::web_update_wire::Outcome::Busy);
+        };
         self.broker.forward_web_update(r).await
     }
 }
