@@ -880,13 +880,28 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 st,body,_=req('/register',obj={'client_name':'Synthetic isolated family test','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
                 assert st==201
                 ids.append(body['client_id']);return ids[-1]
-            def revoke_runtime(token,client):assert req('/revoke',form={'token':token,'client_id':client})[0]==200
+            token_families={}
+            def client_families(client):
+                status,data,_=req('/account/clients?client='+urllib.parse.quote(client),headers={'Cookie':A})
+                assert status==200
+                return {g['id']:g for row in data['clients'] if row['client_id']==client for g in row['grant_families']}
+            def exchange_runtime(client):
+                before=set(client_families(client))
+                token,refresh_token=exchange(A,client)
+                created=set(client_families(client))-before
+                assert len(created)==1
+                token_families[token]=created.pop()
+                return token,refresh_token
+            def revoke_runtime(token,client):
+                family_id=token_families[token]
+                family=client_families(client)[family_id]
+                assert account('/account/clients/revoke-family',{'client_id':client,'family_id':family_id,'expected_expires_at':family['expires_at']},A,currentA['csrf'])[0]==200
             def restart_cloud():
                 global proc
                 stop(proc);proc=launch(tenant)
             try:
                 one=new_client();two=new_client()
-                ta,ra=exchange(A,one);tb,rb=exchange(A,one);tc,rc=exchange(A,two);td,rd=exchange(A,two)
+                ta,ra=exchange_runtime(one);tb,rb=exchange_runtime(one);tc,rc=exchange_runtime(two);td,rd=exchange_runtime(two)
                 device=family_execute(req,issuer,ca_cert,A,currentA['csrf'],Btoken,[(one,ta,ra),(one,tb,rb),(two,tc,rc),(two,td,rd)],refresh,revoke_runtime,introspect,restart_cloud,check,label,family_proxy)
                 return {device}
             finally:
@@ -1004,6 +1019,33 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         foreign=revoke_client(A,currentA['csrf'],onlyB)
         unknown=revoke_client(A,currentA['csrf'],'unknown-client-id')
         check('foreign client grant revocation exact unknown and unaffected',foreign[:2]==unknown[:2]==(404,{'error':'client_authorization_not_found'}) and introspect(onlyToken)['active'])
+        def exact_family_grants(backend):
+            st, registered,_=req('/register',obj={'client_name':'Synthetic exact family '+backend,'redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+            assert st==201
+            client=registered['client_id']
+            def current(cs):
+                st,result,_=req('/account/clients?'+urllib.parse.urlencode({'client':client}),headers={'Cookie':cs})
+                assert st==200
+                return {f['id']:f for c in result['clients'] for f in c['grant_families']}
+            def add(cs):
+                before=set(current(cs)); token,rt=exchange(cs,client,alias='Duplicate alias')
+                after=current(cs); new=set(after)-before; assert len(new)==1
+                ident=new.pop();return ident,token,rt
+            def revoke_family(cs,csrf,grant,origin=issuer):
+                return account('/account/clients/revoke-family',{'client_id':client,'family_id':grant['id'],'expected_expires_at':grant['expires_at']},cs=cs,csrf=csrf,origin=origin)
+            one,t1,r1=add(A);two,t2,r2=add(A);three,t3,r3=add(A);other,t4,r4=add(B)
+            grants=current(A);g1,g2,g3=(grants[k] for k in (one,two,three))
+            assert all(g['alias']=='Duplicate alias' for g in grants.values())
+            check(backend+' independent same-client authorization names and other tenant',len(grants)==3 and len(current(B))==1 and other not in grants)
+            assert rename_family(A,currentA['csrf'],client,g1,'Edited only one')[0]==200
+            assert current(A)[two]['alias']==current(A)[three]['alias']=='Duplicate alias'
+            st,extended,_=extend(A,currentA['csrf'],client,g2);assert st==200
+            assert current(A)[one]['expires_at']==g1['expires_at'] and current(A)[three]['expires_at']==g3['expires_at']
+            check(backend+' exact-family revoke rejects other account, origin, CSRF and stale expiry',revoke_family(B,bcsrf,g1)[0]==409 and revoke_family(A,'bad',g1)[0]==403 and revoke_family(A,currentA['csrf'],g1,'https://foreign.invalid')[0]==403 and revoke_family(A,currentA['csrf'],g2)[0]==409)
+            check(backend+' exact-family revoke removes only selected access and refresh',revoke_family(A,currentA['csrf'],g1)[:2]==(200,{'revoked':True}) and not introspect(t1)['active'] and refresh(r1,client)[0]==400 and set(current(A))=={two,three} and all(introspect(t)['active'] for t in (t2,t3,t4)))
+            check(backend+' surviving same-client families independently refresh and repeated revoke is no effect',refresh(r2,client)[0]==200 and refresh(r3,client)[0]==200 and refresh(r4,client)[0]==200 and revoke_family(A,currentA['csrf'],g1)[0]==409 and set(current(A))=={two,three} and set(current(B))=={other})
+            assert revoke_client(A,currentA['csrf'],client)[0]==200 and revoke_client(B,bcsrf,client)[0]==200
+        exact_family_grants('SQLite')
         pendingB=consent(B,shared)
         issued=consent(B,shared)
         st,_,h=decide(B,issued[0],issued[1]);assert st in (302,303)
@@ -1070,6 +1112,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        exact_family_grants(backend)
         for path in ('/devices','/device-groups','/account/usage','/account/clients','/account/shared-spaces'):
             check(backend+' exact browser GET session binding '+path,
                   req(path,headers={'Cookie':A,'X-AIC-CSRF':currentA['csrf']})[0]==200

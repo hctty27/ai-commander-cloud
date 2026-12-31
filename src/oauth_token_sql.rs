@@ -562,6 +562,42 @@ impl AuthDb {
         tx.commit()?;
         Ok(true)
     }
+    // The browser selects exactly one active grant family. Recheck its full
+    // scope and expected expiry inside the same serializable SQL transaction
+    // used for refresh rotation. Spent replay markers remain durable.
+    pub(crate) fn revoke_account_client_family_sql(
+        &mut self,
+        selected: &TenantSavedToken,
+        selector: &str,
+        expected: i64,
+        now: i64,
+    ) -> Result<bool> {
+        self.checked_tenant()?;
+        if selected.token.kind != 1
+            || selected.token.expires != expected
+            || expected <= now
+            || sql_family_selector(selected.token.family) != selector
+        {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row=tx.query_row("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.kind=1 AND t.family_selector=?3 AND t.expires=?4 AND t.expires>?5",params![selected.account_id.db(),selected.token.client_id,selector,expected,now],decode).optional()?;
+        let Some(row) = row.filter(|r| same_family(r, selected)) else {
+            return Ok(false);
+        };
+        ensure!(
+            delete_live_family(&tx, &row)? > 0,
+            "OAuth authorization changed"
+        );
+        tx.execute("DELETE FROM oauth_client_aliases WHERE account_id=?1 AND client_id=?2 AND family_selector=?3",params![row.account_id.db(),row.token.client_id,selector])?;
+        // Do not remove other families' aliases, unspent authorization codes
+        // or pending consent: the selected family alone has been revoked.
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn revoke_account_client_sql(
         &mut self,
         account: AccountId,
@@ -808,6 +844,72 @@ pub(crate) fn exercise_sql_tokens(
             .is_some()
     );
     assert!(db.tenant_token(&refresh.token.hash, extended)?.is_none());
+    // Three authorizations of one registered client, two identical aliases.
+    // Execute this shared fixture on both SQLite and PostgreSQL. The expected
+    // expiry and opaque family selector are independent even when labels match.
+    let exact_pairs: Vec<_> = (0..3)
+        .map(|_| {
+            let family = Uuid::new_v4();
+            (
+                mk(0, family, "exact-client", now + 300),
+                mk(1, family, "exact-client", now + 2000),
+            )
+        })
+        .collect();
+    for (a, r) in &exact_pairs {
+        assert!(db.issue_pair_sql_with_alias(a, r, now, None, Some("Duplicate alias"))?);
+    }
+    let (a0, r0) = &exact_pairs[0];
+    let (a1, r1) = &exact_pairs[1];
+    let (a2, r2) = &exact_pairs[2];
+    let s0 = sql_family_selector(r0.token.family);
+    let s1 = sql_family_selector(r1.token.family);
+    assert!(db.set_tenant_family_alias(
+        account,
+        "exact-client",
+        &s0,
+        now + 2000,
+        now,
+        Some("Edited alone")
+    )?);
+    assert_eq!(
+        db.tenant_family_aliases(account, "exact-client", &s1, &s1)?
+            .get(&s1)
+            .map(String::as_str),
+        Some("Duplicate alias")
+    );
+    assert!(db.extend_family_sql(&r1.token.hash, now + 2000, now + 86400, now)?);
+    assert!(!db.revoke_account_client_family_sql(r1, &s1, now + 2000, now)?);
+    assert!(!db.revoke_account_client_family_sql(r0, &s1, now + 2000, now)?);
+    let mut foreign = mk(1, r0.token.family, "exact-client", now + 2000);
+    foreign.account_id = AccountId::new();
+    assert!(!db.revoke_account_client_family_sql(&foreign, &s0, now + 2000, now)?);
+    assert!(db.revoke_account_client_family_sql(r0, &s0, now + 2000, now)?);
+    assert!(!db.revoke_account_client_family_sql(r0, &s0, now + 2000, now)?);
+    assert!(
+        db.tenant_token(&a0.token.hash, now)?.is_none()
+            && db.tenant_token(&r0.token.hash, now)?.is_none()
+    );
+    assert!(
+        db.tenant_token(&a1.token.hash, now)?.is_some()
+            && db.tenant_token(&r1.token.hash, now)?.is_some()
+    );
+    assert!(
+        db.tenant_token(&a2.token.hash, now)?.is_some()
+            && db.tenant_token(&r2.token.hash, now)?.is_some()
+    );
+    assert!(
+        db.tenant_family_aliases(account, "exact-client", &s0, &s0)?
+            .is_empty()
+    );
+    assert_eq!(
+        db.tenant_family_aliases(account, "exact-client", &s1, &s1)?
+            .get(&s1)
+            .map(String::as_str),
+        Some("Duplicate alias")
+    );
+    assert_eq!(db.revoke_account_client_sql(account, "exact-client")?, 4); // legacy explicit all-client API
+
     // No production token count ceiling: over the former 2048 rows,
     // scoped list stays bounded by the actual page and exact selector.
     let mut ids = std::collections::HashSet::new();

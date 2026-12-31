@@ -12,6 +12,8 @@ B={'client_id':'client-b','client_name_unverified':'Declared B client','active_r
 # Realistic expiry and opaque selector, never token material.
 A['expires_at']=int(time.time())+10*86400
 A['grant_families']=[{'id':'A'*43+'=','redirect_uri':A['active_redirect_uris'][0],'expires_at':A['expires_at'],'alias':None}]
+for row,letter in ((A2,'D'),(B,'E')):
+    row['expires_at']=A['expires_at'];row['grant_families']=[{'id':letter*43+'=','redirect_uri':row['active_redirect_uris'][0],'expires_at':row['expires_at'],'alias':None}]
 HTML=(ROOT/'web/index.html').read_text()
 ASSETS={'/assets/dashboard.css':('text/css',ROOT/'web/dashboard.css'),'/assets/dashboard.js':('text/javascript',ROOT/'web/dashboard.js'),'/assets/theme-init.js':('text/javascript',ROOT/'web/theme-init.js'),'/assets/commander-icon.svg':('image/svg+xml',ROOT/'assets/ai-commander.svg')}
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -82,12 +84,17 @@ def fixture(page,enabled=True):
             assert grant['expires_at']==body['expected_expires_at'] and body['days'] in (7,30,90)
             grant['expires_at']=min(grant['expires_at']+body['days']*86400,int(time.time())+90*86400);row['expires_at']=grant['expires_at']
             return reply({'expires_at':grant['expires_at']})
-        if path=='/account/clients/revoke':
+        if path=='/account/clients/revoke-family':
             assert state['enabled'] and state['account'] and q.method=='POST'
-            assert q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account'] and set(body)=={'client_id'}
+            assert q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account'] and set(body)=={'client_id','family_id','expected_expires_at'}
             rows=state['rows'][state['account']]
-            if state['revoke_error'] or not any(row['client_id']==body['client_id'] for row in rows):return reply({'error':'client_authorization_not_found'},404)
-            state['rows'][state['account']]=[row for row in rows if row['client_id']!=body['client_id']]
+            if state['revoke_error']:return reply({'error':'client_authorization_not_found'},404)
+            row=next((r for r in rows if r['client_id']==body['client_id']),None)
+            grant=next((g for g in row['grant_families'] if g['id']==body['family_id'] and g['expires_at']==body['expected_expires_at']),None) if row else None
+            if not grant:return reply({'error':'client_authorization_changed'},409)
+            row['grant_families'].remove(grant)
+            if not row['grant_families']:rows.remove(row)
+            else:row['expires_at']=max(g['expires_at'] for g in row['grant_families'])
             return reply({'revoked':True})
         if path=='/signin/logout':
             assert body=='csrf=csrf-'+state['account']+'&consent_id='
@@ -116,7 +123,7 @@ def check(page,locale,width,engine):
     card=page.locator('#authorized-clients');rows=card.locator('.client-row')
     message=page.locator('#message');app=page.locator('#app')
     def act(target):return target.tap() if width<400 else target.click()
-    def calls():return [row for row in state['calls'] if row[0]=='/account/clients/revoke']
+    def calls():return [row for row in state['calls'] if row[0]=='/account/clients/revoke-family']
     def ready(names):
         if not card.is_visible():
             expect(app).to_be_visible();act(page.locator('[data-console-nav=clients]'))
@@ -152,7 +159,7 @@ def check(page,locale,width,engine):
     action(rows.nth(0),'alias-edit');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     page.locator('#client-alias-input').fill('<img src=x onerror=alert(1)>')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
-    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text('<img src=x onerror=alert(1)>')
+    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text(A['client_name_unverified']+('（<img src=x onerror=alert(1)>）' if zh else ' (<img src=x onerror=alert(1)>)'))
     assert rows.nth(0).locator('img,script').count()==0
     layout()
     action(rows.nth(0),'alias-edit');page.locator('#client-alias-input').fill('')
@@ -196,12 +203,12 @@ def check(page,locale,width,engine):
     expect(message).to_have_text('请求失败（HTTP 404）' if zh else 'Request failed: 404')
     act(page.locator('#device-action-cancel'));expect(modal).to_be_hidden()
     ready([A['client_name_unverified'],A2['client_name_unverified']])
-    assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
+    assert calls()[-1]==('/account/clients/revoke-family','POST',{'client_id':A['client_id'],'family_id':A['grant_families'][0]['id'],'expected_expires_at':A['expires_at']+7*86400},'csrf-A')
     state['revoke_error']=False
     action(rows.nth(0),'revoke');act(page.locator('#device-action-confirm'))
     expect(modal).to_be_hidden();ready([A2['client_name_unverified']])
     expect(message).to_have_text('已撤销客户端授权' if zh else 'Client authorization revoked')
-    assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
+    assert calls()[-1]==('/account/clients/revoke-family','POST',{'client_id':A['client_id'],'family_id':A['grant_families'][0]['id'],'expected_expires_at':A['expires_at']+7*86400},'csrf-A')
     assert state['rows']['B']==[B]
     # Distinguish load failures from a true empty list; malformed list fails closed.
     state['list_error']=True;act(page.locator('#reload-clients'))
@@ -237,13 +244,38 @@ def check(page,locale,width,engine):
     action(rows.nth(0),'revoke');act(page.locator('#device-action-confirm'))
     expect(card.locator('.client-state')).to_contain_text('暂无已授权客户端。' if zh else 'No authorized clients yet.')
     assert state['rows']['A']==[] and state['rows']['B']==[B] and rows.count()==0
-    assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A2['client_id']},'csrf-A')
+    assert calls()[-1]==('/account/clients/revoke-family','POST',{'client_id':A2['client_id'],'family_id':A2['grant_families'][0]['id'],'expected_expires_at':A2['expires_at']},'csrf-A')
     assert len(calls())==3
     assert not state['errors'],state['errors']
     assert page.locator('#install-hint').count()==0
     assert ('HTTPS 直接执行安装脚本' if zh else 'HTTPS runs the installer directly') not in app.inner_text()
     assert ('本机确认系统账号权限' if zh else 'Confirm OS account access locally') not in app.inner_text()
     print('PASS exact client list/revoke/cancel/CSRF/unknown time/stale account response and concise pairing',engine,locale,width,flush=True)
+def independent_rows(page,locale,width):
+    zh=locale=='zh-CN';state=fixture(page);row=state['rows']['A'][0]
+    row['grant_families']=[{**row['grant_families'][0],'id':letter*43+'=','alias':'Same alias'} for letter in 'ABC']
+    page.goto(ORIGIN+'/');page.locator('[data-console-nav=clients]').click()
+    card=page.locator('#authorized-clients');rows=card.locator('.client-row').filter(has_text=A['client_name_unverified'])
+    expect(rows).to_have_count(3)
+    label=A['client_name_unverified']+('（Same alias）' if zh else ' (Same alias)')
+    expect(rows.locator('.client-name')).to_have_text([label]*3)
+    assert card.locator('.client-instance-count').count()==0 and rows.locator('.client-brand-mark').count()==3
+    def act(locator):return locator.tap() if width<400 else locator.click()
+    def action(index,name):
+        act(rows.nth(index).locator('.client-actions-trigger'));item=rows.nth(index).locator('.client-'+name);expect(item).to_be_visible();act(item)
+    action(0,'alias-edit');page.locator('#client-alias-input').fill('Edited only A');act(page.locator('#device-action-confirm'))
+    expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']+('（Edited only A）' if zh else ' (Edited only A)'),label,label])
+    action(1,'extend');act(page.locator('#client-extension-days'));act(page.locator('[role=menuitemradio][data-value="7"]'));act(page.locator('#device-action-confirm'))
+    expect(page.get_by_role('dialog')).to_be_hidden()
+    assert row['grant_families'][1]['expires_at']>row['grant_families'][2]['expires_at']
+    act(rows.nth(2).locator('.client-actions-trigger'));item=rows.nth(2).locator('.client-revoke');expect(item).to_have_text('撤销授权' if zh else 'Revoke authorization');act(item);act(page.locator('#device-action-confirm'))
+    expect(rows).to_have_count(2);assert [g['id'] for g in row['grant_families']]==['A'*43+'=','B'*43+'=']
+    assert [g['alias'] for g in row['grant_families']]==['Edited only A','Same alias']
+    assert state['calls'][-1][0] in ('/account/clients','/account/clients/revoke-family')
+    assert [x[2]['family_id'] for x in state['calls'] if x[0]=='/account/clients/revoke-family']==['C'*43+'=']
+    assert not [x for x in state['calls'] if x[0]=='/account/clients/revoke'];assert not state['errors']
+    print('PASS three independent same-client grants, duplicate alias, exact individual edit/extend/revoke',locale,width,flush=True)
+
 def paged(page,locale,width,engine):
     state=fixture(page);state['paged']=True;zh=locale=='zh-CN'
     page.goto(ORIGIN+'/')
@@ -310,6 +342,8 @@ with sync_playwright() as p:
         for locale in ('en','zh-CN'):
             ctx=browser.new_context(locale=locale,color_scheme='dark' if locale=='zh-CN' else 'light',viewport={'width':w,'height':h},is_mobile=w<400,has_touch=w<400)
             check(ctx.new_page(),locale,w,engine);ctx.close()
+            ctx=browser.new_context(locale=locale,viewport={"width":w,"height":h},is_mobile=w<400,has_touch=w<400)
+            independent_rows(ctx.new_page(),locale,w);ctx.close()
     for locale in ('en','zh-CN'):
         ctx=browser.new_context(locale=locale,viewport={'width':320,'height':720},is_mobile=True,has_touch=True)
         paged(ctx.new_page(),locale,320,engine);ctx.close()

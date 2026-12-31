@@ -597,6 +597,33 @@ async fn revoke_client(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RevokeClientFamilyForm {
+    client_id: String,
+    family_id: String,
+    expected_expires_at: i64,
+}
+async fn revoke_client_family(
+    State(issuer): State<AuthorizationServer>,
+    h: HeaderMap,
+    Json(p): Json<RevokeClientFamilyForm>,
+) -> Response {
+    if let Err(r) = ready(&issuer, &h) {
+        return r;
+    }
+    if issuer.browser_principal(&h).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "browser_session_required");
+    }
+    match issuer.revoke_account_client_family(&h, &p.client_id, &p.family_id, p.expected_expires_at)
+    {
+        Ok(Some(true)) => response(StatusCode::OK, json!({"revoked":true})),
+        Ok(Some(false)) => problem(StatusCode::CONFLICT, "client_authorization_changed"),
+        Ok(None) => problem(StatusCode::FORBIDDEN, "invalid_session"),
+        Err(_) => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExtendClientForm {
     client_id: String,
     family_id: String,
@@ -678,6 +705,7 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/link/google", post(link_google))
         .route("/account/clients", get(authorized_clients))
         .route("/account/clients/revoke", post(revoke_client))
+        .route("/account/clients/revoke-family", post(revoke_client_family))
         .route("/account/clients/extend", post(extend_client))
         .route("/account/clients/alias", post(rename_client_family))
         .merge(crate::shared_space_http::routes())

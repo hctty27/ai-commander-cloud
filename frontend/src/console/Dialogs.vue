@@ -224,16 +224,10 @@ const reason = computed(
         'Devices stay paired and are not deleted. Shared access and invitations for this space will be revoked.',
         '设备将保留配对，不会被删除。此空间的共享访问权限和邀请将被撤销。'
       ),
-      'revoke-client':
-        d.value.client?.familyCount > 1
-          ? t(
-              'Revoke all authorizations for this client? Devices remain paired.',
-              '撤销此客户端的全部授权？设备配对保留。'
-            )
-          : t(
-              'Revoke this client’s authorization? Devices remain paired.',
-              '撤销此客户端的授权？设备配对保留。'
-            ),
+      'revoke-client': t(
+        'Revoke this authorization? Devices remain paired. Other authorizations are unaffected.',
+        '撤销这项授权？设备配对保留，其他授权不受影响。'
+      ),
       signout: t('Sign out of this browser session?', '退出当前浏览器会话？')
     })[d.value.kind] || ''
 )
@@ -837,7 +831,10 @@ function groupGo(id: string) {
             v-if="d.kind === 'revoke-client' || d.kind === 'extend' || d.kind === 'client-alias'"
             class="muted"
           >
-            {{ d.client.name }}
+            {{ d.client.name
+            }}{{
+              d.family?.alias ? t(' (' + d.family.alias + ')', '（' + d.family.alias + '）') : ''
+            }}
           </p>
           <div v-if="d.kind === 'extend'" class="dialog-field">
             <span class="dialog-label">{{ t('Extend authorization by', '延长授权') }}</span>

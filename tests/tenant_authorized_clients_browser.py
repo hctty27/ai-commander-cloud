@@ -96,6 +96,8 @@ def authorize(page,req,issuer,resource,client,alias=""):
     page.goto(issuer+'/')
     expect(page.locator('#app')).to_be_visible()
     return body['refresh_token']
+def display_name(name,alias,locale):
+    return name+('（'+alias+'）' if locale.startswith('zh') else ' ('+alias+')') if alias else name
 def expected_names(page,names):
     page.locator('[data-console-nav=clients]').click()
     card=page.locator('#authorized-clients')
@@ -114,7 +116,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
         first_shared=authorize(pa,req,issuer,resource,shared,alias=first_alias)
         first_own=authorize(pa,req,issuer,resource,own)
         second_shared=authorize(pb,req,issuer,resource,shared)
-    ca=expected_names(pa,[shared_name,own_name]);cb=expected_names(pb,[shared_name])
+    ca=expected_names(pa,[display_name(shared_name,first_alias,locale_a),own_name]);cb=expected_names(pb,[shared_name])
     assert own_name not in cb.inner_text()
     row=ca.locator('.client-row').filter(has_text=shared_name)
     assert row.count()==1
@@ -122,7 +124,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     expect(row.locator('.client-id')).to_have_count(0)
     assert shared[0] not in row.inner_text()
     assert row.locator('a').count()==0
-    expect(row.locator('[data-client-alias]')).to_have_text(first_alias)
+    expect(row.locator('[data-client-alias]')).to_have_text(display_name(shared_name,first_alias,locale_a))
     expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
     assert first_alias not in cb.inner_text()
     # User-visible editor uses the actual scoped API and preserves identity,
@@ -138,8 +140,8 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert response.status==200 and response.json()=={'renamed':True}
     payload=response.request.post_data_json
     assert set(payload)=={'client_id','family_id','expected_expires_at','alias'} and payload['client_id']==shared[0] and payload['alias']==edited and payload['expected_expires_at']>0 and payload['family_id']
-    expect(row.locator('[data-client-alias]')).to_have_text(edited)
-    expect(row.locator('.client-name')).to_have_text(shared_name)
+    expect(row.locator('[data-client-alias]')).to_have_text(display_name(shared_name,edited,locale_a))
+    expect(row.locator('.client-name')).to_have_text(display_name(shared_name,edited,locale_a))
     pb.reload();cb=expected_names(pb,[shared_name]);expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
     row.locator('.client-actions-trigger').click();row.locator('.client-alias-edit').click();expect(editor).to_be_visible()
     alias_input.fill('')
@@ -157,11 +159,11 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     pa.locator('#device-action-cancel').click();expect(modal).to_be_hidden()
     expected_names(pa,[shared_name,own_name])
     row.locator('.client-actions-trigger').click();row.locator('.client-revoke').click()
-    with pa.expect_response(lambda r:r.url==issuer+'/account/clients/revoke' and r.request.method=='POST') as response:
+    with pa.expect_response(lambda r:r.url==issuer+'/account/clients/revoke-family' and r.request.method=='POST') as response:
         pa.locator('#device-action-confirm').click()
     result=response.value
     assert result.status==200 and result.json()=={'revoked':True}
-    assert result.request.post_data_json=={'client_id':shared[0]}
+    assert result.request.post_data_json=={'client_id':shared[0],'family_id':payload['family_id'],'expected_expires_at':payload['expected_expires_at']}
     expect(modal).to_be_hidden()
     expected_names(pa,[own_name])
     pb.reload();expected_names(pb,[shared_name])
@@ -171,3 +173,45 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert refresh(own,first_own)==200
     assert refresh(shared,second_shared)==200
     check('actual individual browser revoke invalidates only own client refresh; other own and other account grants survive',True)
+
+    # Three actual grants of a single registered provider, including duplicate
+    # aliases. Select an independent visible row and verify the request's exact
+    # family and sibling refresh behavior on the real backend.
+    duplicate_name='Synthetic independent authorizations'
+    with callback_listener() as duplicate_listener:
+        duplicate=register(req,duplicate_name,duplicate_listener)
+        def grants(page):
+            return page.evaluate("async (client)=>{const r=await fetch('/account/clients?client='+encodeURIComponent(client));if(!r.ok)throw new Error('fixture grants unavailable');return (await r.json()).clients.flatMap(c=>c.grant_families)}",duplicate[0])
+        tokens={}
+        for _ in range(3):
+            before={g['id'] for g in grants(pa)}
+            credential=authorize(pa,req,issuer,resource,duplicate,alias='Duplicate alias')
+            new=set(g['id'] for g in grants(pa))-before;assert len(new)==1
+            tokens[new.pop()]=credential
+        other_credential=authorize(pb,req,issuer,resource,duplicate,alias='Duplicate alias')
+        ca=expected_names(pa,[own_name]+[display_name(duplicate_name,'Duplicate alias',locale_a)]*3)
+        cb=expected_names(pb,[shared_name,display_name(duplicate_name,'Duplicate alias',locale_b)])
+        rows=ca.locator('.client-row').filter(has_text=duplicate_name);expect(rows).to_have_count(3)
+        assert ca.locator('.client-instance-count').count()==0 and rows.locator('.client-brand-mark').count()==3
+        initial=grants(pa);assert len(initial)==3
+        def action(row,kind):
+            row.locator('.client-actions-trigger').click();row.locator('.client-'+kind).click()
+        action(rows.nth(0),'alias-edit');pa.locator('#client-alias-input').fill('Edited one')
+        with pa.expect_response(lambda r:r.url==issuer+'/account/clients/alias' and r.request.method=='POST') as response:
+            pa.locator('#device-action-confirm').click()
+        result=response.value;assert result.status==200 and result.request.post_data_json['family_id']==initial[0]['id']
+        expect(rows.locator('.client-name')).to_have_text([display_name(duplicate_name,'Edited one',locale_a)]+[display_name(duplicate_name,'Duplicate alias',locale_a)]*2)
+        action(rows.nth(1),'extend');pa.locator('#client-extension-days').click();pa.locator('[role=menuitemradio][data-value="7"]').click()
+        with pa.expect_response(lambda r:r.url==issuer+'/account/clients/extend' and r.request.method=='POST') as response:
+            pa.locator('#device-action-confirm').click()
+        result=response.value;assert result.status==200 and result.request.post_data_json['family_id']==initial[1]['id']
+        rows.nth(2).locator('.client-actions-trigger').click();item=rows.nth(2).locator('.client-revoke')
+        expect(item).to_have_text('撤销授权' if locale_a.startswith('zh') else 'Revoke authorization');item.click()
+        with pa.expect_response(lambda r:r.url==issuer+'/account/clients/revoke-family' and r.request.method=='POST') as response:
+            pa.locator('#device-action-confirm').click()
+        result=response.value;assert result.status==200 and result.json()=={'revoked':True} and result.request.post_data_json=={'client_id':duplicate[0],'family_id':initial[2]['id'],'expected_expires_at':initial[2]['expires_at']}
+        expect(rows).to_have_count(2)
+        assert refresh(duplicate,tokens[initial[2]['id']])==400
+        assert refresh(duplicate,tokens[initial[0]['id']])==200 and refresh(duplicate,tokens[initial[1]['id']])==200 and refresh(duplicate,other_credential)==200
+        pb.reload();expected_names(pb,[shared_name,display_name(duplicate_name,'Duplicate alias',locale_b)])
+        check('actual same-client grants render original name(alias), independent alias/extend/revoke, duplicate labels retain exact family isolation',True)
