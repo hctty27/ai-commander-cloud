@@ -28,7 +28,7 @@ def frontend_only(paths):
 
 
 def signed_update_changed(paths):
-    return any(p in {"src/web_update.rs", "tests/tenant_relay_matrix.py"} for p in paths)
+    return any(p in {"src/web_update.rs", "tests/tenant_relay_matrix.py", "tests/cluster_web_update_matrix.py", "src/storage/sql/cluster_web_update.sql"} or p.startswith("src/storage/cluster_web_update") for p in paths)
 
 
 def policy_changed(paths):

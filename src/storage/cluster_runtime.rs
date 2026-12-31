@@ -1422,3 +1422,96 @@ impl Runtime {
             .await
     }
 }
+
+pub(crate) use super::broker::InboundWebUpdate;
+impl Runtime {
+    pub(crate) async fn account_web_updates(
+        &self,
+        account: crate::account_auth::AccountId,
+    ) -> Result<Vec<(Uuid, super::web_update::UpdateView)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.account_web_updates(account))
+            .await
+    }
+    pub(crate) async fn publish_web_update(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        o: super::web_update::Observation,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.publish_web_update(account, device, route, o))
+            .await
+    }
+    pub(crate) async fn web_update_supported(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.web_update_supported(account, device, route))
+            .await
+    }
+    pub(crate) async fn reserve_web_update(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: Uuid,
+        binding: [u8; 32],
+    ) -> Result<super::web_update::Admission> {
+        self.controller
+            .actor()
+            .call(move |r| r.reserve_web_update(account, device, route, offer, binding))
+            .await
+    }
+    pub(crate) async fn web_update_current(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: super::web_update::OfferMetadata,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.web_update_current(account, device, route, offer))
+            .await
+    }
+    pub(crate) async fn set_web_update_phase(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: Uuid,
+        phase: super::web_update::Phase,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.set_web_update_phase(account, device, route, offer, phase))
+            .await
+    }
+    pub(crate) fn decode_web_update(&self, m: async_nats::Message) -> Option<InboundWebUpdate> {
+        self.broker.decode_web_update(m)
+    }
+    pub(crate) async fn answer_web_update(
+        &self,
+        r: InboundWebUpdate,
+        o: super::web_update_wire::Outcome,
+    ) -> Result<()> {
+        self.broker.answer_web_update(r, o).await
+    }
+    pub(crate) async fn forward_web_update(
+        &self,
+        r: &super::web_update_wire::WebUpdateRequest,
+    ) -> Result<super::web_update_wire::Outcome> {
+        let _guard = self
+            .admit(Work::Session)
+            .context("cluster web update admission unavailable")?;
+        self.broker.forward_web_update(r).await
+    }
+}

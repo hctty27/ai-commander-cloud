@@ -1306,6 +1306,18 @@ impl Relay {
             return fail("cluster device routes unavailable");
         };
         let routes: HashMap<_, _> = routes.into_iter().collect();
+        // Bulk owner-only observation and compact update attempt metadata.
+        // MCP callers never see web update offers or attempt state.
+        let update_views: HashMap<_, _> = if access.is_none() {
+            cluster
+                .account_web_updates(account)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut latest = HashMap::new();
         for entry in events.iter().rev() {
             if entry.event == "agent_connection"
@@ -1387,10 +1399,45 @@ impl Relay {
                 row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
                 row["last_connection_event"] = json!(event.map(|entry| entry.outcome.as_str()));
             } else {
-                // Release metadata is cluster-wide, but signed update offers
-                // and attempt state are still owned by the live socket node.
-                // Explicitly distinguish unavailable state from no update.
-                row["update_status_available"] = json!(local_exact);
+                // An observation is meaningful only for the exact currently
+                // published ready route. Old/mixed peers explicitly report
+                // unknown; do not infer capability or an update from version.
+                if let Some(object) = row.as_object_mut() {
+                    for key in ["update", "manual_update_version", "update_progress"] {
+                        object.remove(key);
+                    }
+                }
+                let view = update_views.get(&device.id);
+                let binding = device
+                    .binding
+                    .as_ref()
+                    .and_then(|b| web_update::hash_binding(b));
+                let known = online
+                    && view.is_some_and(|v| {
+                        v.known
+                            && v.route.as_ref() == route
+                            && binding.as_ref().is_some_and(|b| {
+                                v.observed_binding.as_deref() == Some(b.as_slice())
+                            })
+                    });
+                row["update_status_available"] = json!(known);
+                if let Some(view) = view {
+                    if known {
+                        if let Some(offer) = &view.offer {
+                            row["update"] = offer.clone();
+                        }
+                        if let Some(version) = &view.manual_version {
+                            row["manual_update_version"] = json!(version);
+                        }
+                    }
+                    if let Some(progress) = &view.progress
+                        && binding
+                            .as_ref()
+                            .is_some_and(|b| view.attempt_binding.as_deref() == Some(b.as_slice()))
+                    {
+                        row["update_progress"] = progress.clone();
+                    }
+                }
                 if !online {
                     row["last_connection_event_at_unix_seconds"] =
                         json!(event.map(|entry| entry.time));
@@ -2890,6 +2937,7 @@ impl Relay {
             .context("cluster runtime unavailable")?
             .clone();
         let mut subscriber = cluster.subscribe_forward().await?;
+        let update_permits = Arc::new(tokio::sync::Semaphore::new(16));
         let relay = self.clone();
         let permits = Arc::new(tokio::sync::Semaphore::new(64));
         let recovery = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2919,7 +2967,26 @@ impl Relay {
                         continue;
                     }
                 };
-                let Some(inbound) = cluster.decode_forward(message) else {
+                let Some(inbound) = cluster.decode_forward(message.clone()) else {
+                    if let Some(inbound) = cluster.decode_web_update(message) {
+                        let Ok(permit) = update_permits.clone().try_acquire_owned() else {
+                            let _ = cluster
+                                .answer_web_update(
+                                    inbound,
+                                    crate::storage::cluster_web_update_wire::Outcome::Busy,
+                                )
+                                .await;
+                            continue;
+                        };
+                        let relay = relay.clone();
+                        let cluster = cluster.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let outcome =
+                                web_update::receive_cluster(&relay, &inbound.request).await;
+                            let _ = cluster.answer_web_update(inbound, outcome).await;
+                        });
+                    }
                     continue;
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -5822,6 +5889,7 @@ async fn full_runtime_handshake(
         return;
     }
     drop(slot);
+    web_update::publish_cluster(&s, &stamp).await;
     full_runtime_conn(
         s,
         socket,
@@ -6298,6 +6366,7 @@ async fn full_runtime_conn(
     let mut pending_handoff: Option<HandoffBinding> = None;
     let mut handoff_sequence = 0u64;
     let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
+    let _update_observer = web_update::observe_cluster(&s, &stamp);
     let id = stamp.device_id();
     let generation = stamp.session_generation();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
@@ -6413,6 +6482,8 @@ async fn full_runtime_conn(
                     result = tokio::time::timeout(Duration::from_secs(80),
                         web_update::exchange(&s, &mut socket, &stamp, scope, update)) => result.ok().flatten(),
                 };
+                web_update::sync_cluster_attempt(&s,&stamp,scope).await;
+                web_update::publish_cluster(&s,&stamp).await;
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }

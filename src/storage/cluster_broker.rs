@@ -471,3 +471,85 @@ mod tests {
         Ok(())
     }
 }
+
+// Use the existing exact node-addressed control subject and scoped NATS
+// ACL; the incompatible typed envelope is decoded only on this path.
+fn web_update_subject(node: Uuid) -> String {
+    forward_subject(node)
+}
+pub(crate) struct InboundWebUpdate {
+    reply: async_nats::Subject,
+    pub(crate) request: super::web_update_wire::WebUpdateRequest,
+}
+impl Broker {
+    pub(crate) async fn forward_web_update(
+        &self,
+        r: &super::web_update_wire::WebUpdateRequest,
+    ) -> Result<super::web_update_wire::Outcome> {
+        use super::web_update_wire::{MAX_WIRE, WebUpdateReply};
+        ensure!(
+            self.connected() && r.from == self.node,
+            "cluster web update unavailable"
+        );
+        r.validate(r.route.node)?;
+        let body = serde_json::to_vec(r)
+            .map_err(|_| anyhow::anyhow!("invalid cluster web update message"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid cluster web update message");
+        let reply = self
+            .client
+            .send_request(
+                web_update_subject(r.route.node),
+                async_nats::Request::new()
+                    .payload(body.into())
+                    .timeout(Some(Duration::from_secs(if r.background {
+                        12
+                    } else {
+                        90
+                    }))),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster web update outcome unknown"))?;
+        ensure!(
+            reply.payload.len() <= MAX_WIRE,
+            "invalid cluster web update reply"
+        );
+        let reply: WebUpdateReply = serde_json::from_slice(&reply.payload)
+            .map_err(|_| anyhow::anyhow!("invalid cluster web update reply"))?;
+        reply.validate(r)?;
+        Ok(reply.outcome)
+    }
+    pub(crate) fn decode_web_update(&self, m: async_nats::Message) -> Option<InboundWebUpdate> {
+        use super::web_update_wire::{MAX_WIRE, WebUpdateRequest};
+        if m.subject.as_str() != web_update_subject(self.node) || m.payload.len() > MAX_WIRE {
+            return None;
+        }
+        let reply = m.reply?;
+        if !reply.as_str().starts_with("_INBOX.") {
+            return None;
+        }
+        let request: WebUpdateRequest = serde_json::from_slice(&m.payload).ok()?;
+        request.validate(self.node).ok()?;
+        Some(InboundWebUpdate { reply, request })
+    }
+    pub(crate) async fn answer_web_update(
+        &self,
+        inbound: InboundWebUpdate,
+        outcome: super::web_update_wire::Outcome,
+    ) -> Result<()> {
+        use super::web_update_wire::{MAX_WIRE, WebUpdateReply};
+        let reply = WebUpdateReply::new(&inbound.request, outcome);
+        reply.validate(&inbound.request)?;
+        let body = serde_json::to_vec(&reply)
+            .map_err(|_| anyhow::anyhow!("invalid cluster web update reply"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid cluster web update reply");
+        self.client
+            .publish(inbound.reply, body.into())
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster web update reply unavailable"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("cluster web update reply unavailable"))?;
+        Ok(())
+    }
+}
