@@ -42,7 +42,7 @@ def exercise(browser,locale,width):
                 assert r.request.post_data_json=={'device_id':TARGET}
                 state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000,'state':'pending_local_consent'}]
                 body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':state['sharing_available']}
-            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes'],'owner_managed_sharing_available':state['sharing_gate']}
+            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes'],'owner_managed_sharing_available':state['sharing_gate'] and state['sharing_available']}
         elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
             assert r.request.headers.get('x-aic-csrf')=='fixture'
             assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}

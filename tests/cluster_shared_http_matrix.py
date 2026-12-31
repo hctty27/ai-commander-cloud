@@ -407,8 +407,22 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         existing = grant(1,a_device,legacy_source,'download_device_file',main[0])
         phase(existing,'ready',0)
         wait(lambda: usage()['reserved']==0)
+        # Explicitly exercise both new web mutation gates while a real
+        # signed obsolete Cloud is live; verify old-compatible behavior
+        # remains available until it drains.
+        st,temporary,_=req('/account/shared-spaces',obj={'name':'Mixed cluster lifecycle fixture'},headers=ah)
+        assert st==200
+        temporary_path='/account/shared-spaces/'+temporary['id']
+        share_path='/shared-spaces/'+main[0]+'/device-requests'
+        assert all(ingress(share_path,headers=ah)[1]['owner_managed_sharing_available'] for ingress in requests)
         with old_cloud_peer() as (old_req,old_connection,old_id):
             uuid.UUID(old_id)
+            for ingress in requests:
+                st,current,_=ingress(share_path,headers=ah)
+                assert st==200 and current['owner_managed_sharing_available'] is False
+                assert ingress(share_path,obj={'device_id':a_device},headers=ah)[:2]==(409,{'error':'owner_managed_sharing_upgrade_required'})
+                assert ingress(temporary_path+'/delete',obj={},headers=ah)[:2]==(409,{'error':'shared_space_upgrade_pending'})
+            check('real mixed-version Cloud denies new owner-managed sharing and deletion without changing existing grants',True)
             assert query(f"SELECT phase||':'||shared_http_v1::text FROM aic_cluster.nodes WHERE id='{old_id}' "
                          "AND expires_at>clock_timestamp() AND http_endpoint IS NOT NULL") == 'ready:false'
             before=usage()['used']; count=query('SELECT count(*) FROM aic_cluster.transfer_http_bindings')
@@ -449,6 +463,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         # The previously admitted download was never replayed or mutated.
         # Cancel exact lease after old peer retires, then new actual grants.
         cancel_ready(existing,0,member,headers(existing))
+        assert all(ingress(share_path,headers=ah)[1]['owner_managed_sharing_available'] for ingress in requests)
+        assert req(temporary_path+'/delete',obj={},headers=ah)[:2]==(200,{'deleted':True,'id':temporary['id']})
+        check('after obsolete node drains, both new web mutation capabilities resume',True)
 
     # Both nodes host distinct real native devices. A has two consent epochs;
     # omitting spaceId MUST be denied, not guessed by the ingress.
