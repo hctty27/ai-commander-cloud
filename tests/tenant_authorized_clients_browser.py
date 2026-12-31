@@ -34,7 +34,7 @@ def register(req,name,listener):
     status,body,_=req('/register',obj={'client_name':name,'redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
     assert status==201 and isinstance(body.get('client_id'),str) and body['client_id'],'synthetic DCR registration failed'
     return body['client_id'],redirect,received
-def authorize(page,req,issuer,resource,client):
+def authorize(page,req,issuer,resource,client,alias=""):
     ident,redirect,received=client
     verifier=secrets.token_urlsafe(32);state=secrets.token_urlsafe(24)
     params={'response_type':'code','client_id':ident,'redirect_uri':redirect,'scope':'mcp:access','state':state,'resource':resource,'code_challenge_method':'S256','code_challenge':b64(hashlib.sha256(verifier.encode()).digest())}
@@ -54,7 +54,7 @@ def authorize(page,req,issuer,resource,client):
         assert q.url==decision_url and q.method=='POST','actual consent form method/path'
         assert headers.get('origin')==issuer,'actual consent form same origin'
         assert headers.get('content-type','').startswith('application/x-www-form-urlencoded'),'actual consent encoding'
-        assert set(form)=={'consent_id','csrf','decision','grant_days'} and all(len(v)==1 and bool(v[0]) for v in form.values()) and form['decision']==['allow'] and form['grant_days']==['30'],'actual consent form exact fields'
+        assert set(form)=={'consent_id','csrf','decision','grant_days','client_alias'} and all(len(form[k])==1 and bool(form[k][0]) for k in ('consent_id','csrf','decision','grant_days')) and form['decision']==['allow'] and form['grant_days']==['30'] and form['client_alias']==[alias],'actual consent form exact fields including optional alias'
         actual_posts.append(True)
         route.continue_()
     def observe_response(response):
@@ -68,6 +68,11 @@ def authorize(page,req,issuer,resource,client):
         page.goto(issuer+'/authorize?'+urllib.parse.urlencode(params))
         allow=page.locator('form[action="/authorize/browser-decision"] button[value="allow"]')
         expect(allow).to_be_visible()
+        alias_input=page.locator('#client-alias')
+        expect(alias_input).to_be_visible()
+        expect(alias_input).to_have_value('')
+        assert alias_input.get_attribute('required') is None and alias_input.get_attribute('maxlength')=='80'
+        if alias: alias_input.fill(alias)
         (allow.tap() if page.viewport_size['width']<400 else allow.click())
         try:expect(page.locator('#synthetic-callback')).to_be_visible(timeout=15000)
         except AssertionError:
@@ -105,7 +110,8 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     own_name='Synthetic first-account-only client'
     with callback_listener() as shared_listener, callback_listener() as own_listener:
         shared=register(req,shared_name,shared_listener);own=register(req,own_name,own_listener)
-        first_shared=authorize(pa,req,issuer,resource,shared)
+        first_alias='Synthetic first-account alias <literal>'
+        first_shared=authorize(pa,req,issuer,resource,shared,alias=first_alias)
         first_own=authorize(pa,req,issuer,resource,own)
         second_shared=authorize(pb,req,issuer,resource,shared)
     ca=expected_names(pa,[shared_name,own_name]);cb=expected_names(pb,[shared_name])
@@ -116,6 +122,34 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     expect(row.locator('.client-id')).to_have_count(0)
     assert shared[0] not in row.inner_text()
     assert row.locator('a').count()==0
+    expect(row.locator('[data-client-alias]')).to_have_text(first_alias)
+    expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
+    assert first_alias not in cb.inner_text()
+    # User-visible editor uses the actual scoped API and preserves identity,
+    # exact expiry snapshot and the independent second-account grant.
+    row.locator('.client-alias-edit').click()
+    editor=pa.get_by_role('dialog');expect(editor).to_be_visible()
+    alias_input=editor.locator('#client-alias-input');expect(alias_input).to_have_value(first_alias)
+    edited='Synthetic renamed client <still literal>'
+    alias_input.fill(edited)
+    with pa.expect_response(lambda r:r.url==issuer+'/account/clients/alias' and r.request.method=='POST') as alias_response:
+        editor.locator('#device-action-confirm').click()
+    response=alias_response.value
+    assert response.status==200 and response.json()=={'renamed':True}
+    payload=response.request.post_data_json
+    assert set(payload)=={'client_id','family_id','expected_expires_at','alias'} and payload['client_id']==shared[0] and payload['alias']==edited and payload['expected_expires_at']>0 and payload['family_id']
+    expect(row.locator('[data-client-alias]')).to_have_text(edited)
+    expect(row.locator('.client-name')).to_have_text(shared_name)
+    pb.reload();cb=expected_names(pb,[shared_name]);expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
+    row.locator('.client-alias-edit').click();expect(editor).to_be_visible()
+    alias_input.fill('')
+    with pa.expect_response(lambda r:r.url==issuer+'/account/clients/alias' and r.request.method=='POST') as clear_response:
+        editor.locator('#device-action-confirm').click()
+    response=clear_response.value
+    assert response.status==200 and response.json()=={'renamed':True}
+    assert response.request.post_data_json=={**payload,'alias':None}
+    expect(row.locator('[data-client-alias]')).to_have_text(shared_name)
+    check('actual consent optional alias and scoped browser editor restore declared name without changing OAuth identity or other account',True)
     check('actual browser account-specific grant list, declared names and exact callback identity',True)
     row.locator('.client-revoke').click()
     modal=pa.get_by_role('alertdialog');expect(modal).to_be_visible()
