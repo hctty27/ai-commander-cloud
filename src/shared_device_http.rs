@@ -213,7 +213,7 @@ async fn request(
     }) {
         Ok(Some(Some(RequestOutcome::UpgradeWait))) => status(
             StatusCode::CONFLICT,
-            "sharing requires completing the Cloud cluster upgrade",
+            "owner_managed_sharing_upgrade_required",
         ),
         Ok(Some(Some(RequestOutcome::Epoch(epoch)))) => private_json(json!({
             "device_id":p.device_id,"share_epoch":epoch,"state":"pending_local_consent",
