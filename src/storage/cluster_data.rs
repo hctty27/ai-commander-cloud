@@ -603,3 +603,75 @@ mod tests {
         }
     }
 }
+
+impl PeerData {
+    pub(super) async fn send_retained_result(
+        &self,
+        addr: SocketAddr,
+        id: Uuid,
+        attempt: Uuid,
+        token: &str,
+        bytes: Vec<u8>,
+    ) -> Result<[u8; 32]> {
+        ensure!(
+            private_endpoint(addr, self.fixture)
+                && !id.is_nil()
+                && !attempt.is_nil()
+                && !bytes.is_empty()
+                && bytes.len() <= crate::call_results::MAX_RESULT_BYTES
+                && token.len() <= 128,
+            "invalid result handoff"
+        );
+        let len = bytes.len();
+        let data = Bytes::from(bytes);
+        let body = Body::from_stream(futures_util::stream::unfold(data, |mut data| async move {
+            if data.is_empty() {
+                None
+            } else {
+                let chunk = data.split_to(data.len().min(128 * 1024));
+                Some((Ok::<_, io::Error>(chunk), data))
+            }
+        }));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/internal/retained-result/{id}/{attempt}"))
+            .header(header::HOST, self.host.clone())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONNECTION, "close")
+            .body(body)?;
+        let tcp =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await??;
+        let tls = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.tls.connect(self.server_name.clone(), tcp),
+        )
+        .await??;
+        let (mut sender, connection) =
+            tokio::time::timeout(CONNECT_TIMEOUT, http1::handshake(TokioIo::new(tls))).await??;
+        let conn = tokio::spawn(connection);
+        // Don't detach a sensitive-data HTTP task after timeout/cancellation.
+        struct Abort(tokio::task::JoinHandle<std::result::Result<(), hyper::Error>>);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _conn = Abort(conn);
+        let response =
+            tokio::time::timeout(CONNECT_TIMEOUT, sender.send_request(request)).await??;
+        ensure!(
+            response.status() == axum::http::StatusCode::OK,
+            "retained result peer refused"
+        );
+        let body = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            axum::body::to_bytes(Body::new(response.into_body()), 32),
+        )
+        .await??;
+        body.as_ref()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid retained result ACK"))
+    }
+}

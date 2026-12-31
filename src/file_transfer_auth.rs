@@ -162,6 +162,43 @@ impl AuthorizationServer {
         db.with_shared_spaces(f)
     }
 
+    // A retained result may be transported only for its original still-live
+    // OAuth family; a digest never grants an MCP caller access.
+    pub(crate) fn current_result_grant(
+        &self,
+        account: AccountId,
+        origin: &crate::calls::CallOrigin,
+    ) -> Result<Option<TransferGrant>> {
+        if !self.tenant_mode {
+            return Ok(None);
+        }
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        ensure!(i.tokens.healthy, "authorization unavailable");
+        let db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("authorization storage unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        for row in db.tenant_family_by_id(account, origin.family, Utc::now().timestamp())? {
+            let stored = i.tokens.stored_sql(&row)?;
+            if digest(&stored.grant.client_id) == origin.client_id_digest
+                && self.transfer_row_valid(&db, &i, &stored)?
+            {
+                return Ok(Some(TransferGrant {
+                    account,
+                    client_id: stored.grant.client_id.clone(),
+                    family: origin.family,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn with_transfer_grant<R>(
         &self,
         grant: &TransferGrant,

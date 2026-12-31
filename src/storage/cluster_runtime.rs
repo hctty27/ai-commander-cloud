@@ -1252,3 +1252,140 @@ mod tests {
         Ok(())
     }
 }
+
+impl Runtime {
+    pub(crate) async fn result_owner(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, Route)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.result_owner(account, id))
+            .await
+    }
+    pub(crate) async fn retained_result_peer(&self, peer: Uuid) -> Result<bool> {
+        if self.peer_data.get().is_none() {
+            return Ok(false);
+        }
+        self.controller
+            .actor()
+            .call(move |r| r.result_handoff_peer(peer))
+            .await
+    }
+    pub(crate) async fn prepare_result_offer(
+        &self,
+        mut offer: super::retained_results::Offer,
+        expires: Instant,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        self.controller
+            .actor()
+            .call(move |r| {
+                offer.ttl_ms = expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(600_000) as i64;
+                if offer.ttl_ms == 0 {
+                    return Ok(None);
+                }
+                r.prepare_result_handoff(&offer)
+            })
+            .await
+    }
+    pub(crate) async fn read_result_ticket(
+        &self,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+    ) -> Result<Option<super::retained_results::Ticket>> {
+        self.controller
+            .actor()
+            .call(move |r| r.read_result_ticket(id, attempt, hash))
+            .await
+    }
+    pub(crate) async fn commit_result_ticket(
+        &self,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.commit_result_ticket(id, attempt, hash))
+            .await
+    }
+    pub(crate) async fn recover_result_handoff(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+        ttl_ms: i64,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.recover_result_handoff(account, id, attempt, hash, ttl_ms))
+            .await
+    }
+    pub(crate) fn hold_result_read(&self) -> Option<Guard> {
+        self.transport_ready()
+            .then(|| self.controller.hold_result_read())
+            .flatten()
+    }
+    pub(crate) async fn forward_result_read(
+        &self,
+        request: &ForwardRequest,
+    ) -> Result<serde_json::Value> {
+        let _guard = self
+            .hold_result_read()
+            .context("retained result read unavailable")?;
+        ensure!(
+            request.tool == "get_tool_result" && request.shared.is_none(),
+            "invalid result read"
+        );
+        let id = request.args["call_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .context("invalid result read")?;
+        let account = crate::account_auth::AccountId::from_db(&request.account)?;
+        ensure!(
+            matches!(self.result_owner(account,id).await,Ok(Some((device,route))) if device==request.device && route==request.route),
+            "result route changed"
+        );
+        self.broker.forward(request).await
+    }
+    pub(crate) async fn cancel_uncommitted_result_ticket(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<()> {
+        self.controller
+            .actor()
+            .call(move |r| r.cancel_uncommitted_result_ticket(account, id))
+            .await
+    }
+    pub(crate) async fn touch_result_route(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<()> {
+        self.controller
+            .actor()
+            .call(move |r| r.touch_result_route(account, id))
+            .await
+    }
+    pub(crate) async fn send_retained_result(
+        &self,
+        addr: std::net::SocketAddr,
+        id: Uuid,
+        attempt: Uuid,
+        token: &str,
+        bytes: Vec<u8>,
+    ) -> Result<[u8; 32]> {
+        self.peer_data
+            .get()
+            .context("peer result data unavailable")?
+            .send_retained_result(addr, id, attempt, token, bytes)
+            .await
+    }
+}

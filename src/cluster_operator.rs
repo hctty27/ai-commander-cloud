@@ -159,6 +159,9 @@ async fn request(
             } else if *finished {
                 true
             } else {
+                if runtime.snapshot().phase == ClusterPhase::Draining {
+                    relay.cluster_migrate_results(target).await;
+                }
                 let state = runtime.snapshot();
                 let complete = matches!(state.phase, ClusterPhase::Draining | ClusterPhase::Sealed)
                     && state.active == [0; 5]
