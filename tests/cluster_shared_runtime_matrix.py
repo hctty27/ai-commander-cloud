@@ -117,6 +117,18 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
           call(req,member,"read_file",args).get("isError",False)
           and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":second[0]}))
           and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[second[0]])
+    # The release-native matrix intentionally starts an obsolete Cloud later
+    # to exercise mixed-version transport. A deletion tombstone correctly
+    # makes that old binary incompatible. Test deletion in the independent
+    # debug native-cluster matrix; preserve cancellation coverage in release.
+    if os.environ.get("AIC_TEST_OLD_CLOUD_BIN"):
+        assert req(second[2]+"/cancel",obj={"device_id":device,"share_epoch":second[3]},headers=ah)[0]==200
+        wait(lambda:not alive(second_pid))
+        check("share withdrawal stops exact second native process",not alive(second_pid))
+        check("shared device disappears on both nodes after withdrawal, owner stays authorized",
+              device not in listing(req,member) and device not in listing(peer_req,member)
+              and marker in json.dumps(call(peer_req,owner,"read_file",{"deviceId":device,"path":str(path)})))
+        return
     # Delete an entire space while its background and foreground processes
     # are live on another node. A freshly authorized sibling must survive.
     third=space("Cluster shared delete sibling");confirm(third)
