@@ -814,6 +814,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)
         pendingA=consent(A,shared,expect_alias=True)
         check('other account cannot approve bound OAuth consent with own CSRF',decide(B,pendingA[0],bcsrf)[0]==403)
+        check('invalid optional OAuth alias rejected without consuming the exact pending consent',decide(A,pendingA[0],pendingA[1],alias='x'*81)[0]==400)
         A2,A2refresh=exchange(A,shared,pendingA,alias='Work browser <safe>')
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)

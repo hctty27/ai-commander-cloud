@@ -89,6 +89,19 @@ fn checked_client_alias(raw: &str) -> Result<Option<&str>> {
     Ok((!alias.is_empty()).then_some(alias))
 }
 
+#[cfg(test)]
+#[test]
+fn client_alias_is_optional_bounded_and_non_authoritative_text() {
+    assert_eq!(checked_client_alias("  ").unwrap(), None);
+    assert_eq!(
+        checked_client_alias("  工作机 <display>  ").unwrap(),
+        Some("工作机 <display>")
+    );
+    assert!(checked_client_alias(&"字".repeat(80)).is_ok());
+    assert!(checked_client_alias(&"字".repeat(81)).is_err());
+    assert!(checked_client_alias("a\nb").is_err());
+}
+
 #[derive(Default)]
 struct CodeStore {
     entries: HashMap<Hash, Grant>,

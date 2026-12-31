@@ -856,7 +856,7 @@ async fn poll_local_revoke(
 
 /// One short probe exchange. A new peer with the authenticated owner
 /// delegation can synthesize its durable per-space receipt without a
-/// repeat local prompt; older peers retain their original local UI path.
+/// repeat local prompt; older peers retain existing receipts and wait for upgrade on new requests.
 pub(super) async fn synchronize(
     s: &Relay,
     socket: &mut WebSocket,
