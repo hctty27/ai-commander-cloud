@@ -9,6 +9,10 @@
 
 - Owner web update status and exact signed offer requests work through either compatible Cloud ingress. Exact route/fence, browser session, CSRF and native consent are revalidated; compact PostgreSQL attempt metadata suppresses duplicate execution and restores status after browser refresh. Older peers report unknown rather than claim a capability. No NATS ACL or Agent wire change is required.
 
+## Authorized clients
+
+- Each exact OAuth authorization has its own row, original client name and optional alias, independent expiry and actions. Revoking one selected authorization does not revoke another active authorization from the same client. Existing authorizations and client metadata remain unchanged.
+
 ## Deployment
 
 Cloud-only release; no Agent upgrade, new component, Redis or additional server required. Existing HAProxy, PostgreSQL and NATS deployment remains supported. Apply one node at a time; do not force-stop a drain that is still holding active work, untransferred retained payloads or a non-quiescent ingress. During mixed old/new versions an unsupported handoff fails safely; update the other node before relying on the new migration path.
