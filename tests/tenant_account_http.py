@@ -513,6 +513,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     check('drain can be safely retried after abort',control(c_socket,'begin',a_status['node'])['ok'])
                     c_done=control(c_socket,'finish',a_status['node'])
                     check('empty drained node seals without stopping the process',c_done['ok'] and c_done['phase']=='sealed' and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
+                    # Actual operator status after more than the 10s heartbeat
+                    # interval: the terminal seal must remain inspectable.
+                    time.sleep(11)
+                    sealed=control(c_socket,'status')
+                    check('durably sealed node stays terminal after heartbeat interval',sealed['phase']=='sealed' and not sealed['ready'] and sealed['connections']==sealed['calls']==sealed['sessions']==sealed['transfers']==sealed['flows']==sealed['pending_handoffs']==0 and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'] and control(a_socket,'status')['ready'])
                 finally:stop(c)
                 # OIDC authorization starts on A, but completes on B. Wrong
                 # browser cookie cannot consume the actual state.
