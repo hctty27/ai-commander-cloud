@@ -17,6 +17,7 @@
 
 - Shared spaces use a compact responsive selection and action layout that keeps membership, ownership, device sharing and revocation cues visible.
 - Connector setup command and MCP URL copy fields have consistent glass styling, retain exact clipboard text, and support desktop and touch layouts.
+- Mobile navigation and header are edge-to-edge with a single independently scrolling content pane, safe-area spacing and phone landscape/keyboard handling. Desktop layout remains unchanged.
 
 ## Deployment
 
