@@ -261,6 +261,12 @@ def exercise(browser, width, height, locale, theme, touch=False):
             # Actual landscape tap must open the desktop menu too. Reproduce
             # the delayed focus-scroll event after it opens without moving
             # the real anchor, then verify a real scroll still dismisses it.
+            # A taller coarse-pointer viewport may not scroll with a single
+            # filtered result; restore the real list and address the same row.
+            page.locator("#device-search").fill("")
+            expect(page.locator(".device-card")).to_have_count(24)
+            menu=page.locator('[data-device="00000000-0000-4000-8000-000000000003"] [data-action=device-menu]')
+            menu.scroll_into_view_if_needed()
             menu.tap()
             expect(page.locator(".desktop-popover")).to_be_visible()
             expect(menu).to_have_attribute("aria-expanded", "true")

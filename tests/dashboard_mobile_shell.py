@@ -8,9 +8,10 @@ from dashboard_visual_consistency import fixture, mobile_chrome, ORIGIN
 OUT=Path(os.getenv('AIC_MOBILE_SHELL_OUT','/tmp/aic-mobile-shell-preview'))
 OUT.mkdir(exist_ok=True)
 
-def test(browser, width, height, locale, theme):
-    context=browser.new_context(viewport={'width':width,'height':height},screen={'width':width,'height':height},
-                                locale=locale,color_scheme=theme,has_touch=True,is_mobile=True)
+def test(browser, profile, width, height, locale, theme):
+    options={**profile, "viewport":{'width':width,'height':height},'screen':{'width':width,'height':height},
+                                'locale':locale,'color_scheme':theme,'has_touch':True,'is_mobile':True}
+    context=browser.new_context(**options)
     page=context.new_page();errors,external,writes=fixture(page)
     page.goto(ORIGIN+'/')
     expect(page.locator('.mobile-shell')).to_be_visible()
@@ -75,7 +76,9 @@ def test(browser, width, height, locale, theme):
 if __name__=='__main__':
     with sync_playwright() as p:
         browser=launch(getattr(p,sys.argv[1]))
+        profile=p.devices['iPhone 13' if sys.argv[1]=='webkit' else 'Pixel 7'].copy()
+        profile.pop('default_browser_type',None)
         for args in [(320,640,'en','dark'),(390,844,'zh-CN','light'),
                      (430,932,'en','light'),(844,390,'zh-CN','dark')]:
-            test(browser,*args)
+            test(browser,profile,*args)
         browser.close()
