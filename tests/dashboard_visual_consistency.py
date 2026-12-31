@@ -200,9 +200,11 @@ def exercise(browser, width, height, locale, theme, touch=False):
     expect(page.locator(".device-card")).to_have_count(1)
     menu = page.locator("[data-action=device-menu]")
     menu.focus()
+    expect(menu).to_be_focused()
     page.keyboard.press("Enter")
     if width >= 768:
         expect(page.locator(".desktop-popover")).to_be_visible()
+        expect(menu).to_have_attribute("aria-expanded", "true")
         expect(page.locator(".desktop-popover button").first).to_be_focused()
         page.keyboard.press("End")
         expect(page.locator(".desktop-popover button.danger-text").last).to_be_focused()
@@ -212,6 +214,22 @@ def exercise(browser, width, height, locale, theme, touch=False):
         page.keyboard.press("Escape")
         expect(page.locator(".desktop-popover")).to_have_count(0)
         expect(menu).to_be_focused()
+        expect(menu).to_have_attribute("aria-expanded", "false")
+        if touch:
+            # Actual landscape tap must open the desktop menu too. Reproduce
+            # the delayed focus-scroll event after it opens without moving
+            # the real anchor, then verify a real scroll still dismisses it.
+            menu.tap()
+            expect(page.locator(".desktop-popover")).to_be_visible()
+            expect(menu).to_have_attribute("aria-expanded", "true")
+            anchor = menu.bounding_box()
+            page.evaluate("window.dispatchEvent(new Event('scroll'))")
+            expect(page.locator(".desktop-popover")).to_be_visible()
+            assert menu.bounding_box() == anchor
+            page.evaluate("window.scrollBy(0, window.scrollY > 30 ? -60 : 60)")
+            expect(page.locator(".desktop-popover")).to_have_count(0)
+            expect(menu).to_have_attribute("aria-expanded", "false")
+            assert abs(menu.bounding_box()['y'] - anchor['y']) > 1
     else:
         expect(page.locator("dialog[open]")).to_be_visible()
         page.keyboard.press("Escape")

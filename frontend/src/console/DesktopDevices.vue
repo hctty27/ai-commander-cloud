@@ -11,6 +11,7 @@ import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 const props = defineProps<{ s: ConsoleState }>()
 const menu = ref<{ device?: any; group?: any; x: number; y: number; above: boolean } | null>(null)
 let trigger: HTMLElement | null = null
+let anchor: DOMRect | null = null
 function show(e: MouseEvent, target: any) {
   e.stopPropagation()
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -23,6 +24,7 @@ function show(e: MouseEvent, target: any) {
     return
   }
   trigger = e.currentTarget as HTMLElement
+  anchor = rect
   menu.value = {
     ...target,
     x: Math.max(12, rect.right - 208),
@@ -41,14 +43,15 @@ function show(e: MouseEvent, target: any) {
       8,
       Math.min(below + height <= innerHeight - 8 ? below : above, innerHeight - height - 8)
     )
-    popup.querySelector<HTMLElement>('button')?.focus()
+    popup.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
   })
 }
 function closeMenu(restore = true) {
   if (menu.value) {
     menu.value = null
-    if (restore) trigger?.focus()
+    if (restore) trigger?.focus({ preventScroll: true })
     trigger = null
+    anchor = null
   }
 }
 function outside(e: MouseEvent) {
@@ -56,6 +59,22 @@ function outside(e: MouseEvent) {
 }
 function dismissMenu() {
   closeMenu(false)
+}
+function dismissScrolledMenu() {
+  if (!menu.value || !trigger || !anchor) return
+  const rect = trigger.getBoundingClientRect()
+  // Focus can scroll the trigger into view before opening, but the browser
+  // may deliver that scroll event after the menu opens. Dismiss only when
+  // the anchor actually moved, not for queued or internal menu scrolling.
+  if (
+    !trigger.isConnected ||
+    Math.abs(rect.left - anchor.left) > 1 ||
+    Math.abs(rect.top - anchor.top) > 1 ||
+    Math.abs(rect.right - anchor.right) > 1 ||
+    Math.abs(rect.bottom - anchor.bottom) > 1
+  ) {
+    closeMenu(false)
+  }
 }
 function key(e: KeyboardEvent) {
   if (!menu.value) return
@@ -94,13 +113,13 @@ function choose(kind: string) {
 onMounted(() => {
   document.addEventListener('click', outside)
   document.addEventListener('keydown', key)
-  window.addEventListener('scroll', dismissMenu, true)
+  window.addEventListener('scroll', dismissScrolledMenu, true)
   window.addEventListener('resize', dismissMenu)
 })
 onUnmounted(() => {
   document.removeEventListener('click', outside)
   document.removeEventListener('keydown', key)
-  window.removeEventListener('scroll', dismissMenu, true)
+  window.removeEventListener('scroll', dismissScrolledMenu, true)
   window.removeEventListener('resize', dismissMenu)
 })
 </script>
