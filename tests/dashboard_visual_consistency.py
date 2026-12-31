@@ -264,7 +264,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     expect(page.locator("#connector-panel")).to_be_visible()
     layout(page, prefix + "-connect", touch)
     shot(page, prefix, "connect")
-    page.locator("[data-client-guide=claude]").click()
+    page.locator("#mobile-client-choice").select_option("claude") if width<768 else page.locator("[data-client-guide=claude]").click()
     expect(page.locator("#copy-client-prompt svg[data-icon=copy]")).to_be_visible()
     layout(page, prefix + "-prompt", touch)
 

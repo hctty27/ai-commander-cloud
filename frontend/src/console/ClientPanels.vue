@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import Icon from './Icon.vue'
+import ClientBrand from './ClientBrand.vue'
+import ClientActions from './ClientActions.vue'
 import ConnectorPanel from '../ConnectorPanel.vue'
 import type { ConsoleState } from './state'
 const props = defineProps<{ s: ConsoleState }>()
@@ -8,16 +10,6 @@ function expiry(date: string) {
     dateStyle: 'medium',
     timeStyle: 'short'
   }).format(new Date(date))
-}
-const colors: Record<string, string> = {
-  ChatGPT: '#124f40',
-  Claude: '#a34c2f',
-  Gemini: '#3d6ee3',
-  'Claude Code': '#a34c2f',
-  Codex: '#4857a7',
-  OpenCode: '#444',
-  Antigravity: '#466cd9',
-  WorkBuddy: '#365a9c'
 }
 const name = (x: string) => x || props.s.tr('Unnamed client')
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
@@ -36,61 +28,46 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
     </div>
     <div v-else id="authorized-client-rows" class="clients-list resource-client-list">
       <div v-if="s.data.clients.length" class="client-column-head" aria-hidden="true">
-        <span>{{ s.t('Client / authorization', '客户端 / 授权会话') }}</span>
+        <span>{{ s.t('Client', '客户端') }}</span>
         <span>{{ s.t('Expires', '到期时间') }}</span>
-        <span>{{ s.t('Actions', '操作') }}</span>
+        <span>{{ s.t('Status', '状态') }}</span><span>{{ s.t('Actions', '操作') }}</span>
       </div>
-      <div v-for="c in s.data.clients" :key="c.id" class="panel client-panel client-row">
-        <div class="client-main">
-          <span
-            class="client-logo"
-            :style="{ background: colors[name(c.name)] || '#667085' }"
-            aria-hidden="true"
-            >{{ name(c.name).slice(0, 1) }}</span
+      <div v-for="c in s.data.clients" :key="c.id" class="client-instance-group">
+        <div v-for="f in c.families" :key="f.id" class="client-row client-grant client-instance">
+          <div class="client-identity">
+            <ClientBrand :name="c.name" />
+            <div class="client-identity-text">
+              <strong
+                class="client-family-name"
+                :data-client-alias="f.alias !== undefined ? '' : undefined"
+                >{{ name(f.alias || c.name) }}</strong
+              >
+              <span v-if="f.alias" class="client-name">{{ name(c.name) }}</span>
+              <span v-else class="client-name sr-only">{{ name(c.name) }}</span>
+              <small v-if="c.familyCount > 1" class="client-instance-count"
+                >{{ c.familyCount }} {{ s.t('authorizations', '项授权') }}</small
+              >
+            </div>
+          </div>
+          <span class="client-expiry"
+            ><small>{{ s.t('Expires', '到期') }}</small
+            >{{ expiry(f.expires) }}</span
           >
-          <div class="row-grow">
-            <h3 class="client-name">{{ name(c.name) }}</h3>
-            <small
-              >{{ s.t('Authorized', '已授权') }} · {{ c.familyCount }}
-              {{ s.t(c.familyCount === 1 ? 'session' : 'sessions', '个授权会话') }}</small
-            >
-          </div>
-          <button
-            class="secondary ghost-danger client-revoke"
-            @click="s.open('revoke-client', { client: c })"
+          <span class="client-status"
+            ><span class="client-status-dot" />{{ s.t('Authorized', '已授权') }}</span
           >
-            {{ s.t('Revoke all', '撤销全部') }}
-          </button>
+          <ClientActions :s="s" :client="c" :family="f" />
         </div>
-        <div v-for="f in c.families" :key="f.id" class="client-family client-grant">
-          <div class="row-grow client-session-label">
-            <strong v-if="f.alias !== undefined" class="client-family-name" data-client-alias>{{
-              name(f.alias || c.name)
-            }}</strong>
-            <strong v-else>{{ s.t('Authorization session', '授权会话') }}</strong>
-            <small v-if="f.alias">{{ name(c.name) }}</small>
+        <div v-if="!c.families.length" class="client-row client-instance">
+          <div class="client-identity">
+            <ClientBrand :name="c.name" /><strong class="client-name">{{ name(c.name) }}</strong>
           </div>
-          <span class="client-expiry">{{ expiry(f.expires) }}</span>
-          <div class="grant-actions">
-            <button
-              v-if="f.alias !== undefined"
-              class="text-button client-alias-edit"
-              @click="s.open('client-alias', { client: c, family: f })"
-              :aria-label="s.t('Edit client alias', '编辑客户端别名')"
-            >
-              <Icon name="edit" :size="14" />{{ s.t('Edit alias', '编辑别名') }}
-            </button>
-            <button
-              class="text-button client-extend"
-              @click="s.open('extend', { client: c, family: f })"
-            >
-              {{ s.t('Extend', '延期') }}<Icon name="chevron" :size="14" />
-            </button>
-          </div>
+          <span class="client-expiry">{{ s.tr('Authorization expiry unknown') }}</span>
+          <span class="client-status"
+            ><span class="client-status-dot" />{{ s.t('Authorized', '已授权') }}</span
+          >
+          <ClientActions :s="s" :client="c" />
         </div>
-        <p v-if="!c.families.length" class="compact-empty">
-          {{ s.tr('Authorization expiry unknown') }}
-        </p>
         <div v-if="c.previous || c.next" class="pager family-page-nav">
           <small>{{ s.t('Authorization sessions', '授权会话') }}</small>
           <div class="pager-buttons">

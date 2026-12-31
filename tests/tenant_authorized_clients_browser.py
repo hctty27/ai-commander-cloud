@@ -127,7 +127,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert first_alias not in cb.inner_text()
     # User-visible editor uses the actual scoped API and preserves identity,
     # exact expiry snapshot and the independent second-account grant.
-    row.locator('.client-alias-edit').click()
+    row.locator('.client-actions-trigger').click();row.locator('.client-alias-edit').click()
     editor=pa.get_by_role('dialog');expect(editor).to_be_visible()
     alias_input=editor.locator('#client-alias-input');expect(alias_input).to_have_value(first_alias)
     edited='Synthetic renamed client <still literal>'
@@ -141,7 +141,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     expect(row.locator('[data-client-alias]')).to_have_text(edited)
     expect(row.locator('.client-name')).to_have_text(shared_name)
     pb.reload();cb=expected_names(pb,[shared_name]);expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
-    row.locator('.client-alias-edit').click();expect(editor).to_be_visible()
+    row.locator('.client-actions-trigger').click();row.locator('.client-alias-edit').click();expect(editor).to_be_visible()
     alias_input.fill('')
     with pa.expect_response(lambda r:r.url==issuer+'/account/clients/alias' and r.request.method=='POST') as clear_response:
         editor.locator('#device-action-confirm').click()
@@ -151,12 +151,12 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     expect(row.locator('[data-client-alias]')).to_have_text(shared_name)
     check('actual consent optional alias and scoped browser editor restore declared name without changing OAuth identity or other account',True)
     check('actual browser account-specific grant list, declared names and exact callback identity',True)
-    row.locator('.client-revoke').click()
+    row.locator('.client-actions-trigger').click();row.locator('.client-revoke').click()
     modal=pa.get_by_role('alertdialog');expect(modal).to_be_visible()
     assert shared_name in modal.inner_text()
     pa.locator('#device-action-cancel').click();expect(modal).to_be_hidden()
     expected_names(pa,[shared_name,own_name])
-    row.locator('.client-revoke').click()
+    row.locator('.client-actions-trigger').click();row.locator('.client-revoke').click()
     with pa.expect_response(lambda r:r.url==issuer+'/account/clients/revoke' and r.request.method=='POST') as response:
         pa.locator('#device-action-confirm').click()
     result=response.value
