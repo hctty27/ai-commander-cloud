@@ -204,7 +204,13 @@ impl Relay {
                     // retained-result move to a surviving node. No replay.
                     let value = self.call_result_cluster(request.id, access).await;
                     if value["structuredContent"]["call_id"] == json!(request.id) {
-                        return value;
+                        if self.exact_forward_principal(access, &request)
+                            && self.forward_device(access, request.device).as_ref()
+                                == Some(&binding)
+                        {
+                            return value;
+                        }
+                        return fail("cluster authorization changed; call outcome unavailable");
                     }
                     if !self.exact_forward_principal(access, &request) {
                         return fail("cluster authorization changed; outcome may be uncertain");

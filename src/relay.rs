@@ -2479,8 +2479,14 @@ impl Relay {
             let Ok(request) = request else {
                 return fail("copy forwarding unavailable");
             };
-            return cluster.forward(&request).await.unwrap_or_else(|_| {
-                fail("cluster copy outcome uncertain; do not retry automatically")
+            return cluster.forward(&request).await.unwrap_or_else(|err| {
+                if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                    == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+                {
+                    fail("cluster copy not sent; nothing ran")
+                } else {
+                    fail("cluster copy outcome uncertain; do not retry automatically")
+                }
             });
         }
         if matches!(
@@ -2547,8 +2553,14 @@ impl Relay {
                 ) else {
                     return fail("cluster file transfer unavailable");
                 };
-                return cluster.forward(&request).await.unwrap_or_else(|_| {
-                    fail("cluster file transfer outcome uncertain; do not retry automatically")
+                return cluster.forward(&request).await.unwrap_or_else(|err| {
+                    if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                        == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+                    {
+                        fail("cluster file transfer not sent; nothing ran")
+                    } else {
+                        fail("cluster file transfer outcome uncertain; do not retry automatically")
+                    }
                 });
             }
         }
@@ -2590,8 +2602,14 @@ impl Relay {
         ) else {
             return fail("cluster file transfer unavailable");
         };
-        cluster.forward(&request).await.unwrap_or_else(|_| {
-            fail("cluster file transfer outcome uncertain; do not retry automatically")
+        cluster.forward(&request).await.unwrap_or_else(|err| {
+            if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+            {
+                fail("cluster file transfer not sent; nothing ran")
+            } else {
+                fail("cluster file transfer outcome uncertain; do not retry automatically")
+            }
         })
     }
 

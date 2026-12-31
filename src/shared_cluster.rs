@@ -380,7 +380,12 @@ pub(super) async fn maybe_call(
             }
             if let Some(value) = result(s, caller, request.id).await {
                 if value["structuredContent"]["call_id"] == json!(request.id) {
-                    return Some(value);
+                    if s.exact_forward_principal(caller, &request) {
+                        return Some(value);
+                    }
+                    return Some(fail(
+                        "shared authorization changed; call outcome unavailable",
+                    ));
                 }
             }
             return Some(cluster_forward_recovery::uncertain_forward(
