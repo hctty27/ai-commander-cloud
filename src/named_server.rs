@@ -636,7 +636,11 @@ impl NamedServer {
             crate::tls::serve_cluster(
                 router,
                 self.addr,
-                "AI Commander clustered named HTTPS on",
+                if self.private_proxy {
+                    "AI Commander named HTTPS private-proxy candidate on"
+                } else {
+                    "AI Commander named HTTPS loopback candidate on"
+                },
                 self.private_proxy,
                 ingress,
             )

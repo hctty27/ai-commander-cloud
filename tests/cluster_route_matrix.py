@@ -131,10 +131,12 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         # to overlap begin/handoff. This file is fixture-owned.
                         token='planned-'+secrets.token_hex(10)
                         release_gate=root/(token+'.release')
-                        command='while [ ! -f '+shlex.quote(str(release_gate))+' ]; do sleep 0.05; done; printf "%s\\n" '+shlex.quote(token)+' >> '+shlex.quote(str(roll_path))+' && printf %s '+shlex.quote(token)
+                        started_gate=root/(token+'.started')
+                        command='printf started > '+shlex.quote(str(started_gate))+'; while [ ! -f '+shlex.quote(str(release_gate))+' ]; do sleep 0.05; done; printf "%s\\n" '+shlex.quote(token)+' >> '+shlex.quote(str(roll_path))+' && printf %s '+shlex.quote(token)
                         send_rpc(busy,sibling,'start_process',{'deviceId':device,'command':command,'timeout_ms':15000},712)
                         until=time.monotonic()+6
-                        while time.monotonic()<until and status_source('status')['calls']==0:time.sleep(.03)
+                        while time.monotonic()<until and (not started_gate.exists() or started_gate.read_text()!='started'):time.sleep(.03)
+                        assert started_gate.exists() and started_gate.read_text()=='started','native write did not start before drain'
                         assert status_source('status')['calls']>0,'in-flight write was not admitted before drain'
                     try:
                         check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
