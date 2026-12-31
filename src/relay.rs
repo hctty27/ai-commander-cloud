@@ -24,6 +24,8 @@ pub(crate) fn shared_device_sharing_available() -> bool {
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
+#[path = "retained_result_handoff.rs"]
+mod retained_result_handoff;
 use crate::call_results::{MAX_RESULT_BYTES, PreparedResult, ResultAuthority, ResultCache};
 use crate::calls::{CallOrigin, RecordedCall};
 use crate::resources::{METADATA_BYTES, MemoryReservation, global_memory_budget};
@@ -1097,6 +1099,7 @@ impl Relay {
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
             .merge(file_transfer::routes())
+            .merge(retained_result_handoff::routes())
             .with_state(self);
         // No bundle retains all existing fixture/static route behavior.
         // The exact historic paths take precedence over version parameters.
@@ -1917,8 +1920,26 @@ impl Relay {
         let Some(call) = call.filter(|c| Self::origin_matches(c, access)) else {
             return fail("unknown or expired call_id");
         };
-        match cluster.dispatch_owner(account, id).await {
+        // Freeze only the exact local cache entry while a peer may be
+        // staging it. A read after uncertain ACK cancels any uncommitted
+        // ticket before extending the source idle TTL.
+        let Some(_read_guard) = cluster.hold_result_read() else {
+            return self.durable_result_scoped(id, access);
+        };
+        let _result_gate = self.result_cache.gate(id).await;
+        if self.result_cache.has_attempt(id)
+            && cluster
+                .cancel_uncommitted_result_ticket(account, id)
+                .await
+                .is_err()
+        {
+            return fail("result owner unavailable; do not repeat the operation");
+        }
+        let result = match cluster.result_owner(account, id).await {
             Ok(Some((device, route))) if device == call.device && route.node != cluster.node() => {
+                // No stripe lock across a network round trip. The peer
+                // holds its own exact result gate and validates route CAS.
+                drop(_result_gate);
                 match cluster.peer_live(route.node).await {
                     Ok(true) => (),
                     Ok(false) => {
@@ -1936,6 +1957,12 @@ impl Relay {
                                     "call recovery unavailable; do not retry the operation",
                                 );
                             }
+                        }
+                        let _gate = self.result_cache.gate(id).await;
+                        if self.result_cache.has_attempt(id)
+                            && !self.recover_retained_source(account, id).await
+                        {
+                            return fail("result owner unavailable; do not repeat the operation");
                         }
                         return self.call_result_scoped(id, access);
                     }
@@ -1956,15 +1983,76 @@ impl Relay {
                 ) else {
                     return fail("unknown or expired call_id");
                 };
-                cluster
-                    .forward(&request)
-                    .await
-                    .unwrap_or_else(|_| self.call_result_scoped(id, access))
+                let value = cluster.forward_result_read(&request).await;
+                // Only retrieval may be rerouted after the exact owner
+                // changes; this never repeats execution.
+                if matches!(cluster.result_owner(account,id).await,Ok(Some((current_device,current))) if current_device==device && current!=route)
+                {
+                    if let Ok(Some((_, next))) = cluster.result_owner(account, id).await {
+                        if next.node == cluster.node() {
+                            let _gate = self.result_cache.gate(id).await;
+                            self.call_result_scoped(id, access)
+                        } else if let Ok(next_request) =
+                            crate::storage::cluster_forward::ForwardRequest::new(
+                                cluster.node(),
+                                next,
+                                account,
+                                device,
+                                grant,
+                                digest,
+                                "get_tool_result".into(),
+                                json!({"call_id":id}),
+                            )
+                        {
+                            cluster
+                                .forward_result_read(&next_request)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    fail("result owner unavailable; do not repeat the operation")
+                                })
+                        } else {
+                            fail("result owner unavailable; do not repeat the operation")
+                        }
+                    } else {
+                        fail("result owner unavailable; do not repeat the operation")
+                    }
+                } else {
+                    value.unwrap_or_else(|_| self.durable_result_scoped(id, access))
+                }
             }
             Ok(Some((device, _))) if device != call.device => fail("unknown or expired call_id"),
             Ok(_) => self.call_result_scoped(id, access),
             Err(_) => fail("call storage unavailable; do not retry the operation"),
+        };
+        if result["structuredContent"]["result_availability"] == "available"
+            && self.result_cache.needs_route_touch(id)
+            && cluster.touch_result_route(account, id).await.is_err()
+        {
+            return fail("result owner unavailable; do not repeat the operation");
         }
+        result
+    }
+    fn durable_result_scoped(&self, id: Uuid, access: &Access) -> Value {
+        if let Scope::Tenant(account) = access.scope {
+            let mut i = self.inner.lock().unwrap();
+            let Some(call) = i
+                .call(access.scope, id)
+                .ok()
+                .flatten()
+                .filter(|c| Self::origin_matches(c, access))
+            else {
+                return fail("unknown or expired call_id");
+            };
+            if !matches!(i.refresh_cluster_device(account, call.device), Ok(true)) {
+                return fail("unknown or expired call_id");
+            }
+        }
+        self.with_current_access(access, |i| {
+            Self::authorized_call(i, id, access, true)
+                .map(|call| call.as_tool_result())
+                .unwrap_or_else(|e| e)
+        })
+        .unwrap_or_else(|| fail("unknown or expired call_id"))
     }
     fn call_result_scoped(&self, id: Uuid, access: &Access) -> Value {
         if self.cluster.is_some() {
@@ -2726,11 +2814,41 @@ impl Relay {
             else {
                 return fail("unknown or expired call_id");
             };
-            if !matches!(cluster.dispatch_owner(account,id).await,Ok(Some((device,route))) if device==request.device&&route==request.route)
+            if !self
+                .inner
+                .lock()
+                .unwrap()
+                .call(access.scope, id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| Self::origin_matches(&c, &access))
             {
                 return fail("unknown or expired call_id");
             }
-            return self.call_result_scoped(id, &access);
+            let Some(_read_guard) = cluster.hold_result_read() else {
+                return self.durable_result_scoped(id, &access);
+            };
+            let _result_gate = self.result_cache.gate(id).await;
+            if self.result_cache.has_attempt(id)
+                && cluster
+                    .cancel_uncommitted_result_ticket(account, id)
+                    .await
+                    .is_err()
+            {
+                return fail("result owner unavailable; do not repeat the operation");
+            }
+            if !matches!(cluster.result_owner(account,id).await,Ok(Some((device,route))) if device==request.device&&route==request.route)
+            {
+                return fail("unknown or expired call_id");
+            }
+            let result = self.call_result_scoped(id, &access);
+            if result["structuredContent"]["result_availability"] == "available"
+                && self.result_cache.needs_route_touch(id)
+                && cluster.touch_result_route(account, id).await.is_err()
+            {
+                return fail("result owner unavailable; do not repeat the operation");
+            }
+            return result;
         }
         if !matches!(cluster.lookup(account,request.device).await,Ok(Some(route)) if route==request.route)
         {

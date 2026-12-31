@@ -13,6 +13,7 @@ pub(crate) use cluster::lifecycle::Gate as ClusterGate;
 pub(crate) use cluster::lifecycle::{
     Guard as ClusterGuard, Phase as ClusterPhase, Work as ClusterWork,
 };
+pub(crate) use cluster::retained_results as cluster_retained_results;
 pub(crate) use cluster::runtime as cluster_runtime;
 pub(crate) use cluster::transient as cluster_transient;
 mod dialect;

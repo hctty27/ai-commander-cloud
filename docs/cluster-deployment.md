@@ -179,3 +179,25 @@ restarting either node; distribute the same verified immutable web asset
 bundle and active pointer to both nodes. Do not run an unsynchronized
 schema/identity change across nodes. Verify the exact release and current
 cluster state before a real deployment.
+
+### Retained call results during planned replacement
+
+After **all** live Cloud nodes advertise retained-result handoff support, the
+operator's `finish` command attempts a bounded transfer of terminal *owned*
+call results to the exact ready peer before checking for a seal. Results remain
+in budgeted memory or existing unlinked scratch storage. PostgreSQL contains
+only owner, ticket digest, payload checksum/size and remaining idle expiry; the
+original execution dispatch and call ID never change. The direct peer HTTPS
+stream uses the registered private endpoint and a scoped one-time ticket.
+Only a committed destination and a matching acknowledgement allow the source to
+release its copy. A transport or checksum failure keeps the source until retry
+or idle expiry; a confirmed lost destination lease permits exact source recovery.
+Reads by another family/account or after device/family revocation remain denied.
+
+No shared native runtime result is rebound to a new device generation.
+Delegated results keep their original generation/consent fence; their generation
+must drain and the existing result lease expire before planned native handoff.
+Active terminal handles, file transfers, and retained file-transfer statuses
+continue to follow the existing drain gates and may require waiting. Mixed
+old/new Cloud nodes fall back to the previous result-expiry wait; no result is
+forced out early.

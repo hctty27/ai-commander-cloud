@@ -8,6 +8,9 @@ use tokio::sync::Notify;
 const PENDING_TTL: Duration = Duration::from_secs(120);
 const READY_TTL: Duration = Duration::from_secs(600);
 const SHORT_WAIT: Duration = Duration::from_millis(500);
+// An immediate forwarded reply previously had no retrievable cache. Keep a
+// short recovery grace only for a lost response; deferred results keep READY_TTL.
+const IMMEDIATE_RECOVERY: Duration = Duration::from_secs(30);
 const UNKNOWN: &str = "unknown or expired call_id";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,6 +185,7 @@ pub(in crate::relay) struct Entry {
     stamp: FullRuntimeStamp,
     state: Mutex<State>,
     changed: Arc<Notify>,
+    immediate_recovery: std::sync::atomic::AtomicBool,
     _metadata: MemoryReservation,
 }
 impl Entry {
@@ -238,6 +242,7 @@ impl Registry {
                 deadline: Instant::now() + PENDING_TTL,
             }),
             changed: Arc::new(Notify::new()),
+            immediate_recovery: std::sync::atomic::AtomicBool::new(false),
             _metadata: metadata,
         });
         {
@@ -430,12 +435,41 @@ impl Registry {
         None
     }
 
+    fn immediate_recovery_lease(&self, entry: &Arc<Entry>, recovered: bool) {
+        use std::sync::atomic::Ordering;
+        let Ok(rows) = self.rows.lock() else {
+            return;
+        };
+        if !rows.get(&entry.id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            return;
+        }
+        let Ok(mut state) = entry.state.lock() else {
+            return;
+        };
+        if let State::Ready { deadline, .. } = &mut *state {
+            let now = Instant::now();
+            if *deadline <= now {
+                return;
+            }
+            if recovered {
+                if entry.immediate_recovery.swap(false, Ordering::AcqRel) {
+                    *deadline = now + READY_TTL;
+                    entry.changed.notify_waiters();
+                }
+            } else if !entry.immediate_recovery.swap(true, Ordering::AcqRel) {
+                *deadline = (*deadline).min(now + IMMEDIATE_RECOVERY);
+                entry.changed.notify_waiters();
+            }
+        }
+    }
+
     pub(in crate::relay) async fn short_wait(&self, s: &Relay, entry: &Arc<Entry>) -> Value {
         self.short_wait_retained(s, entry, false).await
     }
 
-    /// Forwarded calls cannot know whether the transient NATS reply reached
-    /// ingress. Keep the exact authorized immediate result for normal TTL.
+    /// A forwarded reply may be lost after the command executes. Keep its
+    /// exact terminal entry on the original generation, under the existing
+    /// authorization and bounded TTL, so read-only recovery can retrieve it.
     pub(in crate::relay) async fn short_wait_retained(
         &self,
         s: &Relay,
@@ -449,7 +483,9 @@ impl Registry {
             notified.as_mut().enable();
             match self.project(s, entry, true) {
                 Some((value, false)) => {
-                    if !retain_immediate {
+                    if retain_immediate {
+                        self.immediate_recovery_lease(entry, false);
+                    } else {
                         self.discard(entry);
                     }
                     return value;
@@ -464,8 +500,12 @@ impl Registry {
             {
                 return match self.project(s, entry, true) {
                     Some((value, pending)) => {
-                        if !pending && !retain_immediate {
-                            self.discard(entry);
+                        if !pending {
+                            if retain_immediate {
+                                self.immediate_recovery_lease(entry, false);
+                            } else {
+                                self.discard(entry);
+                            }
                         }
                         value
                     }
@@ -482,7 +522,12 @@ impl Registry {
         if !entry.matches_access(caller) {
             return None;
         }
-        self.project(s, &entry, false).map(|(value, _)| value)
+        self.project(s, &entry, false).map(|(value, pending)| {
+            if !pending {
+                self.immediate_recovery_lease(&entry, true);
+            }
+            value
+        })
     }
 
     pub(in crate::relay) fn live_count(&self) -> Option<usize> {

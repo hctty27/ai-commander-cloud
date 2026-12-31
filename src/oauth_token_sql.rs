@@ -228,6 +228,16 @@ impl AuthDb {
         self.checked_tenant()?;
         self.conn.query_row("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.hash=?1 AND t.expires>?2",params![hash.as_slice(),now],decode).optional()
     }
+    pub(crate) fn tenant_family_by_id(
+        &self,
+        account: AccountId,
+        family: Uuid,
+        now: i64,
+    ) -> Result<Vec<TenantSavedToken>> {
+        self.checked_tenant()?;
+        self.conn.prepare("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.family=?2 AND t.kind IN(0,1) AND t.expires>?3 ORDER BY t.kind")?
+            .query_map(params![account.db(),family.to_string(),now],decode)?.collect()
+    }
     pub(crate) fn tenant_family_live(
         &self,
         account: AccountId,

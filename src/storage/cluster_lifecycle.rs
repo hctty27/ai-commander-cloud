@@ -83,6 +83,11 @@ impl Gate {
         self.acquire(work, false)
     }
 
+    // Only the Runtime's exact read-only result path may call this. It
+    // cannot dispatch native work; counted guard prevents seal racing read.
+    pub(crate) fn retained_read(&self) -> Option<Guard> {
+        self.acquire(Work::Call, true)
+    }
     pub(crate) fn continue_work(&self, parent: &Guard, work: Work) -> Option<Guard> {
         if !Arc::ptr_eq(&self.0, &parent.gate.0) {
             return None;

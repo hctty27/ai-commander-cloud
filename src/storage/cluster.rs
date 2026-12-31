@@ -40,6 +40,9 @@ pub(crate) mod data;
 #[path = "cluster_transfer.rs"]
 mod transfer;
 
+#[path = "cluster_retained_results.rs"]
+pub(crate) mod retained_results;
+
 #[path = "cluster_transient.rs"]
 pub(crate) mod transient;
 
@@ -84,6 +87,8 @@ impl Registry {
             .map_err(|e| redact_error(e.into()))?;
         tx.batch_execute(include_str!("sql/cluster_shared_dispatch.sql"))
             .map_err(|e| redact_error(e.into()))?;
+        tx.batch_execute(include_str!("sql/retained_result_handoff.sql"))
+            .map_err(|e| redact_error(e.into()))?;
         // Commit the compatibility check and node insertion under the same
         // migration lock so two concurrently starting epochs cannot race.
         ensure!(!tx.query_one(
@@ -94,8 +99,8 @@ impl Registry {
             "live cluster uses incompatible protocol epoch; drain or stop it before joining");
         let node = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1,owner_managed_sharing_v1)
-             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE,TRUE)",
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1,owner_managed_sharing_v1,retained_result_handoff_v1)
+             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE,TRUE,TRUE)",
             &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH],
         )
         .map_err(|e| redact_error(e.into()))?;
@@ -800,7 +805,8 @@ pub(super) fn exercise_dispatches(
     other: AccountId,
     device: Uuid,
 ) -> Result<()> {
-    dispatch::exercise(config, owner, other, device)
+    dispatch::exercise(config, owner, other, device)?;
+    retained_results::exercise(config, owner, device)
 }
 
 #[cfg(test)]
