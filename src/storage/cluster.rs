@@ -88,8 +88,8 @@ impl Registry {
             "live cluster uses incompatible protocol epoch; drain or stop it before joining");
         let node = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1)
-             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE)",
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1,owner_managed_sharing_v1)
+             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE,TRUE)",
             &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH],
         )
         .map_err(|e| redact_error(e.into()))?;
@@ -351,6 +351,16 @@ impl Registry {
         device: Uuid,
         route: Route,
     ) -> Result<bool> {
+        self.publish_with_sharing(account, device, route, None)
+    }
+
+    pub(crate) fn publish_with_sharing(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        route: Route,
+        owner_managed_sharing: Option<bool>,
+    ) -> Result<bool> {
         if route.node != self.node {
             return Ok(false);
         }
@@ -366,7 +376,8 @@ impl Registry {
         }
         let changed = tx
             .execute(
-                "UPDATE aic_cluster.device_routes SET ready=TRUE
+                "UPDATE aic_cluster.device_routes SET ready=TRUE,
+                    sharing_seen_generation=$4,owner_managed_sharing=$6
              WHERE device_id=$1 AND account_id=$2 AND node_id=$3 AND generation=$4
                AND fence=$5 AND NOT ready AND expires_at>clock_timestamp()",
                 &[
@@ -375,6 +386,7 @@ impl Registry {
                     &node,
                     &route.generation.to_string(),
                     &route.fence,
+                    &owner_managed_sharing,
                 ],
             )
             .map_err(|e| redact_error(e.into()))?;

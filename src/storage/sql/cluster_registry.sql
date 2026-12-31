@@ -24,6 +24,9 @@ END $aic$;
 DROP TRIGGER IF EXISTS shared_space_delete_compat ON aic_cluster.nodes;
 CREATE TRIGGER shared_space_delete_compat BEFORE INSERT OR UPDATE OF phase ON aic_cluster.nodes
     FOR EACH ROW EXECUTE FUNCTION aic_cluster.require_shared_space_delete_compat();
+-- New owner-managed sharing requests wait until every live Cloud node has
+-- this capability. Existing receipts/owner traffic are unaffected.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS owner_managed_sharing_v1 BOOLEAN NOT NULL DEFAULT FALSE;
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;
@@ -37,6 +40,13 @@ CREATE TABLE IF NOT EXISTS aic_cluster.device_routes (
 );
 ALTER TABLE aic_cluster.device_routes
     ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE;
+-- Display-only capability of the exact published runtime generation. Older
+-- Cloud versions do not populate these columns; a changed generation can
+-- never inherit the old route's observation.
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS sharing_seen_generation TEXT;
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS owner_managed_sharing BOOLEAN;
 CREATE INDEX IF NOT EXISTS cluster_device_routes_node
     ON aic_cluster.device_routes(node_id);
 -- Planned drain snapshots exact online devices, never credentials or runtime

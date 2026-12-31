@@ -764,6 +764,52 @@ impl<'a> SharedSpaces<'a> {
         Ok(Some(rows))
     }
 
+    pub(crate) fn cluster_owner_managed_ready(&self) -> Result<bool> {
+        if !self.conn.is_shared_cluster() {
+            return Ok(true);
+        }
+        self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM aic_cluster.nodes
+             WHERE phase IN ('starting','ready','draining')
+               AND expires_at>clock_timestamp() AND NOT owner_managed_sharing_v1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    }
+
+    pub(crate) fn cluster_owner_sharing_modes(
+        &self,
+        owner: AccountId,
+    ) -> Result<std::collections::BTreeMap<Uuid, String>> {
+        if !self.conn.is_shared_cluster() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT r.device_id,r.owner_managed_sharing FROM aic_cluster.device_routes r
+             JOIN aic_cluster.nodes n ON n.id=r.node_id
+             JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
+             WHERE r.account_id=?1 AND d.revoked=0 AND r.ready
+               AND r.expires_at>clock_timestamp() AND n.expires_at>clock_timestamp()
+               AND n.phase IN ('ready','draining')
+               AND r.sharing_seen_generation=r.generation AND r.owner_managed_sharing IS NOT NULL",
+            )?
+            .query_map([owner.db()], |row| {
+                Ok((
+                    Uuid::parse_str(&row.get::<_, String>(0)?)?,
+                    if row.get::<_, bool>(1)? {
+                        "owner_managed"
+                    } else {
+                        "upgrade_required"
+                    }
+                    .to_owned(),
+                ))
+            })?
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        Ok(rows)
+    }
+
     // Called only after the transport has authenticated the exact device
     // and current access grant. No browser account can use this function to
     // approve a share. A pending request is not a runnable authorization.

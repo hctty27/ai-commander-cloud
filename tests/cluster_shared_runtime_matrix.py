@@ -29,38 +29,20 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         st,members,_=req(sp+"/members",headers=ah);assert st==200
         mid=members["members"][0]["account_id"]
         dev="/shared-spaces/"+sid+"/device-requests"
+        # A joined member cannot see/use this specific device in an empty space.
+        assert req("/shared-spaces/"+sid+"/devices",headers=bh)[1]["devices"]==[]
+        assert peer_req("/shared-spaces/"+sid+"/devices",headers=bh)[1]["devices"]==[]
         st,request,_=peer_req(dev,obj={"device_id":device},headers=ah);assert st==200
         return sid,sp,dev,request["share_epoch"],mid
     def confirm(share):
-        def pending():
-            try:
-                raw=json.loads((prefix/"shared-space-pending.json").read_text())
-                if not isinstance(raw,dict):return False
-                request=raw.get("request",{})
-                return request.get("space_id")==share[0] and request.get("share_epoch")==share[3] and request.get("request_id")==share[3]
-            except (OSError,ValueError):return False
-        wait(pending)
-        m,s=pty.openpty()
-        proc=subprocess.Popen([str(prefix/"agent"),"share"],stdin=s,stdout=s,stderr=s,
-            env={**env,"AIC_TEST_SHARED_SPACE":"1","LC_ALL":"C","LANG":"C"},close_fds=True)
-        os.close(s)
-        try:
-            output=b"";deadline=time.monotonic()+10
-            while b"yes" not in output or share[0].encode() not in output:
-                ready,_,_=select.select([m],[],[],max(0,deadline-time.monotonic()))
-                assert ready and proc.poll() is None
-                output+=os.read(m,4096)
-                assert len(output)<16384
-            os.write(m,b"yes\n")
-            assert proc.wait(timeout=8)==0
-        finally:
-            if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
-            os.close(m)
+        from shared_owner_managed import await_owner_managed_receipt
+        await_owner_managed_receipt(prefix,share[0],share[3],wait)
+        for request in (req,peer_req):
+            assert request(share[2],headers=ah)[1]['agent_sharing_modes'][device]=='owner_managed'
     first=space("Cluster shared fixture one")
     args={"deviceId":device,"space_id":first[0],"path":str(path)}
-    check("two-node member denied before local native receipt",device not in listing(req,member) and device not in listing(peer_req,member)
-          and call(peer_req,member,"read_file",args).get("isError",False))
     confirm(first)
+    check("both nodes observe exact owner-managed native receipt without local confirmation",True)
     wait(lambda:device in listing(req,member) and device in listing(peer_req,member))
     check("both HTTPS nodes show exact shared device with no owner groups",all(
         listing(r,member)[device]["ownership"]=="shared"

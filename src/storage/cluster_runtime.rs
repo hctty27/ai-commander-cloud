@@ -840,11 +840,18 @@ impl DeviceLease {
     }
 
     pub(crate) async fn publish(&self) -> Result<bool> {
+        self.publish_with_sharing(None).await
+    }
+
+    pub(crate) async fn publish_with_sharing(
+        &self,
+        owner_managed_sharing: Option<bool>,
+    ) -> Result<bool> {
         let account = self.account;
         let device = self.device;
         let route = self.route;
         self.registry
-            .call(move |r| r.publish(account, device, route))
+            .call(move |r| r.publish_with_sharing(account, device, route, owner_managed_sharing))
             .await
     }
 
