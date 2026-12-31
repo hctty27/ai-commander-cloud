@@ -911,6 +911,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             old_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,onlyToken,email,check)
             if os.environ.get('AIC_SHARED_MANUAL_AGENT_BIN'):
                 old_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,onlyToken,email,check,manual_shared=True)
+            if os.environ.get('AIC_SHARED_CURRENT_AGENT_BIN'):
+                old_execute(req,issuer,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,onlyToken,email,check,manual_shared=True,current_release=True)
             raise SystemExit(0)
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
