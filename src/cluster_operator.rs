@@ -168,7 +168,7 @@ async fn request(
             if *peer != Some(target) {
                 false
             } else if *finished {
-                true
+                runtime.verify_seal_peer(target).await
             } else {
                 let state = runtime.snapshot();
                 let complete = matches!(state.phase, ClusterPhase::Draining | ClusterPhase::Sealed)

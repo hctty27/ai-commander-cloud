@@ -333,6 +333,22 @@ impl Runtime {
         self.controller.actor().call(|r| r.pending_handoffs()).await
     }
 
+    // The local incarnation may already be durably stopped while the HTTP
+    // response body drains. The exact replacement peer must still be ready
+    // before the operator receives final stop permission.
+    pub(crate) async fn verify_seal_peer(&self, peer: Uuid) -> bool {
+        peer != self.node()
+            && self.broker.connected()
+            && self.broker.probe(peer).await.is_ok()
+            && matches!(
+                self.controller
+                    .actor()
+                    .call(move |r| r.peer_ready(peer))
+                    .await,
+                Ok(true)
+            )
+    }
+
     pub(crate) async fn finish_drain(&self, peer: Uuid) -> Result<bool> {
         if !self.broker.connected() || self.broker.probe(peer).await.is_err() {
             return Ok(false);
@@ -1236,6 +1252,8 @@ mod tests {
         assert_eq!(a.snapshot().phase, Phase::Sealed);
         assert!(!a.ready());
         assert!(!a.transport_ready());
+        assert!(a.verify_seal_peer(b.node()).await);
+        assert!(!a.verify_seal_peer(a.node()).await);
         assert!(a.admit(Work::Call).is_none());
         let node = a.node().to_string();
         let state = a.controller.actor().call(move |r| {
