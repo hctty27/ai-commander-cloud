@@ -571,7 +571,17 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         deadline=time.monotonic()+15
         while (result.get('structuredContent') or {}).get('status') in ('pending','executing') and time.monotonic()<deadline:
             result=actor_tool(1,'get_tool_result',{'call_id':result['structuredContent']['call_id']},owner)
-        assert not result.get('isError',False) and legacy_payload.decode() in json.dumps(result)
+        matched=legacy_payload.decode() in json.dumps(result)
+        if result.get('isError',False) or not matched:
+            # Only fixed classifications; never print native bytes, token,
+            # request path or unsanitized payload. Keep the original failure.
+            details=json.dumps(result).lower()
+            categories=('authorization','timeout','deadline','quota','unavailable','disconnect','offline','device','pending','executing','failed','result')
+            access=inspect_access(owner) if inspect_access is not None else {}
+            print('Synthetic independent owner read failure', {'is_error':bool(result.get('isError',False)), 'exact_payload':matched,
+                  'categories':[category for category in categories if category in details],
+                  'access_active':access.get('active'), 'access_seconds_remaining':max(0,access.get('exp',0)-int(time.time())) if access else None},flush=True)
+        assert not result.get('isError',False) and matched
     @contextlib.contextmanager
     def unaffected_pressure(label):
         # Keep one independently admitted shared download reading both actual
