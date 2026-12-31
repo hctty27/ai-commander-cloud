@@ -141,11 +141,14 @@ def check(page,locale,width,engine):
     assert rows.nth(0).locator('.client-expiry').is_visible()
     extend=rows.nth(0).locator('.client-extend')
     act(extend);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
-    page.locator('#client-extension-days').select_option('30')
+    def select_days(value):
+        page.locator('#client-extension-days').click()
+        page.locator('[role="menuitemradio"][data-value="'+value+'"]').click()
+    select_days('30')
     assert ('新的到期时间' if zh else 'New expiration') in dialog.inner_text()
     act(page.locator('#device-action-cancel'));expect(dialog).to_be_hidden()
     assert not [r for r in state['calls'] if r[0]=='/account/clients/extend']
-    act(extend);page.locator('#client-extension-days').select_option('7')
+    act(extend);select_days('7')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(message).to_have_text('已延长授权' if zh else 'Authorization extended')
     ready([A['client_name_unverified'],A2['client_name_unverified']])

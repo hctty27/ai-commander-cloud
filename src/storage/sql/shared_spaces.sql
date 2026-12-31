@@ -153,3 +153,10 @@ CREATE TABLE IF NOT EXISTS shared_space_revoked_consents(
     receipt_json TEXT NOT NULL,
     revoked BIGINT NOT NULL
 );
+-- Soft-deletion tombstone preserves audit history and durable native
+-- revocations without deleting any paired devices.
+CREATE TABLE IF NOT EXISTS shared_space_deletions(
+    space_id TEXT PRIMARY KEY REFERENCES shared_spaces(id),
+    actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    deleted BIGINT NOT NULL
+);

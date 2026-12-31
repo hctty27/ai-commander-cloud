@@ -198,6 +198,10 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "shared_space_deletions",
+        &["space_id", "actor_account_id", "deleted"],
+    ),
+    (
         "shared_space_runtime_audit",
         &[
             "id",
@@ -366,6 +370,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     } else if !relay {
         if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
             expected.retain(|v| v != "shared_space_revoked_consents");
+        }
+        if !actual.iter().any(|v| v == "shared_space_deletions") {
+            expected.retain(|v| v != "shared_space_deletions");
         }
         if !actual
             .iter()

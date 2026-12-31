@@ -14,6 +14,12 @@ use uuid::Uuid;
 
 const INVITE_SECONDS: i64 = 900;
 
+pub(crate) fn checked_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    (!name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control))
+        .then_some(name)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Role {
@@ -242,11 +248,7 @@ impl<'a> SharedSpaces<'a> {
     }
 
     pub(crate) fn create(&self, owner: AccountId, name: &str, now: i64) -> Result<Uuid> {
-        let name = name.trim();
-        ensure!(
-            !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control),
-            "invalid space name"
-        );
+        let name = checked_name(name).ok_or_else(|| anyhow::anyhow!("invalid space name"))?;
         let id = Uuid::new_v4();
         let tx = self.conn.unchecked_immediate_transaction()?;
         tx.execute(
@@ -258,9 +260,145 @@ impl<'a> SharedSpaces<'a> {
         Ok(id)
     }
 
+    pub(crate) fn rename(&self, space: Uuid, actor: AccountId, name: &str) -> Result<bool> {
+        let name = checked_name(name).ok_or_else(|| anyhow::anyhow!("invalid space name"))?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let changed = tx.execute(
+            "UPDATE shared_spaces SET name=?1
+             WHERE id=?2 AND owner_account_id=?3
+               AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=shared_spaces.id)",
+            params![name, space.to_string(), actor.db()],
+        )? == 1;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Soft-delete a shared space owned by `actor`. Paired devices stay intact;
+    /// pending invites, memberships, and active/pending device shares are
+    /// revoked, and durable native revocation rows remain for Agent ACK.
+    pub(crate) fn delete(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let active = if tx.is_shared_cluster() {
+            tx.query_row(
+                "SELECT id FROM shared_spaces WHERE id=?1 AND owner_account_id=?2 FOR UPDATE",
+                params![space.to_string(), actor.db()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some()
+        } else {
+            Self::owner(&tx, space, actor)?
+        };
+        if !active {
+            return Ok(false);
+        }
+        if tx.execute(
+            "INSERT INTO shared_space_deletions(space_id,actor_account_id,deleted)
+             VALUES(?1,?2,?3) ON CONFLICT(space_id) DO NOTHING",
+            params![space.to_string(), actor.db(), now],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        let req_sql = if tx.is_shared_cluster() {
+            "SELECT device_id,share_epoch FROM shared_space_device_requests
+             WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL
+             ORDER BY device_id,share_epoch FOR UPDATE"
+        } else {
+            "SELECT device_id,share_epoch FROM shared_space_device_requests
+             WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL
+             ORDER BY device_id,share_epoch"
+        };
+        let active_requests: Vec<(Uuid, Uuid)> = tx
+            .prepare(req_sql)?
+            .query_map(params![space.to_string(), actor.db()], |r| {
+                Ok((
+                    Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    Uuid::parse_str(&r.get::<_, String>(1)?)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        if tx.is_shared_cluster() {
+            for (_, epoch) in &active_requests {
+                let _ = tx
+                    .query_row(
+                        "SELECT receipt_id FROM shared_space_device_consents WHERE share_epoch=?1 FOR UPDATE",
+                        [epoch.to_string()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO shared_space_device_revocations(share_epoch,space_id,device_id,owner_account_id,space_name,receipt_json,created)
+             SELECT r.share_epoch,r.space_id,r.device_id,r.owner_account_id,s.name,c.receipt_json,?1
+             FROM shared_space_device_requests r JOIN shared_spaces s ON s.id=r.space_id
+             LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+             WHERE r.space_id=?2 AND r.owner_account_id=?3 AND r.revoked IS NULL
+             ON CONFLICT(share_epoch) DO NOTHING",
+            params![now, space.to_string(), actor.db()],
+        )?;
+        tx.execute(
+            "INSERT INTO shared_space_revoked_consents(share_epoch,space_id,device_id,owner_account_id,receipt_json,revoked)
+             SELECT r.share_epoch,r.space_id,r.device_id,r.owner_account_id,c.receipt_json,?1
+             FROM shared_space_device_requests r JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
+             WHERE r.space_id=?2 AND r.owner_account_id=?3 AND r.revoked IS NULL
+             ON CONFLICT(share_epoch) DO NOTHING",
+            params![now, space.to_string(), actor.db()],
+        )?;
+        tx.execute(
+            "DELETE FROM shared_space_device_consents
+             WHERE share_epoch IN (
+                 SELECT share_epoch FROM shared_space_device_requests
+                 WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL
+             )",
+            params![space.to_string(), actor.db()],
+        )?;
+        tx.execute(
+            "UPDATE shared_space_device_requests SET revoked=?1
+             WHERE space_id=?2 AND owner_account_id=?3 AND revoked IS NULL",
+            params![now, space.to_string(), actor.db()],
+        )?;
+        for (device, epoch) in active_requests {
+            Self::device_audit(&tx, space, device, actor, epoch, "cancel_request", now)?;
+        }
+        tx.execute(
+            "UPDATE shared_space_invites SET revoked=?1
+             WHERE space_id=?2 AND consumed IS NULL AND revoked IS NULL",
+            params![now, space.to_string()],
+        )?;
+        let member_ids: Vec<AccountId> = tx
+            .prepare(
+                "SELECT account_id FROM shared_space_members
+                 WHERE space_id=?1 ORDER BY account_id",
+            )?
+            .query_map([space.to_string()], |r| {
+                AccountId::from_db(&r.get::<_, String>(0)?)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        tx.execute(
+            "DELETE FROM shared_space_members WHERE space_id=?1",
+            [space.to_string()],
+        )?;
+        for member in member_ids {
+            let revision = Self::next_invitation_revision(&tx, space)?;
+            tx.execute(
+                "INSERT INTO shared_space_member_revocations(space_id,account_id,revoked_revision)
+                 VALUES(?1,?2,?3) ON CONFLICT(space_id,account_id) DO UPDATE
+                 SET revoked_revision=excluded.revoked_revision
+                 WHERE shared_space_member_revocations.revoked_revision<excluded.revoked_revision",
+                params![space.to_string(), member.db(), revision],
+            )?;
+            Self::audit(&tx, space, actor, Some(member), "remove", now)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn owner(conn: &Connection, space: Uuid, actor: AccountId) -> Result<bool> {
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM shared_spaces WHERE id=?1 AND owner_account_id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM shared_spaces s WHERE s.id=?1 AND s.owner_account_id=?2
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id))",
             params![space.to_string(), actor.db()],
             |r| r.get(0),
         )
@@ -271,7 +409,8 @@ impl<'a> SharedSpaces<'a> {
             return Ok(Some(Role::Owner));
         }
         let member: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM shared_space_members WHERE space_id=?1 AND account_id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM shared_space_members m WHERE m.space_id=?1 AND m.account_id=?2
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=m.space_id))",
             params![space.to_string(), actor.db()],
             |r| r.get(0),
         )?;
@@ -292,10 +431,12 @@ impl<'a> SharedSpaces<'a> {
     pub(crate) fn list(&self, actor: AccountId) -> Result<Vec<SpaceSummary>> {
         self.conn
             .prepare(
-                "SELECT id,name,'owner' AS role FROM shared_spaces WHERE owner_account_id=?1
+                "SELECT s.id,s.name,'owner' AS role FROM shared_spaces s WHERE s.owner_account_id=?1
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
              UNION ALL
              SELECT s.id,s.name,'member' AS role FROM shared_space_members m
              JOIN shared_spaces s ON s.id=m.space_id WHERE m.account_id=?1
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
              ORDER BY name,id",
             )?
             .query_map([actor.db()], |r| {
@@ -445,6 +586,7 @@ impl<'a> SharedSpaces<'a> {
                  JOIN shared_space_invitation_order o ON o.token_hash=i.token_hash AND o.space_id=i.space_id
                  WHERE i.token_hash=?1 AND i.created<=?3 AND i.expires>?3
                    AND i.consumed IS NULL AND i.revoked IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=i.space_id)
                    AND EXISTS(SELECT 1 FROM verified_mail p WHERE p.email=i.email AND p.account_id=?2)
                    AND NOT EXISTS(SELECT 1 FROM verified_mail p WHERE p.email=i.email AND p.account_id<>?2)
                    AND NOT EXISTS(SELECT 1 FROM shared_space_member_revocations r
@@ -573,6 +715,7 @@ impl<'a> SharedSpaces<'a> {
                  JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
                  LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
                  WHERE r.owner_account_id=?1 AND r.device_id=?2 AND r.revoked IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
                    AND c.share_epoch IS NULL ORDER BY s.id",
             )?
             .query_map(params![owner.db(), stamp.device_id.to_string()], |r| {
@@ -599,7 +742,9 @@ impl<'a> SharedSpaces<'a> {
                 "SELECT r.device_id,s.id,s.name FROM shared_space_device_requests r
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
-             WHERE r.owner_account_id=?1 AND r.revoked IS NULL ORDER BY r.device_id,s.name,s.id",
+             WHERE r.owner_account_id=?1 AND r.revoked IS NULL
+               AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
+             ORDER BY r.device_id,s.name,s.id",
             )?
             .query_map([owner.db()], |r| {
                 Ok((
@@ -738,7 +883,9 @@ impl<'a> SharedSpaces<'a> {
              FROM shared_space_device_requests r
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              LEFT JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
-             WHERE r.owner_account_id=?1 AND r.device_id=?2 AND r.revoked IS NULL ORDER BY s.id",
+             WHERE r.owner_account_id=?1 AND r.device_id=?2 AND r.revoked IS NULL
+               AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
+             ORDER BY s.id",
             )?
             .query_map(params![owner.db(), stamp.device_id.to_string()], |r| {
                 let share_epoch = Uuid::parse_str(&r.get::<_, String>(2)?)?;
@@ -875,7 +1022,8 @@ impl<'a> SharedSpaces<'a> {
             "SELECT EXISTS(SELECT 1 FROM shared_space_device_requests r
              JOIN shared_spaces s ON s.id=r.space_id AND s.owner_account_id=r.owner_account_id
              WHERE r.space_id=?1 AND r.device_id=?2 AND r.owner_account_id=?3
-               AND r.share_epoch=?4 AND r.revoked IS NULL)",
+               AND r.share_epoch=?4 AND r.revoked IS NULL
+               AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id))",
             params![
                 consent.space_id.to_string(),
                 consent.device_id.to_string(),
@@ -931,6 +1079,7 @@ impl<'a> SharedSpaces<'a> {
                 SELECT s.id AS space_id,s.name,s.owner_account_id,m.epoch AS member_epoch
                 FROM shared_space_members m JOIN shared_spaces s ON s.id=m.space_id
                 WHERE m.account_id=?1 AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3)
+                  AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
                 ORDER BY m.account_id,m.space_id FOR SHARE OF m,s
              ), requests AS MATERIALIZED (
                 SELECT m.space_id,m.name,m.owner_account_id,m.member_epoch,r.device_id,r.share_epoch
@@ -952,7 +1101,9 @@ impl<'a> SharedSpaces<'a> {
                AND r.owner_account_id=s.owner_account_id AND r.revoked IS NULL
              JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch
              WHERE m.account_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR r.device_id=?2)
-               AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3) ORDER BY r.device_id,s.name,s.id"
+               AND (CAST(?3 AS TEXT) IS NULL OR s.id=?3)
+               AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)
+             ORDER BY r.device_id,s.name,s.id"
         };
         let rows = self
             .conn
@@ -1810,6 +1961,64 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     store.record_oidc_mail(foreign, provider, &subject, None, 35)?;
     store.record_oidc_mail(foreign, provider, &subject, Some(&mail), 34)?;
     assert_eq!(store.accept(member, &ambiguous, 35)?, Some(space));
+    // Rename preserves membership and device consents, rejects non-owners and invalid names.
+    assert!(store.rename(space, owner, "   ").is_err());
+    assert!(!store.rename(space, member, "Member rename")?);
+    assert!(!store.rename(space, foreign, "Foreign rename")?);
+    assert!(store.rename(space, owner, "  Renamed Space  ")?);
+    assert_eq!(
+        store
+            .list(owner)?
+            .into_iter()
+            .find(|s| s.id == space)
+            .map(|s| s.name),
+        Some("Renamed Space".into())
+    );
+    // Delete revokes active shares & invites, preserves revocations, never deletes devices.
+    let del_space = store.create(owner, "Temp space", 40)?;
+    let del_invite = store.invite(del_space, owner, &mail, 40)?.unwrap();
+    let del_tok = store.invite(del_space, owner, &mail, 40)?.unwrap();
+    assert_eq!(store.accept(member, &del_tok, 41)?, Some(del_space));
+    let del_epoch = store.request_device(del_space, owner, device, 42)?.unwrap();
+    let del_consent = SharedDeviceConsent {
+        device_id: device,
+        owner_account_id: owner.as_uuid(),
+        space_id: del_space,
+        share_epoch: del_epoch,
+        local_consent_id: Uuid::new_v4(),
+        access_grant: stamp.access_grant.clone(),
+    };
+    assert!(store.activate_device_consent(
+        owner,
+        &stamp,
+        &SharedSpaceConsentDecision::Approved {
+            request_id: del_epoch,
+            consent: del_consent,
+        },
+        43
+    )?);
+    assert!(!store.delete(del_space, member, 44)?);
+    assert!(!store.delete(del_space, foreign, 44)?);
+    assert!(store.delete(del_space, owner, 44)?);
+    assert!(!store.delete(del_space, owner, 45)?);
+    assert!(!store.rename(del_space, owner, "Revived")?);
+    assert!(store.role(del_space, owner)?.is_none());
+    assert!(store.role(del_space, member)?.is_none());
+    assert!(store.members(del_space, owner)?.is_none());
+    assert!(store.accept(member, &del_invite, 45)?.is_none());
+    assert!(!store.list(owner)?.iter().any(|s| s.id == del_space));
+    assert!(!store.list(member)?.iter().any(|s| s.id == del_space));
+    assert!(
+        store
+            .member_device_access(member, Some(device), Some(del_space))?
+            .is_empty()
+    );
+    assert!(
+        store
+            .native_revocations(owner, &stamp)?
+            .iter()
+            .any(|r| r.request.space_id == del_space && r.request.share_epoch == del_epoch)
+    );
     Ok(())
 }
 

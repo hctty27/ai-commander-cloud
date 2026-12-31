@@ -1,0 +1,166 @@
+/* === Design Tokens: Linear / Vercel flat minimalist workbench === */
+:root {
+  font-family:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'Noto Sans CJK SC',
+    system-ui,
+    sans-serif;
+  color-scheme: light dark;
+
+  /* Core surfaces (keep --bg exact for automated theme checks) */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --subtle: #f1f3f6;
+  --hover: #eaecef;
+  --sidebar-bg: #fafbfc;
+
+  /* Text & borders */
+  --ink: #111827;
+  --muted: #5b6472;
+  --muted-strong: #374151;
+  --line: #e4e7ec;
+  --line-strong: #d0d5dd;
+
+  /* Monochrome primary action + restrained semantic accent */
+  --primary-bg: #18181b;
+  --primary-hover: #27272a;
+  --primary-ink: #ffffff;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-bg: #eff6ff;
+  --accent-line: #bfdbfe;
+  --on-accent: #ffffff;
+
+  /* Status palette */
+  --green: #15803d;
+  --green-bg: #eefbf3;
+  --green-line: #bbf7d0;
+  --warning: #a16207;
+  --warning-bg: #fef9e7;
+  --danger: #dc2626;
+  --danger-bg: #fef2f2;
+  --danger-solid: #dc2626;
+  --danger-solid-hover: #b91c1c;
+  --on-danger: #ffffff;
+
+  /* Elevation (hairline-first; shadows only for overlays) */
+  --shadow-xs: 0 1px 2px rgba(17, 24, 39, 0.04);
+  --shadow-pop: 0 8px 24px rgba(17, 24, 39, 0.09), 0 2px 6px rgba(17, 24, 39, 0.04);
+  --shadow: 0 20px 56px rgba(17, 24, 39, 0.14), 0 4px 12px rgba(17, 24, 39, 0.06);
+  --focus-ring: 0 0 0 2px rgba(24, 24, 27, 0.14);
+  --focus-ring-inset: inset 0 0 0 1.5px rgba(24, 24, 27, 0.24);
+
+  /* Radii & layout */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --nav-width: 224px;
+  --rail-width: 220px;
+
+  /* Aliases consumed by shared email-auth styles */
+  --rule: var(--line);
+  --soft: var(--hover);
+  --pad: 20px;
+
+  /* Typography */
+  --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Core surfaces (keep --bg exact for automated theme checks) */
+  --bg: #11151c;
+  --surface: #161b24;
+  --subtle: #1c222e;
+  --hover: #222937;
+  --sidebar-bg: #0e1218;
+
+  /* Text & borders */
+  --ink: #f3f5f8;
+  --muted: #94a0b2;
+  --muted-strong: #c9d2df;
+  --line: #242c3b;
+  --line-strong: #323d50;
+
+  /* Monochrome primary action + restrained semantic accent */
+  --primary-bg: #f3f5f8;
+  --primary-hover: #e2e6ec;
+  --primary-ink: #11151c;
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-bg: #1a2840;
+  --accent-line: #274472;
+  --on-accent: #0b1120;
+
+  /* Status palette */
+  --green: #4ade80;
+  --green-bg: #13291d;
+  --green-line: #1f4d34;
+  --warning: #fbbf24;
+  --warning-bg: #2c2212;
+  --danger: #f87171;
+  --danger-bg: #311719;
+  --danger-solid: #dc2626;
+  --danger-solid-hover: #ef4444;
+  --on-danger: #ffffff;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow: 0 24px 64px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36);
+  --focus-ring: 0 0 0 2px rgba(243, 245, 248, 0.22);
+  --focus-ring-inset: inset 0 0 0 1.5px rgba(243, 245, 248, 0.3);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+
+    --bg: #11151c;
+    --surface: #161b24;
+    --subtle: #1c222e;
+    --hover: #222937;
+    --sidebar-bg: #0e1218;
+
+    --ink: #f3f5f8;
+    --muted: #94a0b2;
+    --muted-strong: #c9d2df;
+    --line: #242c3b;
+    --line-strong: #323d50;
+
+    --primary-bg: #f3f5f8;
+    --primary-hover: #e2e6ec;
+    --primary-ink: #11151c;
+    --accent: #60a5fa;
+    --accent-hover: #93c5fd;
+    --accent-bg: #1a2840;
+    --accent-line: #274472;
+    --on-accent: #0b1120;
+
+    --green: #4ade80;
+    --green-bg: #13291d;
+    --green-line: #1f4d34;
+    --warning: #fbbf24;
+    --warning-bg: #2c2212;
+    --danger: #f87171;
+    --danger-bg: #311719;
+    --danger-solid: #dc2626;
+    --danger-solid-hover: #ef4444;
+    --on-danger: #ffffff;
+
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+    --shadow: 0 24px 64px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36);
+    --focus-ring: 0 0 0 2px rgba(243, 245, 248, 0.22);
+    --focus-ring-inset: inset 0 0 0 1.5px rgba(243, 245, 248, 0.3);
+  }
+}

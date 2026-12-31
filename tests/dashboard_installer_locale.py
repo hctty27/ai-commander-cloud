@@ -60,7 +60,9 @@ def scenario(browser,origin,width,preferred,language,stored,capability,want,regi
         assert page.evaluate(f"localStorage.getItem({json.dumps(KEY)})")==stored
         assert_commands(want)
         other='en' if want=='zh-CN' else 'zh-CN'
-        page.locator('#pair-language').select_option(other)
+        page.keyboard.press('Escape')
+        tap('#language-trigger');tap('#lang-zh' if other=='zh-CN' else '#lang-en')
+        tap('#add-device')
         if capability is True and origin.startswith('https://'):
             expect(page.locator('#copy-install')).to_have_attribute('aria-label','复制命令' if other=='zh-CN' else 'Copy command')
         assert_commands(other)

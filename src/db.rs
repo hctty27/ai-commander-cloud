@@ -595,6 +595,15 @@ impl Db {
         self.checked_tenant()?;
         crate::usage::read(&self.conn, account, period)
     }
+    pub(crate) fn usage_history(
+        &self,
+        account: AccountId,
+        created: i64,
+        now: i64,
+    ) -> Result<Vec<crate::usage::HistoryPeriod>> {
+        self.checked_tenant()?;
+        crate::usage::history(&self.conn, account, created, now)
+    }
     pub(crate) fn reserve_usage(
         &self,
         account: AccountId,

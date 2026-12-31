@@ -232,7 +232,7 @@ def check_grouping(browser,engine,w,locale,scheme):
     field.fill('研发设备');act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
     row=page.locator('[data-device="'+f.devices[0]['id']+'"]')
     menu_action(page,row,'move',touch);dialog=page.get_by_role('dialog',name='移动到分组' if zh else 'Move to group')
-    expect(dialog).to_be_visible();dialog.locator('#device-group-select').select_option(f.group_id)
+    expect(dialog).to_be_visible();dialog.locator('#device-group-select').click();page.locator('[role="menuitemradio"][data-value="'+f.group_id+'"]').click()
     act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden();assert f.members=={f.devices[0]['id']:f.group_id}
     # New grouping is an exclusive filter, not the old accordion. Confirm
     # exact membership, other device excluded, and all devices restored.

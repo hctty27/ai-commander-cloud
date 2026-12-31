@@ -1763,23 +1763,31 @@ impl Relay {
             "structuredContent": {"status":"review_unavailable","tool_name":tool,"device_id":device}
         })
     }
-    fn usage_period(&self, account: AccountId) -> Result<crate::usage::Period> {
+    fn account_created(&self, account: AccountId) -> Result<i64> {
         let auth = self
             .pairing_issuer
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("account identity unavailable"))?
             .auth_db()
             .ok_or_else(|| anyhow::anyhow!("account database unavailable"))?;
-        let created = auth
-            .lock()
+        auth.lock()
             .map_err(|_| anyhow::anyhow!("account database unavailable"))?
-            .account_created(account)?;
-        crate::usage::Period::current(created, chrono::Utc::now().timestamp())
+            .account_created(account)
+    }
+    fn usage_period(&self, account: AccountId) -> Result<crate::usage::Period> {
+        crate::usage::Period::current(
+            self.account_created(account)?,
+            chrono::Utc::now().timestamp(),
+        )
     }
     fn account_usage(&self, account: AccountId) -> Result<crate::usage::Usage> {
         let period = self.usage_period(account)?;
+        let created = self.account_created(account)?;
         let i = self.inner.lock().unwrap();
-        i.tenant_db()?.usage(account, period)
+        let db = i.tenant_db()?;
+        let mut usage = db.usage(account, period)?;
+        usage.history = db.usage_history(account, created, chrono::Utc::now().timestamp())?;
+        Ok(usage)
     }
     fn remember(i: &mut Inner, c: OwnedCall) -> bool {
         Self::remember_metered(i, c, None)
