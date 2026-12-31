@@ -18,14 +18,19 @@ import uuid
 # the pinned archive size and SHA-256. This is the exact extracted executable.
 LEGACY_V310_SHA256 = '9ba7b362e2675203667e5f4d4a6ba6abed1071949c74ff0a1b2074e44296e639'
 MANUAL_V500_SHA256 = '84a0c98cec734997ad62140cf9a99422875945ce4f4150c82103bd18582615c3'
+MANUAL_V501_SHA256 = '1c2222270373ee2b7ba6d113853e151c4dae539e1e3a2304e901744d7dde5e6a'
 
 
 def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, member,
-            member_other_family, share_email, check, manual_shared=False):
+            member_other_family, share_email, check, manual_shared=False,current_release=False):
     assert os.geteuid() != 0 and issuer.startswith('https://localhost:')
     assert os.environ.get('AIC_TEST_SHARED_SPACE') == '1'
     assert os.environ.get('AIC_TEST_SHARED_OLD_AGENT') == '1' and share_email
-    if manual_shared:
+    if current_release:
+        assert manual_shared
+        binary = pathlib.Path(os.environ['AIC_SHARED_CURRENT_AGENT_BIN']).resolve()
+        old_sha, version = MANUAL_V501_SHA256, 'v0.5.1'
+    elif manual_shared:
         binary = pathlib.Path(os.environ['AIC_SHARED_MANUAL_AGENT_BIN']).resolve()
         old_sha, version = MANUAL_V500_SHA256, 'v0.5.0'
     else:
@@ -194,14 +199,14 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, member,
                 from shared_owner_managed import await_owner_managed_receipt
                 await_owner_managed_receipt(prefix,sid,epoch,wait)
                 wait(lambda: device in list_devices(member,sid))
-                check('actual v0.5.0 old pairing and request become shareable after stopped native upgrade; no local prompt or re-pair',
+                check('actual '+version+' old pairing and request become shareable after stopped native upgrade; no local prompt or re-pair',
                     pair_path.read_bytes()==original_pair
                     and req(request_path,headers=ah)[1]['agent_sharing_modes'][device]=='owner_managed'
                     and marker in message(tool(member,'read_file',{'deviceId':device,'space_id':sid,'path':str(proof)})))
                 assert req(request_path+'/cancel',obj={'device_id':device,'share_epoch':epoch},headers=ah)[0]==200
                 check('upgraded old paired device exact share revocation denies member and preserves owner',
                     device not in list_devices(member,sid) and owner_read())
-                print('PASS actual v0.5.0 old pairing -> owner-managed sharing/no prompt/revocation',flush=True)
+                print('PASS actual '+version+' old pairing -> owner-managed sharing/no prompt/revocation',flush=True)
             else:
                 print('PASS actual legacy Agent no shared capability: owner continues, member denied', flush=True)
         finally:

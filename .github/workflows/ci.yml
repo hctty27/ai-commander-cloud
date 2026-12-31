@@ -241,6 +241,8 @@ jobs:
           echo "AIC_SHARED_OLD_AGENT_BIN=$PWD/target/debug/agent" >> "$GITHUB_ENV"
           python3 .github/scripts/stage_test_agent.py v0.5.0 target/debug/manual-shared-agent
           echo "AIC_SHARED_MANUAL_AGENT_BIN=$PWD/target/debug/manual-shared-agent" >> "$GITHUB_ENV"
+          python3 .github/scripts/stage_test_agent.py v0.5.1 target/debug/current-shared-agent
+          echo "AIC_SHARED_CURRENT_AGENT_BIN=$PWD/target/debug/current-shared-agent" >> "$GITHUB_ENV"
       - name: Prepare independent disposable PostgreSQL databases
         env:
           AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
