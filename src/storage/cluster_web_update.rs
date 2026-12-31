@@ -345,7 +345,7 @@ pub(super) fn exercise(
     let mut a = Registry::connect(config)?;
     let mut b = Registry::connect(config)?;
     assert!(a.activate()? && b.activate()?);
-    let route = a.claim(account, device, Uuid::new_v4())?.unwrap();
+    let route = a.claim_pending(account, device, Uuid::new_v4())?.unwrap();
     assert!(a.publish_with_sharing(account, device, route, None, Some("v0.5.1".into()))?);
     let offer = OfferMetadata {
         id: Uuid::new_v4(),
@@ -404,7 +404,7 @@ pub(super) fn exercise(
         Admission::Existing(_, Phase::Updating)
     ));
     assert!(a.release(account, device, route)?);
-    let new = b.claim(account, device, Uuid::new_v4())?.unwrap();
+    let new = b.claim_pending(account, device, Uuid::new_v4())?.unwrap();
     assert!(b.publish_with_sharing(account, device, new, None, Some(offer.version.clone()))?);
     assert!(!a.publish_web_update(account, device, route, obs.clone())?);
     assert!(b.publish_web_update(
