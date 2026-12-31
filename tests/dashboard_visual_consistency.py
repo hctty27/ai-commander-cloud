@@ -170,7 +170,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     ctx = browser.new_context(
         viewport={"width": width, "height": height},
         screen={"width": width, "height": height},
-        color_scheme=theme, locale=locale, has_touch=touch, is_mobile=touch and width < 768,
+        color_scheme=theme, locale=locale, has_touch=touch, is_mobile=touch,
         reduced_motion="reduce",
     )
     page = ctx.new_page()
