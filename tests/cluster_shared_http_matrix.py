@@ -320,6 +320,14 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     # additive column; validate SQL compatibility on real PostgreSQL and
     # exercise new native routes on both real TLS Cloud nodes. The old row
     # owns no device/transient/transfer routes and cannot forward any data.
+    # The independent debug cluster deliberately exercises a whole-space
+    # deletion before this fixture. A tombstone forbids an obsolete writer
+    # from joining: model a synthetic peer that supports deletion but not
+    # shared HTTP in that case. The release-native cluster still exercises
+    # the exact old INSERT followed by the actual published old process.
+    deletion_compatible = query('SELECT count(*) FROM aic_auth.shared_space_deletions') != '0'
+    if old_cloud_peer is not None:
+        assert not deletion_compatible, 'actual obsolete Cloud must run before any deletion tombstone'
     assert mixed_copy is not None
     legacy = str(uuid.uuid4())
     legacy_source = a_root / 'cluster-legacy-metadata-proof.txt'
@@ -354,8 +362,12 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 heartbeat_errors.append(type(exc).__name__)
                 return
     try:
-        assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch) "
-                     f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1) RETURNING id") == legacy
+        if deletion_compatible:
+            assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1) "
+                         f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1,TRUE) RETURNING id") == legacy
+        else:
+            assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch) "
+                         f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1) RETURNING id") == legacy
         heartbeat=threading.Thread(target=heartbeat_legacy,daemon=True);heartbeat.start()
         refuse_mixed('starting')
         # Old exact publication shape, synthetic non-routable fixture peer.
