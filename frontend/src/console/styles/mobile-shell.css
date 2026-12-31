@@ -133,3 +133,8 @@ html:has(.mobile-shell) dialog.device-dialog .modal-surface {
       max(12px, env(safe-area-inset-bottom))
   );
 }
+/* Phone landscape uses the mobile shared-space picker at widths above the
+   former desktop breakpoint; its controls remain finger-sized. */
+.mobile-shell #shared-spaces-root .mobile-space-picker .select-trigger {
+  min-height: 44px;
+}
