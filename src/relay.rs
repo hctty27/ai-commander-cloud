@@ -5153,14 +5153,7 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
         if i.full_handshake_slots.contains_key(&id) {
             return None;
         }
-        let device = i.devices.get(&id)?;
-        let scope = device.scope;
-        if owner_managed.is_some_and(|owner| {
-            scope != Scope::Tenant(owner)
-                || !device.binding.as_ref().is_some_and(|b| b.is_account_wide())
-        }) {
-            return None;
-        }
+        let scope = i.devices.get(&id)?.scope;
         i.full_handshake_slots.insert(id, (scope, generation));
         Some((scope, grant.clone()))
     }) else {
@@ -5334,7 +5327,14 @@ async fn full_runtime_handshake(
         if i.full_handshake_slots.contains_key(&id) {
             return None;
         }
-        let scope = i.devices.get(&id)?.scope;
+        let device = i.devices.get(&id)?;
+        let scope = device.scope;
+        if owner_managed.is_some_and(|owner| {
+            scope != Scope::Tenant(owner)
+                || !device.binding.as_ref().is_some_and(|b| b.is_account_wide())
+        }) {
+            return None;
+        }
         i.full_handshake_slots.insert(id, (scope, generation));
         Some((scope, grant.clone()))
     }) else {
