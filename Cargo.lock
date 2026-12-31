@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "ai-commander-protocol"
 version = "0.3.9"
-source = "git+https://github.com/hctty27/ai-commander.git?rev=4ed52d7a0bd2fd1e3e94045d84c33fc1d11becf5#4ed52d7a0bd2fd1e3e94045d84c33fc1d11becf5"
+source = "git+https://github.com/hctty27/ai-commander.git?rev=d23396dfed33b6012ff1d8ebfad4251a4691a583#d23396dfed33b6012ff1d8ebfad4251a4691a583"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

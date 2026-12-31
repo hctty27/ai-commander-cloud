@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # One exact native source pin for the debug and release profiles.
-  NATIVE_FIXTURE_REV: 4ed52d7a0bd2fd1e3e94045d84c33fc1d11becf5
+  NATIVE_FIXTURE_REV: d23396dfed33b6012ff1d8ebfad4251a4691a583
 jobs:
   plan:
     runs-on: ubuntu-24.04
