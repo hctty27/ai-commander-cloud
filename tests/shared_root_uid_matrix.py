@@ -92,20 +92,24 @@ else:
     if action=="receipt":
         path=root/"installed"/"os-user-pair.json";private(path)
         print(json.loads(path.read_text())["device_id"])
-    elif action=="pending":
+    elif action=="managed-receipt":
         import uuid
         sid,epoch,owner_id,device_id,label=args
         for value in (sid,epoch,owner_id,device_id):assert str(uuid.UUID(value))==value
-        path=root/"installed"/"shared-space-pending.json"
+        prefix=root/"installed"
+        pending=prefix/"shared-space-pending.json"
+        if pending.exists():
+            private(pending);assert not json.loads(pending.read_text()), "UID0 share prompted locally"
+        path=prefix/"shared-space-receipts.json"
         if path.exists():
-            private(path);prompt=json.loads(path.read_text())
-            request=(prompt or {}).get("request",{})
-            stamp=request.get("stamp",{})
-            grant=stamp.get("access_grant",{})
-            exact=(request.get("request_id")==epoch and request.get("share_epoch")==epoch
-                   and request.get("space_id")==sid and request.get("space_name")==label
-                   and request.get("owner_account_id")==owner_id and stamp.get("device_id")==device_id
-                   and grant.get("mode")=="full_linux_root_v1")
+            private(path);rows=json.loads(path.read_text())["receipts"]
+            pair_path=prefix/"os-user-pair.json"
+            private(pair_path);pair=json.loads(pair_path.read_text())
+            exact=any(row.get("space_name")==label and row["consent"]["share_epoch"]==epoch
+                and row["consent"]["space_id"]==sid and row["consent"]["owner_account_id"]==owner_id
+                and row["consent"]["device_id"]==device_id==pair["device_id"]
+                and row["consent"]["access_grant"]==pair["access_grant"]
+                and pair["access_grant"]["mode"]=="full_linux_root_v1" for row in rows)
             print("yes" if exact else "no")
         else:print("no")
     elif action=="write-proof":
@@ -280,7 +284,7 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
         st, rows, _ = req('/devices', headers=ah)
         return st == 200 and any(row['id'] == device and row['status'] == 'online' for row in rows)
 
-    def pair_code(process):
+    def pair_code(process, root_mode=False):
         buf = b''; deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
@@ -289,11 +293,14 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
             codes = re.findall(rb'^Pairing code: ([A-F0-9]{12})\r?$', buf, re.MULTILINE)
             if codes:
                 assert len(codes) == 1
+                assert b'owner may share this device' in buf and b'without a repeat local prompt' in buf
+                if root_mode:
+                    assert b'machine-wide root (UID 0) file and command access' in buf
                 return codes[0].decode()
         raise AssertionError('isolated native pairing code unavailable')
 
     def approve(process, root_mode=False):
-        code = pair_code(process)
+        code = pair_code(process, root_mode)
         mode='full_linux_root_v1' if root_mode else 'full_current_account_v1'
         st, verification, _=req('/device/verify', obj={'user_code': code}, headers=ah)
         assert st == 200 and verification['requested_access']==mode
@@ -391,16 +398,17 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
             assert st == 200 and len(members['members']) == 1
             member_id = members['members'][0]['account_id']
             request_path = '/shared-spaces/' + sid + '/device-requests'
+            assert req('/shared-spaces/'+sid+'/devices',headers=bh)[1]['devices']==[]
             st, pending, _ = req(request_path, obj={'device_id': device}, headers=ah)
             assert st == 200
             record = (sid, path, request_path, pending['share_epoch'], member_id, device)
             shares.append(record)
-            assert sid not in {s['id'] for s in listing(member).get(device, {}).get('shared_spaces', [])}
-            # Protected native pending is exact before showing the local
-            # prompt; internal epochs need not be displayed to the user.
-            wait(lambda: helper('pending', sid, pending['share_epoch'], owner_account_id, device, label) == 'yes')
-            local_prompt(prompt_name, ['share'], expected=(label,sid), zh=prompt_name=='confirm-two')
+            # The local pair has already granted the exact owner UID0
+            # authority. Confirm the per-space receipt, no repeat prompt.
+            wait(lambda: helper('managed-receipt', sid, pending['share_epoch'], owner_account_id, device, label) == 'yes')
             wait(lambda: sid in {s['id'] for s in listing(member).get(device, {}).get('shared_spaces', [])})
+            check('root owner-managed share persists exact protected receipt without local confirmation',
+                  req(request_path,headers=ah)[1]['agent_sharing_modes'][device]=='owner_managed')
             return record
 
         def scoped(token, space, device, name, args=None):

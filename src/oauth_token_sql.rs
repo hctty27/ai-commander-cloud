@@ -75,6 +75,14 @@ fn prune(tx: &Transaction<'_>, now: i64) -> Result<()> {
     // A bounded batch amortizes expired rows (including spent only after the
     // family's original/explicitly extended expiry), no full table rewrite.
     tx.execute("DELETE FROM auth_tokens WHERE hash IN (SELECT hash FROM auth_tokens WHERE expires<=?1 ORDER BY expires,hash LIMIT ?2)",params![now,PAGE])?;
+    tx.execute(
+        "DELETE FROM oauth_client_aliases WHERE (account_id,client_id,family_selector) IN
+      (SELECT a.account_id,a.client_id,a.family_selector FROM oauth_client_aliases a WHERE a.expires<=?1
+       AND NOT EXISTS(SELECT 1 FROM auth_tokens t WHERE t.account_id=a.account_id AND t.client_id=a.client_id
+           AND t.family_selector=a.family_selector AND t.kind=1 AND t.expires>?1)
+       ORDER BY a.expires LIMIT ?2)",
+        params![now, PAGE],
+    )?;
     Ok(())
 }
 fn delete_live_family(tx: &Transaction<'_>, r: &TenantSavedToken) -> Result<usize> {
@@ -133,9 +141,67 @@ impl AuthDb {
             "CREATE INDEX IF NOT EXISTS auth_tokens_owner_client_kind_expiry ON auth_tokens(account_id,client_id,kind,expires); CREATE INDEX IF NOT EXISTS auth_tokens_family ON auth_tokens(family); CREATE INDEX IF NOT EXISTS auth_tokens_expiry ON auth_tokens(expires,hash);
              CREATE UNIQUE INDEX IF NOT EXISTS auth_tokens_one_refresh ON auth_tokens(family) WHERE kind=1; CREATE UNIQUE INDEX IF NOT EXISTS auth_tokens_one_access ON auth_tokens(family) WHERE kind=0; CREATE UNIQUE INDEX IF NOT EXISTS auth_tokens_family_selector ON auth_tokens(account_id,client_id,family_selector) WHERE kind=1",
         )?;
+        let ddl = include_str!("storage/sql/oauth_client_aliases.sql");
+        tx.execute_schema(ddl, ddl)?;
         tx.commit()?;
         Ok(())
     }
+    // Only metadata whose exact account/client/family is still active is shown.
+    pub(crate) fn tenant_family_aliases(
+        &self,
+        account: AccountId,
+        client: &str,
+        first: &str,
+        last: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.checked_tenant()?;
+        self.conn
+            .prepare(
+                "SELECT family_selector,alias FROM oauth_client_aliases
+         WHERE account_id=?1 AND client_id=?2 AND family_selector>=?3 AND family_selector<=?4",
+            )?
+            .query_map(params![account.db(), client, first, last], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect()
+    }
+
+    pub(crate) fn set_tenant_family_alias(
+        &mut self,
+        account: AccountId,
+        client: &str,
+        selector: &str,
+        expected: i64,
+        now: i64,
+        alias: Option<&str>,
+    ) -> Result<bool> {
+        self.checked_tenant()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_tokens t JOIN tenant_oauth_subjects s
+           ON s.subject=t.oauth_subject AND s.account_id=t.account_id
+           WHERE t.account_id=?1 AND t.client_id=?2 AND t.family_selector=?3
+           AND t.kind=1 AND t.expires=?4 AND t.expires>?5)",
+            params![account.db(), client, selector, expected, now],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Ok(false);
+        }
+        if let Some(alias) = alias {
+            tx.execute("INSERT INTO oauth_client_aliases(account_id,client_id,family_selector,alias,expires)
+                VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account_id,client_id,family_selector)
+                DO UPDATE SET alias=excluded.alias,expires=excluded.expires",params![account.db(),client,selector,alias,expected])?;
+        } else {
+            tx.execute("DELETE FROM oauth_client_aliases WHERE account_id=?1 AND client_id=?2 AND family_selector=?3",
+                params![account.db(),client,selector])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn tenant_token_page(
         &self,
         before: Option<[u8; 32]>,
@@ -314,12 +380,23 @@ impl AuthDb {
         self.checked_tenant()?;
         self.conn.query_row("SELECT t.kind,t.hash,t.family,t.expires,t.client_id,t.redirect_uri,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id WHERE t.account_id=?1 AND t.client_id=?2 AND t.kind=1 AND t.family_selector=?3 AND t.expires>?4",params![account.db(),client,selector,now],decode).optional()
     }
+    #[cfg(test)]
     pub(crate) fn issue_pair_sql(
         &mut self,
         access: &TenantSavedToken,
         refresh: &TenantSavedToken,
         now: i64,
         test_max: Option<usize>,
+    ) -> Result<bool> {
+        self.issue_pair_sql_with_alias(access, refresh, now, test_max, None)
+    }
+    pub(crate) fn issue_pair_sql_with_alias(
+        &mut self,
+        access: &TenantSavedToken,
+        refresh: &TenantSavedToken,
+        now: i64,
+        test_max: Option<usize>,
+        alias: Option<&str>,
     ) -> Result<bool> {
         self.checked_tenant()?;
         validate_pair(access, refresh, now)?;
@@ -353,6 +430,11 @@ impl AuthDb {
         );
         insert(&tx, access)?;
         insert(&tx, refresh)?;
+        if let Some(alias) = alias {
+            tx.execute("INSERT INTO oauth_client_aliases(account_id,client_id,family_selector,alias,expires)
+                VALUES(?1,?2,?3,?4,?5)",params![refresh.account_id.db(),refresh.token.client_id,
+                sql_family_selector(refresh.token.family),alias,refresh.token.expires])?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -436,6 +518,7 @@ impl AuthDb {
             return Ok(false);
         };
         delete_live_family(&tx, &row)?;
+        tx.execute("DELETE FROM oauth_client_aliases WHERE account_id=?1 AND client_id=?2 AND family_selector=?3",params![row.account_id.db(),row.token.client_id,sql_family_selector(row.token.family)])?;
         prune(&tx, now)?;
         tx.commit()?;
         Ok(true)
@@ -465,6 +548,7 @@ impl AuthDb {
             "OAuth refresh changed"
         );
         tx.execute("UPDATE auth_tokens SET expires=?6 WHERE account_id=?1 AND oauth_subject=?2 AND family=?3 AND client_id=?4 AND redirect_uri=?5 AND kind=2",params![row.account_id.db(),row.oauth_subject,row.token.family.to_string(),row.token.client_id,row.token.redirect,expires])?;
+        tx.execute("UPDATE oauth_client_aliases SET expires=?4 WHERE account_id=?1 AND client_id=?2 AND family_selector=?3",params![row.account_id.db(),row.token.client_id,sql_family_selector(row.token.family),expires])?;
         tx.commit()?;
         Ok(true)
     }
@@ -474,17 +558,35 @@ impl AuthDb {
         client: &str,
     ) -> Result<usize> {
         self.checked_tenant()?;
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = tx.execute(
             "DELETE FROM auth_tokens WHERE account_id=?1 AND client_id=?2 AND kind IN(0,1)",
             params![account.db(), client],
-        )
+        )?;
+        tx.execute(
+            "DELETE FROM oauth_client_aliases WHERE account_id=?1 AND client_id=?2",
+            params![account.db(), client],
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
     pub(crate) fn revoke_registered_client_sql(&mut self, client: &str) -> Result<usize> {
         self.checked_tenant()?;
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = tx.execute(
             "DELETE FROM auth_tokens WHERE client_id=?1 AND kind IN(0,1)",
             [client],
-        )
+        )?;
+        tx.execute(
+            "DELETE FROM oauth_client_aliases WHERE client_id=?1",
+            [client],
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 
@@ -514,7 +616,68 @@ pub(crate) fn exercise_sql_tokens(
     let refresh = mk(1, family, "fixture-client", now + 1000);
     let independent_access = mk(0, other, "other-client", now + 300);
     let independent_refresh = mk(1, other, "other-client", now + 1000);
-    assert!(db.issue_pair_sql(&access, &refresh, now, Some(20))?);
+    assert!(db.issue_pair_sql_with_alias(
+        &access,
+        &refresh,
+        now,
+        Some(20),
+        Some("Work account")
+    )?);
+    let selector = sql_family_selector(family);
+    assert_eq!(
+        db.tenant_family_aliases(account, "fixture-client", &selector, &selector)?
+            .get(&selector)
+            .map(String::as_str),
+        Some("Work account")
+    );
+    assert!(
+        db.tenant_family_aliases(AccountId::new(), "fixture-client", &selector, &selector)?
+            .is_empty()
+    );
+    assert!(!db.set_tenant_family_alias(
+        AccountId::new(),
+        "fixture-client",
+        &selector,
+        now + 1000,
+        now,
+        Some("foreign")
+    )?);
+    assert!(!db.set_tenant_family_alias(
+        account,
+        "other-client",
+        &selector,
+        now + 1000,
+        now,
+        Some("foreign")
+    )?);
+    assert!(!db.set_tenant_family_alias(
+        account,
+        "fixture-client",
+        &selector,
+        now + 999,
+        now,
+        Some("stale")
+    )?);
+    assert!(db.set_tenant_family_alias(
+        account,
+        "fixture-client",
+        &selector,
+        now + 1000,
+        now,
+        None
+    )?);
+    assert!(
+        db.tenant_family_aliases(account, "fixture-client", &selector, &selector)?
+            .is_empty()
+    );
+    assert!(db.set_tenant_family_alias(
+        account,
+        "fixture-client",
+        &selector,
+        now + 1000,
+        now,
+        Some("Renamed")
+    )?);
     assert!(db.issue_pair_sql(&independent_access, &independent_refresh, now, Some(20))?);
     assert!(
         !db.issue_pair_sql(
@@ -555,6 +718,12 @@ pub(crate) fn exercise_sql_tokens(
             .is_none()
     );
     assert!(db.rotate_pair_sql(&refresh, &next_access, &next_refresh, now + 10, Some(20))?);
+    assert_eq!(
+        db.tenant_family_aliases(account, "fixture-client", &selector, &selector)?
+            .get(&selector)
+            .map(String::as_str),
+        Some("Renamed")
+    );
     assert!(db.tenant_token(&access.token.hash, now + 10)?.is_none());
     assert_eq!(
         db.tenant_token(&refresh.token.hash, now + 10)?
@@ -570,6 +739,12 @@ pub(crate) fn exercise_sql_tokens(
     assert!(!db.rotate_pair_sql(&refresh, &next_access, &next_refresh, now + 11, Some(20))?);
     let extended = now + 86400;
     assert!(db.extend_family_sql(&next_refresh.token.hash, now + 1000, extended, now + 10)?);
+    assert_eq!(
+        db.tenant_family_aliases(account, "fixture-client", &selector, &selector)?
+            .get(&selector)
+            .map(String::as_str),
+        Some("Renamed")
+    );
     assert!(!db.extend_family_sql(&next_refresh.token.hash, now + 1000, extended + 1, now + 10)?);
     assert_eq!(
         db.tenant_token(&next_access.token.hash, now + 10)?
@@ -587,6 +762,18 @@ pub(crate) fn exercise_sql_tokens(
     );
     assert!(!db.revoke_token_sql(&refresh.token.hash, "foreign-client", now + 11, true)?);
     assert!(db.revoke_token_sql(&refresh.token.hash, "fixture-client", now + 11, true)?);
+    assert!(
+        db.tenant_family_aliases(account, "fixture-client", &selector, &selector)?
+            .is_empty()
+    );
+    assert!(!db.set_tenant_family_alias(
+        account,
+        "fixture-client",
+        &selector,
+        extended,
+        now + 12,
+        Some("resurrect")
+    )?);
     assert!(
         db.tenant_family_live(account, "fixture-client", family, now + 11)?
             .is_empty()

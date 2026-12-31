@@ -36,10 +36,51 @@ async fn list(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> 
         return unauthorized();
     };
     match issuer.shared_spaces_action(&h, false, |store, actor| {
-        store.requested_devices(space, actor)
+        let Some(rows) = store.requested_devices(space, actor)? else {
+            return Ok(None);
+        };
+        let modes = if s.cluster.is_some() {
+            store.cluster_owner_sharing_modes(actor)?
+        } else {
+            let i = s
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+            ensure!(i.healthy, "relay unavailable");
+            i.devices
+                .iter()
+                .filter_map(|(id, device)| {
+                    if device.scope != Scope::Tenant(actor)
+                        || device.revoked
+                        || !device.wire_ready()
+                    {
+                        return None;
+                    }
+                    let connection = device.conn.as_ref()?;
+                    if connection.scope != device.scope
+                        || *connection.stop.borrow() != ConnectionStop::Running
+                    {
+                        return None;
+                    }
+                    let mode = if connection
+                        .shared
+                        .as_ref()
+                        .is_some_and(|share| share.owner_managed)
+                    {
+                        "owner_managed"
+                    } else {
+                        "upgrade_required"
+                    };
+                    Some((*id, mode.to_owned()))
+                })
+                .collect()
+        };
+        Ok(Some((rows, modes, store.cluster_owner_managed_ready()?)))
     }) {
-        Ok(Some(Some(rows))) => private_json(
-            json!({"requests":rows,"device_sharing_available":shared_runtime::relay_enabled(&s)}),
+        Ok(Some(Some((rows, modes, owner_managed_ready)))) => private_json(
+            json!({"requests":rows,"device_sharing_available":shared_runtime::relay_enabled(&s),
+                "agent_sharing_modes":modes,
+                "owner_managed_sharing_available":owner_managed_ready && shared_runtime::relay_enabled(&s)}),
         ),
         Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),
@@ -127,6 +168,11 @@ struct RequestDevice {
     device_id: Uuid,
 }
 
+enum RequestOutcome {
+    UpgradeWait,
+    Epoch(Uuid),
+}
+
 async fn request(
     State(s): State<Relay>,
     h: HeaderMap,
@@ -158,9 +204,18 @@ async fn request(
         if actor != account {
             return Ok(None);
         }
-        store.request_device(space, actor, p.device_id, chrono::Utc::now().timestamp())
+        if !store.cluster_owner_managed_ready()? {
+            return Ok(Some(RequestOutcome::UpgradeWait));
+        }
+        Ok(store
+            .request_device(space, actor, p.device_id, chrono::Utc::now().timestamp())?
+            .map(RequestOutcome::Epoch))
     }) {
-        Ok(Some(Some(epoch))) => private_json(json!({
+        Ok(Some(Some(RequestOutcome::UpgradeWait))) => status(
+            StatusCode::CONFLICT,
+            "owner_managed_sharing_upgrade_required",
+        ),
+        Ok(Some(Some(RequestOutcome::Epoch(epoch)))) => private_json(json!({
             "device_id":p.device_id,"share_epoch":epoch,"state":"pending_local_consent",
             "device_sharing_available":shared_runtime::relay_enabled(&s)
         })),

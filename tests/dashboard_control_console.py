@@ -16,7 +16,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,1000)]
-    state={'spaces':[],'pending':[],'sharing_available':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    state={'spaces':[],'pending':[],'sharing_available':True,'sharing_modes':{TARGET:'owner_managed'},'sharing_gate':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -42,7 +42,7 @@ def exercise(browser,locale,width):
                 assert r.request.post_data_json=={'device_id':TARGET}
                 state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000,'state':'pending_local_consent'}]
                 body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':state['sharing_available']}
-            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available']}
+            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes'],'owner_managed_sharing_available':state['sharing_gate'] and state['sharing_available']}
         elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
             assert r.request.headers.get('x-aic-csrf')=='fixture'
             assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}
@@ -77,18 +77,21 @@ def exercise(browser,locale,width):
     page.locator('.device-pagination button').last.click()
     expect(page.locator('.device-card')).to_have_count(24)
     def select_group(group):
-        if width<768:page.locator('#device-group-filter').click()
-        page.locator('[data-group="'+group+'"]').click()
+        page.locator('#device-group-filter').click()
+        page.locator('[role=menuitemradio][data-value="'+group+'"]').click()
     select_group(GROUP)
     expect(page.locator('.device-card')).to_have_count(24)
     select_group('all')
     page.locator('#device-search').fill('Node 125')
     expect(page.locator('.device-card')).to_have_count(1)
     expect(page.locator('.row-name')).to_have_text('Node 125')
-    page.locator('#device-status-filter').select_option('offline')
+    def select_status(value):
+        page.locator('#device-status-filter [data-status='+value+']').click()
+        expect(page.locator('[data-status='+value+']')).to_have_attribute('aria-pressed','true')
+    select_status('offline')
     expect(page.locator('.device-card')).to_have_count(0)
     expect(page.locator('.filter-empty')).to_be_visible()
-    page.locator('#device-status-filter').select_option('all')
+    select_status('all')
     page.locator('#device-search').fill('')
     page.locator('[data-console-nav=usage]').click()
     expect(page.locator('#usage-content')).to_be_visible()
@@ -100,7 +103,6 @@ def exercise(browser,locale,width):
     page.screenshot(path=OUT/(prefix+'-usage.png'),animations='disabled')
     state['usage']={'used':0,'reserved':0,'limit':10000,'remaining':10000,'period_start':1790378400,'resets_at':1792970400}
     expect(page.locator('#usage-used')).to_have_text('0',timeout=10000)
-    expect(page.locator('#usage-warning')).to_have_count(0)
     page.locator('[data-console-nav=devices]').click()
     page.locator('#add-device').click();expect(page.locator('#pair-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-pair.png'),animations='disabled')
@@ -117,19 +119,34 @@ def exercise(browser,locale,width):
     expect(page.locator('#shared-spaces-root')).to_be_visible()
     page.locator('#create-space').click();page.locator('#space-name').fill('Synthetic shared space')
     page.locator('#device-action-confirm').click()
-    expect(page.locator('#space-select option' if width<768 else '.shared-space-row')).to_have_count(1)
+    def select_menu(selector,value):
+        page.locator(selector).click()
+        page.locator('[role="menuitemradio"][data-value="'+value+'"]').click()
+    page.locator('#space-select').click()
+    expect(page.locator('[role="menuitemradio"]')).to_have_count(1)
+    page.keyboard.press('Escape')
     expect(page.locator('.shared-space-detail h2')).to_have_text('Synthetic shared space')
     page.locator('#invite-member').click();page.locator('#space-email').fill('fixture@example.invalid')
     page.locator('#device-action-confirm').click()
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
     expect(page.locator('.invite-result small')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
     page.locator('#device-action-cancel').click()
-    page.locator('#request-share').click();page.locator('#share-device').select_option(TARGET)
+    state['sharing_gate']=False
+    expect(page.locator('#request-share')).to_be_disabled(timeout=10000)
+    expect(page.locator('.availability-note')).to_contain_text('暂时无法添加共享设备' if locale.startswith('zh') else 'New sharing is temporarily unavailable')
+    state['sharing_gate']=True
+    expect(page.locator('#request-share')).to_be_enabled(timeout=10000)
+    page.locator('#request-share').click();select_menu('#share-device',TARGET)
     page.locator('#device-action-confirm').click()
     expect(page.locator('.pending-label')).to_have_count(1)
     shared_row=page.locator('.device-row').filter(has_text='Update workstation')
     expect(shared_row).to_be_visible()
-    expect(shared_row.locator('.device-state')).to_contain_text('等待本机确认' if locale.startswith('zh') else 'Pending local consent')
+    expect(shared_row.locator('.device-state')).to_contain_text('正在同步' if locale.startswith('zh') else 'Syncing sharing')
+    state['sharing_modes']={TARGET:'upgrade_required'}
+    expect(shared_row.locator('.device-state')).to_contain_text('请升级 Agent' if locale.startswith('zh') else 'Upgrade Agent',timeout=10000)
+    state['sharing_modes']={}
+    expect(shared_row.locator('.device-state')).to_contain_text('等待设备连接' if locale.startswith('zh') else 'Waiting for device connection',timeout=10000)
+    state['sharing_modes']={TARGET:'owner_managed'}
     state['pending'][0]['state']='approved'
     expect(shared_row.locator('.device-state')).to_contain_text('共享已确认' if locale.startswith('zh') else 'Sharing confirmed',timeout=10000)
     expect(shared_row.locator('button')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')
@@ -137,7 +154,7 @@ def exercise(browser,locale,width):
     expect(page.locator('dialog[open] .confirm-copy')).to_contain_text('成员将失去' if locale.startswith('zh') else 'Members will lose access')
     page.locator('#device-action-confirm').click()
     expect(shared_row).to_have_count(0)
-    page.locator('#request-share').click();page.locator('#share-device').select_option(TARGET)
+    page.locator('#request-share').click();select_menu('#share-device',TARGET)
     page.locator('#device-action-confirm').click()
     expect(shared_row.locator('button')).to_have_text('取消申请' if locale.startswith('zh') else 'Cancel request')
     shared_row.locator('button').click();page.locator('#device-action-confirm').click()
@@ -163,8 +180,7 @@ def exercise(browser,locale,width):
     expect(page.locator('.device-row')).to_contain_text('连接状态待确认' if locale.startswith('zh') else 'Connection unknown')
     state['member_devices'][MEMBER_A]=[]
     expect(page.locator('.device-row')).to_have_count(0,timeout=10000)
-    if width<768:page.locator('#space-select').select_option(MEMBER_B)
-    else:page.locator('.shared-space-row').filter(has_text='Member space B').click()
+    select_menu('#space-select',MEMBER_B)
     expect(page.locator('.device-row')).to_have_count(1)
     expect(page.locator('.device-row')).to_contain_text('Shared Windows alias')
     expect(page.locator('.device-row')).to_contain_text('连接已确认' if locale.startswith('zh') else 'Connection confirmed')

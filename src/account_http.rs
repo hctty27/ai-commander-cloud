@@ -630,6 +630,44 @@ async fn extend_client(
         Err(_) => unavailable(),
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientAliasForm {
+    client_id: String,
+    family_id: String,
+    expected_expires_at: i64,
+    alias: Option<String>,
+}
+async fn rename_client_family(
+    State(issuer): State<AuthorizationServer>,
+    h: HeaderMap,
+    Json(p): Json<ClientAliasForm>,
+) -> Response {
+    if let Err(r) = ready(&issuer, &h) {
+        return r;
+    }
+    if issuer.browser_principal(&h).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "browser_session_required");
+    }
+    if p.alias
+        .as_deref()
+        .is_some_and(|a| a.trim().chars().count() > 80 || a.trim().chars().any(char::is_control))
+    {
+        return problem(StatusCode::BAD_REQUEST, "invalid_client_alias");
+    }
+    match issuer.rename_account_client_family(
+        &h,
+        &p.client_id,
+        &p.family_id,
+        p.expected_expires_at,
+        p.alias.as_deref(),
+    ) {
+        Ok(Some(true)) => response(StatusCode::OK, json!({"renamed":true})),
+        Ok(Some(false)) => problem(StatusCode::CONFLICT, "client_authorization_changed"),
+        Ok(None) => problem(StatusCode::FORBIDDEN, "invalid_session"),
+        Err(_) => unavailable(),
+    }
+}
 pub(crate) fn routes() -> Router<AuthorizationServer> {
     Router::new()
         .route("/account/register", post(register))
@@ -641,5 +679,6 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/clients", get(authorized_clients))
         .route("/account/clients/revoke", post(revoke_client))
         .route("/account/clients/extend", post(extend_client))
+        .route("/account/clients/alias", post(rename_client_family))
         .merge(crate::shared_space_http::routes())
 }

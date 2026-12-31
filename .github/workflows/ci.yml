@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # One exact native source pin for the debug and release profiles.
-  NATIVE_FIXTURE_REV: 84e14b94f62d4cd2d4e329b2c812c4eb61d90ad0
+  NATIVE_FIXTURE_REV: a5b8887f94abb4347889ed772d8751055aa53eab
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -239,6 +239,10 @@ jobs:
           echo "AIC_TEST_CLOUD_BIN_DIR=$PWD/target/release" >> "$GITHUB_ENV"
           echo "AIC_SHARED_AGENT_BIN=$PWD/target/release/agent" >> "$GITHUB_ENV"
           echo "AIC_SHARED_OLD_AGENT_BIN=$PWD/target/debug/agent" >> "$GITHUB_ENV"
+          python3 .github/scripts/stage_test_agent.py v0.5.0 target/debug/manual-shared-agent
+          echo "AIC_SHARED_MANUAL_AGENT_BIN=$PWD/target/debug/manual-shared-agent" >> "$GITHUB_ENV"
+          python3 .github/scripts/stage_test_agent.py v0.5.1 target/debug/current-shared-agent
+          echo "AIC_SHARED_CURRENT_AGENT_BIN=$PWD/target/debug/current-shared-agent" >> "$GITHUB_ENV"
       - name: Prepare independent disposable PostgreSQL databases
         env:
           AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
@@ -283,7 +287,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - working-directory: frontend
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build && npm run format:check
       - run: git diff --exit-code -- web/dashboard.js web/dashboard.css web/dashboard.js.gz web/dashboard.js.br web/dashboard.css.gz web/dashboard.css.br web/dashboard_etags.rs
       - name: Verify deterministic independent Web package
         run: |

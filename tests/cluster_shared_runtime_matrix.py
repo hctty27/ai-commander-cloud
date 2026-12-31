@@ -29,38 +29,20 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         st,members,_=req(sp+"/members",headers=ah);assert st==200
         mid=members["members"][0]["account_id"]
         dev="/shared-spaces/"+sid+"/device-requests"
+        # A joined member cannot see/use this specific device in an empty space.
+        assert req("/shared-spaces/"+sid+"/devices",headers=bh)[1]["devices"]==[]
+        assert peer_req("/shared-spaces/"+sid+"/devices",headers=bh)[1]["devices"]==[]
         st,request,_=peer_req(dev,obj={"device_id":device},headers=ah);assert st==200
         return sid,sp,dev,request["share_epoch"],mid
     def confirm(share):
-        def pending():
-            try:
-                raw=json.loads((prefix/"shared-space-pending.json").read_text())
-                if not isinstance(raw,dict):return False
-                request=raw.get("request",{})
-                return request.get("space_id")==share[0] and request.get("share_epoch")==share[3] and request.get("request_id")==share[3]
-            except (OSError,ValueError):return False
-        wait(pending)
-        m,s=pty.openpty()
-        proc=subprocess.Popen([str(prefix/"agent"),"share"],stdin=s,stdout=s,stderr=s,
-            env={**env,"AIC_TEST_SHARED_SPACE":"1","LC_ALL":"C","LANG":"C"},close_fds=True)
-        os.close(s)
-        try:
-            output=b"";deadline=time.monotonic()+10
-            while b"yes" not in output or share[0].encode() not in output:
-                ready,_,_=select.select([m],[],[],max(0,deadline-time.monotonic()))
-                assert ready and proc.poll() is None
-                output+=os.read(m,4096)
-                assert len(output)<16384
-            os.write(m,b"yes\n")
-            assert proc.wait(timeout=8)==0
-        finally:
-            if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
-            os.close(m)
+        from shared_owner_managed import await_owner_managed_receipt
+        await_owner_managed_receipt(prefix,share[0],share[3],wait)
+        for request in (req,peer_req):
+            assert request(share[2],headers=ah)[1]['agent_sharing_modes'][device]=='owner_managed'
     first=space("Cluster shared fixture one")
     args={"deviceId":device,"space_id":first[0],"path":str(path)}
-    check("two-node member denied before local native receipt",device not in listing(req,member) and device not in listing(peer_req,member)
-          and call(peer_req,member,"read_file",args).get("isError",False))
     confirm(first)
+    check("both nodes observe exact owner-managed native receipt without local confirmation",True)
     wait(lambda:device in listing(req,member) and device in listing(peer_req,member))
     check("both HTTPS nodes show exact shared device with no owner groups",all(
         listing(r,member)[device]["ownership"]=="shared"
@@ -117,9 +99,44 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
           call(req,member,"read_file",args).get("isError",False)
           and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":second[0]}))
           and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[second[0]])
-    assert req(second[2]+"/cancel",obj={"device_id":device,"share_epoch":second[3]},headers=ah)[0]==200
+    # The release-native matrix intentionally starts an obsolete Cloud later
+    # to exercise mixed-version transport. A deletion tombstone correctly
+    # makes that old binary incompatible. Test deletion in the independent
+    # debug native-cluster matrix; preserve cancellation coverage in release.
+    if os.environ.get("AIC_TEST_OLD_CLOUD_BIN"):
+        assert req(second[2]+"/cancel",obj={"device_id":device,"share_epoch":second[3]},headers=ah)[0]==200
+        wait(lambda:not alive(second_pid))
+        check("share withdrawal stops exact second native process",not alive(second_pid))
+        check("shared device disappears on both nodes after withdrawal, owner stays authorized",
+              device not in listing(req,member) and device not in listing(peer_req,member)
+              and marker in json.dumps(call(peer_req,owner,"read_file",{"deviceId":device,"path":str(path)})))
+        return
+    # Delete an entire space while its background and foreground processes
+    # are live on another node. A freshly authorized sibling must survive.
+    third=space("Cluster shared delete sibling");confirm(third)
+    wait(lambda:{x["id"] for x in listing(req,member)[device]["shared_spaces"]}=={second[0],third[0]})
+    third_pid=start_background(third[0])
+    assert alive(second_pid) and alive(third_pid)
+    st,invite,_=req(second[1]+"/invite",obj={"email":email},headers=ah);assert st==200
+    assert peer_req(second[1]+"/delete",obj={},headers=bh)[0]==404
+    deleting_marker=path.parent/"cluster-shared-delete.ready"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running=pool.submit(rpc,req,member,"start_process",{"deviceId":device,"space_id":second[0],"command":"printf ready > "+shlex.quote(str(deleting_marker))+"; sleep 30","timeout_ms":6000})
+        wait(lambda:deleting_marker.exists() and deleting_marker.read_text()=="ready")
+        st,receipt,_=peer_req(second[1]+"/delete",obj={},headers=ah)
+        assert st==200 and receipt=={"deleted":True,"id":second[0]},(st,receipt.get("error"))
+        revoked=completed(peer_req,member,running.result(timeout=10))
+        check("cross-node whole-space deletion suppresses active shared foreground result",revoked.get("isError",False))
     wait(lambda:not alive(second_pid))
-    check("share withdrawal stops exact second native process",not alive(second_pid))
+    check("whole-space deletion stops native background process; sibling stays running",not alive(second_pid) and alive(third_pid))
+    check("whole-space deletion fences all access and preserves sibling owner/tenant authority",
+          call(req,member,"read_file",{**args,"space_id":second[0]}).get("isError",False)
+          and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":third[0]}))
+          and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[third[0]]
+          and peer_req("/account/shared-spaces/accept",obj={"token":invite["token"]},headers=bh)[0]!=200)
+    assert req(third[2]+"/cancel",obj={"device_id":device,"share_epoch":third[3]},headers=ah)[0]==200
+    wait(lambda:not alive(third_pid))
+    check("share withdrawal stops exact remaining sibling native process",not alive(third_pid))
     check("shared device disappears on both nodes after withdrawal, owner stays authorized",
           device not in listing(req,member) and device not in listing(peer_req,member)
           and marker in json.dumps(call(peer_req,owner,"read_file",{"deviceId":device,"path":str(path)})))

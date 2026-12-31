@@ -55,7 +55,7 @@ def check_layout(page,label):
     evidence=page.evaluate("""() => {
       const viewport=document.documentElement.clientWidth;
       const visible=e=>!!(e.getClientRects().length);
-      const elements=[...document.querySelectorAll('.desktop-top,.mobile-brand,.panel,.device-card,.terminal-code,#install-command,button,input,#oidc-link')].filter(visible);
+      const elements=[...document.querySelectorAll('.resource-masthead,.mobile-brand,.panel,.device-card,.terminal-code,#install-command,button,input,#oidc-link')].filter(visible);
       const bad=elements.filter(e=>{const b=e.getBoundingClientRect();return b.left<-1||b.right>viewport+1}).map(e=>e.id||e.className);
       return {viewport,width:document.documentElement.scrollWidth,body:document.body.scrollWidth,bad,
         bg:getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
@@ -93,7 +93,7 @@ with sync_playwright() as p:
                 assert not any(word in signin_text.lower() for word in ("beta","preview","测试版","预览版")),signin_text
                 label=f"{engine}-{w}-{lang}-{scheme}"
                 style=check_layout(page,label+"-signin")
-                assert style["bg"]==("#11151c" if scheme=="dark" else "#f6f7f9"),(label,style)
+                assert style["bg"]==("#151719" if scheme=="dark" else "#fff"),(label,style)
                 if w!=320:page.screenshot(path=OUT/f"{label}-signin.png",animations="disabled",full_page=True)
                 state["authenticated"]=True
                 page.reload()

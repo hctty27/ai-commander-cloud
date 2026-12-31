@@ -4,6 +4,8 @@ import hashlib, pathlib, re, subprocess, sys, tarfile, tempfile
 PINS = {
     "v0.3.9": ("v0.3.9", "c0262938861a9d2cebc67cfdf68602484fb8521d07b75453827bf9dc55b6ee2b", 6945876),
     "v0.3.10": ("linux-agent-v0.3.10", "fb77359732a9aeaf99ed07875141314b3258986e71283ea4d25888f18e43612e", 6949059),
+    "v0.5.0": ("linux-agent-v0.5.0", "9a412a7ab47f2c2d4533b9f4b89eda163dda3f54c7856425fc49cb7d14c7240c", 7693331),
+    "v0.5.1": ("linux-agent-v0.5.1", "0876ae608d1af50608ede2e5afbe2b77bcb42f7e5bed6165299e47949f37f078", 7691502),
 }
 version, output = sys.argv[1:]
 tag, digest, size = PINS[version]

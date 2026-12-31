@@ -224,7 +224,7 @@ def check_grouping(browser,engine,w,locale,scheme):
     ctx=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
     page=ctx.new_page();f=GroupFixture(page);page.goto(ORIGIN+"/")
     def open_groups():
-        if touch:act(page.locator('#device-group-filter'),True)
+        act(page.locator('.group-manage'),touch)
     open_groups();expect(page.locator('#group-create')).to_be_visible();act(page.locator('#group-create'),touch)
     dialog=page.get_by_role('dialog',name='新建分组' if zh else 'New group')
     expect(dialog).to_be_visible();field=dialog.locator('#group-name-input');expect(field).to_be_focused()
@@ -232,7 +232,7 @@ def check_grouping(browser,engine,w,locale,scheme):
     field.fill('研发设备');act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
     row=page.locator('[data-device="'+f.devices[0]['id']+'"]')
     menu_action(page,row,'move',touch);dialog=page.get_by_role('dialog',name='移动到分组' if zh else 'Move to group')
-    expect(dialog).to_be_visible();dialog.locator('#device-group-select').select_option(f.group_id)
+    expect(dialog).to_be_visible();dialog.locator('#device-group-select').click();page.locator('[role="menuitemradio"][data-value="'+f.group_id+'"]').click()
     act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden();assert f.members=={f.devices[0]['id']:f.group_id}
     # New grouping is an exclusive filter, not the old accordion. Confirm
     # exact membership, other device excluded, and all devices restored.
@@ -244,7 +244,7 @@ def check_grouping(browser,engine,w,locale,scheme):
     group_action('rename-group');dialog=page.get_by_role('dialog',name='重命名分组' if zh else 'Rename group')
     expect(dialog).to_be_visible();dialog.locator('#group-name-input').fill('Home');act(dialog.locator('#device-action-confirm'),touch);expect(dialog).to_be_hidden()
     assert f.groups[0]['name']=='Home';open_groups();expect(page.locator('[data-group="'+f.group_id+'"]:visible')).to_contain_text('Home')
-    if touch:act(page.locator('dialog button[aria-label="'+('关闭' if zh else 'Close')+'"]'),True)
+    act(page.locator('dialog button[aria-label="'+('关闭' if zh else 'Close')+'"]'),touch)
     group_action('delete-group');dialog=page.get_by_role('alertdialog',name='删除分组' if zh else 'Delete group')
     expect(dialog).to_be_visible();bounds=dialog.bounding_box();assert bounds['x']>=0 and bounds['x']+bounds['width']<=w+1
     act(dialog.locator('#device-action-cancel'),touch);expect(dialog).to_be_hidden();assert f.groups and f.members

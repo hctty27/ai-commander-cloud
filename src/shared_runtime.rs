@@ -11,8 +11,9 @@ use ai_commander_protocol::{
         FamilyStamp, RuntimeFamilyAuthority, RuntimeFamilyFrame as Frame,
     },
     shared_space::{
-        SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedDeviceConsent,
-        SharedFamilyBinding, SharedRuntimeEnvelope, SharedSpaceConsentDecision,
+        OWNER_MANAGED_SHARING_HEADER, OWNER_MANAGED_SHARING_VERSION, SHARED_SPACE_HEADER,
+        SHARED_SPACE_VERSION, SharedConsentFrame, SharedDeviceConsent, SharedFamilyBinding,
+        SharedRuntimeEnvelope, SharedSpaceConsentDecision, owner_managed_sharing_echo,
         parse_shared_consent, parse_shared_runtime,
     },
 };
@@ -126,6 +127,41 @@ mod mode_tests {
     }
 
     #[test]
+    fn owner_managed_capability_rejects_missing_malformed_duplicate_claims() {
+        let mut headers = HeaderMap::new();
+        assert!(!owner_managed_negotiated(&headers));
+        headers.insert(
+            OWNER_MANAGED_SHARING_HEADER,
+            axum::http::HeaderValue::from_static(OWNER_MANAGED_SHARING_VERSION),
+        );
+        assert!(owner_managed_negotiated(&headers));
+        headers.append(
+            OWNER_MANAGED_SHARING_HEADER,
+            axum::http::HeaderValue::from_static(OWNER_MANAGED_SHARING_VERSION),
+        );
+        assert!(!owner_managed_negotiated(&headers));
+        headers.remove(OWNER_MANAGED_SHARING_HEADER);
+        headers.insert(
+            OWNER_MANAGED_SHARING_HEADER,
+            axum::http::HeaderValue::from_static("owner_managed_sharing_v1/fake-owner"),
+        );
+        assert!(!owner_managed_negotiated(&headers));
+        let owner = AccountId::new();
+        let mut response = ().into_response();
+        advertise_owner_managed(&mut response, owner);
+        let echoed = response
+            .headers()
+            .get(OWNER_MANAGED_SHARING_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            ai_commander_protocol::shared_space::parse_owner_managed_sharing_echo(echoed),
+            Some(owner.as_uuid())
+        );
+    }
+
+    #[test]
     fn cluster_and_raw_http_have_distinct_mode_boundaries() {
         for mode in [
             SharedMode::Disabled,
@@ -165,16 +201,35 @@ pub(super) fn advertise(response: &mut Response) {
     );
 }
 
+/// This supplemental capability is advertised only after authenticated
+/// full-runtime token, tenant owner and account-wide binding validation.
+pub(super) fn owner_managed_negotiated(h: &HeaderMap) -> bool {
+    let mut values = h.get_all(OWNER_MANAGED_SHARING_HEADER).iter();
+    values.next().and_then(|v| v.to_str().ok()) == Some(OWNER_MANAGED_SHARING_VERSION)
+        && values.next().is_none()
+}
+
+pub(super) fn advertise_owner_managed(response: &mut Response, owner: AccountId) {
+    let value =
+        owner_managed_sharing_echo(owner.as_uuid()).expect("authenticated account id is nonnil");
+    response.headers_mut().insert(
+        OWNER_MANAGED_SHARING_HEADER,
+        axum::http::HeaderValue::from_str(&value).expect("canonical owner echo"),
+    );
+}
+
 #[derive(Clone)]
 pub(super) struct SharedConnection {
     pub queue: mpsc::Sender<SharedCall>,
     receipts: Arc<Mutex<HashMap<Uuid, SharedDeviceConsent>>>,
+    pub(super) owner_managed: bool,
 }
 impl SharedConnection {
-    pub(super) fn new(queue: mpsc::Sender<SharedCall>) -> Self {
+    pub(super) fn new(queue: mpsc::Sender<SharedCall>, owner_managed: bool) -> Self {
         Self {
             queue,
             receipts: Arc::new(Mutex::new(HashMap::new())),
+            owner_managed,
         }
     }
     pub(super) fn current(&self, consent: &SharedDeviceConsent) -> bool {
@@ -799,8 +854,9 @@ async fn poll_local_revoke(
     }
 }
 
-/// One short probe exchange. The local UI responds pending immediately;
-/// an owner must explicitly confirm the exact ticket before receipt approval.
+/// One short probe exchange. A new peer with the authenticated owner
+/// delegation can synthesize its durable per-space receipt without a
+/// repeat local prompt; older peers retain existing receipts and wait for upgrade on new requests.
 pub(super) async fn synchronize(
     s: &Relay,
     socket: &mut WebSocket,
@@ -817,13 +873,23 @@ pub(super) async fn synchronize(
     poll_local_revoke(s, socket, stamp, owner).await?;
     let (member_revocations, revocations, probes) = issuer.with_shared_device_runtime(|store| {
         let i = s.inner.lock().unwrap();
-        if exact_device(&i, owner, stamp).is_none() {
+        let Some((_, connection)) = exact_device(&i, owner, stamp) else {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
+        };
+        let mut probes = store.native_consent_probes(owner, &current_stamp)?;
+        if probes.iter().any(|probe| probe.expected.is_none())
+            && (!connection.owner_managed || !store.cluster_owner_managed_ready()?)
+        {
+            // Do not issue new local approval prompts from the new Cloud.
+            // Previously issued receipts remain valid and independently
+            // rechecked/revoked as before. New requests wait for both the
+            // Agent and all live Cloud nodes to support the new semantics.
+            probes.retain(|probe| probe.expected.is_some());
         }
         Ok((
             store.native_member_revocations(owner, &current_stamp)?,
             store.native_revocations(owner, &current_stamp)?,
-            store.native_consent_probes(owner, &current_stamp)?,
+            probes,
         ))
     })?;
     if let Some(revoke) = member_revocations.first() {

@@ -73,7 +73,10 @@ def exercise(browser, output, manifest, width):
         expect(page.locator('.client-guide-top a')).to_have_attribute('href',link)
     page.locator('[data-client-guide=chatgpt]').click()
     assert page.locator('.client-group').count()==2
-    expect(page.get_by_role('link',name='打开 ChatGPT 插件 ↗')).to_have_attribute('href','https://chatgpt.com/plugins')
+    # External-link decoration is a shared SVG, not part of the accessible name.
+    link=page.get_by_role('link',name='打开 ChatGPT 插件',exact=True)
+    expect(link).to_have_attribute('href','https://chatgpt.com/plugins')
+    expect(link.locator('svg[data-icon=external]')).to_have_attribute('aria-hidden','true')
     for client,command in [('claude','claude mcp add'),('opencode','opencode mcp add'),('antigravity','agy mcp add'),('codex','codex mcp add'),('gemini-cli','gemini mcp add'),('workbuddy','streamableHttp')]:
         choice=page.locator(f'[data-client-guide={client}]')
         choice.click()

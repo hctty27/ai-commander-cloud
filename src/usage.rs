@@ -6,7 +6,7 @@ use crate::{
     storage::{Connection, OptionalExtension, params},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -37,33 +37,60 @@ pub(crate) struct Period {
     pub end: i64,
 }
 impl Period {
-    pub(crate) fn current(created: i64, now: i64) -> Result<Self> {
+    fn anniversary(created: i64, index: i64) -> Result<i64> {
+        let anchor =
+            DateTime::from_timestamp(created, 0).context("invalid account creation time")?;
+        let year = i32::try_from(index.div_euclid(12))?;
+        let month = u32::try_from(index.rem_euclid(12) + 1)?;
+        let first = NaiveDate::from_ymd_opt(year, month, 1).context("invalid quota month")?;
+        let last = first
+            .checked_add_months(chrono::Months::new(1))
+            .and_then(|v| v.checked_sub_days(Days::new(1)))
+            .context("invalid quota month end")?;
+        let date = NaiveDate::from_ymd_opt(year, month, anchor.day().min(last.day()))
+            .context("invalid quota anniversary")?;
+        Ok(date.and_time(anchor.time()).and_utc().timestamp())
+    }
+    fn current_index(created: i64, now: i64) -> Result<i64> {
         let anchor =
             DateTime::from_timestamp(created, 0).context("invalid account creation time")?;
         let now = DateTime::from_timestamp(now, 0).context("invalid current time")?;
         ensure!(now >= anchor, "account creation is in the future");
-        let month_index = |d: DateTime<Utc>| i64::from(d.year()) * 12 + i64::from(d.month0());
-        let anniversary = |index: i64| -> Result<i64> {
-            let year = i32::try_from(index.div_euclid(12))?;
-            let month = u32::try_from(index.rem_euclid(12) + 1)?;
-            let first = NaiveDate::from_ymd_opt(year, month, 1).context("invalid quota month")?;
-            let last = first
-                .checked_add_months(chrono::Months::new(1))
-                .and_then(|v| v.checked_sub_days(Days::new(1)))
-                .context("invalid quota month end")?;
-            let date = NaiveDate::from_ymd_opt(year, month, anchor.day().min(last.day()))
-                .context("invalid quota anniversary")?;
-            Ok(date.and_time(anchor.time()).and_utc().timestamp())
-        };
-        let mut index = month_index(now);
-        if anniversary(index)? > now.timestamp() {
+        let mut index = i64::from(now.year()) * 12 + i64::from(now.month0());
+        if Self::anniversary(created, index)? > now.timestamp() {
             index -= 1;
         }
+        Ok(index)
+    }
+    pub(crate) fn current(created: i64, now: i64) -> Result<Self> {
+        let index = Self::current_index(created, now)?;
         Ok(Self {
-            start: anniversary(index)?,
-            end: anniversary(index + 1)?,
+            start: Self::anniversary(created, index)?,
+            end: Self::anniversary(created, index + 1)?,
         })
     }
+    /// The `count` most recent periods including the current one, oldest
+    /// first, never starting before the account creation month.
+    pub(crate) fn recent(created: i64, now: i64, count: usize) -> Result<Vec<Self>> {
+        let anchor =
+            DateTime::from_timestamp(created, 0).context("invalid account creation time")?;
+        let first_index = i64::from(anchor.year()) * 12 + i64::from(anchor.month0());
+        let index = Self::current_index(created, now)?;
+        let start_index = (index - count as i64 + 1).max(first_index);
+        (start_index..=index)
+            .map(|i| {
+                Ok(Self {
+                    start: Self::anniversary(created, i)?,
+                    end: Self::anniversary(created, i + 1)?,
+                })
+            })
+            .collect()
+    }
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct HistoryPeriod {
+    pub period_start: i64,
+    pub used: i64,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct Usage {
@@ -73,6 +100,10 @@ pub(crate) struct Usage {
     pub reserved: i64,
     pub limit: Option<i64>,
     pub remaining: Option<i64>,
+    /// Recent periods oldest first; empty unless populated by the account
+    /// usage endpoint (the bare current-period read leaves it empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryPeriod>,
 }
 fn limit(conn: &Connection, account: AccountId) -> Result<Option<i64>> {
     let n = conn
@@ -96,7 +127,42 @@ pub(crate) fn read(conn: &Connection, account: AccountId, p: Period) -> Result<U
         reserved,
         limit,
         remaining: limit.map(|n| n.saturating_sub(used).saturating_sub(reserved).max(0)),
+        history: Vec::new(),
     })
+}
+/// Used calls for the most recent six periods including the current one.
+/// Periods without a stored row (no reservations ever made) report zero.
+pub(crate) fn history(
+    conn: &Connection,
+    account: AccountId,
+    created: i64,
+    now: i64,
+) -> Result<Vec<HistoryPeriod>> {
+    let periods = Period::recent(created, now, 6)?;
+    let Some(first) = periods.first() else {
+        return Ok(Vec::new());
+    };
+    let last = periods.last().expect("nonempty periods");
+    let stored: std::collections::HashMap<i64, (i64, i64)> = conn
+        .prepare(
+            "SELECT period_start,period_end,used FROM account_usage_periods WHERE account_id=?1
+         AND period_start>=?2 AND period_start<=?3",
+        )?
+        .query_map(params![account.db(), first.start, last.start], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<Result<_>>()?;
+    Ok(periods
+        .iter()
+        .map(|p| HistoryPeriod {
+            period_start: p.start,
+            used: stored
+                .get(&p.start)
+                .filter(|(end, _)| *end == p.end)
+                .map(|(_, used)| *used)
+                .unwrap_or(0),
+        })
+        .collect())
 }
 /// Caller owns an immediate/serializable transaction. Account/period row
 /// update enforces the cap even when more than one operation is in flight.
@@ -192,6 +258,45 @@ mod tests {
                 }
             )
         }
+    }
+    #[test]
+    fn recent_history_month_end_and_account_isolation() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE tenant_owners(account_id TEXT PRIMARY KEY)")?;
+        db.execute_batch(SCHEMA)?;
+        let a = AccountId::new();
+        let b = AccountId::new();
+        for x in [a, b] {
+            db.execute("INSERT INTO tenant_owners(account_id) VALUES(?1)", [x.db()])?;
+        }
+        let anchor = at("2026-01-31T09:30:00Z");
+        let now = at("2026-07-31T09:30:00Z");
+        let periods = Period::recent(anchor, now, 6)?;
+        assert_eq!(periods.len(), 6);
+        assert_eq!(periods[0].start, at("2026-02-28T09:30:00Z"));
+        let id = Uuid::new_v4();
+        assert!(reserve(&db, a, periods[2], id)?);
+        settle(&db, a, id, true)?;
+        let id = Uuid::new_v4();
+        assert!(reserve(&db, b, periods[1], id)?);
+        settle(&db, b, id, true)?;
+        assert_eq!(
+            history(&db, a, anchor, now)?
+                .iter()
+                .map(|p| p.used)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            history(&db, b, anchor, now)?
+                .iter()
+                .map(|p| p.used)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0, 0, 0, 0]
+        );
+        assert_eq!(history(&db, a, anchor, anchor)?.len(), 1);
+        Ok(())
     }
     #[test]
     fn reserve_settle_reset_account_isolation() -> Result<()> {

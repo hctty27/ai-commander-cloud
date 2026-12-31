@@ -62,16 +62,63 @@ async fn create(
     h: HeaderMap,
     Json(p): Json<Create>,
 ) -> Response {
-    let name = p.name.trim();
-    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+    let Some(name) = crate::shared_spaces::checked_name(&p.name) else {
         return reply(
             StatusCode::BAD_REQUEST,
             json!({"error":"invalid_space_name"}),
         );
-    }
+    };
     result(s.shared_spaces_action(&h, true, |store, actor| {
         Ok(json!({"id":store.create(actor,name,Utc::now().timestamp())?}))
     }))
+}
+
+async fn rename(
+    State(s): State<AuthorizationServer>,
+    h: HeaderMap,
+    Path(space): Path<Uuid>,
+    Json(p): Json<Create>,
+) -> Response {
+    let Some(name) = crate::shared_spaces::checked_name(&p.name) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_space_name"}),
+        );
+    };
+    match s.shared_spaces_action(&h, true, |store, actor| store.rename(space, actor, name)) {
+        Ok(Some(true)) => reply(
+            StatusCode::OK,
+            json!({"renamed":true,"id":space,"name":name}),
+        ),
+        Ok(Some(false)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
+        Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
+        Err(_) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"shared_space_unavailable"}),
+        ),
+    }
+}
+
+async fn delete(
+    State(s): State<AuthorizationServer>,
+    h: HeaderMap,
+    Path(space): Path<Uuid>,
+) -> Response {
+    match s.shared_spaces_action(&h, true, |store, actor| {
+        store.delete(space, actor, Utc::now().timestamp())
+    }) {
+        Ok(Some(true)) => reply(StatusCode::OK, json!({"deleted":true,"id":space})),
+        Ok(Some(false)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
+        Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
+        Err(e) if e.to_string() == "shared_space_upgrade_pending" => reply(
+            StatusCode::CONFLICT,
+            json!({"error":"shared_space_upgrade_pending"}),
+        ),
+        Err(_) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"shared_space_unavailable"}),
+        ),
+    }
 }
 
 async fn members(
@@ -265,6 +312,8 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/shared-spaces/{space}/members", get(members))
         .route("/account/shared-spaces/{space}/audit", get(runtime_audit))
         .route("/account/shared-spaces/{space}/invite", post(invite))
+        .route("/account/shared-spaces/{space}/rename", post(rename))
+        .route("/account/shared-spaces/{space}/delete", post(delete))
         .route("/account/shared-spaces/{space}/remove", post(remove))
         .route("/account/shared-spaces/{space}/leave", post(leave))
 }

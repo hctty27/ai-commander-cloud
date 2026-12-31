@@ -386,8 +386,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 assert share_email
                 st,private_group,_=req('/device-groups/create',obj={'name':'Owner private fixture group'},headers=Aheaders);assert st==200
                 assert req('/device-groups/assign',obj={'device_id':a,'group_id':private_group['id']},headers=Aheaders)[0]==200
-                # Full native TLS fixture: the actual installed account CLI
-                # generates explicit one-time local confirmation in a PTY.
+                # Full native TLS fixture: current native pair persists exact
+                # per-space receipts without publishing a local UI prompt.
                 def await_condition(test,seconds=45):
                     deadline=time.monotonic()+seconds
                     while time.monotonic()<deadline:
@@ -395,31 +395,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                         time.sleep(.2)
                     raise AssertionError('shared-space fixture condition not reached')
                 def confirm_local(root,space_id,epoch):
-                    import pty
-                    prefix=root/'installed'
-                    def pending_visible():
-                        try:
-                            pending=json.loads((prefix/'shared-space-pending.json').read_text())['request']
-                            return pending['space_id']==space_id and pending['share_epoch']==epoch and pending['request_id']==epoch
-                        except (FileNotFoundError,ValueError,KeyError,TypeError):return False
-                    await_condition(pending_visible)
-                    master,slave=pty.openpty()
-                    process=subprocess.Popen([str(prefix/'agent'),'share'],stdin=slave,stdout=slave,stderr=slave,
-                        env={**env,'LC_ALL':'C','LANG':'C'},close_fds=True)
-                    os.close(slave)
-                    try:
-                        buf=b'';deadline=time.monotonic()+8
-                        while b'Type yes' not in buf and b'yes' not in buf:
-                            ready,_,_=select.select([master],[],[],max(0,deadline-time.monotonic()))
-                            assert ready and process.poll() is None
-                            buf+=os.read(master,4096)
-                            assert len(buf)<16000
-                        assert ('Space ID: '+space_id).encode() in buf,'fixture prompt does not match exact requested space'
-                        os.write(master,b'yes\n')
-                        assert process.wait(timeout=8)==0
-                    finally:
-                        if process.poll() is None:process.terminate();process.wait(timeout=5)
-                        os.close(master)
+                    from shared_owner_managed import await_owner_managed_receipt
+                    await_owner_managed_receipt(root/'installed',space_id,epoch,await_condition)
                 def create_share(label):
                     st,space,_=req('/account/shared-spaces',obj={'name':label},headers=Aheaders);assert st==200
                     sid=space['id'];path='/account/shared-spaces/'+sid
@@ -428,6 +405,10 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     st,member,_=req(path+'/members',headers=Aheaders);assert st==200
                     member_id=member['members'][0]['account_id']
                     sharepath='/shared-spaces/'+sid+'/device-requests'
+                    # Joining an empty space gives no device authority. Check
+                    # before the owner requests sharing; new receipts may
+                    # be minted asynchronously before the POST returns.
+                    assert req('/shared-spaces/'+sid+'/devices',headers=Bheaders)[1]['devices']==[]
                     st,pending,_=req(sharepath,obj={'device_id':a},headers=Aheaders);assert st==200
                     return sid,path,sharepath,pending['share_epoch'],member_id
                 first=create_share('Synthetic native share 1')
@@ -435,12 +416,13 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     status,body,_=req('/shared-spaces/'+sid+'/devices',headers=headers)
                     assert status==200 and body['device_sharing_available'] is True
                     return body['devices']
-                check('browser member excludes pending native shares and cannot query foreign space',
-                    browser_share_devices(first[0])==[] and req('/shared-spaces/'+first[0]+'/devices',headers=Aheaders)[0]==404
+                check('browser member cannot query foreign space',
+                    req('/shared-spaces/'+first[0]+'/devices',headers=Aheaders)[0]==404
                     and req('/shared-spaces/'+str(uuid.uuid4())+'/devices',headers=Bheaders)[0]==404)
-                check('sharing still denied before actual local approval',
-                    a not in listing(Btoken) and tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False))
                 confirm_local(ar,first[0],first[3])
+                check('owner shares with exact native capability, no local confirmation or re-pairing',
+                    req(first[2],headers=Aheaders)[1]['agent_sharing_modes'][a]=='owner_managed'
+                    and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes())
                 await_condition(lambda: a in listing(Btoken))
                 visible=listing(Btoken)[a]
                 assert req('/device/rename',obj={'device_id':a,'alias':'Shared public fixture alias'},headers=Aheaders)[0]==200
@@ -451,7 +433,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     and projection[0]['connection'] in ('confirmed','unknown')
                     and set(projection[0])=={'device_id','device_name','platform','state','connection'})
                 assert req('/device/rename',obj={'device_id':a,'alias':None},headers=Aheaders)[0]==200
-                check('actual local consent exposes one shared device with exact space and no private owner groups',
+                check('owner-managed receipt exposes one shared device with exact space and no private owner groups',
                     visible['ownership']=='shared' and [x['id'] for x in visible['shared_spaces']]==[first[0]] and
                     'group_id' not in visible and 'group_name' not in visible)
                 def unpack_shared(token,result):
@@ -960,7 +942,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('space withdrawal cancels exact remaining background handle',not alive(second_pid))
                 # Old native receipt cannot approve a newly requested epoch.
                 st,new,_=req(second[2],obj={'device_id':a},headers=Aheaders);assert st==200 and new['share_epoch']!=second[3]
-                check('new share epoch requires new local approval',a not in listing(Btoken))
+                confirm_local(ar,second[0],new['share_epoch'])
+                check('new share epoch gets a distinct native receipt without local approval',revoked_local())
                 assert req(second[2]+'/cancel',obj={'device_id':a,'share_epoch':new['share_epoch']},headers=Aheaders)[0]==200
                 # Native owner may also revoke an already approved exact
                 # space from the installed local CLI, including while offline.

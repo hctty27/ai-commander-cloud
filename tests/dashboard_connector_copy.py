@@ -41,7 +41,6 @@ def check(browser,engine,origin,local,width,locale):
     page.route("**/*",route)
     page.goto(origin+"/");expect(page.locator("#app")).to_be_visible()
     page.locator('[data-console-nav="clients"]').click()
-    expect(page.locator("#project-help")).to_have_attribute("href","https://github.com/hctty27/ai-commander-cloud/blob/main/docs/help/pair-device.md")
     endpoint=page.locator("#endpoint")
     expect(endpoint).to_have_value(origin+"/mcp")
     assert endpoint.evaluate("e=>e.readOnly")
@@ -169,14 +168,14 @@ def check(browser,engine,origin,local,width,locale):
         # shell, fully inside the viewport and unable to intercept input.
         if width==320:
             page.evaluate("""() => {
-              const nodes=[...document.querySelectorAll('.desktop-top,.desktop-top *, .mobile-brand,.mobile-brand *, #message')]
+              const nodes=[...document.querySelectorAll('.resource-masthead,.resource-masthead *, .mobile-brand,.mobile-brand *, #message')]
               const sizes=nodes.map(n=>parseFloat(getComputedStyle(n).fontSize))
               nodes.forEach((n,i)=>{if(Number.isFinite(sizes[i]))n.style.fontSize=sizes[i]*2+'px'})
             }""")
         for measure in range(30):
             toast=page.evaluate("""() => {
           const m=document.getElementById('message'),b=m.getBoundingClientRect()
-          const header=document.querySelector('.mobile-brand,.desktop-top').getBoundingClientRect()
+          const header=document.querySelector('.mobile-brand,.resource-masthead').getBoundingClientRect()
           return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,header:header.bottom,v:document.documentElement.clientWidth,
             pointer:getComputedStyle(m).pointerEvents}
         }""")
@@ -188,7 +187,7 @@ def check(browser,engine,origin,local,width,locale):
         assert abs((toast["left"]+toast["right"])-toast["v"])<4,toast
         expect(page.locator("#message")).to_have_attribute("aria-atomic","true")
         if width==320:
-            page.evaluate("() => {for(const n of document.querySelectorAll('.desktop-top,.desktop-top *, .mobile-brand,.mobile-brand *, #message'))n.style.fontSize=''}")
+            page.evaluate("() => {for(const n of document.querySelectorAll('.resource-masthead,.resource-masthead *, .mobile-brand,.mobile-brand *, #message'))n.style.fontSize=''}")
         page.locator('[data-console-nav="clients"]').click()
         # A denied clipboard still shows the actionable error, not success.
         page.evaluate("window.__clipboardFail=true")

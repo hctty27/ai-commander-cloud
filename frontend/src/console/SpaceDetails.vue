@@ -1,7 +1,145 @@
-<script setup lang="ts">import Icon from './Icon.vue';import type{ConsoleState}from './state';defineProps<{s:ConsoleState}>()</script>
-<template><div v-if="s.space" class="space-content shared-space-detail"><div class="space-top"><div><h2>{{s.space.name}}</h2><span class="badge">{{s.space.role==='owner'?s.t('Owner','所有者'):s.t('Member','成员')}}</span></div><button v-if="s.space.role==='member'" class="secondary danger-text" @click="s.open('leave-space',{space:s.space})">{{s.t('Leave','退出')}}</button></div>
-<div v-if="!s.spaceReady" class="panel compact-empty" role="status">{{s.tr('Loading…')}}</div><div v-else class="panel"><header class="panel-heading"><h3>{{s.t('Shared devices','共享设备')}} <small>{{s.space.devices.length}}</small></h3><button v-if="s.space.role==='owner'&&s.space.available" class="secondary" id="request-share" @click="s.open('share-device',{space:s.space})"><Icon name="plus" :size="16"/>{{s.t('Add device','添加设备')}}</button></header>
-<p v-if="s.spaceReady&&!s.space.available" class="inline-note availability-note">{{s.t('Device sharing is not enabled.','设备共享暂未启用。')}}</p>
-<div v-for="d in s.space.devices" :key="d.id" class="compact-row device-row"><span class="os-icon" :class="d.platform"><Icon :name="d.platform==='unknown'?'devices':d.platform"/></span><div class="row-grow"><strong>{{d.name}}</strong><small v-if="d.state==='pending'" class="amber pending-label device-state">{{s.t('Pending local consent','等待本机确认')}}</small><small v-else class="device-state">{{s.space.role==='owner'?s.t('Sharing confirmed','共享已确认'):s.t('Authorization confirmed','授权已确认')}}<span v-if="s.space.role==='member'"> · {{d.connection==='confirmed'?s.t('Connection confirmed','连接已确认'):s.t('Connection unknown','连接状态待确认')}}</span></small></div><button v-if="s.space.role==='owner'" class="secondary ghost-danger" @click="s.open(d.state==='pending'?'cancel-share':'revoke-share',{space:s.space,sharedDevice:d})">{{d.state==='pending'?s.t('Cancel request','取消申请'):s.t('Revoke sharing','撤销共享')}}</button></div>
-<div v-if="s.spaceReady&&!s.space.devices.length&&s.space.available" class="compact-empty">{{s.t('No shared devices','暂无共享设备')}}</div></div>
-<div v-if="s.spaceReady&&s.space.role==='owner'" class="panel"><header class="panel-heading"><h3>{{s.t('Members','成员')}} <small>{{s.space.members.length}}</small></h3><button class="secondary" id="invite-member" @click="s.open('invite',{space:s.space})"><Icon name="plus" :size="16"/>{{s.t('Invite','邀请')}}</button></header><div v-for="m in s.space.members" :key="m.id" class="compact-row"><span class="avatar small">{{m.email.slice(0,1).toUpperCase()}}</span><div class="row-grow"><strong>{{m.email}}</strong><small>{{s.t('Member','成员')}}</small></div><button class="icon-btn" :aria-label="s.t('Remove member','移除成员')+' '+m.email" @click="s.open('remove-member',{space:s.space,member:m})"><Icon name="close" :size="18"/></button></div><div v-if="!s.space.members.length" class="compact-empty">{{s.t('No members yet','暂无成员')}}</div></div></div></template>
+<script setup lang="ts">
+import Icon from './Icon.vue'
+import type { ConsoleState } from './state'
+defineProps<{ s: ConsoleState }>()
+</script>
+<template>
+  <div v-if="s.space" class="space-content shared-space-detail">
+    <h2 class="sr-only">{{ s.space.name }}</h2>
+    <div v-if="!s.spaceReady" class="empty space-empty" role="status">
+      <span class="spinner" />
+      <p>{{ s.tr('Loading…') }}</p>
+    </div>
+    <template v-else>
+      <section class="space-section">
+        <header class="panel-heading">
+          <h3>
+            {{ s.t('Shared devices', '共享设备') }}
+            <span class="badge">{{ s.space.devices.length }}</span>
+          </h3>
+          <button
+            v-if="s.space.role === 'owner' && s.space.available"
+            class="secondary"
+            id="request-share"
+            :disabled="s.space.ownerManagedAvailable === false"
+            @click="s.open('share-device', { space: s.space })"
+          >
+            <Icon name="plus" :size="16" />{{ s.t('Add device', '添加设备') }}
+          </button>
+        </header>
+        <p v-if="!s.space.available" class="inline-note availability-note">
+          {{ s.t('Device sharing is not enabled.', '设备共享暂未启用。') }}
+        </p>
+        <p
+          v-if="
+            s.space.role === 'owner' && s.space.available && s.space.ownerManagedAvailable === false
+          "
+          class="inline-note availability-note"
+          role="status"
+        >
+          {{
+            s.t(
+              'New sharing is temporarily unavailable during the Cloud upgrade.',
+              '云端滚动更新中，暂时无法添加共享设备。'
+            )
+          }}
+        </p>
+        <div v-for="d in s.space.devices" :key="d.id" class="compact-row device-row">
+          <span class="os-icon" :class="d.platform"
+            ><Icon :name="d.platform === 'unknown' ? 'devices' : d.platform"
+          /></span>
+          <div class="row-grow">
+            <strong>{{ d.name }}</strong>
+            <div class="space-device-meta">
+              <span v-if="d.state === 'pending'" class="badge amber device-state pending-label">{{
+                s.space.ownerManagedAvailable === false
+                  ? s.t('Cloud upgrade in progress', '云端更新中')
+                  : d.sharingMode === 'owner_managed'
+                    ? s.t('Syncing sharing', '正在同步')
+                    : d.sharingMode === 'upgrade_required'
+                      ? s.t('Upgrade Agent', '请升级 Agent')
+                      : d.sharingMode === 'unknown'
+                        ? s.t('Waiting for device connection', '等待设备连接')
+                        : s.t('Pending local consent', '等待本机确认')
+              }}</span>
+              <span v-else class="badge green device-state">{{
+                s.space.role === 'owner'
+                  ? s.t('Sharing confirmed', '共享已确认')
+                  : s.t('Authorization confirmed', '授权已确认')
+              }}</span>
+              <span v-if="d.state !== 'pending' && s.space.role === 'member'" class="subtle">{{
+                d.connection === 'confirmed'
+                  ? s.t('Connection confirmed', '连接已确认')
+                  : s.t('Connection unknown', '连接状态待确认')
+              }}</span>
+            </div>
+          </div>
+          <button
+            v-if="s.space.role === 'owner'"
+            class="ghost-danger space-row-action"
+            @click="
+              s.open(d.state === 'pending' ? 'cancel-share' : 'revoke-share', {
+                space: s.space,
+                sharedDevice: d
+              })
+            "
+          >
+            {{
+              d.state === 'pending'
+                ? s.t('Cancel request', '取消申请')
+                : s.t('Revoke sharing', '撤销共享')
+            }}
+          </button>
+        </div>
+        <div v-if="!s.space.devices.length && s.space.available" class="empty space-empty">
+          <Icon name="devices" :size="26" />
+          <p>{{ s.t('No shared devices', '暂无共享设备') }}</p>
+        </div>
+      </section>
+      <section v-if="s.space.role === 'owner'" class="space-section">
+        <header class="panel-heading">
+          <h3>
+            {{ s.t('Members', '成员') }}
+            <span class="badge">{{ s.space.members.length }}</span>
+          </h3>
+          <button
+            class="secondary"
+            id="invite-member"
+            @click="s.open('invite', { space: s.space })"
+          >
+            <Icon name="plus" :size="16" />{{ s.t('Invite', '邀请') }}
+          </button>
+        </header>
+        <div v-for="m in s.space.members" :key="m.id" class="compact-row member-row">
+          <span class="avatar small">{{ m.email.slice(0, 1).toUpperCase() }}</span>
+          <div class="row-grow">
+            <strong>{{ m.email }}</strong><small>{{ s.t('Member', '成员') }}</small>
+          </div>
+          <button
+            class="icon-btn member-remove"
+            :aria-label="s.t('Remove member', '移除成员') + ' ' + m.email"
+            @click="s.open('remove-member', { space: s.space, member: m })"
+          >
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <div v-if="!s.space.members.length" class="empty space-empty">
+          <Icon name="account" :size="26" />
+          <p>{{ s.t('No members yet', '暂无成员') }}</p>
+        </div>
+      </section>
+    </template>
+  </div>
+  <div v-else class="space-content space-placeholder">
+    <div class="empty space-empty">
+      <Icon name="spaces" :size="30" />
+      <p>
+        {{
+          s.loadState.spaces === 'loading'
+            ? s.tr('Loading…')
+            : s.t('Create or join a shared space to collaborate.', '创建或加入共享空间以开始协作。')
+        }}
+      </p>
+    </div>
+  </div>
+</template>

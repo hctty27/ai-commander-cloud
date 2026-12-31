@@ -75,7 +75,10 @@ with sync_playwright() as p:
  page.locator('[data-console-nav=devices]').click();page.locator('#add-device').click()
  # Both short versioned commands copy in full, remain localized, and do not fetch scripts.
  for locale, width in [('zh-CN',320),('en',390),('en',768),('en',1280)]:
-  page.locator('#pair-language').select_option(locale)
+  page.keyboard.press('Escape')
+  page.locator('#language-trigger').click()
+  page.locator('#lang-zh' if locale=='zh-CN' else '#lang-en').click()
+  page.locator('#add-device').click()
   page.set_viewport_size({'width':width,'height':900})
   expect(page.locator('.mobile-shell' if width<768 else '.desktop-shell')).to_have_count(1)
   expect(page.locator('.desktop-shell' if width<768 else '.mobile-shell')).to_have_count(0)
@@ -99,10 +102,13 @@ with sync_playwright() as p:
    assert page.evaluate('navigator.clipboard.readText()')==command
    assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
  assert not any(path.startswith('/install/') for path,*_ in calls)
- page.locator('#pair-language').select_option('zh-CN')
+ page.keyboard.press('Escape')
+ page.locator('#language-trigger').click()
+ page.locator('#lang-zh').click()
+ page.locator('#add-device').click()
  page.locator('#pair-open').click()
  page.locator('#pair-code').fill('badbadbadbad');page.locator('#pair-form button').click()
- page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
+ page.locator('.dialog-toast').get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
  assert not page.get_by_text('SECRET NOT FOR DISPLAY',exact=True).count()
  page.locator('#pair-code').fill('abcdef123456');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
