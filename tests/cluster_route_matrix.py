@@ -174,11 +174,29 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                             accepted=recv_rpc(busy,712)
                             cid=accepted.get('structuredContent',{}).get('call_id')
                             assert cid,'accepted long write should retain an exact deferred result'
-                            retained_roll_results.append((cid,token))
                             accepted=completed(gateway_req,sibling,accepted)
-                            assert not accepted.get('isError',False) and token in json.dumps(accepted),accepted
+                            assert not accepted.get('isError',False),accepted
+                            # Native start_process returns after its real 3s
+                            # wait cap, not after an eight-second program exits.
+                            # Preserve that exact original result; continue the
+                            # existing same-family process through the survivor.
+                            native=accepted.get('structuredContent',{})
+                            process_id=native.get('pid')
+                            assert process_id and native.get('status')=='running' and native.get('waitCapped') is True,accepted
+                            retained_roll_results.append((cid,accepted))
+                            until=time.monotonic()+20
+                            output=''
+                            while time.monotonic()<until:
+                                result=completed(gateway_req,sibling,rpc(gateway_req,sibling,'read_process_output',{'deviceId':device,'pid':process_id,'timeout_ms':1000}))
+                                if result.get('isError',False) and 'idle handoff checking; nothing ran' in json.dumps(result):
+                                    time.sleep(.2);continue
+                                assert not result.get('isError',False),result
+                                output+=json.dumps(result)
+                                if token in output:break
+                                time.sleep(.1)
+                            assert token in output,('original native process did not finish across rolling ingress',output[-2000:])
                             rolled_markers.append(token)
-                            check(f'{label}: accepted write response and native marker survive ingress retirement',roll_path.read_text().splitlines()==rolled_markers)
+                            check(f'{label}: accepted write response, existing terminal and native marker survive ingress retirement',roll_path.read_text().splitlines()==rolled_markers)
                         until=time.monotonic()+30
                         while time.monotonic()<until:
                             src=status_source('status');dst=status_dest('status')
@@ -200,13 +218,14 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         fresh=replace_node(source,old['node'])
                         check(f'{label}: exact sealed process replaced by ready incarnation',fresh['node']!=old['node'] and fresh['ready'] and status_dest('status')['connections']==1)
                         if persistent_ingress:
-                            for cid,expected_marker in retained_roll_results:
+                            for cid,expected_result in retained_roll_results:
                                 for ingress in (req,peer_req,gateway_req):
                                     original=rpc(ingress,sibling,'get_tool_result',{'call_id':cid})
-                                    assert original['structuredContent']['status']=='completed' and expected_marker in json.dumps(original),original
+                                    meta=original['structuredContent']
+                                    assert meta['call_id']==cid and meta['status']=='completed' and meta['result']==expected_result,original
                                     for denied_token in (owner,foreign):
                                         denied=rpc(ingress,denied_token,'get_tool_result',{'call_id':cid})
-                                        assert denied.get('isError',False) and expected_marker not in json.dumps(denied),denied
+                                        assert denied.get('isError',False) and 'result' not in denied.get('structuredContent',{}),denied
                             check(f'{label}: original deferred result exact ID survives replacement across ingress and remains family isolated',True)
                     finally:
                         if idle:idle.close()

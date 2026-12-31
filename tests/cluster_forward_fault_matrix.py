@@ -53,10 +53,22 @@ def exercise(req,peer_req,rpc,completed,owner,sibling,foreign,device,root,prefix
     assert 'must-not-run' not in path.read_text()
     check('transport timeout before admission on still-live fence stays uncertain and is never replayed',True)
     controls(directory,'start_process','drop_after')
-    slow=invoke('start_process',{'command':f'sleep 8; printf "long-call-once\\n" >> {path}', 'timeout_ms':10000})
+    slow=invoke('start_process',{'command':f'sleep 8; printf "long-call-once\\n" >> {path} && printf long-call-once', 'timeout_ms':10000})
     cid=call_id(directory,slow)
     assert not slow.get('isError') and slow['structuredContent']['status'] in ('pending','executing','completed'),slow
     final=completed(peer_req,owner,slow);assert not final.get('isError'),final
+    # Native process start has an independent 3s wait cap. A recovered
+    # original result can correctly be a running PID; never replay it.
+    pid=final.get('structuredContent',{}).get('pid');assert pid,final
+    output=''
+    end=time.monotonic()+15
+    while time.monotonic()<end:
+        result=completed(peer_req,owner,invoke('read_process_output',{'pid':pid,'timeout_ms':1000}))
+        assert not result.get('isError',False),result
+        import json
+        output+=json.dumps(result)
+        if 'long-call-once' in output:break
+    assert 'long-call-once' in output,output[-1000:]
     assert path.read_text().splitlines().count('long-call-once')==1
     check('long native command survives missing admission reply and completes once through retained call ID',True)
     # Hold the original NATS envelope before admission. Move the *same*
