@@ -13,6 +13,13 @@ case "${1:-}" in
     test -x "$AIC_TEST_CLOUD_BIN_DIR/server"
     test -x "${AIC_SHARED_AGENT_BIN:?release fixture requires exact native binary}"
     test -x "${AIC_FILE_TRANSFER_AGENT:?release fixture requires exact transfer binary}"
+    test -x "${AIC_VERSIONED_AGENT_BIN:?release fixture requires signed v0.5.2 Agent}"
+    test -x "${AIC_SHARED_CURRENT_AGENT_BIN:?release fixture requires signed v0.5.1 Agent}"
+    # The isolated network namespace passes only explicitly allowed AIC_TEST_*
+    # fixture values, so use the fixture namespace and require the actual matrix.
+    export AIC_TEST_VERSIONED_DEVICE_MATRIX=1
+    export AIC_TEST_VERSIONED_AGENT_BIN="$AIC_VERSIONED_AGENT_BIN"
+    export AIC_TEST_CURRENT_VERSIONED_AGENT_BIN="$AIC_SHARED_CURRENT_AGENT_BIN"
     ;;
   *) echo "Unknown broker fixture argument" >&2; exit 2 ;;
 esac

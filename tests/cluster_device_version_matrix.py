@@ -12,8 +12,8 @@ def exercise(req, peer_req, rpc, owner, foreign, ah, bh, issuer, ca, gateway,
     assert gateway and os.environ.get('AIC_TEST_CLUSTER_ROUTE') == '1'
     assert issuer.startswith('https://localhost:')
     assert share_email
-    binaries = [(pathlib.Path(os.environ['AIC_VERSIONED_AGENT_BIN']).resolve(), 'v0.5.2'),
-                (pathlib.Path(os.environ['AIC_SHARED_CURRENT_AGENT_BIN']).resolve(), 'v0.5.1')]
+    binaries = [(pathlib.Path(os.environ['AIC_TEST_VERSIONED_AGENT_BIN']).resolve(), 'v0.5.2'),
+                (pathlib.Path(os.environ['AIC_TEST_CURRENT_VERSIONED_AGENT_BIN']).resolve(), 'v0.5.1')]
     for binary, version in binaries:
         assert subprocess.check_output([str(binary), 'version'], text=True).strip() == 'AI Commander ' + version
     # The released Agents are deliberately ordinary, non-fixture binaries.

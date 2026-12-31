@@ -435,6 +435,7 @@ function groupGo(id: string) {
     :aria-label="title"
   >
     <div id="dialog-notice-anchor"></div>
+    <div id="dialog-menu-anchor"></div>
     <div v-if="s.dialog" class="modal-surface">
       <header class="modal-head">
         <h2>{{ title }}</h2>

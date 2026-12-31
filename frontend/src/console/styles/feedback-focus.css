@@ -26,8 +26,14 @@
     display: none;
   }
 }
-.toast.global-notice.error > .icon:first-child {
+.toast.global-notice > .aic-icon:first-child {
+  flex: none;
+}
+.toast.global-notice.error > .aic-icon:first-child {
   color: var(--danger);
+}
+.toast.global-notice.ok > .aic-icon:first-child {
+  color: var(--green);
 }
 .toast.global-notice .global-notice-text {
   overflow-y: auto;
@@ -56,7 +62,8 @@ dialog.device-dialog .modal-surface {
     100dvh - max(12px, env(safe-area-inset-top)) - 112px - max(12px, env(safe-area-inset-bottom))
   );
 }
-#dialog-notice-anchor {
+#dialog-notice-anchor,
+#dialog-menu-anchor {
   display: contents;
 }
 
@@ -109,6 +116,9 @@ a:focus-visible,
 }
 :is(input, textarea, select, .select-trigger)[aria-invalid='true'] {
   border-color: var(--danger);
+}
+:is(input, textarea, select, .select-trigger)[aria-invalid='true']:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--danger);
 }
 /* Search focus lives on the enclosing pill, not both pill and input. */
 .search-box:focus-within {

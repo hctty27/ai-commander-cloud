@@ -93,6 +93,15 @@ const statusCopy = computed(
     })[view.value as 'check-register' | 'check-reset' | 'verified' | 'reset-done'] ?? []
 )
 let generation = 0
+let serverErrorKey: string | null = null
+function clearServerError() {
+  if (serverErrorKey) props.clearReport(serverErrorKey)
+  serverErrorKey = null
+}
+function reportServerError(key: string) {
+  serverErrorKey = key
+  props.report(key)
+}
 function clearPasswords() {
   password.value = ''
   confirmPassword.value = ''
@@ -106,6 +115,7 @@ async function change(next: View) {
   generation++
   pending.value = false
   clearInvalid()
+  clearServerError()
   clearPasswords()
   if (
     next === 'login' ||
@@ -126,10 +136,12 @@ watch(
 )
 onUnmounted(() => {
   generation++
+  clearServerError()
   clearPasswords()
   email.value = ''
 })
 function edit(field: Field) {
+  clearServerError()
   if (
     invalid.value?.field === field ||
     (field === 'password' && invalid.value?.field === 'confirm')
@@ -149,6 +161,7 @@ function bad(field: Field) {
 async function perform() {
   if (pending.value || isStatus.value) return
   clearInvalid()
+  clearServerError()
   const normalized = email.value.trim()
   if (fields.value.email && (!normalized || emailField.value?.validity.typeMismatch)) {
     await fieldError('email', 'Enter a valid email address.')
@@ -191,7 +204,7 @@ async function perform() {
         rate_limited: 'Too many attempts. Please try again later.',
         unavailable: 'Request failed. Please try again.'
       }[result.reason]
-      props.report(safe ?? 'Request failed. Please try again.')
+      reportServerError(safe ?? 'Request failed. Please try again.')
       return
     }
     if (mode === 'login' && result.result === 'authenticated') {
@@ -216,9 +229,9 @@ async function perform() {
       await change('reset-done')
       return
     }
-    props.report('Request failed. Please try again.')
+    reportServerError('Request failed. Please try again.')
   } catch {
-    if (rev === generation) props.report('Request failed. Please try again.')
+    if (rev === generation) reportServerError('Request failed. Please try again.')
   } finally {
     if (rev === generation) {
       clearPasswords()

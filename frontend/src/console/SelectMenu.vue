@@ -69,10 +69,14 @@ function choose(value: string) {
       <span v-if="selected?.meta" class="badge select-trigger-meta">{{ selected.meta }}</span>
       <Icon name="down" :size="15" class="select-chevron" />
     </DropdownMenuTrigger>
-    <DropdownMenuPortal v-if="portal">
+    <!-- A modal menu belongs to the native dialog's top layer, outside the
+         scrolling content. Use its actual positioned offset parent rather
+         than mixing a fixed viewport strategy with the glass containing block. -->
+    <DropdownMenuPortal :to="portal ? undefined : '#dialog-menu-anchor'">
       <DropdownMenuContent
         class="locale-menu select-menu"
-        :class="[menuClass, { 'select-menu-match': block }]"
+        :class="[menuClass, { 'select-menu-match': block, 'select-menu-inline': !portal }]"
+        :position-strategy="portal ? 'fixed' : 'absolute'"
         :align="align"
         :side-offset="6"
         :collision-padding="12"
@@ -99,34 +103,5 @@ function choose(value: string) {
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenuPortal>
-    <DropdownMenuContent
-      v-else
-      class="locale-menu select-menu select-menu-inline"
-      :class="[menuClass, { 'select-menu-match': block }]"
-      :align="align"
-      :side-offset="6"
-      :collision-padding="12"
-    >
-      <DropdownMenuRadioGroup :model-value="modelValue" @update:model-value="choose">
-        <DropdownMenuRadioItem
-          v-for="o in options"
-          :key="o.value"
-          class="locale-option"
-          :value="o.value"
-          :disabled="o.disabled"
-          :data-value="o.value"
-          :title="o.label"
-        >
-          <Icon v-if="icon" :name="icon" :size="15" class="select-option-icon" />
-          <span class="locale-option-label">{{ o.label }}</span>
-          <span v-if="o.meta" class="badge select-option-meta">{{ o.meta }}</span>
-          <span class="locale-check-slot" aria-hidden="true">
-            <DropdownMenuItemIndicator class="locale-check"
-              ><Icon name="check" :size="14"
-            /></DropdownMenuItemIndicator>
-          </span>
-        </DropdownMenuRadioItem>
-      </DropdownMenuRadioGroup>
-    </DropdownMenuContent>
   </DropdownMenuRoot>
 </template>

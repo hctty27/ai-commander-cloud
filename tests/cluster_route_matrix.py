@@ -41,7 +41,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
         marker='cluster-forward-'+secrets.token_hex(12)
         path=root/'fixture.txt';path.write_text(marker+'\n')
         try:
-            if gateway and os.environ.get('AIC_VERSIONED_AGENT_BIN') and os.environ.get('AIC_SHARED_CURRENT_AGENT_BIN'):
+            if os.environ.get('AIC_TEST_VERSIONED_DEVICE_MATRIX') == '1':
+                assert gateway and control_a is not None and control_b is not None
                 from cluster_device_version_matrix import exercise as release_observation
                 release_observation(req,peer_req,rpc,owner,foreign,ah,bh,issuer,ca,gateway,control_a,control_b,check,share_email)
             sha=hashlib.sha256(binary.read_bytes()).hexdigest()

@@ -161,8 +161,14 @@ def check(page,locale,width,engine):
     assert len([r for r in state['calls'] if r[0]=='/account/clients/alias'])==2
     action(rows.nth(0),'extend');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     def select_days(value):
-        page.locator('#client-extension-days').click()
-        page.locator('[role="menuitemradio"][data-value="'+value+'"]').click()
+        act(page.locator('#client-extension-days'))
+        item=page.locator('[role="menuitemradio"][data-value="'+value+'"]')
+        expect(item).to_be_visible()
+        # Menu stays within the native dialog top layer and can actually be
+        # reached by a pointer/touch, even on a narrow Safari viewport.
+        expect(item).to_be_in_viewport()
+        assert item.evaluate("e=>!!e.closest('#dialog-menu-anchor')")
+        act(item)
     select_days('30')
     assert ('新的到期时间' if zh else 'New expiration') in dialog.inner_text()
     act(page.locator('#device-action-cancel'));expect(dialog).to_be_hidden()

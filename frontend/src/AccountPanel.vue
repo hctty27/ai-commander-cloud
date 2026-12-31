@@ -24,8 +24,18 @@ const available = computed(
 )
 const t = (key: string) => emailAuthText(props.locale, key)
 let generation = 0
+let serverErrorKey: string | null = null
+function clearServerError() {
+  if (serverErrorKey) props.clearReport(serverErrorKey)
+  serverErrorKey = null
+}
+function reportServerError(key: string) {
+  serverErrorKey = key
+  props.report(key)
+}
 function reset() {
   generation++
+  clearServerError()
   open.value = false
   pending.value = false
   invalid.value = null
@@ -51,6 +61,7 @@ async function cancel() {
   trigger.value?.focus()
 }
 function edit() {
+  clearServerError()
   if (invalid.value)
     props.clearReport(
       invalid.value === 'email' ? 'Enter a valid email address.' : 'Enter your password.'
@@ -59,6 +70,7 @@ function edit() {
 }
 async function submit() {
   if (!available.value || !open.value || pending.value) return
+  clearServerError()
   const account = props.identity.email ?? email.value.trim()
   if (!account || emailInput.value?.validity.typeMismatch) {
     invalid.value = 'email'
@@ -84,7 +96,7 @@ async function submit() {
       redirecting.value = true
       return
     }
-    props.report(
+    reportServerError(
       result === 'invalid_credentials'
         ? 'Email or password is incorrect.'
         : result === 'rate_limited'
@@ -92,7 +104,7 @@ async function submit() {
           : 'Request failed. Please try again.'
     )
   } catch {
-    if (revision === generation) props.report('Request failed. Please try again.')
+    if (revision === generation) reportServerError('Request failed. Please try again.')
   } finally {
     if (revision === generation) {
       password.value = ''
