@@ -326,3 +326,32 @@ input[type='text']::placeholder { color: var(--muted); opacity: 1; }
   }
   button, .sign-in, form + form button { min-height: 44px; }
 }
+/* Match the web console's glass controls and opaque permission information. */
+:root {
+  --primary-bg: #0055d9;
+  --primary-hover: #0045b3;
+  --glass-outline: rgba(104, 133, 168, 0.23);
+  --glass-rim: rgba(255, 255, 255, 0.94);
+  --glass-ambient: radial-gradient(ellipse at 0 0, #dbeafd 0, transparent 42%), radial-gradient(ellipse at 100% 95%, #e0e3f8 0, transparent 45%), #edf4fa;
+  --glass-shadow: 0 10px 25px rgba(34, 55, 91, 0.12), inset 0 1px 1px rgba(255, 255, 255, 0.95);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary-bg: #8ab9ff;
+    --primary-hover: #a9ccff;
+    --glass-outline: rgba(173, 197, 241, 0.19);
+    --glass-rim: rgba(203, 221, 255, 0.17);
+    --glass-ambient: radial-gradient(ellipse at 0 0, #26344d 0, transparent 42%), radial-gradient(ellipse at 100% 92%, #27304a 0, transparent 45%), #17202d;
+    --glass-shadow: 0 12px 30px rgba(0, 0, 0, 0.28), inset 0 1px 1px rgba(220, 231, 255, 0.12);
+  }
+}
+body { background: var(--glass-ambient); }
+body::before { display: none; }
+main {
+  border: 1px solid var(--glass-rim);
+  outline: 1px solid var(--glass-outline);
+  border-radius: 18px;
+  box-shadow: var(--glass-shadow);
+}
+button, input { border-radius: 10px; }
+@media (prefers-reduced-transparency: reduce) { body { background: var(--bg); } }

@@ -5,7 +5,8 @@ import DeviceName from './DeviceName.vue'
 import VersionInfo from './VersionInfo.vue'
 import DeviceStatus from './DeviceStatus.vue'
 import Pager from './Pager.vue'
-import StatusFilter from './StatusFilter.vue'
+import DeviceStatusTabs from './DeviceStatusTabs.vue'
+import DeviceGroupSelect from './DeviceGroupSelect.vue'
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 const props = defineProps<{ s: ConsoleState }>()
 const menu = ref<{ device?: any; group?: any; x: number; y: number; above: boolean } | null>(null)
@@ -105,84 +106,14 @@ onUnmounted(() => {
 </script>
 <template>
   <section class="desktop-devices" data-console-view="devices">
-    <div class="page-heading">
-      <div>
-        <h1>{{ s.t('Devices', '设备') }}</h1>
-        <div class="heading-sub">
-          <span id="summary-total">{{ s.data.devices.length }}</span>
-          {{ s.t(s.data.devices.length === 1 ? 'device' : 'devices', '台设备') }}
-          <span class="bullet" />
-          <span class="inline-good"
-            ><i class="dot" /><span id="summary-online">{{ s.online }}</span>
-            {{ s.t('online', '在线') }}</span
-          >
-        </div>
-      </div>
+    <header class="page-heading resource-title">
+      <h1>{{ s.t('Devices', '设备') }}</h1>
       <button id="add-device" class="primary" @click="s.open('pair')">
         <Icon name="plus" />{{ s.t('Add device', '添加设备') }}
       </button>
-    </div>
-    <div class="device-workspace" :class="{ 'no-groups': !s.capability.deviceGroups }">
-      <aside v-if="s.capability.deviceGroups" class="group-rail">
-        <div class="rail-title">
-          {{ s.t('Groups', '分组')
-          }}<button
-            id="group-create"
-            class="icon-btn slim"
-            :aria-label="s.t('New group', '新建分组')"
-            @click="s.open('new-group')"
-          >
-            <Icon name="plus" :size="17" />
-          </button>
-        </div>
-        <div class="group-row">
-          <button
-            :disabled="!s.grouping"
-            class="group-item"
-            data-group="all"
-            :class="{ selected: s.group === 'all' }"
-            @click="s.group = 'all'"
-          >
-            <Icon name="devices" :size="17" /><span>{{ s.t('All devices', '全部设备') }}</span
-            ><small>{{ s.data.devices.length }}</small></button
-          ><span class="group-action-slot" aria-hidden="true" />
-        </div>
-        <div class="group-row">
-          <button
-            :disabled="!s.grouping"
-            class="group-item"
-            data-group="none"
-            :class="{ selected: s.group === 'none' }"
-            @click="s.group = 'none'"
-          >
-            <Icon name="folder" :size="17" /><span>{{ s.t('Ungrouped', '未分组') }}</span
-            ><small>{{ s.data.devices.filter((d) => !d.group).length }}</small></button
-          ><span class="group-action-slot" aria-hidden="true" />
-        </div>
-        <div class="rail-divider" />
-        <div v-for="g in s.data.groups" :key="g.id" class="group-row">
-          <button
-            :disabled="!s.grouping"
-            class="group-item"
-            :data-group="g.id"
-            :title="g.name"
-            :class="{ selected: s.group === g.id }"
-            @click="s.group = g.id"
-          >
-            <Icon name="folder" :size="17" /><span>{{ g.name }}</span
-            ><small>{{ s.data.devices.filter((d) => d.group === g.id).length }}</small></button
-          ><button
-            data-action="group-menu"
-            class="icon-btn slim group-more"
-            aria-haspopup="menu"
-            :aria-expanded="menu?.group?.id === g.id"
-            :aria-label="s.t('Group actions', '分组操作') + ' ' + g.name"
-            @click="show($event, { group: g })"
-          >
-            <Icon name="more" :size="17" />
-          </button>
-        </div>
-      </aside>
+    </header>
+    <DeviceStatusTabs :s="s" />
+    <div class="resource-list device-workspace no-groups">
       <div class="table-panel">
         <p v-if="s.loadState.devices === 'error'" class="inline-note" role="status">
           {{ s.t('Device list could not be refreshed.', '无法刷新设备列表。') }}
@@ -199,24 +130,8 @@ onUnmounted(() => {
               :aria-label="s.t('Search devices', '搜索设备')"
           /></label>
           <div class="toolbar-right">
+            <DeviceGroupSelect :s="s" />
             <button
-              v-if="s.capability.deviceGroups"
-              type="button"
-              class="secondary desktop-group-picker"
-              :class="{ 'is-filter-active': s.group !== 'all' }"
-              aria-haspopup="dialog"
-              @click="s.open('groups')"
-            >
-              <Icon name="folder" :size="16" /><span>{{
-                s.group === 'all'
-                  ? s.t('All groups', '全部分组')
-                  : s.group === 'none'
-                    ? s.t('Ungrouped', '未分组')
-                    : s.data.groups.find((g) => g.id === s.group)?.name
-              }}</span
-              ><Icon name="down" :size="15" />
-            </button>
-            <StatusFilter :s="s" /><button
               id="reload"
               class="icon-btn border"
               :aria-label="s.t('Refresh', '刷新')"

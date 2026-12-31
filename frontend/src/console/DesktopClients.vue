@@ -9,12 +9,6 @@ defineProps<{ s: ConsoleState }>()
     <header class="page-heading">
       <div>
         <h1>{{ s.t('Clients', '客户端') }}</h1>
-        <div
-          v-if="s.capability.authorizedClients && s.clientTab === 'authorized'"
-          class="heading-sub"
-        >
-          {{ s.t('Authorized clients', '已授权客户端') }}
-        </div>
       </div>
       <button
         v-if="s.capability.authorizedClients && s.clientTab === 'authorized'"
@@ -28,18 +22,18 @@ defineProps<{ s: ConsoleState }>()
     </header>
     <div
       v-if="s.capability.authorizedClients"
-      class="client-tabs"
+      class="client-tabs resource-tabs"
       role="group"
       :aria-label="s.t('Clients', '客户端')"
     >
-      <div class="segmented">
+      <div class="resource-tab-inner">
         <button
           :class="{ active: s.clientTab === 'authorized' }"
           :aria-pressed="s.clientTab === 'authorized'"
           data-client-tab="authorized"
           @click="s.clientTab = 'authorized'"
         >
-          {{ s.t('Authorized', '已授权') }}
+          {{ s.t('Authorized clients', '已授权客户端') }}
         </button>
         <button
           :class="{ active: s.clientTab === 'connect' }"
@@ -47,7 +41,7 @@ defineProps<{ s: ConsoleState }>()
           data-client-tab="connect"
           @click="s.clientTab = 'connect'"
         >
-          {{ s.t('Connect', '接入') }}
+          {{ s.t('Connect client', '接入客户端') }}
         </button>
       </div>
     </div>

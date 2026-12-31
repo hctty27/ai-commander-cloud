@@ -189,7 +189,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     assert page.locator(".os-icon.linux svg[data-icon=linux]").count() == 12
     layout(page, prefix + "-devices", touch)
     if width <= 360:
-        assert page.locator("#device-group-filter span").evaluate(
+        assert page.locator("#device-group-filter .select-label").evaluate(
             "e => e.scrollWidth <= e.clientWidth + 1"
         ), prefix
     shot(page, prefix, "devices")
@@ -217,7 +217,12 @@ def exercise(browser, width, height, locale, theme, touch=False):
         page.keyboard.press("Escape")
         expect(page.locator("dialog[open]")).to_have_count(0)
     page.locator("#device-search").fill("")
-    page.locator("#device-status-filter").click()
+    page.locator("[data-status=offline]").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("[data-status=offline]")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".device-card")).to_have_count(24)
+    page.locator("[data-status=all]").click()
+    page.locator("#device-group-filter").click()
     expect(page.get_by_role("menuitemradio").first).to_be_visible()
     assert page.locator(".locale-menu svg[data-icon=check]").count() >= 1
     page.keyboard.press("Escape")
@@ -294,7 +299,7 @@ def consent_visual(browser, width, height, locale, theme, touch):
     assert alias.bounding_box()["width"]==days.bounding_box()["width"]
     if touch: assert alias.bounding_box()["height"]>=44 and days.bounding_box()["height"]>=44
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
-    assert page.locator("button.primary").evaluate("e=>getComputedStyle(e).backgroundColor") in ("rgb(36, 88, 213)","rgb(130, 180, 252)")
+    assert page.locator("button.primary").evaluate("e=>getComputedStyle(e).backgroundColor") in ("rgb(0, 85, 217)","rgb(138, 185, 255)")
     prefix=f"consent-{locale}-{theme}-{width}"
     shot(page,prefix,"alias")
     print("PASS OAuth consent optional alias visual",prefix,flush=True)

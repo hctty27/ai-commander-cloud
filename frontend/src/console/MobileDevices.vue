@@ -5,7 +5,8 @@ import DeviceName from './DeviceName.vue'
 import VersionInfo from './VersionInfo.vue'
 import DeviceStatus from './DeviceStatus.vue'
 import Pager from './Pager.vue'
-import StatusFilter from './StatusFilter.vue'
+import DeviceStatusTabs from './DeviceStatusTabs.vue'
+import DeviceGroupSelect from './DeviceGroupSelect.vue'
 const props = defineProps<{ s: ConsoleState }>()
 function clearFilters() {
   props.s.search = ''
@@ -15,17 +16,8 @@ function clearFilters() {
 </script>
 <template>
   <section class="mobile-devices" data-console-view="devices">
-    <header class="mobile-page-head">
-      <div>
-        <h1>{{ s.t('Devices', '设备') }}</h1>
-        <p>
-          <span id="summary-total">{{ s.data.devices.length }}</span>
-          {{ s.t(s.data.devices.length === 1 ? 'device' : 'devices', '台设备') }} ·
-          <span class="green"
-            ><span id="summary-online">{{ s.online }}</span> {{ s.t('online', '在线') }}</span
-          >
-        </p>
-      </div>
+    <header class="mobile-page-head resource-title">
+      <h1>{{ s.t('Devices', '设备') }}</h1>
       <button
         id="add-device"
         class="primary mobile-primary"
@@ -35,6 +27,7 @@ function clearFilters() {
         <Icon name="plus" />{{ s.t('Add device', '添加设备') }}
       </button>
     </header>
+    <DeviceStatusTabs :s="s" />
     <label class="search-box mobile-search"
       ><Icon name="search" :size="19" /><input
         id="device-search"
@@ -42,24 +35,9 @@ function clearFilters() {
         :placeholder="s.t('Search devices', '搜索设备')"
         :aria-label="s.t('Search devices', '搜索设备')"
     /></label>
-    <div class="mobile-filters">
+    <div class="mobile-filters resource-filter-row">
+      <DeviceGroupSelect :s="s" />
       <button
-        v-if="s.capability.deviceGroups"
-        id="device-group-filter"
-        class="secondary"
-        :class="{ 'is-filter-active': s.group !== 'all' }"
-        aria-haspopup="dialog"
-        @click="s.open('groups')"
-      >
-        <Icon name="folder" :size="16" /><span>{{
-          s.group === 'all'
-            ? s.t('All groups', '全部分组')
-            : s.group === 'none'
-              ? s.t('Ungrouped', '未分组')
-              : s.data.groups.find((g) => g.id === s.group)?.name
-        }}</span
-        ><Icon name="down" :size="15" /></button
-      ><StatusFilter :s="s" /><button
         id="reload"
         class="icon-btn border"
         :aria-label="s.t('Refresh', '刷新')"

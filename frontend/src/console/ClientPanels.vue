@@ -34,7 +34,12 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
       <p>{{ s.tr('Could not load authorized clients') }}</p>
       <button class="secondary" @click="s.refreshClients()">{{ s.tr('Try again') }}</button>
     </div>
-    <div v-else id="authorized-client-rows" class="clients-list">
+    <div v-else id="authorized-client-rows" class="clients-list resource-client-list">
+      <div v-if="s.data.clients.length" class="client-column-head" aria-hidden="true">
+        <span>{{ s.t('Client / authorization', '客户端 / 授权会话') }}</span>
+        <span>{{ s.t('Expires', '到期时间') }}</span>
+        <span>{{ s.t('Actions', '操作') }}</span>
+      </div>
       <div v-for="c in s.data.clients" :key="c.id" class="panel client-panel client-row">
         <div class="client-main">
           <span
@@ -54,33 +59,34 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
             class="secondary ghost-danger client-revoke"
             @click="s.open('revoke-client', { client: c })"
           >
-            {{ s.t('Revoke', '撤销') }}
+            {{ s.t('Revoke all', '撤销全部') }}
           </button>
         </div>
         <div v-for="f in c.families" :key="f.id" class="client-family client-grant">
-          <div class="row-grow">
+          <div class="row-grow client-session-label">
             <strong v-if="f.alias !== undefined" class="client-family-name" data-client-alias>{{
               name(f.alias || c.name)
             }}</strong>
-            <small v-if="f.alias" class="client-expiry">{{ name(c.name) }} · </small>
-            <small class="client-expiry"
-              >{{ s.t('Expires', '到期') }} <strong>{{ expiry(f.expires) }}</strong></small
-            >
+            <strong v-else>{{ s.t('Authorization session', '授权会话') }}</strong>
+            <small v-if="f.alias">{{ name(c.name) }}</small>
           </div>
-          <button
-            v-if="f.alias !== undefined"
-            class="text-button client-alias-edit"
-            @click="s.open('client-alias', { client: c, family: f })"
-            :aria-label="s.t('Edit client alias', '编辑客户端别名')"
-          >
-            <Icon name="edit" :size="14" />{{ s.t('Edit alias', '编辑别名') }}
-          </button>
-          <button
-            class="text-button client-extend"
-            @click="s.open('extend', { client: c, family: f })"
-          >
-            {{ s.t('Extend', '延期') }}<Icon name="chevron" :size="14" />
-          </button>
+          <span class="client-expiry">{{ expiry(f.expires) }}</span>
+          <div class="grant-actions">
+            <button
+              v-if="f.alias !== undefined"
+              class="text-button client-alias-edit"
+              @click="s.open('client-alias', { client: c, family: f })"
+              :aria-label="s.t('Edit client alias', '编辑客户端别名')"
+            >
+              <Icon name="edit" :size="14" />{{ s.t('Edit alias', '编辑别名') }}
+            </button>
+            <button
+              class="text-button client-extend"
+              @click="s.open('extend', { client: c, family: f })"
+            >
+              {{ s.t('Extend', '延期') }}<Icon name="chevron" :size="14" />
+            </button>
+          </div>
         </div>
         <p v-if="!c.families.length" class="compact-empty">
           {{ s.tr('Authorization expiry unknown') }}
