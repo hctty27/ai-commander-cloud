@@ -314,6 +314,9 @@ def consent_visual(browser, width, height, locale, theme, touch):
     assert alias.get_attribute("required") is None
     alias.fill("Synthetic alias")
     expect(alias).to_have_value("Synthetic alias")
+    page.keyboard.press("Tab")
+    expect(days).to_be_focused()
+    assert days.evaluate("e=>getComputedStyle(e).boxShadow.includes('inset') && getComputedStyle(e).outlineStyle==='none'")
     assert alias.bounding_box()["width"]==days.bounding_box()["width"]
     if touch: assert alias.bounding_box()["height"]>=44 and days.bounding_box()["height"]>=44
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
