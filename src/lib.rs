@@ -8,6 +8,7 @@ pub mod cluster_operator;
 pub mod db;
 mod device_binding;
 mod device_groups;
+mod ingress;
 pub mod named_server;
 mod oauth_db;
 pub mod oauth_issuer;
