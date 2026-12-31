@@ -24,6 +24,7 @@ const defaults = () => ({
   sharedSpaces: false,
   deviceGroups: false,
   monthlyUsage: false,
+  deviceMemory: false,
   localizedInstallers: false
 })
 /** Only session transport owns credentials; no reactive view serializes them. */
@@ -253,6 +254,7 @@ export function useSession(
           ...caps,
           deviceGroups: sess.authenticated === true && sess.device_groups === true,
           monthlyUsage: sess.authenticated === true && sess.monthly_usage === true,
+          deviceMemory: sess.authenticated === true && sess.device_memory === true,
           localizedInstallers: sess.authenticated === true && sess.localized_installers === true
         }
         mock.value = sess.mock === true

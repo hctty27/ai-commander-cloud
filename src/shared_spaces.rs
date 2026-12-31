@@ -145,6 +145,49 @@ impl<'a> SharedSpaces<'a> {
         }
     }
 
+    pub(crate) fn memory(&self) -> crate::device_memory::Store<'_> {
+        crate::device_memory::Store::new(self.conn)
+    }
+
+    // Exact OAuth cluster and browser-read paths already hold a PG
+    // transaction. Browser mutations and non-cluster paths start their own.
+    pub(crate) fn memory_action<R>(
+        &self,
+        outer_transaction: bool,
+        f: impl FnOnce(&crate::device_memory::Store<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let transaction = if outer_transaction && self.conn.is_shared_cluster() {
+            None
+        } else {
+            Some(self.conn.unchecked_immediate_transaction()?)
+        };
+        let result = f(&self.memory())?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
+        Ok(result)
+    }
+
+    // Memory is owner-private context, not a device job; offline owners
+    // may read it. Recheck durable identity and client binding under the
+    // live actor transaction, independently of any node's route cache.
+    pub(crate) fn cluster_memory_owned(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        client: &str,
+    ) -> Result<bool> {
+        ensure!(self.conn.is_shared_cluster(), "cluster authority required");
+        if self.conn.query_row(
+            "SELECT id FROM aic_relay.devices WHERE id=?1 AND account_id=?2 AND revoked=0 FOR SHARE",
+            params![device.to_string(),account.db()],|r|r.get::<_,String>(0)
+        ).optional()?.is_none() {return Ok(false);}
+        Ok(self.conn.query_row(
+            "SELECT device_id FROM aic_relay.device_bindings WHERE device_id=?1 AND wire_pending=0 AND runtime_contract IS NOT NULL AND (client_id=?2 OR client_id='*') FOR SHARE",
+            params![device.to_string(),client],|r|r.get::<_,String>(0)
+        ).optional()?.is_some())
+    }
+
     pub(crate) fn native_route(&self, route: Option<crate::storage::ClusterRoute>) -> Self {
         Self {
             conn: self.conn,
@@ -1969,6 +2012,47 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.pending_device_consents(owner, &stamp)?.is_empty());
     let grants = store.member_device_access(member, Some(device), None)?;
     assert_eq!(grants.len(), 2);
+    // Exercise actual SQLite and PostgreSQL auth storage using exact grants.
+    crate::call_retention::shared_indexes(conn)?;
+    let lease = Uuid::new_v4();
+    let family = Uuid::new_v4();
+    let ordinary = Uuid::new_v4();
+    let security = Uuid::new_v4();
+    for (call, outcome) in [
+        (ordinary, "started"),
+        (ordinary, "completed"),
+        (security, "started"),
+        (security, "revoked"),
+    ] {
+        store.record_runtime_audit(
+            &grants[0],
+            member,
+            lease,
+            call,
+            [7; 32],
+            family,
+            "read_file",
+            outcome,
+            1,
+        )?;
+    }
+    assert_eq!(crate::call_retention::shared(conn, 7 * 86400 + 2)?, 2);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM shared_space_runtime_audit WHERE call_id=?1",
+            [ordinary.to_string()],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM shared_space_runtime_audit WHERE call_id=?1",
+            [security.to_string()],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
     let projection = shared_projection(grants.clone(), None);
     assert_eq!(projection.len(), 1);
     assert_eq!(projection.get(&device).unwrap().len(), 2);

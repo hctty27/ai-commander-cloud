@@ -234,6 +234,13 @@ onUnmounted(() => {
         <template v-if="menu.device"
           ><button role="menuitem" data-action="rename" @click="choose('rename')">
             <Icon name="edit" :size="16" />{{ s.t('Rename', '重命名') }}</button
+          ><button
+            v-if="s.capability.deviceMemory"
+            role="menuitem"
+            data-action="memory"
+            @click="choose('memory')"
+          >
+            <Icon name="folder" :size="16" />{{ s.t('Memory', '记忆') }}</button
           ><button v-if="s.grouping" role="menuitem" data-action="move" @click="choose('move')">
             <Icon name="folder" :size="16" />{{ s.t('Move to group', '移动到分组') }}</button
           ><button

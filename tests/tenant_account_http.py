@@ -59,6 +59,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     codes={}
     claim_email={}
     claim_verified={}
+    claim_fault={}
     class Provider(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def send_json(self,value,status=200):
@@ -83,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             # Both signed subjects intentionally claim identical verified email.
             # The application must never join them by email.
             claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':claim_email.get(subject,email),'email_verified':claim_verified.get(subject,True)}
+            if claim_fault.get(subject)=='nonce':claims['nonce']='wrong-signed-nonce'
             jwt=b64(json.dumps({'alg':'RS256','typ':'JWT','kid':'fixture'}).encode())+'.'+b64(json.dumps(claims).encode())
             sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(key)],input=jwt.encode())
             self.send_json({'access_token':access,'token_type':'Bearer','expires_in':300,'id_token':jwt+'.'+b64(sig)})
@@ -124,6 +126,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
     if routed_fixture:base['AIC_TEST_PUBLIC_DIRECT_ROUTED']='1'
     if os.environ.get('AIC_TEST_SHARED_SPACE')=='1':base['AIC_TEST_SHARED_SPACE']='1'
+    if os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1':base['AIC_TEST_DEVICE_MEMORY']='1'
     if os.environ.get('AIC_TEST_SHARED_HTTP')=='1':base['AIC_TEST_SHARED_HTTP']='1'
     if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':base['AIC_TEST_SHARED_CLUSTER']='1'
     if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1':base['AIC_TEST_SHARED_CLUSTER_TRACE']='1'
@@ -163,16 +166,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             for line in categories[:32]:print(line,flush=True)
     def cookie(h,name):
         return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith(name+'='))
-    def flow_finish(url,flow,subject,session=None):
+    def flow_finish(url,flow,subject,session=None,callback=None,language=None):
         target=urllib.parse.urlparse(url)
         assert target.scheme+'://'+target.netloc+target.path==provider+'/auth'
         params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
         nonce=secrets.token_urlsafe(32);codes[nonce]=(params,subject)
         path='/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':nonce})
-        return req(path,headers={'Cookie':flow+('; '+session if session else '')})
-    def google(subject):
-        st,_,h=req('/signin/dashboard');assert st==303
-        return flow_finish(h['Location'],cookie(h,'__Secure-aic_oidc_flow'),subject)
+        headers={'Cookie':flow+('; '+session if session else '')}
+        if language:headers['Accept-Language']=language
+        return (callback or req)(path,headers=headers)
+    def google(subject,start=None,callback=None,language=None):
+        st,_,h=(start or req)('/signin/dashboard');assert st==303
+        return flow_finish(h['Location'],cookie(h,'__Secure-aic_oidc_flow'),subject,callback=callback,language=language)
     def session(cs):
         st,b,_=req('/admin/session',headers={'Cookie':cs});assert st==200
         return b
@@ -204,6 +209,106 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         return b
     def refresh(token,client):
         return req('/token',form={'grant_type':'refresh_token','client_id':client,'resource':resource,'refresh_token':token})
+    def first_google_registration_matrix(label,client,existing_ids,peer=None):
+        prefix=secrets.token_hex(8)
+        def subject(suffix,mail=None):
+            principal='google-registration-'+prefix+'-'+suffix
+            claim_email[principal]=mail or prefix+'-'+suffix+'@example.invalid'
+            return principal
+        def normal(principal,start=None,callback=None):
+            return google(principal,start=start,callback=callback)
+        def denial(reply,expected=None):
+            st,b,h=reply
+            assert st==401 and 'text/html' in h.get('Content-Type','') and h['Cache-Control']=='no-store'
+            assert 'raw' in b and (expected is None or expected in b['raw'])
+            assert not any(v.startswith('__Host-aic_oidc_session=') for v in h.get_all('Set-Cookie',[]))
+        first=subject('first')
+        st,_,h=normal(first,callback=peer);assert st==303 and h['Location']=='/'
+        C=cookie(h,'__Host-aic_oidc_session')
+        assert session(C)['authenticated'] and session(C)['account_type']=='google'
+        Ctoken,_=exchange(C,client)
+        Cid=introspect(Ctoken)['account_id']
+        check(label+' first verified Google subject creates independent fresh account',Cid not in existing_ids and req('/devices',headers={'Cookie':C})[:2]==(200,[]))
+        st,_,h=normal(first,start=peer,callback=req);assert st==303
+        C2=cookie(h,'__Host-aic_oidc_session')
+        C2token,_=exchange(C2,client)
+        check(label+' exact already registered principal signs in again without another account',introspect(C2token)['account_id']==Cid)
+        switch=subject('switch-other-account')
+        # Start with no cookies; another valid browser session may appear in a
+        # second tab before callback. It must not create a different account.
+        st,_,h=req('/signin/dashboard');assert st==303
+        denial(flow_finish(h['Location'],cookie(h,'__Secure-aic_oidc_flow'),switch,session=C2),'Sign out')
+        claim_verified[switch]=False
+        denial(normal(switch),'verified Google email')
+        check(label+' valid different browser session prevents account switch and creation',True)
+        # Sign in directly from a disconnected AI client's OAuth flow too.
+        fresh=subject('consent-origin')
+        v=secrets.token_urlsafe(32)
+        params={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
+        st,b,_=req('/authorize?'+urllib.parse.urlencode(params));assert st==200
+        ident=b['consent_id'];query=urllib.parse.urlencode({'consent_id':ident})
+        st,_,h=(peer or req)('/signin/start?'+query);assert st==303
+        st,_,h=flow_finish(h['Location'],cookie(h,'__Secure-aic_oidc_flow'),fresh,callback=req)
+        assert st==303 and h['Location']=='/authorize/resume?'+query
+        cs=cookie(h,'__Host-aic_oidc_session')
+        st,b,_=(peer or req)(h['Location'],headers={'Cookie':cs});assert st==200
+        csrf=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+        token,_=exchange(cs,client,pre=(ident,csrf,params,v))
+        check(label+' first verified Google login from disconnected AI client completes exact PKCE exchange',introspect(token)['account_id'] not in [Cid,*existing_ids])
+        # Prove actual populated tenant data, not only distinct account IDs.
+        space_path='/account/shared-spaces';csrf_C2=session(C2)['csrf']
+        st,space,_=account(space_path,{'name':'Google registration isolation fixture'},cs=C2,csrf=csrf_C2);assert st==200
+        path=space_path+'/'+space['id']
+        check(label+' newly registered Google sibling sees no private space and cannot mutate it',any(v['id']==space['id'] for v in req(space_path,headers={'Cookie':C2})[1]['spaces']) and req(space_path,headers={'Cookie':cs})[1]['spaces']==[] and account(path+'/rename',{'name':'Foreign change'},cs=cs,csrf=session(cs)['csrf'])[0]==404)
+        # The signed-old Cloud interoperability run uses its own disposable
+        # database and must keep it free of deletion tombstones until the
+        # obsolete process joins. The new account is synthetic and isolated;
+        # deleting this fixture space here would intentionally block that
+        # later compatibility check. All other matrices still test deletion.
+        if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')!='1':
+            assert account(path+'/delete',{},cs=C2,csrf=csrf_C2)[0]==200
+        else:
+            assert any(v['id']==space['id'] for v in req(space_path,headers={'Cookie':C2})[1]['spaces'])
+        denial(google(subject('local-conflict',email),language='zh-CN'), '该邮箱已属于现有账号')
+        denial(google(subject('google-conflict',claim_email[first]),language='en'),'existing account')
+        check(label+' same local or Google claimed mailbox never auto-links, errors localized',True)
+        denial(req('/signin/callback?error=access_denied&error_description=%3Cprivate-marker%3E',headers={'Accept-Language':'zh-CN'}))
+        denied_reply=req('/signin/callback?error=access_denied&error_description=%3Cprivate-marker%3E')
+        assert 'private-marker' not in denied_reply[1]['raw']
+        unverified=subject('unverified');claim_verified[unverified]=False
+        denial(normal(unverified),'verified Google email')
+        bad=subject('bad-signed-nonce');claim_fault[bad]='nonce'
+        denial(normal(bad),'could not be verified')
+        claim_fault.pop(bad);claim_verified[bad]=False
+        denial(normal(bad),'verified Google email')
+        check(label+' unverified or cryptographically invalid callback creates no account',True)
+        # Independent real browser callbacks on A and B contend for the same
+        # verified email; only one principal may commit registration.
+        from concurrent.futures import ThreadPoolExecutor
+        shared_mail=prefix+'-concurrent@example.invalid'
+        p1=subject('racer-one',shared_mail);p2=subject('racer-two',shared_mail)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(normal,p1,None,peer);b=pool.submit(normal,p2,peer,req)
+            outcomes=[a.result(timeout=30),b.result(timeout=30)]
+        assert sorted(v[0] for v in outcomes)==[303,401],[(v[0],v[1]) for v in outcomes]
+        loser=p1 if outcomes[0][0]==401 else p2
+        denial(normal(loser),'existing account')
+        check(label+' simultaneous different Google subjects claiming one email cannot both register',True)
+        # Real email verification vs signed OIDC first login. No claim from a
+        # pending mail challenge is authoritative until its proof commits.
+        cross_mail=prefix+'-cross-channel@example.invalid'
+        assert account('/account/register',{'email':cross_mail,'locale':'en'})[0]==202
+        signup=wait_mail('signup',set(),cross_mail)
+        cross=subject('cross-channel',cross_mail)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(normal,cross,peer,req)
+            b=pool.submit(account,'/account/verify',{'token':signup,'password':password})
+            login_reply=a.result(timeout=30);verify_reply=b.result(timeout=30)
+        assert (login_reply[0]==303) != (verify_reply[0]==200), (login_reply[0],verify_reply[0])
+        if login_reply[0]==303:
+            assert account('/account/login',{'email':cross_mail,'password':password})[0]==401
+        else:denial(normal(cross),'existing account')
+        check(label+' simultaneous verified email and Google registration cannot split mailbox ownership',True)
     def anti_registration(callbacks):
         status,body,_=req('/register',obj={'client_name':'Synthetic public web client','redirect_uris':callbacks,'token_endpoint_auth_method':'none'})
         assert status==201 and body['application_type']=='web' and body['token_endpoint_auth_method']=='none'
@@ -320,15 +425,15 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if cs:headers['Cookie']=cs
         if csrf:headers['X-AIC-CSRF']=csrf
         return req(path,obj=payload,headers=headers)
-    def wait_mail(purpose,known):
+    def wait_mail(purpose,known,recipient=None):
         deadline=time.monotonic()+10
         while time.monotonic()<deadline:
             for path in maildir.glob('*.json'):
                 if path in known:continue
                 try:record=json.loads(path.read_text())
                 except (OSError,ValueError):continue
-                if record.get('purpose')==purpose:
-                    assert path.stat().st_mode&0o777==0o600 and record['email']==email
+                if record.get('purpose')==purpose and (recipient is None or record.get('email')==recipient):
+                    assert path.stat().st_mode&0o777==0o600 and record['email']==(recipient or email)
                     known.add(path);path.unlink()
                     return record['token']
             time.sleep(.05)
@@ -390,6 +495,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 bad=subprocess.run([str(BIN/'server'),f'127.0.0.1:{port()}',str(relaydb)],env=bad_env,capture_output=True,text=True,timeout=30)
                 check('cluster join with wrong peer TLS CA fails before operator socket/serving',bad.returncode!=0 and 'cluster peer TLS readiness verification failed' in bad.stderr and not bad_socket.exists())
                 check('existing native Cloud remains ready after wrong peer CA refusal',control(a_socket,'status')['ready'])
+            claim_email[old_subject]='cluster-legacy-owner@example.invalid'
             st,_,h=google(old_subject);assert st==303
             A=cookie(h,'__Host-aic_oidc_session')
             csrf=session(A)['csrf']
@@ -504,6 +610,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 return result
             gateway=None
             try:
+                first_google_registration_matrix('cluster PostgreSQL',client,[cluster_identities[0]['account_id'],cluster_identities[2]['account_id']],peer_req)
                 if gateway_port:
                     if local_copy:from cluster_local_gateway import Gateway
                     else:from cluster_gateway import Gateway
@@ -644,7 +751,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         oldA,oldRefresh=exchange(A,shared)
         check('legacy introspection exact old subject',introspect(oldA)['sub']==old_subject)
         check('legacy account does not expose tenant client management routes',req('/account/clients',headers={'Cookie':A})[0]==404 and not session(A).get('authorized_clients',False))
+        stop(proc)
+        disabled={k:v for k,v in tenant.items() if k not in ('AIC_ACCOUNT_REGISTRATION','AIC_ACCOUNT_TEST_MAIL_DIR')}
+        proc=launch(disabled)
+        claim_email[old_subject]='migrated-owner@example.invalid'
+        st,_,h=google(old_subject);assert st==303 and session(cookie(h,'__Host-aic_oidc_session'))['authenticated']
+        no_registration='registration-disabled-fixture'
+        claim_email[no_registration]='disabled-google@example.invalid'
+        st,error_page,h=google(no_registration)
+        check('registration disabled blocks first verified Google login but permits exact linked actor',st==401 and 'New account registration' in error_page['raw'] and 'text/html' in h['Content-Type'])
         stop(proc);proc=launch(tenant)
+        claim_email.pop(old_subject,None)
         currentA=session(A)
         check('migrated prior browser session and old OAuth token stay valid',currentA['authenticated'] and introspect(oldA)['active'] and introspect(oldA)['sub']==old_subject and introspect(oldA)['account_id'])
         check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True and currentA.get('authorized_clients') is True and currentA.get('device_groups') is True)
@@ -657,6 +774,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('explicit verification sets password',account('/account/verify',{'token':signup,'password':password})[:2]==(200,{'completed':True}))
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
+        existing_b,_=exchange(B,shared)
+        first_google_registration_matrix('SQLite',shared,[introspect(oldA)['account_id'],introspect(existing_b)['account_id']])
+        # Remove the temporary B grant created for the exact independent ID
+        # check, leaving the historical later fixtures' family counts intact.
+        assert account('/account/clients/revoke',{'client_id':shared},cs=B,csrf=bcsrf)[0]==200
+        if os.environ.get('AIC_TEST_GOOGLE_REGISTRATION_ONLY')=='1':
+            raise SystemExit(0)
         # Same browser cookie may be replaced by another tab. New dashboard
         # reads opt into exact session binding; legacy cookie-only reads remain.
         assert currentA['csrf'] != bcsrf
@@ -1118,6 +1242,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        if pg_url:first_google_registration_matrix(backend,shared,[ai['account_id'],bi['account_id']])
         exact_family_grants(backend)
         for path in ('/devices','/device-groups','/account/usage','/account/clients','/account/shared-spaces'):
             check(backend+' exact browser GET session binding '+path,

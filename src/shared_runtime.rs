@@ -259,6 +259,7 @@ struct Selection {
     platform: Option<DevicePlatform>,
     release_version: Option<String>,
     resource_streaming: bool,
+    memory_metadata: bool,
     route: Option<crate::storage::ClusterRoute>,
 }
 
@@ -318,8 +319,13 @@ fn candidate_live(i: &Inner, c: &MemberDeviceAccess, admission: bool) -> Option<
         platform: d.platform,
         release_version: d.conn.as_ref()?.release_version.clone(),
         resource_streaming: d.conn.as_ref()?.resource_streaming,
+        memory_metadata: d.conn.as_ref()?.memory_metadata,
         route: d.conn.as_ref()?.cluster_route,
     })
+}
+
+pub(super) fn memory_member_current(i: &Inner, c: &MemberDeviceAccess) -> bool {
+    candidate_live(i, c, false).is_some()
 }
 
 fn candidates(
@@ -598,8 +604,15 @@ async fn submit_selection(
     native_args.remove("deviceId");
     native_args.remove("space_id");
     native_args.remove("space_name");
-    if !ai_commander_protocol::shared_tools::shared_runtime_tool(tool, &args)
-        || !full_runtime_tool(tool, &args)
+    let memory_probe = tool == "device_memory_check";
+    if memory_probe && (!row.memory_metadata || !device_memory_http::valid_probe_args(&args)) {
+        return Some(fail(
+            "agent does not support metadata-only memory verification",
+        ));
+    }
+    let native_tool = if memory_probe { "get_file_info" } else { tool };
+    if !ai_commander_protocol::shared_tools::shared_runtime_tool(native_tool, &args)
+        || !full_runtime_tool(native_tool, &args)
     {
         return Some(fail("tool unavailable through shared-device authorization"));
     }
@@ -695,7 +708,7 @@ async fn submit_selection(
         actor: actor.clone(),
         access: row.access,
         id: call_id,
-        tool: tool.to_owned(),
+        tool: native_tool.to_owned(),
         args,
         result: entry.clone(),
         _memory: memory,

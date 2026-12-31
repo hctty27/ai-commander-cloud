@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
+import DeviceMemory from './DeviceMemory.vue'
 import { UiError, StaleSession } from './session'
 import { FULL_ROOT, FULL_ACCOUNT, type Verified } from '../pairing-contract'
 import type { ConsoleState } from './state'
@@ -42,6 +43,7 @@ const title = computed(
       pair: t('Add device', '添加设备'),
       'device-actions': d.value.device?.name,
       rename: t('Rename device', '重命名设备'),
+      memory: t('Device memory', '设备记忆'),
       update: t('Update device', '更新设备'),
       disconnect: t('Disconnect device', '断开设备'),
       revoke: t('Unpair device', '取消配对'),
@@ -443,10 +445,19 @@ function groupGo(id: string) {
         </button>
       </header>
       <div class="modal-body">
-        <template v-if="d.kind === 'device-actions'"
+        <template v-if="d.kind === 'memory'">
+          <DeviceMemory :s="s" :device="d.device" :key="d.device.id" />
+        </template>
+        <template v-else-if="d.kind === 'device-actions'"
           ><div class="action-menu">
             <button data-action="rename" @click="openDevice('rename')">
               {{ t('Rename', '重命名') }}<Icon name="chevron" /></button
+            ><button
+              v-if="s.capability.deviceMemory"
+              data-action="memory"
+              @click="openDevice('memory')"
+            >
+              {{ t('Memory', '记忆') }}<Icon name="chevron" /></button
             ><button v-if="s.grouping" data-action="move" @click="openDevice('move')">
               {{ t('Move to group', '移动到分组') }}<Icon name="chevron" /></button
             ><button

@@ -208,6 +208,7 @@ impl NamedServer {
         if !fixture {
             absent(&[
                 "AIC_TEST_SHARED_SPACE",
+                "AIC_TEST_DEVICE_MEMORY",
                 "AIC_TEST_SHARED_CLUSTER",
                 "AIC_TEST_SHARED_CLUSTER_TRACE",
                 "AIC_TEST_FORWARD_FAULT_DIR",

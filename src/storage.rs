@@ -545,6 +545,16 @@ mod postgres_tests {
             legacy.oauth_subject,
         )?;
 
+        let retention_id = Uuid::new_v4();
+        let mut retained =
+            crate::calls::RecordedCall::new(retention_id, actual_device, "read_file".into());
+        retained.created = 1;
+        retained.ephemeral_result = true;
+        retained.origin = Some(origin.clone());
+        assert!(relay.tenant_insert_call(owner, &retained)?);
+        retained.status = "completed".into();
+        retained.finished_at = Some(1);
+        relay.tenant_save_call(owner, &retained)?;
         drop(relay);
         drop(auth);
         // Direct database constraints must also reject reparenting and
@@ -559,6 +569,38 @@ mod postgres_tests {
         let metadata: serde_json::Value = serde_json::from_str(&raw)?;
         assert!(metadata["result"].is_null() && metadata["ephemeral_result"] == true);
         assert_eq!(metadata["duration_ms"], 42);
+        let finished = 1;
+        assert_eq!(
+            crate::call_retention::relay(&c, finished + 7 * 86400, None, |_| false)?.0,
+            0
+        );
+        assert_eq!(
+            crate::call_retention::relay(&c, finished + 7 * 86400 + 1, None, |id| id
+                == retention_id)?
+            .0,
+            0
+        );
+        assert_eq!(
+            crate::call_retention::relay(&c, finished + 7 * 86400 + 1, None, |_| false)?.0,
+            1
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM remote_calls WHERE id=?1",
+                [retention_id.to_string()],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM remote_calls WHERE id=?1",
+                [call.id.to_string()],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+
         assert!(
             c.execute(
                 "UPDATE devices SET account_id=?1 WHERE id=?2",
@@ -630,6 +672,7 @@ mod postgres_tests {
                 .as_deref(),
             Some("peer-alias")
         );
+        cluster::exercise_call_retention(&cfg, &a_relay, &b_relay, owner, shared)?;
         assert!(b_relay.tenant_revoke_owner(owner, shared, "{}")?);
         assert_eq!(
             a_relay.tenant_device_revoked(owner, shared, &[4; 32])?,

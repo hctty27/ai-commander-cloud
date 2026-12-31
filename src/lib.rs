@@ -2,12 +2,15 @@ mod account_auth;
 mod account_http;
 mod account_mail;
 mod call_results;
+mod call_retention;
 pub mod calls;
 mod cimd;
 pub mod cluster_operator;
 pub mod db;
 mod device_binding;
 mod device_groups;
+#[allow(dead_code)]
+mod device_memory;
 mod ingress;
 pub mod named_server;
 mod oauth_db;

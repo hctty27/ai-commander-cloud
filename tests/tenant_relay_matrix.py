@@ -134,6 +134,53 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
+            if memory_fixture:
+                def memory(token, device, query=None, space=None):
+                    args={'deviceId':device}
+                    if query is not None:args['query']=query
+                    if space is not None:args['spaceId']=space
+                    result=tool(token,'get_device_memory',args)
+                    if result.get('isError',False):return None
+                    return json.loads(message(result))
+                def switch(headers,enabled):
+                    st,value,_=req('/account/device-memory',headers=headers);assert st==200
+                    st,result,_=req('/account/device-memory',obj={'revision':value['revision'],'enabled':enabled},headers=headers);assert st==200
+                    return result['revision']
+                def save_memory(token,device,title,content,probe=None,space=None):
+                    before=memory(token,device,'',space)
+                    entry={'title':title,'content':content}
+                    if probe is not None:entry['probe_path']=str(probe)
+                    args={'deviceId':device,'settings_revision':before['settings']['revision'],'revision':before['revision'],'entries':[entry]}
+                    if space is not None:args['spaceId']=space
+                    return tool(token,'update_device_memory',args)
+                def wait_memory_state(token,device,title,state,space=None):
+                    deadline=time.monotonic()+12
+                    while time.monotonic()<deadline:
+                        current=memory(token,device,title,space)
+                        if current and current['entries'] and current['entries'][0]['check_state']==state:return current
+                        time.sleep(.25)
+                    raise AssertionError('device memory metadata state not reached: '+state)
+                check('device memory is initially disabled without provisioning any notes',
+                    req('/account/device-memory',headers=Aheaders)[1]['enabled'] is False and memory(A2,a) is None)
+                assert req('/account/device-memory',obj={'revision':0,'enabled':True},headers={**Aheaders,'X-AIC-CSRF':'invalid'})[0]==401
+                assert switch(Aheaders,True)==1 and switch(Bheaders,True)==1
+                check('different account cannot obtain device memory by guessed UUID',memory(Btoken,a) is None)
+                probe=ar/'synthetic-memory-object'
+                probe.write_text('fixture metadata only')
+                before_usage=json.loads(message(tool(A2,'get_monthly_usage')))['used']
+                check('owner can save personal memory for exact device',not save_memory(A2,a,'Owner personal note','private-owner-fixture',probe).get('isError',False))
+                check('brief returns note without full entries', 'private-owner-fixture' in memory(A2,a)['summary'] and not memory(A2,a)['entries'])
+                verified=wait_memory_state(A2,a,'Owner personal note','verified')
+                check('actual native metadata-only check verified object without charging usage',verified['entries'][0]['checked'] is not None and json.loads(message(tool(A2,'get_monthly_usage')))['used']==before_usage)
+                probe.write_text('changed synthetic fixture length')
+                check('browser can schedule a current registered metadata probe',req('/device-memory/'+a+'/verify',obj={'settings_revision':verified['settings']['revision']},headers=Aheaders)[0]==200)
+                changed=wait_memory_state(A2,a,'Owner personal note','changed')
+                check('changed object suppresses old note body in brief', 'private-owner-fixture' not in changed['summary'] and 'private-owner-fixture' in changed['entries'][0]['content'])
+                switch(Aheaders,False)
+                check('switch off denies MCP but retains browser-managed note', memory(A2,a) is None and req('/device-memory/'+a,headers=Aheaders)[1]['entries'][0]['title']=='Owner personal note')
+                switch(Aheaders,True)
+                check('switch on restores same personal note',memory(A2,a,'Owner personal note')['entries'][0]['content']=='private-owner-fixture')
             if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
                 from pathlib import Path
                 stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()
@@ -446,6 +493,19 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('real member OAuth family can read through actual delegated native WSS',not result.get('isError',False) and sa in message(result))
                 exact=unpack_shared(Btoken,tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))
                 check('real member exact device UUID uses same delegated authorization',not exact.get('isError',False) and sa in message(exact))
+                if memory_fixture:
+                    check('shared member starts with its own empty memory, not owner notes',
+                        memory(Btoken,a,'',first[0])['entries']==[])
+                    member_usage=json.loads(message(tool(Btoken,'get_monthly_usage')))['used']
+                    assert not save_memory(Btoken,a,'Member private note','private-member-fixture',probe=ar/'proof.txt',space=first[0]).get('isError',False)
+                    check('actual shared metadata probe stays private and non-metered',
+                          wait_memory_state(Btoken,a,'Member private note','verified',first[0])['entries'][0]['checked'] is not None
+                          and json.loads(message(tool(Btoken,'get_monthly_usage')))['used']==member_usage)
+                    check('same shared device has completely isolated private memory',
+                        'private-member-fixture' in memory(Btoken,a,space=first[0])['summary']
+                        and 'private-member-fixture' not in str(memory(A2,a,''))
+                        and 'private-owner-fixture' not in str(memory(Btoken,a,'',first[0])))
+
                 def scoped(space,name,args=None,token=None):
                     return tool(Btoken if token is None else token,name,{'deviceId':a,'space_id':space,**(args or {})})
                 def good(space,name,args=None,token=None):
@@ -929,6 +989,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                     a not in listing(Btoken) and b in listing(Btoken) and a in listing(A2) and
                     tool(Btoken,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}).get('isError',False) and
                     sa in message(complete(A2,tool(A2,'read_file',{'deviceId':a,'path':str(ar/'proof.txt')}))))
+                if memory_fixture:
+                    check('shared revocation denies new MCP memory reads even with retained notes',memory(Btoken,a) is None and memory(Btoken,a,space=second[0]) is None)
+                    retained=req('/device-memory/'+a,headers=Bheaders)
+                    check('former member may manage only their own retained note in browser',retained[0]==200 and 'private-member-fixture' in str(retained[1]) and 'private-owner-fixture' not in str(retained[1]))
+                    st,_,_=req('/device-memory/'+a+'/delete',obj={'settings_revision':retained[1]['settings']['revision'],'revision':retained[1]['revision'],'clear':True},headers=Bheaders)
+                    assert st==200 and not req('/device-memory/'+a,headers=Bheaders)[1]['entries']
                 check('device-share withdrawal denies remaining streaming continuation',
                     unpack_shared(Btoken,scoped(second[0],'read_file',stream_args|{'cursor':sibling_cursor})).get('isError',False))
                 def revoked_local():

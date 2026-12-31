@@ -48,6 +48,26 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         listing(r,member)[device]["ownership"]=="shared"
         and listing(r,member)[device]["shared_spaces"][0]["id"]==first[0]
         and "group_id" not in listing(r,member)[device] for r in (req,peer_req)))
+    memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
+    if memory_fixture:
+        def mread(request,token,scope=None):
+            args={'deviceId':device,'query':''}
+            if scope:args['spaceId']=scope
+            value=rpc(request,token,'get_device_memory',args)
+            return None if value.get('isError') else json.loads(value['content'][0]['text'])
+        for request,headers in ((req,ah),(peer_req,bh)):
+            st,settings,_=request('/account/device-memory',headers=headers);assert st==200
+            if not settings['enabled']:assert request('/account/device-memory',obj={'revision':settings['revision'],'enabled':True},headers=headers)[0]==200
+        def msave(request,token,scope,title,content,expected=None):
+            old=mread(request,token,scope) if expected is None else expected
+            args={'deviceId':device,'settings_revision':old['settings']['revision'],'revision':old['revision'],'entries':[{'title':title,'content':content}]}
+            if scope:args['spaceId']=scope
+            return rpc(request,token,'update_device_memory',args)
+        old=mread(req,member,first[0])
+        assert not msave(peer_req,member,first[0],'Cluster member note','member-private-context',old).get('isError')
+        check('cross-node stale memory revision cannot overwrite the other node',msave(req,member,first[0],'stale edit','must not persist',old).get('isError'))
+        assert not msave(req,owner,None,'Cluster owner note','owner-private-context').get('isError')
+        check('real PG cluster shares storage for same account only',all('member-private-context' in mread(r,member,first[0])['summary'] and 'owner-private-context' not in str(mread(r,member,first[0])) and 'member-private-context' not in str(mread(r,owner)) for r in (req,peer_req)))
     if handoff is not None:
         handoff()
         wait(lambda:device in listing(req,member) and device in listing(peer_req,member))
@@ -109,6 +129,8 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check("peer revocation suppresses active shared foreground result",revoked.get("isError",False))
     wait(lambda:not alive(first_pid))
     check("peer revocation stops first native process and preserves sibling",not alive(first_pid) and alive(second_pid))
+    if memory_fixture:
+        check('revoked cluster share immediately fences private memory access on both nodes',mread(req,member,first[0]) is None and mread(peer_req,member,first[0]) is None and 'member-private-context' in mread(peer_req,member,second[0])['summary'])
     check("peer removal immediately fences exact former share, sibling remains",
           call(req,member,"read_file",args).get("isError",False)
           and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":second[0]}))
@@ -151,6 +173,9 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
     assert req(third[2]+"/cancel",obj={"device_id":device,"share_epoch":third[3]},headers=ah)[0]==200
     wait(lambda:not alive(third_pid))
     check("share withdrawal stops exact remaining sibling native process",not alive(third_pid))
+    if memory_fixture:
+        check('last shared grant withdrawn: both nodes deny MCP memory and owner retains independent notes',
+              mread(req,member) is None and mread(peer_req,member) is None and 'owner-private-context' in mread(req,owner)['summary'])
     check("shared device disappears on both nodes after withdrawal, owner stays authorized",
           device not in listing(req,member) and device not in listing(peer_req,member)
           and marker in json.dumps(call(peer_req,owner,"read_file",{"deviceId":device,"path":str(path)})))

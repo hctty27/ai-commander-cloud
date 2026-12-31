@@ -1,0 +1,827 @@
+//! Private knowledge, independent of device identity and executable authority.
+//! API callers must authenticate current account/device access BEFORE entering
+//! this store and hold its transaction through result assembly.
+use crate::{
+    account_auth::AccountId,
+    storage::{Connection, OptionalExtension, params},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub(crate) const SCHEMA: &str = include_str!("storage/sql/device_memory.sql");
+const PAGE: i64 = 32;
+const SUMMARY_CHARS: usize = 1600;
+const PROBE_INTERVAL: i64 = 1800;
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub enabled: bool,
+    pub entitled: bool,
+    pub revision: i64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            entitled: true,
+            revision: 0,
+        }
+    }
+}
+impl Settings {
+    pub(crate) fn active(&self) -> bool {
+        self.enabled && self.entitled
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub id: Uuid,
+    pub title: String,
+    pub content: String,
+    pub check_state: String,
+    pub probe_path: Option<String>,
+    pub checked: Option<i64>,
+    pub updated: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Edit {
+    /// Omit for a new entry; an explicit ID must already belong to this collection.
+    pub id: Option<Uuid>,
+    pub title: String,
+    pub content: String,
+    pub probe_path: Option<String>,
+}
+impl Edit {
+    fn valid(&self) -> bool {
+        let title = self.title.trim();
+        // Transport bounds, not a cap on collection size or retention. Reject
+        // malformed text rather than silently truncating the stored content.
+        !title.is_empty()
+            && !title.chars().any(char::is_control)
+            && title.len() <= 512
+            && !self.content.trim().is_empty()
+            && !self.content.contains('\0')
+            && self.content.len() <= 64 * 1024
+            && self.id.is_none_or(|id| !id.is_nil())
+            && self.probe_path.as_deref().is_none_or(valid_probe_path)
+    }
+}
+
+/// Only an absolute local filesystem object. No glob, URL, UNC/network
+/// share, command or parent traversal is accepted for unattended probing.
+pub(crate) fn valid_probe_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let unix = path.starts_with('/') && !path.starts_with("//");
+    let windows =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    (unix || windows)
+        && path.len() <= 4096
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?'))
+        && !path.split(['/', '\\']).any(|part| part == "..")
+}
+#[derive(Clone, Debug)]
+pub(crate) struct DueProbe {
+    pub account: AccountId,
+    pub device: Uuid,
+    pub id: Uuid,
+    pub path: String,
+    pub client: String,
+    pub family: Uuid,
+    pub space: Option<Uuid>,
+    pub settings_revision: i64,
+    pub due: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Metadata {
+    schema: String,
+    state: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    modified: Option<String>,
+}
+impl Metadata {
+    pub(crate) fn parse(value: Value) -> Option<Self> {
+        let m: Self = serde_json::from_value(value).ok()?;
+        let valid = m.schema == "memory_metadata_v1"
+            && match m.state.as_str() {
+                "missing" => m.kind.is_none() && m.size.is_none() && m.modified.is_none(),
+                "present" => {
+                    matches!(m.kind.as_deref(), Some("file" | "directory" | "other"))
+                        && (m.kind.as_deref() == Some("file")) == m.size.is_some()
+                        && m.modified.as_ref().is_some_and(|stamp| {
+                            stamp.len() < 64 && chrono::DateTime::parse_from_rfc3339(stamp).is_ok()
+                        })
+                }
+                _ => false,
+            };
+        valid.then_some(m)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct View {
+    pub revision: i64,
+    pub settings: Settings,
+    pub summary: String,
+    pub entries: Vec<Entry>,
+    pub next_offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Change {
+    Updated { revision: i64 },
+    Conflict,
+    Disabled,
+    Missing,
+}
+
+pub(crate) struct Store<'a> {
+    conn: &'a Connection,
+}
+impl<'a> Store<'a> {
+    pub(crate) fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    pub(crate) fn settings(&self, account: AccountId) -> Result<Settings> {
+        // In PG the caller's transaction holds this lock until the exact
+        // read or mutation has committed; a toggle cannot pass it mid-call.
+        let sql = if self.conn.is_postgres() {
+            "SELECT enabled,entitled,revision FROM device_memory_settings WHERE account_id=?1 FOR SHARE"
+        } else {
+            "SELECT enabled,entitled,revision FROM device_memory_settings WHERE account_id=?1"
+        };
+        Ok(self
+            .conn
+            .query_row(sql, [account.db()], |r| {
+                Ok(Settings {
+                    enabled: r.get::<_, i64>(0)? == 1,
+                    entitled: r.get::<_, i64>(1)? == 1,
+                    revision: r.get(2)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Browser account setting, never an MCP route and never accepts an
+    /// entitlement input. Revision changes even on a deliberate re-toggle.
+    pub(crate) fn set_enabled(
+        &self,
+        account: AccountId,
+        expected: i64,
+        enabled: bool,
+    ) -> Result<Change> {
+        ensure!(
+            expected >= 0 && expected < i64::MAX,
+            "invalid settings revision"
+        );
+        if expected == 0
+            && self.conn.execute(
+                "INSERT INTO device_memory_settings(account_id,enabled,entitled,revision)
+             VALUES(?1,?2,1,1) ON CONFLICT(account_id) DO NOTHING",
+                params![account.db(), i64::from(enabled)],
+            )? == 1
+        {
+            return Ok(Change::Updated { revision: 1 });
+        }
+        let n = self.conn.execute(
+            "UPDATE device_memory_settings SET enabled=?2,revision=revision+1 WHERE account_id=?1 AND revision=?3 AND (entitled=1 OR ?2=0)",
+            params![account.db(), i64::from(enabled), expected],
+        )?;
+        Ok(if n == 1 {
+            Change::Updated {
+                revision: expected + 1,
+            }
+        } else {
+            Change::Conflict
+        })
+    }
+
+    // Account-private management index, including removed devices. Return no
+    // device or peer metadata: the label is the actor's own saved entry.
+    pub(crate) fn collections(
+        &self,
+        account: AccountId,
+        after: Option<Uuid>,
+    ) -> Result<Vec<(Uuid, String)>> {
+        let mut statement=self.conn.prepare(
+            "SELECT c.device_id, (SELECT e.title FROM device_memory_entries e WHERE e.account_id=c.account_id AND e.device_id=c.device_id ORDER BY e.updated DESC,e.id LIMIT 1)
+             FROM device_memory_collections c WHERE c.account_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR c.device_id>?2) AND EXISTS(SELECT 1 FROM device_memory_entries e WHERE e.account_id=c.account_id AND e.device_id=c.device_id) ORDER BY c.device_id LIMIT 33")?;
+        statement
+            .query_map(params![account.db(), after.map(|id| id.to_string())], |r| {
+                Ok((Uuid::parse_str(&r.get::<_, String>(0)?)?, r.get(1)?))
+            })?
+            .collect()
+    }
+
+    /// Future billing/admin integration calls this server-only operation;
+    /// user/browser/MCP inputs never set entitlement. Fences old claims
+    /// even when a subscription expires and is later restored.
+    #[allow(dead_code)]
+    pub(crate) fn set_entitled(&self, account: AccountId, entitled: bool) -> Result<()> {
+        self.conn.execute("INSERT INTO device_memory_settings(account_id,enabled,entitled,revision) VALUES(?1,0,?2,1)
+         ON CONFLICT(account_id) DO UPDATE SET entitled=excluded.entitled,revision=device_memory_settings.revision+1
+         WHERE device_memory_settings.entitled<>excluded.entitled",
+         params![account.db(),i64::from(entitled)])?;
+        Ok(())
+    }
+
+    pub(crate) fn has_collection(&self, account: AccountId, device: Uuid) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_memory_collections WHERE account_id=?1 AND device_id=?2)",
+            params![account.db(),device.to_string()], |r| r.get(0))
+    }
+
+    fn revision(&self, account: AccountId, device: Uuid) -> Result<i64> {
+        let sql = if self.conn.is_postgres() {
+            "SELECT revision FROM device_memory_collections WHERE account_id=?1 AND device_id=?2 FOR SHARE"
+        } else {
+            "SELECT revision FROM device_memory_collections WHERE account_id=?1 AND device_id=?2"
+        };
+        Ok(self
+            .conn
+            .query_row(sql, params![account.db(), device.to_string()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    fn entries(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Entry>> {
+        let pattern = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut statement = self.conn.prepare(
+            "SELECT id,title,content,check_state,checked,updated,probe_path FROM device_memory_entries
+             WHERE account_id=?1 AND device_id=?2
+             AND (LOWER(title) LIKE LOWER(?3) ESCAPE '\\' OR LOWER(content) LIKE LOWER(?3) ESCAPE '\\')
+             ORDER BY updated DESC,id LIMIT ?4 OFFSET ?5"
+        )?;
+        statement
+            .query_map(
+                params![account.db(), device.to_string(), pattern, limit, offset],
+                |r| {
+                    Ok(Entry {
+                        id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                        title: r.get(1)?,
+                        content: r.get(2)?,
+                        check_state: r.get(3)?,
+                        checked: r.get(4)?,
+                        updated: r.get(5)?,
+                        probe_path: r.get(6)?,
+                    })
+                },
+            )?
+            .collect()
+    }
+
+    pub(crate) fn view(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        query: Option<&str>,
+        offset: i64,
+        browser: bool,
+    ) -> Result<Option<View>> {
+        ensure!(
+            offset >= 0 && offset <= i64::MAX - PAGE,
+            "invalid page offset"
+        );
+        let settings = self.settings(account)?;
+        if !browser && !settings.active() {
+            return Ok(None);
+        }
+        let revision = self.revision(account, device)?;
+        let mut recent = self.entries(account, device, "", 0, 8)?;
+        for entry in &mut recent {
+            project_staleness(entry);
+        }
+        let mut summary = String::new();
+        for entry in &recent {
+            // This is a knowledge index, not evidence that a fact is current.
+            let detail = if entry.check_state == "changed" {
+                "[linked object changed; verify before using this note]".to_owned()
+            } else {
+                entry
+                    .content
+                    .replace('\n', " ")
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
+            };
+            let line = format!(
+                "{} [object: {}]: {}\n",
+                entry.title, entry.check_state, detail
+            );
+            let remaining = SUMMARY_CHARS.saturating_sub(summary.chars().count());
+            if remaining == 0 {
+                break;
+            }
+            summary.extend(line.chars().take(remaining));
+        }
+        let mut entries = if browser || query.is_some() {
+            self.entries(account, device, query.unwrap_or(""), offset, PAGE + 1)?
+        } else {
+            vec![]
+        };
+        for entry in &mut entries {
+            project_staleness(entry);
+        }
+        let n = entries.len();
+        let mut bytes = 0usize;
+        let emitted = entries
+            .iter()
+            .take(PAGE as usize)
+            .take_while(|e| {
+                bytes += e.title.len() + e.content.len() + 256;
+                bytes <= 256 * 1024
+            })
+            .count();
+        let next_offset = (emitted < n).then_some(offset + emitted as i64);
+        entries.truncate(emitted);
+        Ok(Some(View {
+            revision,
+            settings,
+            summary,
+            entries,
+            next_offset,
+        }))
+    }
+
+    fn advance(&self, account: AccountId, device: Uuid, expected: i64, now: i64) -> Result<bool> {
+        ensure!(
+            expected >= 0 && expected < i64::MAX,
+            "invalid collection revision"
+        );
+        if expected == 0 {
+            Ok(self.conn.execute(
+                "INSERT INTO device_memory_collections(account_id,device_id,revision,updated) VALUES(?1,?2,1,?3) ON CONFLICT(account_id,device_id) DO NOTHING",
+                params![account.db(),device.to_string(),now])?==1)
+        } else {
+            Ok(self.conn.execute(
+                "UPDATE device_memory_collections SET revision=revision+1,updated=?3 WHERE account_id=?1 AND device_id=?2 AND revision=?4",
+                params![account.db(),device.to_string(),now,expected])?==1)
+        }
+    }
+
+    fn permit(&self, account: AccountId, expected: i64, browser: bool) -> Result<Option<Change>> {
+        if browser {
+            self.conn.execute(
+                "INSERT INTO device_memory_settings(account_id,enabled,entitled,revision) VALUES(?1,0,1,0) ON CONFLICT(account_id) DO NOTHING",
+                [account.db()])?;
+        }
+        let settings = self.settings(account)?;
+        if !browser && !settings.active() {
+            return Ok(Some(Change::Disabled));
+        }
+        Ok((settings.revision != expected).then_some(Change::Conflict))
+    }
+
+    pub(crate) fn update(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        settings: i64,
+        expected: i64,
+        edits: &[Edit],
+        browser: bool,
+        now: i64,
+    ) -> Result<Change> {
+        ensure!(
+            !device.is_nil()
+                && !edits.is_empty()
+                && edits.len() <= 32
+                && edits.iter().all(Edit::valid),
+            "invalid memory edit"
+        );
+        let mut ids = std::collections::HashSet::new();
+        ensure!(
+            edits.iter().filter_map(|e| e.id).all(|id| ids.insert(id)),
+            "duplicate memory item"
+        );
+        if let Some(failure) = self.permit(account, settings, browser)? {
+            return Ok(failure);
+        }
+        // Validate all edits before advancing CAS. Callers must use a single
+        // transaction; an error rolls back the full batch.
+        for id in ids {
+            if !self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_memory_entries WHERE account_id=?1 AND device_id=?2 AND id=?3)",
+                params![account.db(),device.to_string(),id.to_string()],|r|r.get::<_,bool>(0))? {
+                return Ok(Change::Missing);
+            }
+        }
+        if !self.advance(account, device, expected, now)? {
+            return Ok(Change::Conflict);
+        }
+        for entry in edits {
+            if let Some(id) = entry.id {
+                ensure!(self.conn.execute(
+                     "UPDATE device_memory_entries SET title=?4,content=?5,probe_json=NULL,
+                       probe_client=CASE WHEN probe_path=?7 THEN probe_client ELSE NULL END,
+                       probe_family=CASE WHEN probe_path=?7 THEN probe_family ELSE NULL END,
+                       probe_space=CASE WHEN probe_path=?7 THEN probe_space ELSE NULL END,
+                       probe_path=?7,probe_due=?6,probe_claim=NULL,check_state='unverified',checked=NULL,updated=?6 WHERE account_id=?1 AND device_id=?2 AND id=?3",
+                    params![account.db(),device.to_string(),id.to_string(),entry.title.trim(),entry.content,now,entry.probe_path])?==1,
+                    "memory edit lost exact row");
+            } else {
+                ensure!(self.conn.execute(
+                     "INSERT INTO device_memory_entries(account_id,device_id,id,title,content,updated,probe_path,probe_due) VALUES(?1,?2,?3,?4,?5,?6,?7,?6)",
+                    params![account.db(),device.to_string(),Uuid::new_v4().to_string(),entry.title.trim(),entry.content,now,entry.probe_path])?==1,
+                    "memory insert failed");
+            }
+        }
+        Ok(Change::Updated {
+            revision: expected + 1,
+        })
+    }
+
+    // A background check always uses a real, currently authorized caller;
+    // the tuple is not a credential and cannot create/renew authorization.
+    // A new authorized AI reading memory can adopt registered probe entries.
+    pub(crate) fn bind_probes(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        grant: &crate::oauth_issuer::TransferGrant,
+        space: Option<Uuid>,
+        now: i64,
+    ) -> Result<()> {
+        if !self.settings(account)?.active() {
+            return Ok(());
+        }
+        ensure!(account == grant.account, "probe account mismatch");
+        // Lock order matches view/edit (settings, collection, entry), so
+        // moving between AI clients cannot invert PG row locks.
+        self.revision(account, device)?;
+        self.conn.execute(
+            "UPDATE device_memory_entries SET probe_client=?3,probe_family=?4,probe_space=?5,probe_due=COALESCE(probe_due,?6),probe_claim=NULL
+             WHERE account_id=?1 AND device_id=?2 AND probe_path IS NOT NULL
+               AND (probe_claim IS NULL OR probe_due<=?6)
+               AND (COALESCE(probe_client,'')<>?3 OR COALESCE(probe_family,'')<>?4
+                   OR COALESCE(probe_space,'')<>COALESCE(CAST(?5 AS TEXT),''))",
+            params![account.db(),device.to_string(),grant.client_id,grant.family.to_string(),space.map(|id|id.to_string()),now])?;
+        Ok(())
+    }
+    // Only server maintenance calls this; no user-facing query reads other
+    // accounts or note contents. An actual probe must separately validate
+    // exact actor and device authority, and claim its current settings epoch.
+    pub(crate) fn due(&self, device: Uuid, now: i64) -> Result<Vec<DueProbe>> {
+        let mut q=self.conn.prepare(
+            "SELECT e.account_id,e.id,e.probe_path,e.probe_client,e.probe_family,e.probe_space,s.revision,e.probe_due
+               FROM device_memory_entries e JOIN device_memory_settings s ON s.account_id=e.account_id
+               WHERE e.device_id=?1 AND e.probe_path IS NOT NULL AND e.probe_client IS NOT NULL AND e.probe_family IS NOT NULL AND e.probe_due<=?2
+                 AND s.enabled=1 AND s.entitled=1 ORDER BY e.probe_due,e.account_id,e.id LIMIT 8")?;
+        q.query_map(params![device.to_string(), now], |r| {
+            let path: String = r.get(2)?;
+            ensure!(valid_probe_path(&path), "invalid registered path");
+            Ok(DueProbe {
+                account: AccountId::from_db(&r.get::<_, String>(0)?)?,
+                device,
+                id: Uuid::parse_str(&r.get::<_, String>(1)?)?,
+                path,
+                client: r.get(3)?,
+                family: Uuid::parse_str(&r.get::<_, String>(4)?)?,
+                space: r
+                    .get::<_, Option<String>>(5)?
+                    .map(|s| Uuid::parse_str(&s))
+                    .transpose()?,
+                settings_revision: r.get(6)?,
+                due: r.get(7)?,
+            })
+        })?
+        .collect()
+    }
+    pub(crate) fn claim(&self, p: &DueProbe, now: i64) -> Result<Option<Uuid>> {
+        if self
+            .permit(p.account, p.settings_revision, false)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4();
+        let n=self.conn.execute(
+            "UPDATE device_memory_entries SET probe_claim=?4,probe_due=?5 WHERE account_id=?1 AND device_id=?2 AND id=?3
+               AND probe_path=?6 AND probe_client=?7 AND probe_family=?8 AND probe_due=?9
+               AND (probe_space=?10 OR (probe_space IS NULL AND CAST(?10 AS TEXT) IS NULL))",
+            params![p.account.db(),p.device.to_string(),p.id.to_string(),id.to_string(),now+PROBE_INTERVAL,p.path,p.client,p.family.to_string(),p.due,p.space.map(|id|id.to_string())])?;
+        Ok((n == 1).then_some(id))
+    }
+    pub(crate) fn finish_probe(
+        &self,
+        p: &DueProbe,
+        claim: Uuid,
+        observation: Option<Metadata>,
+        now: i64,
+    ) -> Result<bool> {
+        if self
+            .permit(p.account, p.settings_revision, false)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // Hold collection before entry, matching edit/delete order.
+        let revision = self.revision(p.account, p.device)?;
+        let previous=self.conn.query_row(
+            "SELECT probe_json,check_state FROM device_memory_entries WHERE account_id=?1 AND device_id=?2 AND id=?3 AND probe_claim=?4",
+            params![p.account.db(),p.device.to_string(),p.id.to_string(),claim.to_string()],
+            |r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let Some((baseline, state)) = previous else {
+            return Ok(false);
+        };
+        let (baseline_new, next_state) = match observation {
+            None => (baseline.clone(), "unknown"),
+            Some(meta) if meta.state == "missing" => (baseline.clone(), "changed"),
+            Some(meta) => {
+                let current = serde_json::to_string(&meta)?;
+                match &baseline {
+                    None => (Some(current), "verified"),
+                    Some(old) if old == &current => (baseline.clone(), "verified"),
+                    _ => (baseline.clone(), "changed"),
+                }
+            }
+        };
+        // Expose only object verification status, not nested file content or
+        // arbitrary result fields. Failed check does not replace baseline.
+        if state != next_state || baseline != baseline_new {
+            if !self.advance(p.account, p.device, revision, now)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.conn.execute("UPDATE device_memory_entries SET probe_json=?5,check_state=?6,checked=?7,probe_claim=NULL
+          WHERE account_id=?1 AND device_id=?2 AND id=?3 AND probe_claim=?4",
+          params![p.account.db(),p.device.to_string(),p.id.to_string(),claim.to_string(),baseline_new,next_state,now])?==1)
+    }
+    pub(crate) fn reschedule(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        expected: i64,
+        now: i64,
+    ) -> Result<bool> {
+        if self.permit(account, expected, false)?.is_some() {
+            return Ok(false);
+        }
+        let cooldown = if cfg!(debug_assertions)
+            && std::env::var("AIC_NAMED_HTTPS_MODE").as_deref() == Ok("fixture")
+            && std::env::var("AIC_TEST_DEVICE_MEMORY").as_deref() == Ok("1")
+        {
+            0
+        } else {
+            60
+        };
+        self.conn.execute("UPDATE device_memory_entries SET probe_due=?3 WHERE account_id=?1 AND device_id=?2 AND probe_path IS NOT NULL AND probe_claim IS NULL AND (checked IS NULL OR checked<=?4)",
+        params![account.db(),device.to_string(),now,now-cooldown])?;
+        Ok(true)
+    }
+    pub(crate) fn defer_unavailable(&self, p: &DueProbe, now: i64) -> Result<()> {
+        // Rejected grant/route: no device I/O, no memory disclosure. Postpone
+        // this exact due record so an offline/revoked entry cannot starve
+        // other authorized accounts or paths. No status or content mutation.
+        self.conn.execute("UPDATE device_memory_entries SET probe_due=?4,probe_claim=NULL WHERE account_id=?1 AND device_id=?2 AND id=?3 AND probe_due=?5
+              AND probe_path=?6 AND probe_client=?7 AND probe_family=?8
+              AND EXISTS(SELECT 1 FROM device_memory_settings s WHERE s.account_id=?1 AND s.enabled=1 AND s.entitled=1 AND s.revision=?9)",
+            params![p.account.db(),p.device.to_string(),p.id.to_string(),now+PROBE_INTERVAL,p.due,p.path,p.client,p.family.to_string(),p.settings_revision])?;
+        Ok(())
+    }
+
+    /// Clear is deliberate and keeps the revision row; no stale resurrection.
+    pub(crate) fn delete(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        settings: i64,
+        expected: i64,
+        id: Option<Uuid>,
+        browser: bool,
+        now: i64,
+    ) -> Result<Change> {
+        if let Some(failure) = self.permit(account, settings, browser)? {
+            return Ok(failure);
+        }
+        if let Some(id) = id {
+            if !self.conn.query_row("SELECT EXISTS(SELECT 1 FROM device_memory_entries WHERE account_id=?1 AND device_id=?2 AND id=?3)",
+                params![account.db(),device.to_string(),id.to_string()],|r|r.get::<_,bool>(0))? {return Ok(Change::Missing);}
+        }
+        if !self.advance(account, device, expected, now)? {
+            return Ok(Change::Conflict);
+        }
+        self.conn.execute(
+            "DELETE FROM device_memory_entries WHERE account_id=?1 AND device_id=?2 AND (CAST(?3 AS TEXT) IS NULL OR id=?3)",
+            params![account.db(),device.to_string(),id.map(|id|id.to_string())])?;
+        Ok(Change::Updated {
+            revision: expected + 1,
+        })
+    }
+}
+
+fn project_staleness(entry: &mut Entry) {
+    if entry.check_state == "verified"
+        && entry.checked.is_none_or(|checked| {
+            chrono::Utc::now().timestamp().saturating_sub(checked) > 2 * PROBE_INTERVAL
+        })
+    {
+        entry.check_state = "unknown".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn metadata_probe_epoch_and_changes_are_fenced() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
+        db.execute_batch(SCHEMA)?;
+        let account = AccountId::new();
+        let other = AccountId::new();
+        let device = Uuid::new_v4();
+        for a in [account, other] {
+            db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [a.db()])?;
+        }
+        let store = Store::new(&db);
+        let now = chrono::Utc::now().timestamp();
+        store.set_enabled(account, 0, true)?;
+        store.set_enabled(other, 0, true)?;
+        let edits = [Edit {
+            id: None,
+            title: "project".into(),
+            content: "server path".into(),
+            probe_path: Some("/srv/project".into()),
+        }];
+        assert_eq!(
+            store.update(account, device, 1, 0, &edits, false, now)?,
+            Change::Updated { revision: 1 }
+        );
+        let grant = crate::oauth_issuer::TransferGrant {
+            account,
+            client_id: "test-client".into(),
+            family: Uuid::new_v4(),
+        };
+        store.bind_probes(account, device, &grant, None, now)?;
+        let due = store.due(device, now)?;
+        assert_eq!(due.len(), 1);
+        let p = &due[0];
+        assert_eq!(p.account, account);
+        let claim = store.claim(p, now)?.unwrap();
+        assert!(store.claim(p, now)?.is_none());
+        let present=Metadata::parse(serde_json::json!({"schema":"memory_metadata_v1","state":"present","kind":"directory","size":null,"modified":"2026-12-31T00:00:00Z"})).unwrap();
+        assert!(store.finish_probe(p, claim, Some(present.clone()), now)?);
+        let v = store
+            .view(account, device, Some("project"), 0, false)?
+            .unwrap();
+        assert_eq!(v.entries[0].check_state, "verified");
+        assert!(
+            store
+                .view(other, device, Some("project"), 0, false)?
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let next = store.due(device, now + PROBE_INTERVAL)?;
+        let p = &next[0];
+        let claim = store.claim(p, now + PROBE_INTERVAL)?.unwrap();
+        assert!(store.finish_probe(p, claim, None, now + PROBE_INTERVAL)?);
+        let v = store
+            .view(account, device, Some("project"), 0, false)?
+            .unwrap();
+        assert_eq!(v.entries[0].check_state, "unknown");
+        let next = store.due(device, now + 2 * PROBE_INTERVAL)?;
+        let p = &next[0];
+        let claim = store.claim(p, now + 2 * PROBE_INTERVAL)?.unwrap();
+        let missing =
+            Metadata::parse(serde_json::json!({"schema":"memory_metadata_v1","state":"missing"}))
+                .unwrap();
+        assert!(store.finish_probe(p, claim, Some(missing), now + 2 * PROBE_INTERVAL)?);
+        let v = store
+            .view(account, device, Some("project"), 0, false)?
+            .unwrap();
+        assert_eq!(v.entries[0].check_state, "changed");
+        assert!(!v.summary.contains("server path"));
+        let next = store.due(device, now + 3 * PROBE_INTERVAL)?;
+        let p = &next[0];
+        let claim = store.claim(p, now + 3 * PROBE_INTERVAL)?.unwrap();
+        store.set_enabled(account, 1, false)?;
+        assert!(store.due(device, now + 4 * PROBE_INTERVAL)?.is_empty());
+        assert!(!store.finish_probe(p, claim, Some(present.clone()), now + 3 * PROBE_INTERVAL)?);
+        store.set_enabled(account, 2, true)?;
+        assert!(!store.finish_probe(p, claim, Some(present), now + 3 * PROBE_INTERVAL)?);
+        let v = store
+            .view(account, device, Some("project"), 0, false)?
+            .unwrap();
+        store.delete(
+            account,
+            device,
+            3,
+            v.revision,
+            None,
+            true,
+            now + 3 * PROBE_INTERVAL,
+        )?;
+        assert!(store.due(device, now + 10 * PROBE_INTERVAL)?.is_empty());
+        for invalid in [
+            "./x",
+            "https://example.org",
+            "/x/../y",
+            "//server/path",
+            "C:relative",
+            "/wild*",
+        ] {
+            assert!(!valid_probe_path(invalid));
+        }
+        for valid in ["/srv/project", "C:\\Users\\Me\\project"] {
+            assert!(valid_probe_path(valid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_memory_switch_revision_and_deletion() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
+        db.execute_batch(SCHEMA)?;
+        let a = AccountId::new();
+        let b = AccountId::new();
+        let d = Uuid::new_v4();
+        for account in [a, b] {
+            db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [account.db()])?;
+        }
+        let store = Store::new(&db);
+        assert!(store.view(a, d, None, 0, false)?.is_none());
+        assert_eq!(
+            store.set_enabled(a, 0, true)?,
+            Change::Updated { revision: 1 }
+        );
+        let edits = [Edit {
+            id: None,
+            title: "项目地址".into(),
+            content: "/srv/app".into(),
+            probe_path: None,
+        }];
+        assert_eq!(
+            store.update(a, d, 1, 0, &edits, false, 1)?,
+            Change::Updated { revision: 1 }
+        );
+        assert_eq!(
+            store.update(a, d, 1, 0, &edits, false, 2)?,
+            Change::Conflict
+        );
+        let v = store.view(a, d, Some("项目"), 0, false)?.unwrap();
+        assert_eq!(v.entries.len(), 1);
+        assert!(v.summary.contains("/srv/app"));
+        assert_eq!(store.view(b, d, None, 0, true)?.unwrap().revision, 0);
+        assert!(store.view(b, d, None, 0, false)?.is_none());
+        assert_eq!(
+            store.set_enabled(a, 1, false)?,
+            Change::Updated { revision: 2 }
+        );
+        assert_eq!(
+            store.update(a, d, 1, 1, &edits, false, 3)?,
+            Change::Disabled
+        );
+        assert_eq!(store.view(a, d, None, 0, true)?.unwrap().entries.len(), 1);
+        assert_eq!(
+            store.set_enabled(a, 2, true)?,
+            Change::Updated { revision: 3 }
+        );
+        assert_eq!(
+            store.update(a, d, 1, 1, &edits, false, 4)?,
+            Change::Conflict
+        );
+        assert_eq!(
+            store.delete(a, d, 3, 1, None, true, 5)?,
+            Change::Updated { revision: 2 }
+        );
+        assert_eq!(
+            store.update(a, d, 3, 1, &edits, false, 6)?,
+            Change::Conflict
+        );
+        assert!(store.view(a, d, None, 0, true)?.unwrap().entries.is_empty());
+        Ok(())
+    }
+}

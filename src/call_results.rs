@@ -325,6 +325,16 @@ impl ResultCache {
             .and_then(|r| r.get(&id).map(|e| e.attempt.is_some()))
             .unwrap_or(false)
     }
+    /// If the cache lock is unavailable, conservatively retain the metadata.
+    pub(crate) fn has_live(&self, id: Uuid) -> bool {
+        self.rows
+            .lock()
+            .map(|rows| {
+                rows.get(&id)
+                    .is_some_and(|row| row.expires > Instant::now())
+            })
+            .unwrap_or(true)
+    }
     pub(crate) fn candidates(&self, limit: usize) -> Vec<Uuid> {
         self.rows
             .lock()

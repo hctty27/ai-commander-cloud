@@ -451,6 +451,24 @@ impl<'a> AccountStore<'a> {
         )?;
         Ok(count == 1)
     }
+    // Standalone credential tests intentionally omit the tenant OIDC table.
+    // Tenant startup installs a database guard as well, so an older node
+    // cannot commit a new password account under a claimed Google email.
+    fn oidc_mail_claimed(tx: &Transaction<'_>, email: &EmailAddress) -> Result<bool> {
+        let enabled = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            ["shared_space_oidc_mail"],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !enabled {
+            return Ok(false);
+        }
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_oidc_mail WHERE email=?1 AND verified>0)",
+            [email.as_str()],
+            |r| r.get(0),
+        )
+    }
     pub(crate) fn begin_mail(
         &mut self,
         email: &EmailAddress,
@@ -484,6 +502,10 @@ impl<'a> AccountStore<'a> {
         let existing: Option<(String,i64)> = tx.query_row(
             "SELECT m.account_id,a.auth_version FROM local_account_mail m JOIN local_accounts a ON a.id=m.account_id WHERE m.email=?1",
             [email.as_str()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if purpose == Purpose::Signup && Self::oidc_mail_claimed(&tx, email)? {
+            tx.commit()?;
+            return Ok(None);
+        }
         let (account, version) = match (purpose, existing) {
             (Purpose::Signup, None) => (None, 0),
             (Purpose::Reset, Some((id, version))) => (Some(AccountId::from_db(&id)?), version),
@@ -568,7 +590,7 @@ impl<'a> AccountStore<'a> {
             [proof.email.as_str()],
             |r| r.get::<_, bool>(0),
         )?;
-        if exists {
+        if exists || Self::oidc_mail_claimed(&tx, &proof.email)? {
             tx.commit()?;
             return Ok(None);
         }

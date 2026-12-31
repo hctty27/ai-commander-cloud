@@ -1012,7 +1012,7 @@ impl Entry {
         .flatten()
     }
 }
-fn cluster_selector_current(
+pub(super) fn cluster_selector_current(
     store: &SharedSpaces<'_>,
     grant: &TransferGrant,
     selector: ExactCopyEndpoint,

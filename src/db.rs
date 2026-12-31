@@ -190,6 +190,7 @@ impl Db {
         db.conn
             .execute_batch(include_str!("storage/sql/device_groups.sql"))?;
         db.conn.execute_batch(crate::usage::SCHEMA)?;
+        crate::call_retention::relay_indexes(&db.conn)?;
         // Existing expression index also supports deferred result keyset pages.
         db.conn.execute_schema(
             "CREATE INDEX IF NOT EXISTS tenant_results ON remote_calls(account_id,json_extract(record_json,'$.deferred'),created,id) WHERE status IN ('completed','failed','interrupted')",
@@ -565,6 +566,15 @@ impl Db {
         )?;
         Ok(())
     }
+    pub(crate) fn prune_ordinary_calls(
+        &self,
+        now: i64,
+        node: Option<Uuid>,
+        live: impl Fn(Uuid) -> bool,
+    ) -> Result<(usize, usize)> {
+        self.checked_tenant()?;
+        crate::call_retention::relay(&self.conn, now, node, live)
+    }
     pub(crate) fn tenant_recent_audit(&self, account: AccountId) -> Result<Vec<String>> {
         self.checked_tenant()?;
         let mut stmt = self.conn.prepare(
@@ -813,6 +823,7 @@ impl Db {
             "SELECT c.status,
              SUM(CASE WHEN json_extract(c.record_json,'$.binding_stamp') IS ?3
                 AND (json_extract(c.record_json,'$.ephemeral_result') IS NULL OR json_extract(c.record_json,'$.origin') IS ?4)
+                AND COALESCE(json_extract(c.record_json,'$.tool'),'')<>'device_memory_check'
                 THEN 1 ELSE 0 END),
              SUM(CASE WHEN COALESCE(json_extract(c.record_json,'$.id'),'')<>c.id
                OR COALESCE(json_extract(c.record_json,'$.device'),'')<>c.device_id

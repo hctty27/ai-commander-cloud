@@ -6,6 +6,8 @@ mod cluster_forward_recovery;
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
 mod device_group_http;
+#[path = "device_memory_http.rs"]
+mod device_memory_http;
 #[path = "release_channel.rs"]
 mod release_channel;
 #[path = "runtime_family.rs"]
@@ -377,6 +379,7 @@ struct Connection {
     transfer_extended: bool,
     transfer_shared: bool,
     resource_streaming: bool,
+    memory_metadata: bool,
     family_runtime: bool,
     shared: Option<shared_runtime::SharedConnection>,
     transfer_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1085,6 +1088,7 @@ impl Relay {
             .route("/device/disconnect", post(disconnect_device))
             .route("/device/rename", post(rename_device))
             .merge(device_group_http::routes())
+            .merge(device_memory_http::routes())
             .merge(shared_device_http::routes())
             .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
@@ -1683,7 +1687,8 @@ impl Relay {
             _ => 5,
         };
         for call in i.calls.values().filter(|call| {
-            Self::origin_matches(call, access)
+            call.tool != "device_memory_check"
+                && Self::origin_matches(call, access)
                 && i.devices.get(&call.device).is_some_and(|d| {
                     !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
                 })
@@ -2234,6 +2239,7 @@ impl Relay {
             r.scope == access.scope
                 && Self::origin_matches(r, access)
                 && r.deferred
+                && r.tool != "device_memory_check"
                 && i.devices.get(&r.device).is_some_and(|d| {
                     !d.revoked
                         && (d.binding.is_none() || (bound_authorized && i.healthy))
@@ -2930,6 +2936,48 @@ impl Relay {
         Ok(Some(forwarder))
     }
 
+    // Named tenant server owns the handle for its serving lifetime.
+    pub(crate) fn start_call_retention(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.tenant {
+            return None;
+        }
+        let relay = self.clone();
+        let auth = self.pairing_issuer.as_ref()?.auth_db()?;
+        Some(tokio::spawn(async move {
+            // Small, bounded transactions; skip busy local locks, never hold
+            // relay and auth locks together. Only routine historical data.
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                let relay = relay.clone();
+                let auth = auth.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let now = chrono::Utc::now().timestamp();
+                    if let Ok(i) = relay.inner.try_lock()
+                        && i.tenant_db()
+                            .and_then(|db| {
+                                db.prune_ordinary_calls(
+                                    now,
+                                    relay.cluster.as_ref().map(|c| c.node()),
+                                    |id| relay.result_cache.has_live(id),
+                                )
+                            })
+                            .is_err()
+                    {
+                        eprintln!("ordinary call retention maintenance unavailable");
+                    }
+                    if let Ok(db) = auth.try_lock()
+                        && db.prune_ordinary_shared_calls(now).is_err()
+                    {
+                        eprintln!("shared call retention maintenance unavailable");
+                    }
+                })
+                .await;
+            }
+        }))
+    }
+
     async fn start_cluster_forwarder(&self) -> Result<tokio::task::JoinHandle<()>> {
         let cluster = self
             .cluster
@@ -3060,11 +3108,20 @@ impl Relay {
         if identity.is_some() && (approval.is_some() || owner_shutdown) {
             return fail("invalid forwarded call authority; nothing ran");
         }
-        if !ALL_LOCAL.contains(&tool.as_str())
-            && !PROCESS_TOOLS.contains(&tool.as_str())
-            && !SEARCH_TOOLS.contains(&tool.as_str())
-            && !HISTORY_TOOLS.contains(&tool.as_str())
-            && !matches!(tool.as_str(), "ping" | "shutdown")
+        let memory_probe = tool == "device_memory_check";
+        if memory_probe && !device_memory_http::valid_probe_args(&args) {
+            return fail("invalid internal memory probe");
+        }
+        let native_tool = if memory_probe {
+            "get_file_info"
+        } else {
+            tool.as_str()
+        };
+        if !ALL_LOCAL.contains(&native_tool)
+            && !PROCESS_TOOLS.contains(&native_tool)
+            && !SEARCH_TOOLS.contains(&native_tool)
+            && !HISTORY_TOOLS.contains(&native_tool)
+            && !matches!(native_tool, "ping" | "shutdown")
         {
             return fail("tool not enabled in isolated preview");
         }
@@ -3083,7 +3140,7 @@ impl Relay {
             id: identity
                 .map(|(id, _)| id)
                 .unwrap_or_else(|| approval.as_ref().map_or_else(Uuid::new_v4, |r| r.id)),
-            tool: tool.clone(),
+            tool: native_tool.to_owned(),
             args,
             review_once: approval.is_some() && tool == "start_process",
         };
@@ -3123,7 +3180,10 @@ impl Relay {
             if identity.is_some_and(|(_, route)| c.cluster_route != Some(route)) {
                 return Err(fail("cluster device route changed; nothing ran"));
             }
-            if crate::local_tool_catalog::requires_resource_streaming(&tool, &job.args)
+            if memory_probe && !c.memory_metadata {
+                return Err(fail("agent does not advertise metadata-only verification"));
+            }
+            if crate::local_tool_catalog::requires_resource_streaming(native_tool, &job.args)
                 && (c.runtime.is_none() || !c.resource_streaming)
             {
                 return Err(fail(
@@ -3136,7 +3196,9 @@ impl Relay {
                 return Err(fail("device not paired, revoked or offline"));
             }
             if c.runtime.is_some()
-                && (!full_runtime_tool(&tool, &job.args) || approval.is_some() || owner_shutdown)
+                && (!full_runtime_tool(native_tool, &job.args)
+                    || approval.is_some()
+                    || owner_shutdown)
             {
                 return Err(fail("tool unavailable in current full-account runtime"));
             }
@@ -4202,7 +4264,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
                 "session_renew_after":(p.expires()-chrono::Utc::now().timestamp()-86400).max(0),
-                "authorized_clients":true,"device_groups":true,"monthly_usage":true,"shared_spaces":true,
+                "authorized_clients":true,"device_groups":true,"monthly_usage":true,"shared_spaces":true,"device_memory":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
             None => {
@@ -5582,6 +5644,7 @@ async fn full_runtime_handshake(
     extended: bool,
     transfer_shared: bool,
     resource_streaming: bool,
+    memory_metadata: bool,
     family_runtime: bool,
     idle_handoff: bool,
     share_runtime: bool,
@@ -5857,6 +5920,7 @@ async fn full_runtime_handshake(
             transfer_extended: extended,
             transfer_shared,
             resource_streaming,
+            memory_metadata,
             family_runtime,
             shared: share_runtime
                 .then(|| shared_runtime::SharedConnection::new(shared_tx, owner_managed.is_some())),
@@ -6028,6 +6092,7 @@ async fn agent(
         let update_busy = web_update::busy_negotiated(&h);
         let resource_streaming = s.tenant && exact_resource_streaming(&h);
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
+        let memory_metadata = family_runtime && device_memory_http::metadata_negotiated(&h);
         let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
         let share_runtime =
             shared_runtime::relay_enabled(&s) && family_runtime && shared_runtime::negotiated(&h);
@@ -6070,6 +6135,7 @@ async fn agent(
                     extended,
                     transfer_shared,
                     resource_streaming,
+                    memory_metadata,
                     family_runtime,
                     idle_handoff,
                     share_runtime,
@@ -6254,6 +6320,7 @@ async fn agent_conn(
                         transfer_extended: false,
                         transfer_shared: false,
                         resource_streaming: false,
+                        memory_metadata: false,
                         family_runtime: false,
                         shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -6676,6 +6743,7 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
         "read_file" => (true, false, true), // Optional public URL read.
         "list_devices"
         | "who_am_i"
+        | "get_device_memory"
         | "read_multiple_files"
         | "list_directory"
         | "get_file_info"
@@ -6698,6 +6766,7 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
         | "start_search"
         | "search_remote_support"
         | "read_remote_support_article"
+        | "update_device_memory"
         | "review_device_call" => (false, false, false),
         // Writes, cancellation, settings changes and termination can alter
         // existing user state. Keep those explicitly approval-sensitive.
@@ -6710,6 +6779,7 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
         | "force_terminate"
         | "kill_process"
         | "report_remote_support_outcome"
+        | "delete_device_memory"
         | "shutdown" => (false, true, false),
         _ => (false, true, true),
     };
@@ -7497,6 +7567,7 @@ impl ServerHandler for Mcp {
             .is_some_and(|a| matches!(a.0.scope, Scope::Tenant(_)))
         {
             r.tools.push(tool("get_monthly_usage","Read this authenticated account's monthly remote tool call allowance, remaining calls and reset time. This tool is free.",json!({}),vec![]));
+            r.tools.extend(device_memory_http::tools());
         }
         if ctx
             .extensions
@@ -7526,7 +7597,16 @@ impl ServerHandler for Mcp {
             .into());
         };
         let mut a = Value::Object(request.arguments.unwrap_or_default());
+        if a.get("memoryMetadataV1").is_some() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "metadata probe is an internal device-memory operation",
+            )])
+            .into());
+        }
         let value = match tool.as_str() {
+            name @ ("get_device_memory" | "update_device_memory" | "delete_device_memory") => {
+                device_memory_http::call(&self.0, &access, name, a).await
+            }
             "get_monthly_usage" => match access.scope {
                 Scope::Tenant(account) => match self.0.account_usage(account) {
                     Ok(usage) => ok(serde_json::to_string(&usage).unwrap_or_default()),
@@ -9097,6 +9177,7 @@ mod dormant_client_binding_tests {
                         transfer_extended: false,
                         transfer_shared: false,
                         resource_streaming: false,
+                        memory_metadata: false,
                         family_runtime: false,
                         shared: None,
                         transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9313,6 +9394,7 @@ mod stale_wire_pending_tests {
                             transfer_extended: false,
                             transfer_shared: false,
                             resource_streaming: false,
+                            memory_metadata: false,
                             family_runtime: false,
                             shared: None,
                             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),

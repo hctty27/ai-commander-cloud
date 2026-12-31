@@ -24,6 +24,27 @@ use std::{
 use subtle::ConstantTimeEq;
 use url::Url;
 
+/// Only static failure categories from verified registration policy may
+/// select tailored copy. Provider or storage errors are never rendered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LoginDenial {
+    RegistrationDisabled,
+    VerifiedEmailRequired,
+    EmailClaimed,
+    AccountSwitch,
+}
+impl std::fmt::Display for LoginDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RegistrationDisabled => "account registration unavailable",
+            Self::VerifiedEmailRequired => "verified email required",
+            Self::EmailClaimed => "account email already claimed",
+            Self::AccountSwitch => "logout before switching account",
+        })
+    }
+}
+impl std::error::Error for LoginDenial {}
+
 const MAX: usize = 128;
 const PERSISTENT_SESSION_SECONDS: i64 = 7 * 24 * 60 * 60;
 const MEMORY_SESSION_SECONDS: u64 = 1800;
@@ -360,8 +381,8 @@ impl OidcLogin {
                 Nonce::new_random,
             )
             .set_pkce_challenge(challenge);
-        // Request email only to establish an explicit verified invitation
-        // target. It is never used to resolve or link account identities.
+        // Verified email is used for new-account eligibility and invitation
+        // targets, never to resolve or link an existing account identity.
         let request = if self.session_db.is_some() {
             request.add_scope(Scope::new("email".into()))
         } else {
@@ -408,7 +429,13 @@ impl OidcLogin {
         self.inner.lock().unwrap().flows.remove(hash);
     }
 
-    pub async fn finish(&self, h: &HeaderMap, state: &str, code: &str) -> Result<(String, String)> {
+    pub async fn finish(
+        &self,
+        h: &HeaderMap,
+        state: &str,
+        code: &str,
+        registration_enabled: bool,
+    ) -> Result<(String, String)> {
         let browser = cookie(h, self.flow_cookie()).context("missing login cookie")?;
         let key = digest(state);
         let flow = {
@@ -506,26 +533,41 @@ impl OidcLogin {
                 }
                 // Never silently change an authenticated local email account
                 // into a Google account in the same browser.
-                if let Some(local) = local {
-                    ensure!(
-                        db.account_browser_principal(&local, chrono::Utc::now().timestamp())?
-                            .is_none(),
-                        "logout before switching account"
-                    );
+                if let Some(local) = local
+                    && db
+                        .account_browser_principal(&local, now.timestamp())?
+                        .is_some()
+                {
+                    return Err(LoginDenial::AccountSwitch.into());
                 }
-                let account = db
-                    .resolve_oidc_account(&self.provider_issuer, subject)?
-                    .context("Google identity is not linked")?;
-                if let Some(google) = google {
-                    if let Some(principal) =
-                        db.browser_principal(&google, chrono::Utc::now().timestamp())?
-                    {
-                        ensure!(
-                            !principal.is_local() && principal.account_id() == account,
-                            "logout before switching account"
-                        );
+                let existing = db.resolve_oidc_account(&self.provider_issuer, subject)?;
+                // Reject a valid different current browser session before any
+                // account creation or email proof write.
+                if let Some(google) = google
+                    && let Some(principal) = db.browser_principal(&google, now.timestamp())?
+                    && (principal.is_local() || existing != Some(principal.account_id()))
+                {
+                    return Err(LoginDenial::AccountSwitch.into());
+                }
+                let account = match existing {
+                    Some(account) => account,
+                    None => {
+                        if !registration_enabled {
+                            return Err(LoginDenial::RegistrationDisabled.into());
+                        }
+                        let email = verified_email
+                            .as_ref()
+                            .ok_or(LoginDenial::VerifiedEmailRequired)?;
+                        db.register_verified_oidc(
+                            &self.provider_issuer,
+                            subject,
+                            email,
+                            claims.issue_time().timestamp(),
+                            now.timestamp(),
+                        )?
+                        .ok_or(LoginDenial::EmailClaimed)?
                     }
-                }
+                };
                 db.record_shared_space_oidc_mail(
                     account,
                     &self.provider_issuer,

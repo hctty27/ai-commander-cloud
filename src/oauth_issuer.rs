@@ -1566,6 +1566,12 @@ impl AuthorizationServer {
                 return Err(e);
             }
         }
+        if let Some(task) = relay.start_call_retention() {
+            forwarders.push(task);
+        }
+        if let Some(task) = relay.start_device_memory_maintenance() {
+            forwarders.push(task);
+        }
         // The operator must use this exact configured relay as well: its
         // retained results are authorized through the same current issuer.
         Ok((public, forwarders, relay))
@@ -2907,17 +2913,21 @@ async fn signin_start(
     h: HeaderMap,
 ) -> Response {
     let Some(oidc) = &s.oidc else {
-        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+        return signin_problem(StatusCode::NOT_FOUND, &h, None);
     };
     let Some(p) = query_params(q) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
+        return signin_problem(StatusCode::BAD_REQUEST, &h, None);
     };
     let id = getp(&p, "consent_id");
     if !exactly(&p, &["consent_id"]) || !pending_valid(&s, id) {
-        return error(StatusCode::BAD_REQUEST, "invalid_consent");
+        return signin_problem(StatusCode::BAD_REQUEST, &h, None);
     }
     if s.tenant_mode && !s.browser_login_available(&h) {
-        return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
+        return signin_problem(
+            StatusCode::FORBIDDEN,
+            &h,
+            Some(crate::oidc_login::LoginDenial::AccountSwitch),
+        );
     }
     match oidc.start(id, &h) {
         Ok((url, cookie, hash)) => {
@@ -2931,25 +2941,19 @@ async fn signin_start(
             };
             if !s.register_cluster_flow(Some(parent), key, None).await {
                 oidc.discard_pending_flow(&hash);
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "identity_login_unavailable",
-                );
+                return signin_problem(StatusCode::SERVICE_UNAVAILABLE, &h, None);
             }
             redirect_to(&url, &[cookie])
         }
-        Err(_) => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "identity_login_unavailable",
-        ),
+        Err(_) => signin_problem(StatusCode::SERVICE_UNAVAILABLE, &h, None),
     }
 }
 async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) -> Response {
     if !s.shared_dashboard {
-        return error(StatusCode::NOT_FOUND, "dashboard login not configured");
+        return signin_problem(StatusCode::NOT_FOUND, &h, None);
     }
     let Some(oidc) = &s.oidc else {
-        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+        return signin_problem(StatusCode::NOT_FOUND, &h, None);
     };
     if (s.tenant_mode && s.browser_auth(&h).is_some())
         || (!s.tenant_mode && oidc.csrf(&h).is_some())
@@ -2957,7 +2961,11 @@ async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) ->
         return redirect_to("/", &[]);
     }
     if s.tenant_mode && !s.browser_login_available(&h) {
-        return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
+        return signin_problem(
+            StatusCode::FORBIDDEN,
+            &h,
+            Some(crate::oidc_login::LoginDenial::AccountSwitch),
+        );
     }
     match oidc.start("__dashboard__", &h) {
         Ok((url, cookie, hash)) => {
@@ -2967,18 +2975,72 @@ async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) ->
             };
             if !s.register_cluster_flow(None, key, None).await {
                 oidc.discard_pending_flow(&hash);
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "identity_login_unavailable",
-                );
+                return signin_problem(StatusCode::SERVICE_UNAVAILABLE, &h, None);
             }
             redirect_to(&url, &[cookie])
         }
-        Err(_) => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "identity_login_unavailable",
-        ),
+        Err(_) => signin_problem(StatusCode::SERVICE_UNAVAILABLE, &h, None),
     }
+}
+/// Browser-facing OIDC errors are static, localized HTML. Never reflect
+/// a provider error description, email, subject, state, code or redirect.
+fn signin_problem(
+    status: StatusCode,
+    headers: &HeaderMap,
+    denial: Option<crate::oidc_login::LoginDenial>,
+) -> Response {
+    use crate::oidc_login::LoginDenial::*;
+    let zh = chinese_consent(headers);
+    let (heading, body, back, note) = if zh {
+        (
+            "无法完成登录",
+            match denial {
+                Some(RegistrationDisabled) => {
+                    "暂未开放新账号注册。已绑定的 Google 账户仍可正常登录。"
+                }
+                Some(VerifiedEmailRequired) => {
+                    "首次登录需要已验证的 Google 邮箱。请验证邮箱后再试。"
+                }
+                Some(EmailClaimed) => {
+                    "该邮箱已属于现有账号。请使用原账号登录，再在账号设置中明确绑定 Google，不会自动合并账号。"
+                }
+                Some(AccountSwitch) => "请先退出当前账号，再使用另一个账号登录。",
+                None => "登录已取消、过期或无法验证。请返回登录页重新尝试。",
+            },
+            "返回登录",
+            "如果正在接入 AI 客户端，请从客户端重新发起授权。",
+        )
+    } else {
+        (
+            "Could not complete sign-in",
+            match denial {
+                Some(RegistrationDisabled) => {
+                    "New account registration is not available. Previously linked Google accounts can still sign in."
+                }
+                Some(VerifiedEmailRequired) => {
+                    "A verified Google email is required for a new account. Verify your email and try again."
+                }
+                Some(EmailClaimed) => {
+                    "This email belongs to an existing account. Sign in to that account and explicitly link Google in account settings. Accounts are never merged automatically."
+                }
+                Some(AccountSwitch) => {
+                    "Sign out of your current account before switching accounts."
+                }
+                None => {
+                    "Sign-in was cancelled, expired, or could not be verified. Return to sign-in and try again."
+                }
+            },
+            "Back to sign-in",
+            "If connecting an AI client, restart authorization from that client.",
+        )
+    };
+    let html = format!(
+        r#"<!doctype html><html lang="{}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>{heading} · AI Commander</title><link rel="stylesheet" href="/assets/consent.css"></head><body><main><header><span>AI Commander</span></header><h1>{heading}</h1><p>{body}</p><p><a href="/">{back}</a></p><p class="foot">{note}</p></main></body></html>"#,
+        if zh { "zh-CN" } else { "en" }
+    );
+    let mut r = secure((status, axum::response::Html(html)).into_response());
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"));
+    r
 }
 async fn signin_callback(
     State(s): State<AuthorizationServer>,
@@ -2986,15 +3048,23 @@ async fn signin_callback(
     h: HeaderMap,
 ) -> Response {
     let Some(oidc) = &s.oidc else {
-        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+        return signin_problem(StatusCode::NOT_FOUND, &h, None);
     };
     let Some(p) = query_params(q) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
+        return signin_problem(StatusCode::BAD_REQUEST, &h, None);
     };
     if p.contains_key("error") {
-        return error(StatusCode::UNAUTHORIZED, "identity_login_denied");
+        return signin_problem(StatusCode::UNAUTHORIZED, &h, None);
     }
-    match oidc.finish(&h, getp(&p, "state"), getp(&p, "code")).await {
+    match oidc
+        .finish(
+            &h,
+            getp(&p, "state"),
+            getp(&p, "code"),
+            s.account_registration_enabled(),
+        )
+        .await
+    {
         Ok((id, cookie)) if s.tenant_mode && id == "__account_link__" => {
             redirect_to("/?linked=google", &[cookie])
         }
@@ -3005,7 +3075,12 @@ async fn signin_callback(
             &format!("/authorize/resume?consent_id={id}"),
             &[cookie, oidc.clear_flow_cookie()],
         ),
-        _ => error(StatusCode::UNAUTHORIZED, "identity_login_denied"),
+        Err(e) => signin_problem(
+            StatusCode::UNAUTHORIZED,
+            &h,
+            e.downcast_ref::<crate::oidc_login::LoginDenial>().copied(),
+        ),
+        _ => signin_problem(StatusCode::UNAUTHORIZED, &h, None),
     }
 }
 async fn resume_consent(

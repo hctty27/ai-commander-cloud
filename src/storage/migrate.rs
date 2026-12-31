@@ -242,6 +242,34 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "device_memory_settings",
+        &["account_id", "enabled", "entitled", "revision"],
+    ),
+    (
+        "device_memory_collections",
+        &["account_id", "device_id", "revision", "updated"],
+    ),
+    (
+        "device_memory_entries",
+        &[
+            "account_id",
+            "device_id",
+            "id",
+            "title",
+            "content",
+            "probe_json",
+            "probe_path",
+            "probe_client",
+            "probe_family",
+            "probe_space",
+            "probe_due",
+            "probe_claim",
+            "check_state",
+            "checked",
+            "updated",
+        ],
+    ),
+    (
         "shared_space_audit",
         &[
             "id",
@@ -377,6 +405,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     actual.sort();
     let mut expected: Vec<_> = tables.iter().map(|t| t.0.to_owned()).collect();
     expected.sort();
+    if !relay && !actual.iter().any(|v| v.starts_with("device_memory_")) {
+        expected.retain(|v| !v.starts_with("device_memory_"));
+    }
     if !relay && !actual.iter().any(|v| v == "oauth_client_aliases") {
         expected.retain(|v| v != "oauth_client_aliases");
     }
@@ -657,6 +688,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/account_schema.sql"),
                 include_str!("sql/shared_spaces.sql"),
                 include_str!("sql/oauth_client_aliases.sql"),
+                crate::device_memory::SCHEMA,
                 "DELETE FROM account_credential_schema;",
             ],
             include_str!("sql/tenant_auth_constraints.sql"),
@@ -683,6 +715,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
         if (matches!(*table, "device_groups" | "device_group_members")
             || table.starts_with("account_usage_")
             || table.starts_with("shared_space")
+            || table.starts_with("device_memory_")
             || *table == "oauth_client_aliases")
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
