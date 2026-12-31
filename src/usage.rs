@@ -20,6 +20,7 @@ pub(crate) fn metered_tool(tool: &str) -> bool {
             | "kill_process"
             | "shutdown"
             | "ping"
+            | "device_memory_check"
     )
 }
 #[derive(Debug)]

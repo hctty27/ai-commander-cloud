@@ -981,3 +981,67 @@ pub(super) fn exercise_actual_db_calls(
     assert_eq!((usage.used, usage.reserved), (1, 0));
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) fn exercise_call_retention(
+    cfg: &PostgresConfig,
+    a: &crate::db::Db,
+    b: &crate::db::Db,
+    account: AccountId,
+    device: Uuid,
+) -> Result<()> {
+    use crate::calls::{CallOrigin, RecordedCall};
+    let mut node = Registry::connect(cfg)?;
+    let mut peer = Registry::connect(cfg)?;
+    assert!(node.activate()? && peer.activate()?);
+    let id = Uuid::new_v4();
+    let mut call = RecordedCall::new(id, device, "read_file".into());
+    call.created = 1;
+    call.ephemeral_result = true;
+    call.origin = Some(CallOrigin {
+        family: Uuid::new_v4(),
+        client_id_digest: [7; 32],
+    });
+    assert!(a.tenant_insert_call(account, &call)?);
+    call.status = "completed".into();
+    call.finished_at = Some(1);
+    a.tenant_save_call(account, &call)?;
+    let source = node.node();
+    node.client.execute(
+        "INSERT INTO aic_cluster.dispatches(id,account_id,device_id,node_id,generation,fence,phase,metered,settled_at)
+         VALUES($1,$2,$3,$4,$5,1,'settled',FALSE,to_timestamp(1))",
+        &[&id.to_string(),&account.db(),&device.to_string(),&source.to_string(),&Uuid::new_v4().to_string()],
+    )?;
+    let now = 7 * 86400 + 2;
+    assert_eq!(
+        b.prune_ordinary_calls(now, Some(peer.node()), |_| false)?.0,
+        0
+    );
+    assert_eq!(
+        a.prune_ordinary_calls(now, Some(source), |key| key == id)?
+            .0,
+        0
+    );
+    node.client.execute(
+        "INSERT INTO aic_cluster.retained_result_routes(id,node_id,expires_at)
+         VALUES($1,$2,clock_timestamp()+INTERVAL '600 seconds')",
+        &[&id.to_string(), &peer.node().to_string()],
+    )?;
+    assert_eq!(a.prune_ordinary_calls(now, Some(source), |_| false)?.0, 0);
+    node.client.execute(
+        "DELETE FROM aic_cluster.retained_result_routes WHERE id=$1",
+        &[&id.to_string()],
+    )?;
+    assert_eq!(a.prune_ordinary_calls(now, Some(source), |_| false)?.0, 1);
+    assert!(b.tenant_call(account, id)?.is_none());
+    assert_eq!(
+        node.client
+            .query_one(
+                "SELECT phase FROM aic_cluster.dispatches WHERE id=$1",
+                &[&id.to_string()]
+            )?
+            .get::<_, String>(0),
+        "settled"
+    );
+    Ok(())
+}

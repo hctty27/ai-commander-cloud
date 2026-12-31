@@ -192,6 +192,12 @@ impl AuthDb {
         // Establish full credential schema before accepting listener.
         AccountStore::open(&mut self.conn)?;
         crate::shared_spaces::SharedSpaces::new(&self.conn)?;
+        self.conn.execute_batch(crate::device_memory::SCHEMA)?;
+        crate::call_retention::shared_indexes(&self.conn)?;
+        self.conn.execute_schema(
+            include_str!("storage/sql/oidc_registration_guard_sqlite.sql"),
+            include_str!("storage/sql/oidc_registration_guard_pg.sql"),
+        )?;
         self.tenant = Some(ready.clone());
         Ok(ready)
     }
@@ -220,6 +226,10 @@ impl AuthDb {
         self.conn.cluster_authority_transaction()
     }
 
+    pub(crate) fn prune_ordinary_shared_calls(&self, now: i64) -> Result<usize> {
+        self.checked_tenant()?;
+        crate::call_retention::shared(&self.conn, now)
+    }
     pub(crate) fn with_shared_spaces<R>(
         &self,
         f: impl FnOnce(&crate::shared_spaces::SharedSpaces<'_>) -> Result<R>,
@@ -257,6 +267,19 @@ impl AuthDb {
         })
     }
 
+    pub(crate) fn memory_due(
+        &self,
+        device: Uuid,
+        now: i64,
+    ) -> Result<Vec<crate::device_memory::DueProbe>> {
+        self.checked_tenant()?;
+        crate::device_memory::Store::new(&self.conn).due(device, now)
+    }
+    pub(crate) fn memory_defer(&self, p: &crate::device_memory::DueProbe, now: i64) -> Result<()> {
+        self.checked_tenant()?;
+        crate::device_memory::Store::new(&self.conn).defer_unavailable(p, now)
+    }
+
     pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
         self.checked_tenant()?;
         self.conn.query_row(
@@ -288,6 +311,73 @@ impl AuthDb {
     ) -> Result<Option<AccountId>> {
         self.checked_tenant()?;
         self.conn.query_row("SELECT i.account_id FROM tenant_oidc_identities i JOIN local_accounts a ON a.id=i.account_id WHERE i.issuer=?1 AND i.subject=?2",params![issuer,subject],|r|r.get::<_,String>(0)).optional()?.map(|id|AccountId::from_db(&id)).transpose()
+    }
+    /// Create a fresh independent account only after the caller verified
+    /// a signed provider identity and its mailbox. Both identity and email
+    /// proof are committed together. Email never resolves an account ID.
+    pub(crate) fn register_verified_oidc(
+        &mut self,
+        issuer: &str,
+        subject: &str,
+        email: &crate::account_auth::EmailAddress,
+        issued: i64,
+        now: i64,
+    ) -> Result<Option<AccountId>> {
+        let legacy = self.checked_tenant()?.legacy_account();
+        ensure!(
+            !issuer.is_empty()
+                && issuer.len() <= 4096
+                && !issuer.chars().any(char::is_control)
+                && !subject.is_empty()
+                && subject.len() <= 4096
+                && !subject.chars().any(char::is_control)
+                && issued > 0
+                && now > 0,
+            "invalid verified registration identity"
+        );
+        // The same SERIALIZABLE/IMMEDIATE transaction discipline as password
+        // signup prevents concurrent cross-channel or same-email registrations.
+        let tx = self
+            .conn
+            .transaction_with_behavior(crate::storage::TransactionBehavior::Immediate)?;
+        ensure!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE issuer=?1 AND account_id=?2)",
+            params![issuer,legacy.db()], |r|r.get::<_,bool>(0))?, "different configured OIDC issuer");
+        // A concurrent callback for the exact same signed subject may already
+        // have registered it. It is safe to resolve only that immutable principal,
+        // never the email. Its next login may also refresh the signed proof.
+        if let Some(id) = tx
+            .query_row(
+                "SELECT account_id FROM tenant_oidc_identities WHERE issuer=?1 AND subject=?2",
+                params![issuer, subject],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(Some(AccountId::from_db(&id)?));
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_account_mail WHERE email=?1
+                UNION ALL SELECT 1 FROM shared_space_oidc_mail WHERE email=?1 AND verified>0)",
+            [email.as_str()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let id = AccountId::new();
+        tx.execute(
+            "INSERT INTO local_accounts(id,created,auth_version) VALUES(?1,?2,1)",
+            params![id.db(), now],
+        )?;
+        tx.execute(
+            "INSERT INTO tenant_oidc_identities(issuer,subject,account_id) VALUES(?1,?2,?3)",
+            params![issuer, subject, id.db()],
+        )?;
+        tx.execute("INSERT INTO shared_space_oidc_mail(issuer,subject,account_id,email,verified) VALUES(?1,?2,?3,?4,?5)",
+            params![issuer,subject,id.db(),email.as_str(),issued])?;
+        tx.commit()?;
+        Ok(Some(id))
     }
     // Verified OIDC callback + fresh current local password reauth and CSRF
     // are required at the caller. Existing issuer/subject cannot be reassigned.

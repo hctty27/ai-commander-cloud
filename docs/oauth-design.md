@@ -119,3 +119,22 @@ Before any public trial, obtain separate authorization for the hostname, host an
 ## Tenant resource admission and durable grants
 
 Tenant OAuth access, refresh and spent-refresh digests use indexed SQL lookup and atomic account/client/family-scoped rotation, revocation and extension. Existing legacy bindings, short access/code expiry, the absolute refresh-family expiry, PKCE and spent-token replay defense are preserved. No lifetime client-registration count or tenant token count is imposed: actual storage availability governs writes, and unauthenticated dynamic registration is protected by a durable short-window CPU-backed abuse guard. Authorized clients and refresh families are queried in bounded pages, with a derived opaque selector for exact account-scoped extension; the raw family UUID and tokens never appear in the browser. SQLite reserves local physical disk headroom; PostgreSQL uses its actual server storage/transaction result. The selector index is derived from the stored family and safely rebuilt after an older-schema write or offline SQLite-to-PostgreSQL migration.
+
+### First Google sign-in (named tenant mode)
+
+A previously linked Google issuer/subject continues signing in to its exact
+existing account, even if self-registration is disabled. When account
+registration is enabled, an unknown Google subject with a verified email
+may create its own account. The new account, immutable Google identity and
+verified email claim are committed together; it does not inherit any devices,
+grants, sharing membership, or account credentials from another account.
+
+An email already registered through password signup or claimed by another
+Google account cannot be used to create a second account. Sign into the
+original account and explicitly bind Google using the existing account
+settings. A matching email never authorizes an automatic account merge.
+New password signup likewise cannot claim a Google-owned email. Concurrent
+registrations use the database's existing serialized transaction boundary.
+
+Browser sign-in denials use a localized, non-cacheable error page, with no
+provider-supplied error description or sensitive identity details displayed.

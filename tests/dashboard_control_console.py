@@ -17,14 +17,17 @@ def exercise(browser,locale,width):
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,1000)]
     state={'spaces':[],'pending':[],'sharing_available':True,'sharing_modes':{TARGET:'owner_managed'},'sharing_gate':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    memory={'enabled':False,'entitled':True,'revision':0}
+    memory_entries=[];memory_rev=0
     def route(r):
+        nonlocal memory_rev
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
         if path.startswith('/assets/'):
             name=path.split('/')[-1];file=ROOT/'web'/name
             if name=='commander-icon.svg':file=ROOT/'assets/ai-commander.svg'
             if file.exists():return r.fulfill(path=str(file))
-        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','monthly_usage':True,'google_link_available':True,'authorized_clients':True,'shared_spaces':True}
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'fixture','mock':False,'device_groups':True,'email_login':True,'account_type':'email','monthly_usage':True,'google_link_available':True,'authorized_clients':True,'shared_spaces':True,'device_memory':True}
         elif path=='/account/shared-spaces':
             if r.request.method=='POST':
                 assert r.request.headers.get('x-aic-csrf')=='fixture'
@@ -50,6 +53,30 @@ def exercise(browser,locale,width):
         elif path in ('/shared-spaces/'+MEMBER_A+'/devices','/shared-spaces/'+MEMBER_B+'/devices'):
             assert r.request.method=='GET'
             body={'devices':state['member_devices'].get(path.split('/')[2],[]),'device_sharing_available':state['sharing_available']}
+        elif path=='/account/device-memory':
+            if r.request.method=='POST':
+                assert r.request.headers.get('x-aic-csrf')=='fixture'
+                data=r.request.post_data_json
+                assert data['revision']==memory['revision']
+                memory['enabled']=data['enabled'];memory['revision']+=1
+            body=memory
+        elif path.startswith('/device-memory/'+TARGET):
+            if r.request.method=='POST':
+                assert r.request.headers.get('x-aic-csrf')=='fixture'
+                data=r.request.post_data_json
+                assert data['settings_revision']==memory['revision']
+                if path.endswith('/verify'):
+                    assert memory['enabled'];body={'queued':True}
+                else:
+                    assert data['revision']==memory_rev
+                    if path.endswith('/delete'):
+                        memory_entries.clear()
+                    else:
+                        e=data['entries'][0]
+                        memory_entries[:]=[{**e,'id':'fixture-entry','check_state':'note','checked':None,'updated':1798000000}]
+                    memory_rev+=1;body={'updated':True,'revision':memory_rev}
+            else:
+                body={'settings':memory,'revision':memory_rev,'summary':'\n'.join(e['content'] for e in memory_entries),'entries':memory_entries,'next_offset':None}
         elif path=='/account/clients':body={'clients':[]}
         elif path=='/account/usage':body=state['usage']
         elif path=='/devices':body=rows
@@ -112,8 +139,33 @@ def exercise(browser,locale,width):
     page.screenshot(path=OUT/(prefix+'-clients.png'),animations='disabled')
     page.locator('[data-console-nav=account]').click();expect(page.locator('.account-panel')).to_be_visible()
     page.screenshot(path=OUT/(prefix+'-account.png'),animations='disabled')
+    switch=page.locator('.memory-switch')
+    expect(switch).to_have_attribute('aria-checked','false')
+    switch.click()
+    expect(switch).to_have_attribute('aria-checked','true')
+
     page.go_back();expect(page.locator('[data-console-view=clients]')).to_be_visible()
     page.go_back();expect(page.locator('[data-console-view=devices]')).to_be_visible()
+    first_device=page.locator('.device-card').filter(has_text='Update workstation')
+    first_device.locator('[data-action=device-menu]').click()
+    page.locator('[data-action=memory]').click()
+    panel=page.locator('.device-memory-panel')
+    expect(panel).to_be_visible()
+    panel.get_by_role('button',name='添加' if locale.startswith('zh') else 'Add',exact=True).click()
+    panel.locator('form input').first.fill('Synthetic note')
+    panel.locator('form textarea').fill('Private context example (not live state)')
+    panel.locator('form input').last.fill('/tmp/synthetic-object')
+    panel.locator('form button[type=submit]').click()
+    expect(panel.locator('.memory-note')).to_have_count(1)
+    expect(panel.locator('.memory-summary')).to_contain_text('Private context example')
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+    page.screenshot(path=OUT/(prefix+'-memory.png'),animations='disabled')
+    panel.get_by_role('button',name='删除' if locale.startswith('zh') else 'Delete',exact=True).click()
+    panel.get_by_role('button',name='确认删除' if locale.startswith('zh') else 'Confirm delete',exact=True).click()
+    expect(panel.locator('.memory-note')).to_have_count(0)
+    page.keyboard.press('Escape')
+    expect(panel).to_be_hidden()
+
     page.goto(ORIGIN+'/#pair');expect(page.locator('#pair-panel')).to_be_visible();page.keyboard.press('Escape')
     page.locator('[data-console-nav=spaces]').click()
     expect(page.locator('#shared-spaces-root')).to_be_visible()

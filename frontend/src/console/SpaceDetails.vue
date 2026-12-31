@@ -98,6 +98,13 @@ defineProps<{ s: ConsoleState }>()
                   ? s.t('Connection confirmed', '连接已确认')
                   : s.t('Connection unknown', '连接状态待确认')
               }}
+              <button
+                v-if="s.capability.deviceMemory"
+                class="secondary"
+                @click="s.open('memory', { device: d })"
+              >
+                {{ s.t('Memory', '记忆') }}
+              </button>
             </span>
             <SpaceActions v-if="s.space.role === 'owner'" :s="s" :space="s.space" :device="d" />
           </div>
