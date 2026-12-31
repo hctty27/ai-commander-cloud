@@ -1522,7 +1522,11 @@ impl AuthorizationServer {
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
         fixture: bool,
-    ) -> Result<(Router, Vec<tokio::task::JoinHandle<()>>)> {
+    ) -> Result<(
+        Router,
+        Vec<tokio::task::JoinHandle<()>>,
+        crate::relay::Relay,
+    )> {
         ensure!(
             self.owner_hash.is_none()
                 && self
@@ -1562,7 +1566,9 @@ impl AuthorizationServer {
                 return Err(e);
             }
         }
-        Ok((public, forwarders))
+        // The operator must use this exact configured relay as well: its
+        // retained results are authorized through the same current issuer.
+        Ok((public, forwarders, relay))
     }
     fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
         tenant_client_record(

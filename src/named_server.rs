@@ -603,8 +603,7 @@ impl NamedServer {
             let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
             (issuer, oauth, relay)
         };
-        let control_relay = relay.clone();
-        let (router, mut forwarders) = issuer
+        let (router, mut forwarders, control_relay) = issuer
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
         let ingress = self
