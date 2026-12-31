@@ -28,11 +28,11 @@ function clearFilters() {
       </div>
       <button
         id="add-device"
-        class="primary square"
+        class="primary mobile-primary"
         :aria-label="s.t('Add device', '添加设备')"
         @click="s.open('pair')"
       >
-        <Icon name="plus" :size="23" />
+        <Icon name="plus" />{{ s.t('Add device', '添加设备') }}
       </button>
     </header>
     <label class="search-box mobile-search"
@@ -47,6 +47,8 @@ function clearFilters() {
         v-if="s.capability.deviceGroups"
         id="device-group-filter"
         class="secondary"
+        :class="{ 'is-filter-active': s.group !== 'all' }"
+        aria-haspopup="dialog"
         @click="s.open('groups')"
       >
         <Icon name="folder" :size="16" /><span>{{
@@ -85,6 +87,7 @@ function clearFilters() {
           <DeviceName :d="d" /><button
             data-action="device-menu"
             class="icon-btn"
+            aria-haspopup="dialog"
             :aria-label="s.t('Device actions', '设备操作') + ' ' + d.name"
             @click="s.askDevice('device-actions', d)"
           >
@@ -92,13 +95,14 @@ function clearFilters() {
           </button>
         </div>
         <div class="mobile-row-meta">
-          <DeviceStatus :d="d" :t="s.t" /><template v-if="d.group"
-            ><span class="bullet" /><span class="mobile-row-group"
-              ><Icon name="folder" :size="13" />{{
-                s.data.groups.find((g) => g.id === d.group)?.name
-              }}</span
-            ></template
-          ><span class="bullet" /><VersionInfo :d="d" :s="s" />
+          <DeviceStatus :d="d" :t="s.t" />
+          <span v-if="d.group" class="mobile-row-group">
+            <Icon name="folder" :size="13" />
+            <span class="mobile-group-name">{{
+              s.data.groups.find((g) => g.id === d.group)?.name
+            }}</span>
+          </span>
+          <VersionInfo :d="d" :s="s" />
         </div>
       </article>
     </div>

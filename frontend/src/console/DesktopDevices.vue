@@ -24,12 +24,24 @@ function show(e: MouseEvent, target: any) {
   trigger = e.currentTarget as HTMLElement
   menu.value = {
     ...target,
-    x: Math.max(12, rect.right - 170),
-    y: rect.bottom + 5,
-    above: rect.bottom + 210 > innerHeight
+    x: Math.max(12, rect.right - 208),
+    y: rect.bottom + 6,
+    above: false
   }
-  if (menu.value.above) menu.value.y = rect.top - 5
-  nextTick(() => document.querySelector<HTMLElement>('.desktop-popover button')?.focus())
+  nextTick(() => {
+    const popup = document.querySelector<HTMLElement>('.desktop-popover')
+    if (!popup || !menu.value) return
+    const width = popup.offsetWidth
+    const height = popup.offsetHeight
+    const below = rect.bottom + 6
+    const above = rect.top - height - 6
+    menu.value.x = Math.max(8, Math.min(rect.right - width, innerWidth - width - 8))
+    menu.value.y = Math.max(
+      8,
+      Math.min(below + height <= innerHeight - 8 ? below : above, innerHeight - height - 8)
+    )
+    popup.querySelector<HTMLElement>('button')?.focus()
+  })
 }
 function closeMenu(restore = true) {
   if (menu.value) {
@@ -153,6 +165,7 @@ onUnmounted(() => {
             :disabled="!s.grouping"
             class="group-item"
             :data-group="g.id"
+            :title="g.name"
             :class="{ selected: s.group === g.id }"
             @click="s.group = g.id"
           >
@@ -161,6 +174,8 @@ onUnmounted(() => {
           ><button
             data-action="group-menu"
             class="icon-btn slim group-more"
+            aria-haspopup="menu"
+            :aria-expanded="menu?.group?.id === g.id"
             :aria-label="s.t('Group actions', '分组操作') + ' ' + g.name"
             @click="show($event, { group: g })"
           >
@@ -188,6 +203,8 @@ onUnmounted(() => {
               v-if="s.capability.deviceGroups"
               type="button"
               class="secondary desktop-group-picker"
+              :class="{ 'is-filter-active': s.group !== 'all' }"
+              aria-haspopup="dialog"
               @click="s.open('groups')"
             >
               <Icon name="folder" :size="16" /><span>{{
@@ -235,6 +252,8 @@ onUnmounted(() => {
                 <button
                   data-action="device-menu"
                   class="icon-btn"
+                  aria-haspopup="menu"
+                  :aria-expanded="menu?.device?.id === d.id"
                   :aria-label="s.t('Device actions', '设备操作') + ' ' + d.name"
                   @click="show($event, { device: d })"
                 >
@@ -280,9 +299,9 @@ onUnmounted(() => {
       >
         <template v-if="menu.device"
           ><button role="menuitem" data-action="rename" @click="choose('rename')">
-            {{ s.t('Rename', '重命名') }}</button
+            <Icon name="edit" :size="16" />{{ s.t('Rename', '重命名') }}</button
           ><button v-if="s.grouping" role="menuitem" data-action="move" @click="choose('move')">
-            {{ s.t('Move to group', '移动到分组') }}</button
+            <Icon name="folder" :size="16" />{{ s.t('Move to group', '移动到分组') }}</button
           ><button
             v-if="
               menu.device.update &&
@@ -293,32 +312,32 @@ onUnmounted(() => {
             data-action="update"
             @click="choose('update')"
           >
-            {{ s.t('Update', '更新') }}</button
+            <Icon name="update" :size="16" />{{ s.t('Update', '更新') }}</button
           ><button
             v-if="menu.device.status === 'online'"
             role="menuitem"
             data-action="disconnect"
             @click="choose('disconnect')"
           >
-            {{ s.t('Disconnect', '断开连接') }}</button
+            <Icon name="disconnect" :size="16" />{{ s.t('Disconnect', '断开连接') }}</button
           ><button
             role="menuitem"
             data-action="revoke"
             class="danger-text"
             @click="choose('revoke')"
           >
-            {{ s.t('Unpair', '取消配对') }}
+            <Icon name="unlink" :size="16" />{{ s.t('Unpair', '取消配对') }}
           </button></template
         ><template v-else
           ><button role="menuitem" data-action="rename-group" @click="choose('rename-group')">
-            {{ s.t('Rename group', '重命名分组') }}</button
+            <Icon name="edit" :size="16" />{{ s.t('Rename group', '重命名分组') }}</button
           ><button
             role="menuitem"
             data-action="delete-group"
             class="danger-text"
             @click="choose('delete-group')"
           >
-            {{ s.t('Delete group', '删除分组') }}
+            <Icon name="trash" :size="16" />{{ s.t('Delete group', '删除分组') }}
           </button></template
         >
       </div></Teleport

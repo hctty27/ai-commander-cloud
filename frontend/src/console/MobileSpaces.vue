@@ -24,12 +24,12 @@ const spaceOptions = computed(() =>
         </p>
       </div>
       <button
-        class="primary square"
+        class="primary mobile-primary"
         :aria-label="s.t('Create shared space', '创建共享空间')"
         id="create-space"
         @click="s.open('create-space')"
       >
-        <Icon name="plus" :size="23" />
+        <Icon name="plus" />{{ s.t('Create', '创建') }}
       </button>
     </header>
     <div class="mobile-space-actions">

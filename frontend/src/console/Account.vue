@@ -52,7 +52,7 @@ function setLocale(value: string) {
         />
       </div>
       <div class="compact-row">
-        <span class="setting-symbol">文</span>
+        <span class="setting-symbol"><Icon name="globe" /></span>
         <div class="row-grow">
           <strong>{{ s.t('Language', '语言') }}</strong>
         </div>

@@ -1,7 +1,7 @@
 /* === Dialogs, Pairing Flow & Responsive Rules === */
 dialog.device-dialog {
   width: min(calc(100vw - 24px), 480px);
-  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
   padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-xl);
@@ -12,13 +12,12 @@ dialog.device-dialog {
 }
 dialog.device-dialog::backdrop {
   background: rgba(10, 14, 22, 0.42);
-  backdrop-filter: blur(2px);
 }
 
 .modal-surface {
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
   border-radius: inherit;
   overflow: hidden;
 }
@@ -31,7 +30,7 @@ dialog.device-dialog::backdrop {
   border-bottom: 1px solid var(--line);
 }
 .modal-head h2 {
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 600;
 }
 .modal-body {
@@ -75,7 +74,7 @@ dialog.device-dialog::backdrop {
   gap: 8px;
   padding: 12px 18px;
   border-top: 1px solid var(--line);
-  background: var(--sidebar-bg);
+  background: var(--surface);
 }
 .confirm-copy {
   color: var(--muted-strong);
@@ -94,7 +93,7 @@ dialog.device-dialog::backdrop {
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  min-height: 40px;
+  min-height: var(--control-height);
   padding: 0 12px;
   border-radius: var(--radius-md);
   font-size: 13px;
@@ -190,8 +189,8 @@ dialog.device-dialog::backdrop {
 .action-menu button.sheet-group-more {
   flex: none;
   width: 34px;
-  height: 34px;
-  min-height: 34px;
+  height: var(--control-height);
+  min-height: var(--control-height);
   padding: 0;
   justify-content: center;
   color: var(--muted);
@@ -297,7 +296,7 @@ dialog.device-dialog::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  height: var(--compact-control-height);
   padding: 0 9px;
   border-radius: var(--radius-sm);
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -440,10 +439,18 @@ dialog.device-dialog::backdrop {
     min-width: 0;
   }
   .page-heading {
-    flex-wrap: wrap;
+    row-gap: 12px;
+  }
+  dialog.device-dialog {
+    margin: auto 12px;
+    width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-surface {
+    max-height: calc(100dvh - 26px);
   }
   dialog .text-button {
-    min-height: 44px;
+    min-height: var(--touch-target);
   }
   .group-more,
   .space-more {
@@ -465,18 +472,18 @@ dialog.device-dialog::backdrop {
   #pair-cancel,
   #device-action-confirm,
   #device-action-cancel {
-    min-height: 44px;
+    min-height: var(--touch-target);
   }
   dialog .icon-btn,
   dialog #copy-install,
   .toast .icon-btn,
   #theme-trigger,
   #language-trigger {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
   }
   .sheet-action-slot {
-    width: 44px;
+    width: var(--touch-target);
   }
   dialog input,
   dialog select,
@@ -493,16 +500,89 @@ dialog.device-dialog::backdrop {
   .desktop-shell .icon-btn,
   .desktop-shell .locale-trigger,
   .desktop-shell .theme-trigger {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
   }
   .desktop-shell button:not(.icon-btn),
   .desktop-shell select,
   .desktop-shell input {
-    min-height: 44px;
+    min-height: var(--touch-target);
   }
   .group-more,
   .space-more {
     opacity: 1;
+  }
+}
+
+/* Keep every touch control usable, including page-level actions, cards, tabs,
+   status filters, language/theme menus, and sign-in controls. */
+@media (max-width: 767px), (pointer: coarse) {
+  .mobile-shell button,
+  .mobile-shell .button,
+  .mobile-shell select,
+  .mobile-shell input,
+  .mobile-shell textarea,
+  .auth-page button,
+  .auth-page .button,
+  .auth-page #oidc-link,
+  .auth-page input,
+  .locale-option,
+  .desktop-popover button {
+    min-height: var(--touch-target);
+  }
+  .mobile-shell .icon-btn,
+  .mobile-shell .primary.square,
+  .mobile-shell .locale-trigger,
+  .mobile-shell .theme-trigger,
+  .auth-page .email-reveal,
+  .pager-buttons .icon-btn {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .mobile-shell .mini-update,
+  .mobile-shell .client-revoke,
+  .mobile-shell .client-extend,
+  .mobile-shell .client-choice,
+  .mobile-shell .space-row-action,
+  .mobile-shell .guide-command-box .quiet,
+  .mobile-shell .endpoint-field .quiet,
+  .auth-page .email-auth-inline-link {
+    min-height: var(--touch-target);
+  }
+  .mobile-shell .segmented button {
+    padding-inline: 10px;
+  }
+  .mobile-shell .pager {
+    gap: 6px;
+    padding-inline: 12px;
+  }
+  .mobile-shell .pager-buttons {
+    gap: 4px;
+  }
+  .mobile-shell .mobile-filters,
+  .mobile-shell .mobile-space-actions {
+    gap: 6px;
+  }
+  .mobile-shell .mobile-row-meta .mini-update {
+    min-height: var(--touch-target);
+  }
+  .mobile-shell .mobile-page-head h1,
+  .mobile-shell .page-heading h1 {
+    font-size: 22px;
+  }
+  .mobile-shell .account-card .select-trigger {
+    max-width: 152px;
+  }
+}
+@media (pointer: coarse) {
+  .desktop-shell .pager-buttons .icon-btn {
+    min-width: var(--touch-target);
+  }
+  .desktop-shell .group-action-slot {
+    width: var(--touch-target);
+  }
+  .desktop-shell .group-more,
+  .desktop-shell .space-more {
+    flex: 0 0 var(--touch-target);
   }
 }

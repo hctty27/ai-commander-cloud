@@ -9,32 +9,15 @@ defineProps<{ s: ConsoleState }>()
     <header class="mobile-page-head">
       <div>
         <h1>{{ s.t('Clients', '客户端') }}</h1>
-        <p v-if="s.capability.authorizedClients">{{ s.t('Authorized clients', '已授权客户端') }}</p>
+        <div
+          v-if="s.capability.authorizedClients && s.clientTab === 'authorized'"
+          class="heading-sub"
+        >
+          {{ s.t('Authorized clients', '已授权客户端') }}
+        </div>
       </div>
       <button
-        class="primary square"
-        :aria-label="s.t('Connect', '接入')"
-        data-client-tab="connect"
-        @click="s.clientTab = 'connect'"
-      >
-        <Icon name="plus" :size="23" />
-      </button>
-    </header>
-    <div v-if="s.capability.authorizedClients" class="mobile-client-tabs">
-      <div class="segmented">
-        <button
-          :class="{ active: s.clientTab === 'authorized' }"
-          data-client-tab="authorized"
-          @click="s.clientTab = 'authorized'"
-        >
-          {{ s.t('Authorized', '已授权') }}</button><button
-          :class="{ active: s.clientTab === 'connect' }"
-          @click="s.clientTab = 'connect'"
-        >
-          {{ s.t('Connect', '接入') }}
-        </button>
-      </div>
-      <button
+        v-if="s.capability.authorizedClients && s.clientTab === 'authorized'"
         id="reload-clients"
         class="icon-btn border"
         :aria-label="s.tr('Refresh')"
@@ -42,6 +25,31 @@ defineProps<{ s: ConsoleState }>()
       >
         <Icon name="refresh" />
       </button>
+    </header>
+    <div
+      v-if="s.capability.authorizedClients"
+      class="client-tabs"
+      role="group"
+      :aria-label="s.t('Clients', '客户端')"
+    >
+      <div class="segmented">
+        <button
+          :class="{ active: s.clientTab === 'authorized' }"
+          :aria-pressed="s.clientTab === 'authorized'"
+          data-client-tab="authorized"
+          @click="s.clientTab = 'authorized'"
+        >
+          {{ s.t('Authorized', '已授权') }}
+        </button>
+        <button
+          :class="{ active: s.clientTab === 'connect' }"
+          :aria-pressed="s.clientTab === 'connect'"
+          data-client-tab="connect"
+          @click="s.clientTab = 'connect'"
+        >
+          {{ s.t('Connect', '接入') }}
+        </button>
+      </div>
     </div>
     <ClientPanels :s="s" />
   </section>

@@ -18,7 +18,7 @@ defineProps<{ d: Device; t: T }>()
     v-if="d.progress === 'busy' || d.progress === 'unknown' || d.progress === 'rejected'"
     class="annotation warning update-indicator"
     :data-phase="d.progress"
-    >{{
+    ><Icon name="info" :size="13" />{{
       d.progress === 'busy'
         ? t('Active tasks', '任务运行中')
         : d.progress === 'unknown'

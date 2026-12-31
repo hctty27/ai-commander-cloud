@@ -25,6 +25,7 @@ const props = withDefaults(
     ariaLabel?: string
     id?: string
     block?: boolean
+    emphasized?: boolean
     icon?: string
     placeholder?: string
     align?: 'start' | 'end'
@@ -54,8 +55,9 @@ function choose(value: string) {
     <DropdownMenuTrigger
       :id="id"
       class="select-trigger"
-      :class="{ 'select-block': block }"
+      :class="{ 'select-block': block, 'is-filter-active': emphasized }"
       :aria-label="ariaLabel"
+      :title="block ? current : undefined"
       :disabled="!options.length"
     >
       <Icon v-if="icon" :name="icon" :size="16" class="select-leading" />
@@ -79,12 +81,15 @@ function choose(value: string) {
             :value="o.value"
             :disabled="o.disabled"
             :data-value="o.value"
+            :title="o.label"
           >
             <Icon v-if="icon" :name="icon" :size="15" class="select-option-icon" />
             <span class="locale-option-label">{{ o.label }}</span>
             <span v-if="o.meta" class="badge select-option-meta">{{ o.meta }}</span>
             <span class="locale-check-slot" aria-hidden="true">
-              <DropdownMenuItemIndicator class="locale-check">✓</DropdownMenuItemIndicator>
+              <DropdownMenuItemIndicator class="locale-check"
+                ><Icon name="check" :size="14"
+              /></DropdownMenuItemIndicator>
             </span>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
@@ -106,12 +111,15 @@ function choose(value: string) {
           :value="o.value"
           :disabled="o.disabled"
           :data-value="o.value"
+          :title="o.label"
         >
           <Icon v-if="icon" :name="icon" :size="15" class="select-option-icon" />
           <span class="locale-option-label">{{ o.label }}</span>
           <span v-if="o.meta" class="badge select-option-meta">{{ o.meta }}</span>
           <span class="locale-check-slot" aria-hidden="true">
-            <DropdownMenuItemIndicator class="locale-check">✓</DropdownMenuItemIndicator>
+            <DropdownMenuItemIndicator class="locale-check"
+              ><Icon name="check" :size="14"
+            /></DropdownMenuItemIndicator>
           </span>
         </DropdownMenuRadioItem>
       </DropdownMenuRadioGroup>
