@@ -270,6 +270,11 @@ def cross_tab(browser):
     state['hold']=True;page.evaluate('window.__clientProbe.drop=true')
     with page.expect_request(ORIGIN+'/account/clients'):
         page.locator('#reload-clients').click()
+    # expect_request resolves on request dispatch, before the route handler
+    # necessarily runs. Wait for the intercepted synthetic response itself.
+    for _ in range(80):
+        if state['held'] is not None:break
+        page.wait_for_timeout(25)
     held=state['held'];assert held is not None
     other=ctx.new_page()
     other.route(ORIGIN+'/tab',lambda r:r.fulfill(content_type='text/html',body='<p>Secondary synthetic browser tab</p>'))
