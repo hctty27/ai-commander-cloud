@@ -22,6 +22,10 @@ def run(browser,w,h,locale,theme):
  (p.locator('#mobile-client-choice').select_option('claude') if w<768 else p.locator('[data-client-guide=claude]').click());expect(p.locator('#copy-client-prompt')).to_be_visible();assert p.locator('.guide-command-box pre').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
  p.locator('[data-console-nav=devices]').click();p.locator('#add-device').click();expect(p.locator('#install-command')).to_be_visible();assert p.locator('#install-command').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
  assert p.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+ if w in (1440,390):p.screenshot(path=OUT/f'pairing-{w}-{theme}.png',animations='disabled')
+ # All device rows remain solid: no per-row compositor filter.
+ p.keyboard.press('Escape')
+ assert p.locator('.device-card').first.evaluate("e=>[e,...e.querySelectorAll('*')].every(n=>getComputedStyle(n).backdropFilter==='none')")
  assert not errors and not external and not writes,(errors,external,writes);print('PASS',w,h,locale,theme,flush=True);ctx.close()
 if __name__=='__main__':
  with sync_playwright() as pw:

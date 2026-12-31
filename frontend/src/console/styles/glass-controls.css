@@ -1,0 +1,204 @@
+/* Functional glass only: solid resource data, optically unified controls.
+ * No per-row backdrop filters. Focus and feedback are owned by their own layer. */
+:root {
+  --glass-control-radius: 11px;
+  --glass-control-pressed: linear-gradient(
+    155deg,
+    rgba(210, 229, 253, 0.93),
+    rgba(239, 246, 255, 0.85)
+  );
+  --glass-control-outline: var(--glass-outline);
+  --glass-control-inset: inset 0 1px 0 var(--glass-rim);
+}
+:root[data-theme='dark'] {
+  --glass-control-pressed: linear-gradient(155deg, rgba(40, 57, 84, 0.97), rgba(54, 72, 99, 0.86));
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --glass-control-pressed: linear-gradient(
+      155deg,
+      rgba(40, 57, 84, 0.97),
+      rgba(54, 72, 99, 0.86)
+    );
+  }
+}
+/* Text entry: a translucent material over the solid reading pane. */
+input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='range']):not(
+    [type='file']
+  ),
+textarea,
+select,
+.search-box,
+.credential-field .email-reveal,
+.account-link-trigger,
+.pager-buttons .icon-btn,
+.endpoint-field .quiet,
+.guide-command-box .quiet,
+.terminal-code button,
+.copy-field .quiet,
+.sheet-create-btn,
+.modal-head .icon-btn {
+  border-radius: var(--glass-control-radius);
+}
+input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='range']):not(
+    [type='file']
+  ):not([aria-invalid='true']),
+textarea:not([aria-invalid='true']),
+select:not([aria-invalid='true']),
+.credential-field .email-reveal,
+.account-link-trigger,
+.pager-buttons .icon-btn,
+.endpoint-field .quiet,
+.guide-command-box .quiet,
+.terminal-code button,
+.copy-field .quiet,
+.sheet-create-btn,
+.modal-head .icon-btn {
+  border-color: var(--glass-control-outline);
+  background: var(--glass-control);
+}
+/* Text inside a search field uses its frame instead of a second glass layer. */
+.search-box input:not([aria-invalid='true']) {
+  background: transparent;
+  border: 0;
+}
+input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='range']):not(
+    [type='file']
+  ):not(:focus-visible):not([aria-invalid='true']),
+textarea:not(:focus-visible):not([aria-invalid='true']),
+select:not(:focus-visible):not([aria-invalid='true']),
+.credential-field .email-reveal:not(:focus-visible),
+.account-link-trigger:not(:focus-visible),
+.pager-buttons .icon-btn:not(:focus-visible),
+.endpoint-field .quiet:not(:focus-visible),
+.guide-command-box .quiet:not(:focus-visible),
+.terminal-code button:not(:focus-visible),
+.copy-field .quiet:not(:focus-visible),
+.sheet-create-btn:not(:focus-visible),
+.modal-head .icon-btn:not(:focus-visible) {
+  box-shadow: var(--glass-button-shadow);
+}
+.search-box input:not(:focus-visible):not([aria-invalid='true']) {
+  box-shadow: none;
+}
+/* Retain semantic red danger actions; tint rather than turning every action blue. */
+.danger:not(:disabled) {
+  background-image: linear-gradient(155deg, rgba(255, 255, 255, 0.17), transparent 66%);
+  border-color: var(--glass-rim);
+}
+.danger:not(:focus-visible):not(:disabled) {
+  box-shadow:
+    var(--glass-control-inset),
+    0 2px 7px rgba(134, 29, 40, 0.16);
+}
+/* Pair platform/choice, menus and secondary interactive surfaces. */
+.segmented {
+  padding: 4px;
+  gap: 3px;
+  border: 1px solid var(--glass-control-outline);
+  border-radius: 14px;
+  background: var(--glass-control);
+}
+.segmented button {
+  border-radius: 10px;
+  border: 1px solid transparent;
+}
+.segmented button.active,
+.segmented button[aria-pressed='true'] {
+  background: var(--glass-selection);
+  border-color: var(--glass-control-outline);
+}
+.segmented button.active:not(:focus-visible),
+.segmented button[aria-pressed='true']:not(:focus-visible) {
+  box-shadow: var(--glass-button-shadow);
+}
+.action-menu button,
+.desktop-popover button,
+.locale-menu .locale-option,
+.sheet-group-item {
+  border-radius: 9px;
+}
+.desktop-popover button:not(.danger-text):hover,
+.locale-menu .locale-option:not(.danger-text):hover,
+.action-menu button:not(.danger-text):hover {
+  background: var(--glass-selection);
+}
+.credential-field .email-reveal:hover:not(:disabled),
+.account-link-trigger:hover:not(:disabled),
+.pager-buttons .icon-btn:hover:not(:disabled),
+.endpoint-field .quiet:hover:not(:disabled),
+.guide-command-box .quiet:hover:not(:disabled),
+.terminal-code button:hover:not(:disabled),
+.copy-field .quiet:hover:not(:disabled),
+.sheet-create-btn:hover:not(:disabled),
+.modal-head .icon-btn:hover:not(:disabled) {
+  background: var(--glass-selection);
+}
+.secondary:not(.ghost-danger):active:not(:disabled),
+.select-trigger:active:not(:disabled),
+.pager-buttons .icon-btn:active:not(:disabled),
+.endpoint-field .quiet:active:not(:disabled),
+.guide-command-box .quiet:active:not(:disabled),
+.terminal-code button:active:not(:disabled),
+.account-link-trigger:active:not(:disabled),
+.segmented button:active:not(:disabled) {
+  background: var(--glass-control-pressed);
+}
+/* Solid data panels remain solid. Only their symbols and meter use rounded accents. */
+.setting-symbol {
+  border-radius: 10px;
+  background: var(--glass-control);
+  border-color: var(--glass-control-outline);
+  box-shadow: var(--glass-control-inset);
+}
+.usage-chart-panel,
+.usage-panel,
+.account-card {
+  border-radius: 13px;
+}
+.usage-bar-track {
+  border-radius: 9px;
+}
+.usage-bar.current {
+  border-radius: 8px 8px 0 0;
+}
+.step-indicator i {
+  box-shadow: var(--glass-control-inset);
+}
+.member-avatar,
+.client-brand-mark {
+  border-radius: 11px;
+}
+@media (pointer: coarse) {
+  .pager-buttons .icon-btn,
+  .modal-head .icon-btn,
+  .credential-field .email-reveal,
+  .account-link-trigger,
+  .segmented button {
+    min-height: 44px;
+  }
+  .pager-buttons .icon-btn,
+  .modal-head .icon-btn,
+  .credential-field .email-reveal {
+    min-width: 44px;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-control: var(--surface);
+    --glass-selection: var(--accent-bg);
+    --glass-control-pressed: var(--subtle);
+    --glass-button-shadow: none;
+    --glass-control-inset: none;
+    --glass-control-outline: var(--line-strong);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .segmented button,
+  .secondary,
+  .quiet,
+  .pager-buttons .icon-btn,
+  .modal-head .icon-btn {
+    transition: none;
+  }
+}
