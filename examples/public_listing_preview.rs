@@ -251,11 +251,7 @@ mod preview {
             *response.status_mut() = StatusCode::BAD_REQUEST;
             return response;
         };
-        asset(
-            "text/html; charset=utf-8",
-            render(page, locale),
-            Some(locale),
-        )
+        asset("text/html; charset=utf-8", render(page, locale), Some(locale))
     }
 
     async fn css() -> Response {
@@ -302,7 +298,10 @@ mod preview {
         #[tokio::test]
         async fn anonymous_pages_exact_locales_no_cache_and_no_index() {
             for page in PAGES {
-                for (locale, marker) in [("en", "DRAFT · NOT PUBLISHED"), ("zh-CN", "草稿 · 尚未生效")]\n                {
+                for (locale, marker) in [
+                    ("en", "DRAFT · NOT PUBLISHED"),
+                    ("zh-CN", "草稿 · 尚未生效"),
+                ] {
                     let response = router()
                         .oneshot(
                             Request::builder()

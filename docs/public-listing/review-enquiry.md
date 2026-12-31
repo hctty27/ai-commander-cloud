@@ -19,8 +19,8 @@ I have read the plugin guidelines and guidance regarding product-specific review
 
 Once the eligible scope is established, I can prepare a persistent isolated reviewer account and paired synthetic-data Linux/Windows devices, actual test cases, a recorded walkthrough and the exact public tool inventory. No private customer data or personal production credentials will be shared.
 
-Project: https://github.com/hctty27/ai-commander  
-Cloud: https://github.com/hctty27/ai-commander-cloud  
+Project: https://github.com/hctty27/ai-commander
+Cloud: https://github.com/hctty27/ai-commander-cloud
 Current general-purpose custom MCP: https://ai-commander.hcsi.cc/mcp
 
 Thank you for clarifying the right review path.
