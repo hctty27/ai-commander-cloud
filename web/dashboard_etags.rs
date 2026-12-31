@@ -2,6 +2,6 @@
 const JS_IDENTITY_ETAG: &str = "\"e3d90de25b2a03e53323a43304c5655be990ac7c19e6d9b292f3cbdeae674c44\"";
 const JS_GZIP_ETAG: &str = "\"6a79ddbb1d93c802d9e0cf6db5d1af14922be5b2d891f3cbab8ee6d1fab75436\"";
 const JS_BR_ETAG: &str = "\"6377fa77ea163e7ba6093f56354f971530482878d429bdff0a72c4c81187b13c\"";
-const CSS_IDENTITY_ETAG: &str = "\"dce647bde48a02e739103be483e6dd4b77ccfb1d1ef513c65f7db41165620fa7\"";
-const CSS_GZIP_ETAG: &str = "\"73b18aa8c8d3b22f1059bf2a64b783ef9a2b5f4fc905bbcf4950134a094e6560\"";
-const CSS_BR_ETAG: &str = "\"64c3d03a13db7370e1d51db132d81af8a6ce9af3926e8858203cd277ad486cd0\"";
+const CSS_IDENTITY_ETAG: &str = "\"0db2e3cd819769d8ca4650de706028af833e82622dba680d6158af7e897f0beb\"";
+const CSS_GZIP_ETAG: &str = "\"a800b067dc537a3c2a75baabc305d769d439c44ee0fd8e3e901db3b2b4b5b9c5\"";
+const CSS_BR_ETAG: &str = "\"20b39e8269497324b92cbbc68891e09b8188dcb2e0b8c3122169c1458913226b\"";
