@@ -29,13 +29,15 @@ export type Space = {
     state: 'pending' | 'approved'
     epoch?: string
     connection?: 'confirmed' | 'unknown'
+    sharingMode?: 'owner_managed' | 'upgrade_required' | 'unknown' | 'legacy'
   }[]
   available: boolean
+  ownerManagedSharing?: boolean
 }
 export type Client = {
   id: string
   name: string
-  families: { id: string; expires: string; expiresAt: number }[]
+  families: { id: string; expires: string; expiresAt: number; alias?: string | null }[]
   familyCount: number
   previous: string | null
   next: string | null

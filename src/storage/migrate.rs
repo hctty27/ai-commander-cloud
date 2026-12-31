@@ -21,6 +21,16 @@ const AUTH: &[(&str, &[&str])] = &[
     ("local_accounts", &["id", "created", "auth_version"]),
     ("auth_clients", &["id", "record_json"]),
     (
+        "oauth_client_aliases",
+        &[
+            "account_id",
+            "client_id",
+            "family_selector",
+            "alias",
+            "expires",
+        ],
+    ),
+    (
         "tenant_oidc_identities",
         &["issuer", "subject", "account_id"],
     ),
@@ -202,6 +212,18 @@ const AUTH: &[(&str, &[&str])] = &[
         &["space_id", "actor_account_id", "deleted"],
     ),
     (
+        "shared_space_lifecycle_audit",
+        &[
+            "id",
+            "space_id",
+            "actor_account_id",
+            "action",
+            "previous_name",
+            "new_name",
+            "created",
+        ],
+    ),
+    (
         "shared_space_runtime_audit",
         &[
             "id",
@@ -355,6 +377,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     actual.sort();
     let mut expected: Vec<_> = tables.iter().map(|t| t.0.to_owned()).collect();
     expected.sort();
+    if !relay && !actual.iter().any(|v| v == "oauth_client_aliases") {
+        expected.retain(|v| v != "oauth_client_aliases");
+    }
     if relay
         && !actual
             .iter()
@@ -370,6 +395,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     } else if !relay {
         if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
             expected.retain(|v| v != "shared_space_revoked_consents");
+        }
+        if !actual.iter().any(|v| v == "shared_space_lifecycle_audit") {
+            expected.retain(|v| v != "shared_space_lifecycle_audit");
         }
         if !actual.iter().any(|v| v == "shared_space_deletions") {
             expected.retain(|v| v != "shared_space_deletions");
@@ -628,6 +656,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_auth_tables.sql"),
                 include_str!("sql/account_schema.sql"),
                 include_str!("sql/shared_spaces.sql"),
+                include_str!("sql/oauth_client_aliases.sql"),
                 "DELETE FROM account_credential_schema;",
             ],
             include_str!("sql/tenant_auth_constraints.sql"),
@@ -653,7 +682,8 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
             || table.starts_with("account_usage_")
-            || table.starts_with("shared_space"))
+            || table.starts_with("shared_space")
+            || *table == "oauth_client_aliases")
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
                 .exists([*table])?

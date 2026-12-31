@@ -178,11 +178,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         ident=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         csrf=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         return ident,csrf,params,verifier
-    def decide(cs,ident,csrf):
-        return req('/authorize/browser-decision',form={'consent_id':ident,'csrf':csrf,'decision':'allow'},headers={'Cookie':cs,'Origin':issuer})
-    def exchange(cs,client,pre=None):
+    def decide(cs,ident,csrf,alias=None):
+        form={'consent_id':ident,'csrf':csrf,'decision':'allow'}
+        if alias is not None: form['client_alias']=alias
+        return req('/authorize/browser-decision',form=form,headers={'Cookie':cs,'Origin':issuer})
+    def exchange(cs,client,pre=None,alias=None):
         ident,csrf,params,v=pre or consent(cs,client)
-        st,_,h=decide(cs,ident,csrf);assert st in (302,303)
+        st,_,h=decide(cs,ident,csrf,alias);assert st in (302,303)
         q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
         assert q['state']==[params['state']]
         st,b,_=req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':params['redirect_uri'],'resource':resource,'code':q['code'][0],'code_verifier':v})
@@ -806,7 +808,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)
         pendingA=consent(A,shared)
         check('other account cannot approve bound OAuth consent with own CSRF',decide(B,pendingA[0],bcsrf)[0]==403)
-        A2,A2refresh=exchange(A,shared,pendingA)
+        A2,A2refresh=exchange(A,shared,pendingA,alias='Work browser <safe>')
         Btoken,Brefresh=exchange(B,shared)
         ai,bi=introspect(A2),introspect(Btoken)
         old_ai=introspect(oldA)
@@ -949,6 +951,22 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
         a_grant=ac[shared]['grant_families'][0]
         b_grant=bc[shared]['grant_families'][0]
+        alias_grant=next(g for g in ac[shared]['grant_families'] if g.get('alias')=='Work browser <safe>')
+        check('optional OAuth alias binds only one exact family, separate from real client identity',len([g for g in ac[shared]['grant_families'] if g.get('alias')])==1 and not b_grant.get('alias') and ac[shared]['client_name_unverified']=='shared synthetic DCR')
+        def rename_family(cs,csrf,client,grant,alias,origin=issuer):
+            return account('/account/clients/alias',{'client_id':client,'family_id':grant['id'],'expected_expires_at':grant['expires_at'],'alias':alias},cs=cs,csrf=csrf,origin=origin)
+        check('alias rejects cross-account family, wrong origin and CSRF, malformed alias',
+              rename_family(B,bcsrf,shared,alias_grant,'foreign')[0]==409 and
+              rename_family(A,'wrong',shared,alias_grant,'bad')[0]==403 and
+              rename_family(A,currentA['csrf'],shared,alias_grant,'bad','https://foreign.invalid')[0]==403 and
+              rename_family(A,currentA['csrf'],shared,alias_grant,'x'*81)[0]==400)
+        check('exact alias can be edited without changing OAuth identity or expiry',
+              rename_family(A,currentA['csrf'],shared,alias_grant,'Edited browser')[0]==200 and
+              next(g for g in clients(A)[shared]['grant_families'] if g['id']==alias_grant['id'])=={**alias_grant,'alias':'Edited browser'} and
+              introspect(A2)==ai)
+        check('empty alias restores real client name and keeps authorization',rename_family(A,currentA['csrf'],shared,alias_grant,None)[0]==200 and
+              next(g for g in clients(A)[shared]['grant_families'] if g['id']==alias_grant['id'])['alias'] is None)
+        ac=clients(A);a_grant=next(g for g in ac[shared]['grant_families'] if g['id']==a_grant['id'])
         assert ac[shared]['expires_at']==max(g['expires_at'] for g in ac[shared]['grant_families'])
         def extend(cs,csrf,client,grant,days=7,origin=issuer):
             return account('/account/clients/extend',{'client_id':client,'family_id':grant['id'],'expected_expires_at':grant['expires_at'],'days':days},cs=cs,csrf=csrf,origin=origin)
@@ -983,6 +1001,23 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
         anti_matrix(A,currentA['csrf'],shared,A2refresh,'SQLite')
         scalable_clients=scalability_pages(A,currentA['csrf'],B,bcsrf,oldA,'SQLite')
+        persisted_alias=next(g for g in clients(A)[shared]['grant_families'] if g['id']==alias_grant['id'])
+        check('persist an exact alias before restart/migration',rename_family(A,currentA['csrf'],shared,persisted_alias,'Persistent browser')[:2]==(200,{'renamed':True}))
+        persisted_alias={**persisted_alias,'alias':'Persistent browser'}
+        if extended_a['id']==persisted_alias['id']: extended_a={**extended_a,'alias':'Persistent browser'}
+        deleted_space=None
+        if not os.environ.get('AIC_TEST_OLD_CLOUD_BIN'):
+            # The mixed-old-node fixture intentionally exercises old binaries;
+            # a durable deletion disables rollback to that obsolete version.
+            st,temp,_=account(space_path,{'name':'Delete lifecycle fixture'},cs=A,csrf=currentA['csrf']);assert st==200
+            deleted_space=temp['id'];p=space_path+'/'+deleted_space
+            check('space rename/delete reject other account and invalid CSRF',account(p+'/rename',{'name':'wrong'},cs=B,csrf=bcsrf)[0]==404 and
+                  account(p+'/delete',{},cs=B,csrf=bcsrf)[0]==404 and account(p+'/delete',{},cs=A,csrf='wrong')[0]==403)
+            check('rename accepts only owner and preserves space ID',account(p+'/rename',{'name':'Renamed lifecycle fixture'},cs=A,csrf=currentA['csrf'])[:2]==(200,{'renamed':True,'id':deleted_space,'name':'Renamed lifecycle fixture'}))
+            check('space deletion is exact and idempotent, original space preserved',account(p+'/delete',{},cs=A,csrf=currentA['csrf'])[:2]==(200,{'deleted':True,'id':deleted_space}) and
+                  account(p+'/delete',{},cs=A,csrf=currentA['csrf'])[0]==404 and
+                  deleted_space not in [s['id'] for s in req(space_path,headers={'Cookie':A})[1]['spaces']] and
+                  space in [s['id'] for s in req(space_path,headers={'Cookie':A})[1]['spaces']])
         expired_client=anti_registration([anti_callbacks[0]])
         expired_access,expired_refresh=exchange(A,expired_client,consent(A,expired_client,anti_callbacks[0]))
         stop(proc);proc=None
@@ -1005,6 +1040,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         proc=launch(tenant)
         check('restart preserves own client revocation and independent grants',not introspect(Btoken)['active'] and set(clients(B))=={onlyB} and shared in clients(A) and introspect(A2)['active'])
         check('extended absolute expiry persisted after restart',extended_a in clients(A)[shared]['grant_families'])
+        check('exact OAuth alias persisted after restart/migration',persisted_alias in clients(A)[shared]['grant_families'])
+        if deleted_space:
+            check('space deletion persisted after restart/migration',deleted_space not in [x['id'] for x in req(space_path,headers={'Cookie':A})[1]['spaces']]
+                  and account(space_path+'/'+deleted_space+'/rename',{'name':'Cannot revive'},cs=A,csrf=currentA['csrf'])[0]==404)
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'

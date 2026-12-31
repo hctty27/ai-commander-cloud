@@ -1,4 +1,9 @@
-export type GrantFamily = { id: string; redirect_uri: string; expires_at: number }
+export type GrantFamily = {
+  id: string
+  redirect_uri: string
+  expires_at: number
+  alias?: string | null
+}
 export type AuthorizedClient = {
   client_id: string
   client_name_unverified: string
@@ -63,7 +68,21 @@ export function readAuthorizedClients(value: unknown): AuthorizedClient[] {
       )
         throw new Error('Invalid authorization family')
       ids.add(item.id)
-      return { id: item.id, redirect_uri: item.redirect_uri, expires_at: item.expires_at }
+      if (
+        item.alias !== undefined &&
+        item.alias !== null &&
+        (typeof item.alias !== 'string' ||
+          !item.alias.trim() ||
+          Array.from(item.alias).length > 80 ||
+          /\p{Cc}/u.test(item.alias))
+      )
+        throw new Error('Invalid client alias')
+      return {
+        id: item.id,
+        redirect_uri: item.redirect_uri,
+        expires_at: item.expires_at,
+        alias: item.alias
+      }
     })
     const loadedExpiry = families.length ? Math.max(...families.map((f) => f.expires_at)) : null
     const count = row.grant_family_count ?? families.length

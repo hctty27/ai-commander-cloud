@@ -128,6 +128,10 @@ fn token_hash(raw: &str) -> String {
 impl<'a> SharedSpaces<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch(include_str!("storage/sql/shared_spaces.sql"))?;
+        conn.execute_schema(
+            include_str!("storage/sql/shared_space_deletion_guards_sqlite.sql"),
+            include_str!("storage/sql/shared_space_deletion_guards_pg.sql"),
+        )?;
         Ok(Self {
             conn,
             native_route: None,
@@ -260,15 +264,55 @@ impl<'a> SharedSpaces<'a> {
         Ok(id)
     }
 
+    fn lifecycle_audit(
+        conn: &Connection,
+        space: Uuid,
+        actor: AccountId,
+        action: &str,
+        before: &str,
+        after: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        conn.execute("INSERT INTO shared_space_lifecycle_audit(id,space_id,actor_account_id,action,previous_name,new_name,created)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![Uuid::new_v4().to_string(),space.to_string(),actor.db(),action,before,after,now])?;
+        Ok(())
+    }
+
     pub(crate) fn rename(&self, space: Uuid, actor: AccountId, name: &str) -> Result<bool> {
         let name = checked_name(name).ok_or_else(|| anyhow::anyhow!("invalid space name"))?;
         let tx = self.conn.unchecked_immediate_transaction()?;
+        let sql = if tx.is_shared_cluster() {
+            "SELECT s.name FROM shared_spaces s WHERE s.id=?1 AND s.owner_account_id=?2
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id) FOR UPDATE OF s"
+        } else {
+            "SELECT s.name FROM shared_spaces s WHERE s.id=?1 AND s.owner_account_id=?2
+             AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)"
+        };
+        let Some(before) = tx
+            .query_row(sql, params![space.to_string(), actor.db()], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
         let changed = tx.execute(
             "UPDATE shared_spaces SET name=?1
              WHERE id=?2 AND owner_account_id=?3
                AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=shared_spaces.id)",
             params![name, space.to_string(), actor.db()],
         )? == 1;
+        if changed && before != name {
+            Self::lifecycle_audit(
+                &tx,
+                space,
+                actor,
+                "rename",
+                &before,
+                Some(name),
+                chrono::Utc::now().timestamp(),
+            )?;
+        }
         tx.commit()?;
         Ok(changed)
     }
@@ -277,8 +321,24 @@ impl<'a> SharedSpaces<'a> {
     /// pending invites, memberships, and active/pending device shares are
     /// revoked, and durable native revocation rows remain for Agent ACK.
     pub(crate) fn delete(&self, space: Uuid, actor: AccountId, now: i64) -> Result<bool> {
+        if !Self::owner(self.conn, space, actor)? {
+            return Ok(false);
+        }
         let tx = self.conn.unchecked_immediate_transaction()?;
         let active = if tx.is_shared_cluster() {
+            // Serialize the capability check with old/new node registration.
+            // The registry trigger permanently rejects a pre-capability node
+            // after any durable tombstone has been created.
+            tx.execute_batch("LOCK TABLE aic_cluster.nodes IN SHARE MODE")?;
+            let mixed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes
+                WHERE NOT shared_space_delete_v1 AND phase IN ('starting','ready','draining') AND expires_at>clock_timestamp())",[],|r|r.get(0))?;
+            ensure!(!mixed, "shared_space_upgrade_pending");
+            if !Self::owner(&tx, space, actor)? {
+                return Ok(false);
+            }
+            // Match the runtime reader's membership/space/request/receipt lock order.
+            let _:Vec<String>=tx.prepare("SELECT account_id FROM shared_space_members WHERE space_id=?1 ORDER BY account_id FOR UPDATE")?
+                .query_map([space.to_string()],|r|r.get(0))?.collect::<Result<_>>()?;
             tx.query_row(
                 "SELECT id FROM shared_spaces WHERE id=?1 AND owner_account_id=?2 FOR UPDATE",
                 params![space.to_string(), actor.db()],
@@ -391,6 +451,12 @@ impl<'a> SharedSpaces<'a> {
             )?;
             Self::audit(&tx, space, actor, Some(member), "remove", now)?;
         }
+        let name = tx.query_row(
+            "SELECT name FROM shared_spaces WHERE id=?1 AND owner_account_id=?2",
+            params![space.to_string(), actor.db()],
+            |r| r.get::<_, String>(0),
+        )?;
+        Self::lifecycle_audit(&tx, space, actor, "delete", &name, None, now)?;
         tx.commit()?;
         Ok(true)
     }
@@ -2002,6 +2068,17 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.delete(del_space, owner, 44)?);
     assert!(!store.delete(del_space, owner, 45)?);
     assert!(!store.rename(del_space, owner, "Revived")?);
+    assert!(
+        store
+            .request_device(del_space, owner, device, 45)?
+            .is_none()
+    );
+    assert!(store.invite(del_space, owner, &mail, 45)?.is_none());
+    assert_eq!(conn.query_row("SELECT count(*) FROM shared_space_lifecycle_audit WHERE space_id=?1 AND action='delete'",[del_space.to_string()],|r|r.get::<_,i64>(0))?,1);
+    assert_eq!(conn.query_row("SELECT count(*) FROM shared_space_lifecycle_audit WHERE space_id=?1 AND action='rename' AND new_name='Renamed Space'",[space.to_string()],|r|r.get::<_,i64>(0))?,1);
+    // Simulate an obsolete write (which does not consult the new tombstone).
+    assert!(conn.execute("INSERT INTO shared_space_members(space_id,account_id,joined,epoch) VALUES(?1,?2,?3,?4)",
+        params![del_space.to_string(),member.db(),45,Uuid::new_v4().to_string()]).is_err());
     assert!(store.role(del_space, owner)?.is_none());
     assert!(store.role(del_space, member)?.is_none());
     assert!(store.members(del_space, owner)?.is_none());

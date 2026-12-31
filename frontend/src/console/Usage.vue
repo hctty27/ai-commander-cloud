@@ -88,6 +88,20 @@ const chartLabel = computed(
             }}</strong>
           </div>
         </div>
+        <p
+          v-if="usage.limit !== null && (pct >= 80 || usage.remaining === 0)"
+          id="usage-warning"
+          class="inline-note"
+          role="status"
+        >
+          {{
+            pct >= 100
+              ? s.tr('Monthly allowance reached. New metered calls resume after the reset.')
+              : usage.remaining === 0
+                ? s.tr('All remaining calls are currently reserved.')
+                : s.tr('You have used at least 80% of your monthly allowance.')
+          }}
+        </p>
       </div>
       <div class="panel compact-row billing-period">
         <div class="row-grow">

@@ -81,6 +81,7 @@ export function useConsole() {
       members: Space['members']
       devices: Space['devices']
       available: boolean
+      ownerManagedSharing: boolean
     } | null>(null),
     spaceHint = ref(false)
   const localUpdates = reactive(
@@ -406,7 +407,9 @@ export function useConsole() {
             }))
           : [],
       available:
-        currentSpaceDetails.value?.id === s.id ? currentSpaceDetails.value.available : false
+        currentSpaceDetails.value?.id === s.id ? currentSpaceDetails.value.available : false,
+      ownerManagedSharing:
+        currentSpaceDetails.value?.id === s.id && currentSpaceDetails.value.ownerManagedSharing
     }))
   }
   function spacePath(id: string) {
@@ -453,7 +456,8 @@ export function useConsole() {
     if (!current) return
     let members: Space['members'] = [],
       devices: Space['devices'] = [],
-      available = false
+      available = false,
+      ownerManagedSharing = false
     if (current.role === 'owner') {
       const [m, pending] = await Promise.all([
         session.request(spacePath(id) + '/members'),
@@ -469,6 +473,10 @@ export function useConsole() {
         )
         .map((v: any) => ({ id: v.account_id, email: v.email || tr('Unknown member') }))
       available = pending.device_sharing_available === true
+      ownerManagedSharing =
+        !!pending.agent_sharing_modes &&
+        typeof pending.agent_sharing_modes === 'object' &&
+        !Array.isArray(pending.agent_sharing_modes)
       devices = pending.requests
         .filter(
           (v: any) =>
@@ -484,7 +492,14 @@ export function useConsole() {
             name: known?.name || tr('Device unavailable'),
             platform: known?.platform || 'unknown',
             state: v.state === 'approved' ? 'approved' : 'pending',
-            epoch: v.share_epoch
+            epoch: v.share_epoch,
+            sharingMode: ownerManagedSharing
+              ? ['owner_managed', 'upgrade_required'].includes(
+                  pending.agent_sharing_modes[v.device_id]
+                )
+                ? pending.agent_sharing_modes[v.device_id]
+                : 'unknown'
+              : 'legacy'
           }
         })
     } else {
@@ -513,7 +528,7 @@ export function useConsole() {
         : []
     }
     if (rev === spaceRevision && selectedSpace.value === id && page.value === 'spaces') {
-      currentSpaceDetails.value = { id, members, devices, available }
+      currentSpaceDetails.value = { id, members, devices, available, ownerManagedSharing }
       syncSpaces()
       loadState.spaces = 'ready'
     }
@@ -960,6 +975,22 @@ export function useConsole() {
           if (out?.revoked !== true) throw new UiError('Unexpected response')
           await refreshClients()
           break
+        case 'client-alias': {
+          const family = c?.grant_families.find(
+            (f) => f.id === payload.family && f.expires_at === payload.expected
+          )
+          if (!family || family.alias === undefined || !capability.value.authorizedClients)
+            throw new UiError('Authorization changed. Refresh and try again.')
+          out = await session.request('/account/clients/alias', 'POST', {
+            client_id: id,
+            family_id: family.id,
+            expected_expires_at: family.expires_at,
+            alias: payload.name?.trim() || null
+          })
+          if (out?.renamed !== true) throw new UiError('Unexpected response')
+          await refreshClients()
+          break
+        }
         case 'extend': {
           const family = c?.grant_families.find(
             (f) => f.id === payload.family && f.expires_at === payload.expected

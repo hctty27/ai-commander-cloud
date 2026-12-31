@@ -10,6 +10,20 @@ ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
 -- Old v0.5.0 nodes retain the default false on startup/publication. New
 -- nodes advertise only when their private HTTPS data endpoint is registered.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS shared_http_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS shared_space_delete_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE OR REPLACE FUNCTION aic_cluster.require_shared_space_delete_compat() RETURNS trigger LANGUAGE plpgsql AS $aic$
+BEGIN
+    IF NOT NEW.shared_space_delete_v1 AND NEW.phase IN ('starting','ready','draining')
+       AND to_regclass('aic_auth.shared_space_deletions') IS NOT NULL THEN
+        IF EXISTS(SELECT 1 FROM aic_auth.shared_space_deletions) THEN
+            RAISE EXCEPTION 'obsolete Cloud cannot join after shared-space deletion';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $aic$;
+DROP TRIGGER IF EXISTS shared_space_delete_compat ON aic_cluster.nodes;
+CREATE TRIGGER shared_space_delete_compat BEFORE INSERT OR UPDATE OF phase ON aic_cluster.nodes
+    FOR EACH ROW EXECUTE FUNCTION aic_cluster.require_shared_space_delete_compat();
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;

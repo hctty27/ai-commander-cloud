@@ -37,7 +37,13 @@ defineProps<{ s: ConsoleState }>()
             <strong>{{ d.name }}</strong>
             <div class="space-device-meta">
               <span v-if="d.state === 'pending'" class="badge amber device-state pending-label">{{
-                s.t('Pending local consent', '等待本机确认')
+                d.sharingMode === 'owner_managed'
+                  ? s.t('Syncing sharing', '正在同步')
+                  : d.sharingMode === 'upgrade_required'
+                    ? s.t('Upgrade Agent', '请升级 Agent')
+                    : d.sharingMode === 'unknown'
+                      ? s.t('Waiting for device connection', '等待设备连接')
+                      : s.t('Pending local consent', '等待本机确认')
               }}</span>
               <span v-else class="badge green device-state">{{
                 s.space.role === 'owner'

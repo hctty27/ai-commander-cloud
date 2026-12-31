@@ -80,11 +80,22 @@ fn parse_grant_days(raw: Option<&str>) -> Option<u32> {
     }
 }
 
+fn checked_client_alias(raw: &str) -> Result<Option<&str>> {
+    let alias = raw.trim();
+    ensure!(
+        alias.chars().count() <= 80 && !alias.chars().any(char::is_control),
+        "invalid client alias"
+    );
+    Ok((!alias.is_empty()).then_some(alias))
+}
+
 #[derive(Default)]
 struct CodeStore {
     entries: HashMap<Hash, Grant>,
     days: HashMap<Hash, u32>,
     next_days: Option<u32>,
+    next_alias: Option<String>,
+    aliases: HashMap<Hash, String>,
     next_created: Option<Hash>,
     tenant: bool,
     resources: HashMap<Hash, crate::resources::MemoryReservation>,
@@ -92,6 +103,7 @@ struct CodeStore {
 impl CodeStore {
     fn prune_metadata(&mut self) {
         self.days.retain(|h, _| self.entries.contains_key(h));
+        self.aliases.retain(|h, _| self.entries.contains_key(h));
         self.resources.retain(|h, _| self.entries.contains_key(h));
     }
 }
@@ -108,8 +120,10 @@ impl Authorizer for CodeStore {
         let h = digest(&code);
         if self.tenant {
             let metadata = crate::resources::METADATA_BYTES.saturating_add(
-                (grant.owner_id.len() + grant.client_id.len() + grant.redirect_uri.as_str().len())
-                    as u64
+                (grant.owner_id.len()
+                    + grant.client_id.len()
+                    + grant.redirect_uri.as_str().len()
+                    + self.next_alias.as_ref().map_or(0, String::len)) as u64
                     * 2,
             );
             let budget = crate::resources::global_memory_budget()
@@ -125,11 +139,15 @@ impl Authorizer for CodeStore {
         self.entries.insert(h, grant);
         self.next_created = Some(h);
         self.days.insert(h, days);
+        if let Some(alias) = self.next_alias.take() {
+            self.aliases.insert(h, alias);
+        }
         Ok(code)
     }
     fn extract(&mut self, code: &str) -> Result<Option<Grant>, ()> {
         let h = digest(code);
         self.days.remove(&h);
+        self.aliases.remove(&h);
         self.resources.remove(&h);
         Ok(self.entries.remove(&h).filter(|g| g.until > Utc::now()))
     }
@@ -147,6 +165,7 @@ struct TokenStore {
     tenant_template: Option<Grant>,
     healthy: bool,
     next_family_days: Option<u32>,
+    next_family_alias: Option<String>,
 }
 impl Default for TokenStore {
     fn default() -> Self {
@@ -158,6 +177,7 @@ impl Default for TokenStore {
             tenant_template: None,
             healthy: true,
             next_family_days: None,
+            next_family_alias: None,
         }
     }
 }
@@ -338,6 +358,7 @@ impl TokenStore {
         family: Uuid,
         expires: chrono::DateTime<Utc>,
         old: Option<TenantSavedToken>,
+        alias: Option<&str>,
     ) -> Result<IssuedToken, ()> {
         if expires <= Utc::now() {
             return Err(());
@@ -359,7 +380,7 @@ impl TokenStore {
         let now = Utc::now().timestamp();
         let committed = match old {
             Some(old) => db.rotate_pair_sql(&old, &access_row, &refresh_row, now, None),
-            None => db.issue_pair_sql(&access_row, &refresh_row, now, None),
+            None => db.issue_pair_sql_with_alias(&access_row, &refresh_row, now, None, alias),
         }
         .map_err(|_| ())?;
         if !committed {
@@ -617,7 +638,8 @@ impl Issuer for TokenStore {
             .clamp(MIN_FAMILY_DAYS, MAX_FAMILY_DAYS);
         let expiry = Utc::now() + Duration::days(i64::from(days));
         if self.sql_tenant() {
-            return self.sql_mint_pair(grant, Uuid::new_v4(), expiry, None);
+            let alias = self.next_family_alias.take();
+            return self.sql_mint_pair(grant, Uuid::new_v4(), expiry, None, alias.as_deref());
         }
         let result = self.mint(grant, Uuid::new_v4(), expiry);
         self.persist()?;
@@ -645,7 +667,7 @@ impl Issuer for TokenStore {
             {
                 return Err(());
             }
-            let next = self.sql_mint_pair(grant, old.family, old.grant.until, Some(row))?;
+            let next = self.sql_mint_pair(grant, old.family, old.grant.until, Some(row), None)?;
             return Ok(RefreshedToken {
                 token: next.token,
                 refresh: next.refresh,
@@ -1748,6 +1770,16 @@ impl AuthorizationServer {
                 query.after_family.as_deref(),
                 query.before_family.as_deref(),
             )?;
+            let aliases = if let (Some(first), Some(last)) = (families.first(), families.last()) {
+                db.tenant_family_aliases(
+                    account,
+                    &id,
+                    &Self::family_selector(first.token.family),
+                    &Self::family_selector(last.token.family),
+                )?
+            } else {
+                HashMap::new()
+            };
             let mut grants = Vec::new();
             for row in families {
                 let stored = i.tokens.stored_sql(&row)?;
@@ -1755,7 +1787,8 @@ impl AuthorizationServer {
                     callbacks.contains(&stored.grant.redirect_uri.to_string()),
                     "invalid current OAuth callback"
                 );
-                grants.push(json!({"id":Self::family_selector(stored.family),"redirect_uri":stored.grant.redirect_uri.to_string(),"expires_at":stored.grant.until.timestamp()}));
+                let selector = Self::family_selector(stored.family);
+                grants.push(json!({"id":selector,"redirect_uri":stored.grant.redirect_uri.to_string(),"expires_at":stored.grant.until.timestamp(),"alias":aliases.get(&selector)}));
             }
             let visible = grants.len();
             let mut row = json!({"client_id":id,"client_name_unverified":client.name,"active_redirect_uris":callbacks,"authorized_at":null,"expires_at":expiry,"grant_families":grants});
@@ -1774,6 +1807,64 @@ impl AuthorizationServer {
             result["next_client"] = json!(next);
         }
         Ok(Some(result))
+    }
+
+    pub(crate) fn rename_account_client_family(
+        &self,
+        h: &HeaderMap,
+        client: &str,
+        selector: &str,
+        expected: i64,
+        alias: Option<&str>,
+    ) -> Result<Option<bool>> {
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        let mut values = h.get_all("x-aic-csrf").iter();
+        let valid = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+            && values.next().is_none();
+        if !same_origin(self, h) || !valid {
+            return Ok(None);
+        }
+        if !crate::device_binding::valid_client_id(client) || selector.len() != 44 {
+            return Ok(Some(false));
+        }
+        let account = auth.principal.account_id();
+        let mut db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let now = Utc::now().timestamp();
+        let Some(row) = db.tenant_refresh_by_selector(account, client, selector, now)? else {
+            return Ok(Some(false));
+        };
+        let stored = i.tokens.stored_sql(&row)?;
+        if stored.grant.until.timestamp() != expected
+            || Self::family_selector(stored.family) != selector
+            || !self
+                .client_with_db(&db, &i, client)?
+                .is_some_and(|c| c.redirects.contains(&stored.grant.redirect_uri.to_string()))
+        {
+            return Ok(Some(false));
+        }
+        let alias = alias.map(checked_client_alias).transpose()?.flatten();
+        Ok(Some(db.set_tenant_family_alias(
+            account, client, selector, expected, now, alias,
+        )?))
     }
 
     // The exact active refresh family is revalidated under the same issuer
@@ -3066,6 +3157,15 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
     let deny = tr("Deny", "拒绝");
     let allow = tr("Authorize", "授权");
     let signout = tr("Sign out", "退出登录");
+    let alias_field = if s.tenant_mode {
+        format!(
+            r#"<label for="client-alias">{}</label><input id="client-alias" name="client_alias" type="text" maxlength="80" autocomplete="off" placeholder="{}">"#,
+            tr("Client alias (optional)", "客户端别名（选填）"),
+            tr("Leave blank to use the client name", "留空则显示客户端名称")
+        )
+    } else {
+        String::new()
+    };
     let controls = if let Some(oidc) = &s.oidc {
         let csrf = if s.tenant_mode {
             tenant_csrf
@@ -3074,7 +3174,7 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         };
         if let Some(csrf) = csrf {
             format!(
-                r#"<div class="notice">{notice}</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><label for="grant-days">{duration}</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">{deny}</button><button name="decision" value="allow" class="primary">{allow}</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">{signout}</button></form>"#,
+                r#"<div class="notice">{notice}</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}">{alias_field}<label for="grant-days">{duration}</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">{deny}</button><button name="decision" value="allow" class="primary">{allow}</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">{signout}</button></form>"#,
                 id = html_escape(id),
                 csrf = html_escape(&csrf),
                 notice = tr(
@@ -3217,7 +3317,16 @@ async fn browser_decide(
     }
     let allow = getp(&p, "decision") == "allow";
     let tenant = if s.tenant_mode {
-        if !exactly(&p, &["consent_id", "csrf", "decision", "grant_days"]) {
+        if !exactly(
+            &p,
+            &[
+                "consent_id",
+                "csrf",
+                "decision",
+                "grant_days",
+                "client_alias",
+            ],
+        ) {
             return error(StatusCode::FORBIDDEN, "invalid_session");
         }
         let Some(auth) = s.browser_auth(&h) else {
@@ -3262,6 +3371,7 @@ async fn browser_decide(
             consent_id: getp(&p, "consent_id").into(),
             allow,
             grant_days,
+            client_alias: p.get("client_alias").cloned(),
         },
         tenant,
     )
@@ -3273,6 +3383,8 @@ struct Consent {
     allow: bool,
     #[serde(default)]
     grant_days: Option<u32>,
+    #[serde(default)]
+    client_alias: Option<String>,
 }
 async fn decide(
     State(s): State<AuthorizationServer>,
@@ -3289,6 +3401,14 @@ async fn decide_inner(
     p: Consent,
     tenant: Option<(TenantConsentBinding, HeaderMap)>,
 ) -> Response {
+    let alias = if p.allow && tenant.is_some() {
+        match checked_client_alias(p.client_alias.as_deref().unwrap_or("")) {
+            Ok(alias) => alias.map(str::to_owned),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_client_alias"),
+        }
+    } else {
+        None
+    };
     let grant_days = match p.grant_days {
         None => DEFAULT_FAMILY_DAYS,
         Some(days) if (MIN_FAMILY_DAYS..=MAX_FAMILY_DAYS).contains(&days) => days,
@@ -3398,6 +3518,7 @@ async fn decide_inner(
         } = &mut *i;
         let registrar = local_registrar.as_ref().unwrap_or(&*registrar);
         codes.next_days = Some(grant_days);
+        codes.next_alias = alias;
         codes.next_created = None;
         let solicitor = FnSolicitor(move |_: &mut OAuthRequest, _: Solicitation<'_>| {
             if p.allow {
@@ -3420,6 +3541,7 @@ async fn decide_inner(
         let outcome =
             AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
         i.codes.next_days = None;
+        i.codes.next_alias = None;
         let created = i.codes.next_created.take();
         let response = match outcome {
             Ok(r) => {
@@ -3726,6 +3848,7 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         }) {
             return error(StatusCode::BAD_REQUEST, "invalid_grant");
         }
+        tokens.next_family_alias = codes.aliases.get(&code_hash).cloned();
         tokens.next_family_days = Some(
             codes
                 .days
@@ -3746,6 +3869,7 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         );
         let outcome = AccessTokenFlow::prepare(ep).and_then(|mut flow| flow.execute(request));
         tokens.next_family_days = None;
+        tokens.next_family_alias = None;
         match outcome {
             Ok(r) => secure(r.into_response()),
             Err(_) => error(StatusCode::BAD_REQUEST, "invalid_grant"),

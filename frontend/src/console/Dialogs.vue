@@ -61,6 +61,7 @@ const title = computed(
       'remove-member': t('Remove member', '移除成员'),
       'leave-space': t('Leave space', '退出空间'),
       'revoke-client': t('Revoke authorization', '撤销授权'),
+      'client-alias': t('Edit client alias', '编辑客户端别名'),
       extend: t('Extend authorization', '延长授权'),
       signout: t('Sign out', '退出登录'),
       'link-google': t('Link Google account', '关联 Google 账户'),
@@ -75,9 +76,11 @@ watch(
     clearCopy()
     if (v && !old) previousFocus = document.activeElement as HTMLElement
     form.value =
-      v?.kind === 'rename-space'
-        ? (v?.space?.name ?? '')
-        : (v?.device?.alias ?? v?.device?.name ?? v?.group?.name ?? '')
+      v?.kind === 'client-alias'
+        ? (v?.family?.alias ?? '')
+        : v?.kind === 'rename-space'
+          ? (v?.space?.name ?? '')
+          : (v?.device?.alias ?? v?.device?.name ?? v?.group?.name ?? '')
     choice.value = v?.device?.group || ''
     error.value = ''
     step.value = 1
@@ -109,7 +112,7 @@ watch(
       if (focusTarget instanceof HTMLElement) {
         focusTarget.focus()
         if (
-          (v.kind === 'rename' || v.kind === 'rename-space') &&
+          (v.kind === 'rename' || v.kind === 'rename-space' || v.kind === 'client-alias') &&
           focusTarget instanceof HTMLInputElement
         )
           focusTarget.select()
@@ -171,6 +174,7 @@ const confirmation = computed(() =>
 const simpleInput = computed(() =>
   [
     'rename',
+    'client-alias',
     'new-group',
     'rename-group',
     'create-space',
@@ -180,15 +184,17 @@ const simpleInput = computed(() =>
   ].includes(d.value.kind)
 )
 const inputLabel = computed(() =>
-  d.value.kind === 'invite'
-    ? t('Email address', '邮箱地址')
-    : d.value.kind === 'join-space'
-      ? t('Invitation code', '邀请码')
-      : d.value.kind === 'rename'
-        ? t('Device name', '设备名称')
-        : d.value.kind === 'create-space' || d.value.kind === 'rename-space'
-          ? t('Space name', '空间名称')
-          : t('Group name', '分组名称')
+  d.value.kind === 'client-alias'
+    ? t('Client alias (optional)', '客户端别名（选填）')
+    : d.value.kind === 'invite'
+      ? t('Email address', '邮箱地址')
+      : d.value.kind === 'join-space'
+        ? t('Invitation code', '邀请码')
+        : d.value.kind === 'rename'
+          ? t('Device name', '设备名称')
+          : d.value.kind === 'create-space' || d.value.kind === 'rename-space'
+            ? t('Space name', '空间名称')
+            : t('Group name', '分组名称')
 )
 const reason = computed(
   () =>
@@ -202,10 +208,7 @@ const reason = computed(
         '将取消设备配对并撤销授权。'
       ),
       'delete-group': t('Devices stay paired and move to Ungrouped.', '设备保留配对并移至未分组。'),
-      'cancel-share': t(
-        'Cancel this pending local share request?',
-        '取消此等待本机确认的共享申请？'
-      ),
+      'cancel-share': t('Cancel this pending share request?', '取消此共享申请？'),
       'revoke-share': t('Members will lose access to this device.', '成员将失去此设备的访问权限。'),
       'remove-member': t(
         'This member will lose access to this space.',
@@ -307,7 +310,7 @@ async function submit() {
   if (pending.value) return
   error.value = ''
   const k = d.value.kind
-  if (simpleInput.value && k !== 'rename' && !form.value.trim()) {
+  if (simpleInput.value && !['rename', 'client-alias'].includes(k) && !form.value.trim()) {
     error.value = t('This field is required.', '请输入内容。')
     return
   }
@@ -356,6 +359,7 @@ async function submit() {
         disconnect: t('Disconnect requested', '已请求断开'),
         extend: t('Authorization extended', '已延长授权'),
         'revoke-client': s.tr('Client authorization revoked'),
+        'client-alias': t('Client alias saved', '客户端别名已保存'),
         'revoke-share': t('Sharing revoked', '已撤销共享'),
         'rename-space': t('Space renamed', '空间已重命名'),
         'delete-space': t('Space deleted', '空间已删除')
@@ -708,7 +712,7 @@ function groupGo(id: string) {
             >{{ inputLabel
             }}<input
               :maxlength="
-                d.kind === 'rename'
+                d.kind === 'rename' || d.kind === 'client-alias'
                   ? 80
                   : d.kind === 'join-space'
                     ? 43
@@ -719,22 +723,27 @@ function groupGo(id: string) {
                         : 64
               "
               :id="
-                d.kind === 'rename'
-                  ? 'device-alias-input'
-                  : d.kind === 'create-space' || d.kind === 'rename-space'
-                    ? 'space-name'
-                    : d.kind === 'join-space'
-                      ? 'space-join'
-                      : d.kind === 'invite'
-                        ? 'space-email'
-                        : 'group-name-input'
+                d.kind === 'client-alias'
+                  ? 'client-alias-input'
+                  : d.kind === 'rename'
+                    ? 'device-alias-input'
+                    : d.kind === 'create-space' || d.kind === 'rename-space'
+                      ? 'space-name'
+                      : d.kind === 'join-space'
+                        ? 'space-join'
+                        : d.kind === 'invite'
+                          ? 'space-email'
+                          : 'group-name-input'
               "
               v-model="form"
               :type="d.kind === 'invite' ? 'email' : 'text'"
               @keydown.enter.prevent="submit"
           /></label>
           <button
-            v-if="d.kind === 'rename' && d.device.alias"
+            v-if="
+              (d.kind === 'rename' && d.device.alias) ||
+              (d.kind === 'client-alias' && d.family.alias)
+            "
             class="text-button"
             @click="form = ''"
           >
@@ -798,13 +807,21 @@ function groupGo(id: string) {
           </div>
           <p v-if="d.kind === 'share-device'" class="muted">
             {{
-              t(
-                'The device owner must confirm on a supported Agent before members can use it.',
-                '需在支持共享的 Agent 本机确认后，成员才可访问。'
-              )
+              d.space?.ownerManagedSharing
+                ? t(
+                    'Saving authorizes space members to operate with the Agent’s installed OS account permissions, including root privileges if installed as root. Offline or outdated devices synchronize when connected and upgraded.',
+                    '保存即允许空间成员以 Agent 安装账户的系统权限访问设备（root 安装即为 root 权限）。离线或旧版设备将在连接或升级后同步。'
+                  )
+                : t(
+                    'The device owner must confirm on a supported Agent before members can use it.',
+                    '需在支持共享的 Agent 本机确认后，成员才可访问。'
+                  )
             }}
           </p>
-          <p v-if="d.kind === 'revoke-client' || d.kind === 'extend'" class="muted">
+          <p
+            v-if="d.kind === 'revoke-client' || d.kind === 'extend' || d.kind === 'client-alias'"
+            class="muted"
+          >
             {{ d.client.name }}
           </p>
           <div v-if="d.kind === 'extend'" class="dialog-field">
@@ -853,7 +870,10 @@ function groupGo(id: string) {
               id="device-action-confirm"
               v-if="!invitation"
               :class="confirmation ? 'danger' : 'primary'"
-              :disabled="pending || (simpleInput && d.kind !== 'rename' && !form.trim())"
+              :disabled="
+                pending ||
+                (simpleInput && !['rename', 'client-alias'].includes(d.kind) && !form.trim())
+              "
               @click="submit"
             >
               {{

@@ -6,7 +6,7 @@ use crate::{
     storage::{Connection, OptionalExtension, params},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -138,15 +138,31 @@ pub(crate) fn history(
     created: i64,
     now: i64,
 ) -> Result<Vec<HistoryPeriod>> {
-    Period::recent(created, now, 6)?
+    let periods = Period::recent(created, now, 6)?;
+    let Some(first) = periods.first() else {
+        return Ok(Vec::new());
+    };
+    let last = periods.last().expect("nonempty periods");
+    let stored: std::collections::HashMap<i64, (i64, i64)> = conn
+        .prepare(
+            "SELECT period_start,period_end,used FROM account_usage_periods WHERE account_id=?1
+         AND period_start>=?2 AND period_start<=?3",
+        )?
+        .query_map(params![account.db(), first.start, last.start], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<Result<_>>()?;
+    Ok(periods
         .iter()
-        .map(|p| {
-            Ok(HistoryPeriod {
-                period_start: p.start,
-                used: read(conn, account, *p)?.used,
-            })
+        .map(|p| HistoryPeriod {
+            period_start: p.start,
+            used: stored
+                .get(&p.start)
+                .filter(|(end, _)| *end == p.end)
+                .map(|(_, used)| *used)
+                .unwrap_or(0),
         })
-        .collect()
+        .collect())
 }
 /// Caller owns an immediate/serializable transaction. Account/period row
 /// update enforces the cap even when more than one operation is in flight.
@@ -242,6 +258,45 @@ mod tests {
                 }
             )
         }
+    }
+    #[test]
+    fn recent_history_month_end_and_account_isolation() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE tenant_owners(account_id TEXT PRIMARY KEY)")?;
+        db.execute_batch(SCHEMA)?;
+        let a = AccountId::new();
+        let b = AccountId::new();
+        for x in [a, b] {
+            db.execute("INSERT INTO tenant_owners(account_id) VALUES(?1)", [x.db()])?;
+        }
+        let anchor = at("2026-01-31T09:30:00Z");
+        let now = at("2026-07-31T09:30:00Z");
+        let periods = Period::recent(anchor, now, 6)?;
+        assert_eq!(periods.len(), 6);
+        assert_eq!(periods[0].start, at("2026-02-28T09:30:00Z"));
+        let id = Uuid::new_v4();
+        assert!(reserve(&db, a, periods[2], id)?);
+        settle(&db, a, id, true)?;
+        let id = Uuid::new_v4();
+        assert!(reserve(&db, b, periods[1], id)?);
+        settle(&db, b, id, true)?;
+        assert_eq!(
+            history(&db, a, anchor, now)?
+                .iter()
+                .map(|p| p.used)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            history(&db, b, anchor, now)?
+                .iter()
+                .map(|p| p.used)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0, 0, 0, 0]
+        );
+        assert_eq!(history(&db, a, anchor, anchor)?.len(), 1);
+        Ok(())
     }
     #[test]
     fn reserve_settle_reset_account_isolation() -> Result<()> {

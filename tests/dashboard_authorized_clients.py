@@ -11,7 +11,7 @@ A2={'client_id':'client-a-second','client_name_unverified':'<img src=x onerror=a
 B={'client_id':'client-b','client_name_unverified':'Declared B client','active_redirect_uris':['https://example.invalid/other'],'authorized_at':None}
 # Realistic expiry and opaque selector, never token material.
 A['expires_at']=int(time.time())+10*86400
-A['grant_families']=[{'id':'A'*43+'=','redirect_uri':A['active_redirect_uris'][0],'expires_at':A['expires_at']}]
+A['grant_families']=[{'id':'A'*43+'=','redirect_uri':A['active_redirect_uris'][0],'expires_at':A['expires_at'],'alias':None}]
 HTML=(ROOT/'web/index.html').read_text()
 ASSETS={'/assets/dashboard.css':('text/css',ROOT/'web/dashboard.css'),'/assets/dashboard.js':('text/javascript',ROOT/'web/dashboard.js'),'/assets/theme-init.js':('text/javascript',ROOT/'web/theme-init.js'),'/assets/commander-icon.svg':('image/svg+xml',ROOT/'assets/ai-commander.svg')}
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -66,6 +66,14 @@ def fixture(page,enabled=True):
                 return reply({'clients':[first],'next_client':A['client_id']})
             if state['malformed']:return reply({'clients':[rows[0],rows[0]]})
             return reply({'clients':rows})
+        if path=='/account/clients/alias':
+            assert q.method=='POST' and q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account']
+            assert set(body)=={'client_id','family_id','expected_expires_at','alias'}
+            row=next(c for c in state['rows'][state['account']] if c['client_id']==body['client_id'])
+            grant=next(g for g in row['grant_families'] if g['id']==body['family_id'])
+            assert grant['expires_at']==body['expected_expires_at']
+            grant['alias']=body['alias']
+            return reply({'renamed':True})
         if path=='/account/clients/extend':
             assert q.method=='POST' and q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account']
             assert set(body)=={'client_id','family_id','expected_expires_at','days'}
@@ -139,6 +147,18 @@ def check(page,locale,width,engine):
     assert rows.locator('summary').count()==0
     layout()
     assert rows.nth(0).locator('.client-expiry').is_visible()
+    alias_edit=rows.nth(0).locator('.client-alias-edit')
+    expect(alias_edit).to_be_visible()
+    act(alias_edit);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
+    page.locator('#client-alias-input').fill('<img src=x onerror=alert(1)>')
+    act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
+    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text('<img src=x onerror=alert(1)>')
+    assert rows.nth(0).locator('img,script').count()==0
+    layout()
+    act(alias_edit);page.locator('#client-alias-input').fill('')
+    act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
+    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text(A['client_name_unverified'])
+    assert len([r for r in state['calls'] if r[0]=='/account/clients/alias'])==2
     extend=rows.nth(0).locator('.client-extend')
     act(extend);dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     def select_days(value):

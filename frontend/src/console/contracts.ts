@@ -88,7 +88,8 @@ export function clientView(r: AuthorizedClient): Client {
     families: r.grant_families.map((f) => ({
       id: f.id,
       expires: dateIso(f.expires_at),
-      expiresAt: f.expires_at
+      expiresAt: f.expires_at,
+      alias: f.alias
     })),
     familyCount: r.grant_family_count,
     previous: r.grant_families_previous,

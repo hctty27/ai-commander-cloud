@@ -85,10 +85,11 @@ async fn rename(
             json!({"error":"invalid_space_name"}),
         );
     };
-    match s.shared_spaces_action(&h, true, |store, actor| {
-        store.rename(space, actor, name)
-    }) {
-        Ok(Some(true)) => reply(StatusCode::OK, json!({"renamed":true,"id":space,"name":name})),
+    match s.shared_spaces_action(&h, true, |store, actor| store.rename(space, actor, name)) {
+        Ok(Some(true)) => reply(
+            StatusCode::OK,
+            json!({"renamed":true,"id":space,"name":name}),
+        ),
         Ok(Some(false)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
         Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
         Err(_) => reply(
@@ -109,6 +110,10 @@ async fn delete(
         Ok(Some(true)) => reply(StatusCode::OK, json!({"deleted":true,"id":space})),
         Ok(Some(false)) => reply(StatusCode::NOT_FOUND, json!({"error":"space_not_found"})),
         Ok(None) => reply(StatusCode::FORBIDDEN, json!({"error":"invalid_session"})),
+        Err(e) if e.to_string() == "shared_space_upgrade_pending" => reply(
+            StatusCode::CONFLICT,
+            json!({"error":"shared_space_upgrade_pending"}),
+        ),
         Err(_) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"shared_space_unavailable"}),

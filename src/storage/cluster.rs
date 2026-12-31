@@ -88,8 +88,8 @@ impl Registry {
             "live cluster uses incompatible protocol epoch; drain or stop it before joining");
         let node = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch)
-             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3)",
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1)
+             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE)",
             &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH],
         )
         .map_err(|e| redact_error(e.into()))?;
@@ -549,9 +549,19 @@ pub(super) fn exercise_registry(
     // A synthetic live incompatible node blocks startup atomically, then
     // its expired record can remain without preventing compatible startup.
     let incompatible = Uuid::new_v4().to_string();
+    assert!(
+        a.client
+            .execute(
+                "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch)
+         VALUES($1,'ready',clock_timestamp()+INTERVAL '30 seconds',$2)",
+                &[&Uuid::new_v4().to_string(), &CLUSTER_PROTOCOL_EPOCH]
+            )
+            .is_err(),
+        "an obsolete node cannot rejoin after the lifecycle tombstone exercised by this fixture"
+    );
     a.client.execute(
-        "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch)
-         VALUES($1,'ready',clock_timestamp()+INTERVAL '30 seconds',0)",
+        "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1)
+         VALUES($1,'ready',clock_timestamp()+INTERVAL '30 seconds',0,TRUE)",
         &[&incompatible],
     )?;
     let before: i64 = a

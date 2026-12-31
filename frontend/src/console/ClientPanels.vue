@@ -58,9 +58,24 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
           </button>
         </div>
         <div v-for="f in c.families" :key="f.id" class="client-family client-grant">
-          <span class="client-expiry"
-            >{{ s.t('Expires', '到期') }} <strong>{{ expiry(f.expires) }}</strong></span
-          ><button
+          <div class="row-grow">
+            <strong v-if="f.alias !== undefined" class="client-family-name" data-client-alias>{{
+              name(f.alias || c.name)
+            }}</strong>
+            <small v-if="f.alias" class="client-expiry">{{ name(c.name) }} · </small>
+            <small class="client-expiry"
+              >{{ s.t('Expires', '到期') }} <strong>{{ expiry(f.expires) }}</strong></small
+            >
+          </div>
+          <button
+            v-if="f.alias !== undefined"
+            class="text-button client-alias-edit"
+            @click="s.open('client-alias', { client: c, family: f })"
+            :aria-label="s.t('Edit client alias', '编辑客户端别名')"
+          >
+            {{ s.t('Edit alias', '编辑别名') }}
+          </button>
+          <button
             class="text-button client-extend"
             @click="s.open('extend', { client: c, family: f })"
           >

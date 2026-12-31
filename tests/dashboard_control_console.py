@@ -16,7 +16,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,1000)]
-    state={'spaces':[],'pending':[],'sharing_available':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    state={'spaces':[],'pending':[],'sharing_available':True,'sharing_modes':{TARGET:'owner_managed'},'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -42,7 +42,7 @@ def exercise(browser,locale,width):
                 assert r.request.post_data_json=={'device_id':TARGET}
                 state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000,'state':'pending_local_consent'}]
                 body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':state['sharing_available']}
-            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available']}
+            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes']}
         elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
             assert r.request.headers.get('x-aic-csrf')=='fixture'
             assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}
@@ -96,6 +96,7 @@ def exercise(browser,locale,width):
     page.locator('[data-console-nav=usage]').click()
     expect(page.locator('#usage-content')).to_be_visible()
     expect(page.locator('#usage-used')).to_have_text('8,200')
+    expect(page.locator('#usage-warning')).to_be_visible()
     expect(page.locator('#usage-progress')).to_have_attribute('value','82')
     expect(page.locator('#usage-reserved')).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
@@ -137,7 +138,12 @@ def exercise(browser,locale,width):
     expect(page.locator('.pending-label')).to_have_count(1)
     shared_row=page.locator('.device-row').filter(has_text='Update workstation')
     expect(shared_row).to_be_visible()
-    expect(shared_row.locator('.device-state')).to_contain_text('等待本机确认' if locale.startswith('zh') else 'Pending local consent')
+    expect(shared_row.locator('.device-state')).to_contain_text('正在同步' if locale.startswith('zh') else 'Syncing sharing')
+    state['sharing_modes']={TARGET:'upgrade_required'}
+    expect(shared_row.locator('.device-state')).to_contain_text('请升级 Agent' if locale.startswith('zh') else 'Upgrade Agent',timeout=10000)
+    state['sharing_modes']={}
+    expect(shared_row.locator('.device-state')).to_contain_text('等待设备连接' if locale.startswith('zh') else 'Waiting for device connection',timeout=10000)
+    state['sharing_modes']={TARGET:'owner_managed'}
     state['pending'][0]['state']='approved'
     expect(shared_row.locator('.device-state')).to_contain_text('共享已确认' if locale.startswith('zh') else 'Sharing confirmed',timeout=10000)
     expect(shared_row.locator('button')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')

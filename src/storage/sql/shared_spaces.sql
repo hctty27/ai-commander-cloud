@@ -160,3 +160,14 @@ CREATE TABLE IF NOT EXISTS shared_space_deletions(
     actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
     deleted BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS shared_space_lifecycle_audit(
+    id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+    actor_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    action TEXT NOT NULL CHECK(action IN ('rename','delete')),
+    previous_name TEXT NOT NULL,
+    new_name TEXT,
+    created BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_space_lifecycle_audit_space ON shared_space_lifecycle_audit(space_id,created,id);

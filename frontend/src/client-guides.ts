@@ -41,12 +41,12 @@ export function guide(kind: ClientKind, endpoint: string, zh: boolean): Guide {
         steps: zh
           ? [
               '打开 ChatGPT 的插件页面，选择「添加自定义 MCP 服务器」（旧版在设置 → 应用）。',
-              '名称填 AI Commander，粘贴 MCP 地址，选择 OAuth，创建后在浏览器登录授权。',
+              '名称填 ai-commander，粘贴 MCP 地址，选择 OAuth，创建后在浏览器登录授权。',
               '在新会话中通过 @ 选择该插件，再输入「列出我的设备」。'
             ]
           : [
               'Open ChatGPT Plugins and select Add custom MCP server (legacy: Settings → Apps).',
-              'Name it AI Commander, paste the MCP URL, select OAuth, create it and sign in.',
+              'Name it ai-commander, paste the MCP URL, select OAuth, create it and sign in.',
               'In a new chat, select the plugin with @ and ask “List my devices”.'
             ],
         docs: 'https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt',
@@ -77,13 +77,13 @@ export function guide(kind: ClientKind, endpoint: string, zh: boolean): Guide {
         steps: zh
           ? [
               '打开 Claude → 设置 → 连接器，添加自定义连接器。',
-              '名称填 AI Commander，粘贴 MCP 地址；认证选 OAuth，客户端选自动注册（DCR）。',
+              '名称填 ai-commander，粘贴 MCP 地址；认证选 OAuth，客户端选自动注册（DCR）。',
               '点击连接，在浏览器登录 AI Commander 并授权。',
               shared
             ]
           : [
               'Open Claude → Settings → Connectors and add a custom connector.',
-              'Name it AI Commander, paste the MCP URL, choose OAuth and automatic registration (DCR).',
+              'Name it ai-commander, paste the MCP URL, choose OAuth and automatic registration (DCR).',
               'Select Connect, then sign in and authorize AI Commander in your browser.',
               shared
             ],
@@ -113,8 +113,8 @@ export function guide(kind: ClientKind, endpoint: string, zh: boolean): Guide {
         ai: true,
         command: `claude mcp add --transport http --scope user ai-commander ${endpoint}`,
         steps: zh
-          ? ['在 Claude Code 中输入 /mcp，选择 AI Commander 并完成浏览器授权。', shared]
-          : ['In Claude Code, run /mcp, select AI Commander and sign in in your browser.', shared],
+          ? ['在 Claude Code 中输入 /mcp，选择 ai-commander 并完成浏览器授权。', shared]
+          : ['In Claude Code, run /mcp, select ai-commander and sign in in your browser.', shared],
         docs: 'https://code.claude.com/docs/en/mcp'
       }
     case 'opencode':

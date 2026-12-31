@@ -1770,9 +1770,11 @@ impl Relay {
             .ok_or_else(|| anyhow::anyhow!("account identity unavailable"))?
             .auth_db()
             .ok_or_else(|| anyhow::anyhow!("account database unavailable"))?;
-        auth.lock()
+        let created = auth
+            .lock()
             .map_err(|_| anyhow::anyhow!("account database unavailable"))?
-            .account_created(account)
+            .account_created(account)?;
+        Ok(created)
     }
     fn usage_period(&self, account: AccountId) -> Result<crate::usage::Period> {
         crate::usage::Period::current(
@@ -1781,12 +1783,16 @@ impl Relay {
         )
     }
     fn account_usage(&self, account: AccountId) -> Result<crate::usage::Usage> {
-        let period = self.usage_period(account)?;
         let created = self.account_created(account)?;
+        let now = chrono::Utc::now().timestamp();
+        let period = crate::usage::Period::current(created, now)?;
         let i = self.inner.lock().unwrap();
         let db = i.tenant_db()?;
         let mut usage = db.usage(account, period)?;
-        usage.history = db.usage_history(account, created, chrono::Utc::now().timestamp())?;
+        usage.history = db.usage_history(account, created, now)?;
+        if let Some(current) = usage.history.last_mut() {
+            current.used = usage.used;
+        }
         Ok(usage)
     }
     fn remember(i: &mut Inner, c: OwnedCall) -> bool {
