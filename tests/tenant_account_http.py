@@ -719,7 +719,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
 
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
-        check('owner sees empty pending device requests',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled}))
+        check('owner sees empty pending requests and new sharing capability metadata',
+              req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],
+                  'device_sharing_available':sharing_enabled,'agent_sharing_modes':{},
+                  'owner_managed_sharing_available':sharing_enabled}))
         member_devices='/shared-spaces/'+space+'/devices'
         check('shared member metadata requires exact browser membership and never lists pending requests',
               req(member_devices,headers={'Cookie':B})[:2]==(200,{'devices':[],'device_sharing_available':sharing_enabled})
