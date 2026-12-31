@@ -5139,7 +5139,14 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
         if i.full_handshake_slots.contains_key(&id) {
             return None;
         }
-        let scope = i.devices.get(&id)?.scope;
+        let device = i.devices.get(&id)?;
+        let scope = device.scope;
+        if owner_managed.is_some_and(|owner| {
+            scope != Scope::Tenant(owner)
+                || !device.binding.as_ref().is_some_and(|b| b.is_account_wide())
+        }) {
+            return None;
+        }
         i.full_handshake_slots.insert(id, (scope, generation));
         Some((scope, grant.clone()))
     }) else {
@@ -5303,6 +5310,7 @@ async fn full_runtime_handshake(
     family_runtime: bool,
     idle_handoff: bool,
     share_runtime: bool,
+    owner_managed: Option<AccountId>,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -5567,7 +5575,8 @@ async fn full_runtime_handshake(
             transfer_shared,
             resource_streaming,
             family_runtime,
-            shared: share_runtime.then(|| shared_runtime::SharedConnection::new(shared_tx)),
+            shared: share_runtime
+                .then(|| shared_runtime::SharedConnection::new(shared_tx, owner_managed.is_some())),
             transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
             stop: stop_tx,
         });
@@ -5585,7 +5594,12 @@ async fn full_runtime_handshake(
         return;
     }
     if let Some(lease) = &cluster_lease
-        && !matches!(lease.publish().await, Ok(true))
+        && !matches!(
+            lease
+                .publish_with_sharing(Some(owner_managed.is_some()))
+                .await,
+            Ok(true)
+        )
     {
         disconnect(&s, id, scope, generation);
         send_agent_close(&mut socket, 1013, "device route publication unavailable").await;
@@ -5703,16 +5717,20 @@ async fn agent(
         );
     }
     if wire == AgentWire::Runtime {
-        if s.with_current_bound_full(id, &sha, false, |i, _| {
-            (!i.full_handshake_slots.contains_key(&id)).then_some(())
-        })
-        .is_none()
-        {
+        let Some((bound_scope, account_wide)) =
+            s.with_current_bound_full(id, &sha, false, |i, _| {
+                let device = i.devices.get(&id)?;
+                if i.full_handshake_slots.contains_key(&id) || device.scope != scope {
+                    return None;
+                }
+                Some((device.scope, device.binding.as_ref()?.is_account_wide()))
+            })
+        else {
             return status(
                 StatusCode::FORBIDDEN,
                 "full runtime authorization unavailable",
             );
-        }
+        };
         let transfers = s.tenant && file_transfer::negotiated(&h);
         let direct = transfers && file_transfer::direct_negotiated(&h);
         // Never infer socket evidence from forwarded/client-IP headers. Only
@@ -5729,6 +5747,16 @@ async fn agent(
         let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
         let share_runtime =
             shared_runtime::relay_enabled(&s) && family_runtime && shared_runtime::negotiated(&h);
+        let owner_managed = match bound_scope {
+            Scope::Tenant(owner)
+                if share_runtime
+                    && account_wide
+                    && shared_runtime::owner_managed_negotiated(&h) =>
+            {
+                Some(owner)
+            }
+            _ => None,
+        };
         let transfer_shared =
             transfers && extended && share_runtime && file_transfer::shared_negotiated(&h);
         let frame_max = if share_runtime {
@@ -5761,6 +5789,7 @@ async fn agent(
                     family_runtime,
                     idle_handoff,
                     share_runtime,
+                    owner_managed,
                     socket,
                 )
             });
@@ -5784,6 +5813,9 @@ async fn agent(
         }
         if share_runtime {
             shared_runtime::advertise(&mut response);
+        }
+        if let Some(owner) = owner_managed {
+            shared_runtime::advertise_owner_managed(&mut response, owner);
         }
         if transfer_shared {
             file_transfer::advertise_shared(&mut response);

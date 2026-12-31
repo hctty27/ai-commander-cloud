@@ -10,6 +10,9 @@ ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS http_endpoint TEXT;
 -- Old v0.5.0 nodes retain the default false on startup/publication. New
 -- nodes advertise only when their private HTTPS data endpoint is registered.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS shared_http_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+-- New owner-managed sharing requests wait until every live Cloud node has
+-- this capability. Existing receipts/owner traffic are unaffected.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS owner_managed_sharing_v1 BOOLEAN NOT NULL DEFAULT FALSE;
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;
@@ -23,6 +26,13 @@ CREATE TABLE IF NOT EXISTS aic_cluster.device_routes (
 );
 ALTER TABLE aic_cluster.device_routes
     ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE;
+-- Display-only capability of the exact published runtime generation. Older
+-- Cloud versions do not populate these columns; a changed generation can
+-- never inherit the old route's observation.
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS sharing_seen_generation TEXT;
+ALTER TABLE aic_cluster.device_routes
+    ADD COLUMN IF NOT EXISTS owner_managed_sharing BOOLEAN;
 CREATE INDEX IF NOT EXISTS cluster_device_routes_node
     ON aic_cluster.device_routes(node_id);
 -- Planned drain snapshots exact online devices, never credentials or runtime

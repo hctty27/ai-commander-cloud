@@ -49,36 +49,8 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
         return st == 200 and any(r['id'] == member_device and r['status'] == 'online' for r in rows)
 
     def confirm_local(native_root,sid,epoch):
-        p = native_root / 'installed'
-
-        def pending():
-            try:
-                raw=json.loads((p / 'shared-space-pending.json').read_text())
-                if not isinstance(raw,dict):return False
-                request=raw.get("request",{})
-                return request.get("space_id")==sid and request.get("share_epoch")==epoch and request.get("request_id")==epoch
-            except (FileNotFoundError, ValueError):
-                return False
-
-        wait(pending)
-        master, slave = pty.openpty()
-        process = subprocess.Popen([str(p / 'agent'), 'share'], stdin=slave, stdout=slave,
-                                   stderr=slave, env=env, close_fds=True)
-        os.close(slave)
-        try:
-            buf = b''
-            deadline = time.monotonic() + 10
-            while b'yes' not in buf or sid.encode() not in buf:
-                readable, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
-                assert readable and process.poll() is None
-                buf += os.read(master, 4096)
-                assert len(buf) < 16000
-            os.write(master, b'yes\n')
-            assert process.wait(timeout=10) == 0
-        finally:
-            if process.poll() is None:
-                stop(process)
-            os.close(master)
+        from shared_owner_managed import await_owner_managed_receipt
+        await_owner_managed_receipt(native_root/'installed',sid,epoch,wait)
 
     def create_space(label):
         st, space, _ = req('/account/shared-spaces', obj={'name': label}, headers=ah)
