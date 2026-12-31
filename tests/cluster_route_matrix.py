@@ -137,6 +137,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         until=time.monotonic()+6
                         while time.monotonic()<until and (not started_gate.exists() or started_gate.read_text()!='started'):time.sleep(.03)
                         assert started_gate.exists() and started_gate.read_text()=='started','native write did not start before drain'
+                        started_at=time.monotonic()
                         assert status_source('status')['calls']>0,'in-flight write was not admitted before drain'
                     try:
                         check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
@@ -150,6 +151,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         check(f'{label}: permit exact idle handoff',status_source('handoff',other['node'])['ok'])
                         if persistent_ingress:
                             assert status_source('status')['calls']>0,'write did not overlap drain'
+                            # Exceed the 500 ms deferred threshold even on a
+                            # fast gateway; only the native command is gated.
+                            time.sleep(max(0,started_at+.75-time.monotonic()))
                             release_gate.write_text('release\n')
                             accepted=recv_rpc(busy,712)
                             cid=accepted.get('structuredContent',{}).get('call_id')
