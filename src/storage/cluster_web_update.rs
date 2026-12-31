@@ -345,6 +345,38 @@ pub(super) fn exercise(
     let mut a = Registry::connect(config)?;
     let mut b = Registry::connect(config)?;
     assert!(a.activate()? && b.activate()?);
+    // Legacy Windows requires a manual upgrade; observations must not
+    // manufacture an automatic offer just because a version is known.
+    let legacy = a.claim_pending(account, device, Uuid::new_v4())?.unwrap();
+    assert!(a.publish_with_sharing(account, device, legacy, None, Some("v0.3.2".into()))?);
+    assert!(a.publish_web_update(
+        account,
+        device,
+        legacy,
+        Observation {
+            binding_hash: [7; 32],
+            offer: None,
+            manual_version: Some("v0.3.3".into()),
+        },
+    )?);
+    for node in [&mut a, &mut b] {
+        let v = node
+            .account_web_updates(account)?
+            .into_iter()
+            .find(|(id, _)| *id == device)
+            .unwrap()
+            .1;
+        assert!(v.known && v.route == Some(legacy) && v.offer.is_none());
+        assert_eq!(v.manual_version.as_deref(), Some("v0.3.3"));
+    }
+    assert!(matches!(
+        a.reserve_web_update(account, device, legacy, Uuid::new_v4(), [7; 32])?,
+        Admission::Unavailable
+    ));
+    assert!(a.release(account, device, legacy)?);
+
+    // A currently capable Windows Agent uses this same exact signed-offer
+    // metadata path (the actual native signed integration uses Linux).
     let route = a.claim_pending(account, device, Uuid::new_v4())?.unwrap();
     assert!(a.publish_with_sharing(account, device, route, None, Some("v0.5.1".into()))?);
     let offer = OfferMetadata {

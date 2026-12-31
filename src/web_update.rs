@@ -1026,6 +1026,37 @@ mod tests {
     }
 
     #[test]
+    fn windows_capability_never_fakes_an_automatic_offer_for_legacy_agent() {
+        let (tx, _rx) = mpsc::channel(1);
+        for old in [None, Some("v0.3.0"), Some("v0.3.2")] {
+            assert!(offer(true, true, old, Some(DevicePlatform::Windows), tx.clone()).is_none());
+        }
+        assert!(
+            offer(
+                false,
+                true,
+                Some("v0.5.1"),
+                Some(DevicePlatform::Windows),
+                tx.clone()
+            )
+            .is_none()
+        );
+        for current in ["v0.3.3", "v0.5.1"] {
+            let update = offer(
+                true,
+                true,
+                Some(current),
+                Some(DevicePlatform::Windows),
+                tx.clone(),
+            )
+            .unwrap();
+            assert_eq!(update.platform, ReleasePlatform::Windows);
+            assert_eq!(update.current.canonical(), current);
+            assert!(update.offer.is_none()); // only an actual eligible verified channel can fill it
+        }
+    }
+
+    #[test]
     fn busy_requires_exact_singleton_legacy_and_new_capabilities() {
         let mut headers = HeaderMap::new();
         headers.insert(
