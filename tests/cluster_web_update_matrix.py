@@ -1,6 +1,7 @@
 """Two actual named TLS Cloud nodes, PostgreSQL, scoped NATS ACL, HAProxy,
 and a native signed Agent using the isolated inert handoff fixture."""
 import os,time,uuid
+from pathlib import Path
 
 def exercise(req,peer_req,gateway_req,ah,bh,device,owner,rpc,completed,control_a,control_b,root,check):
     target=os.environ['AIC_TEST_SIGNED_UPDATE_VERSION']
@@ -33,10 +34,22 @@ def exercise(req,peer_req,gateway_req,ah,bh,device,owner,rpc,completed,control_a
     wait(lambda:row(remote).get('update',{}).get('id') not in (None,offer['id']))
     fresh=row(remote)['update']
     payload['offer_id']=fresh['id']
-    result=remote('/device/update',obj=payload,headers=ah)
-    check('remote ingress accepts exact native signed update',result[:2]==(202,{'status':'requested','version':target}))
-    duplicate=remote('/device/update',obj=payload,headers=ah)
-    check('repeat same offer is never independently dispatched',duplicate[0] in (202,409,404,502))
+    stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()
+    assert stage.is_relative_to(Path(os.environ['RUNNER_TEMP']).resolve()) and not (stage/'.git').exists()
+    started=stage/'download-started';resume=stage/'download-resume'
+    started.unlink(missing_ok=True);resume.unlink(missing_ok=True)
+    try:
+        result=remote('/device/update',obj=payload,headers=ah)
+        check('remote ingress accepts exact native signed update',result[:2]==(202,{'status':'requested','version':target}))
+        wait(started.exists)
+        expected={'id':fresh['id'],'version':target,'phase':'updating'}
+        wait(lambda:all(row(r).get('update_progress')==expected for r in (req,peer_req,gateway_req)))
+        check('browser refresh and alternate ingress retain exact in-flight signed update',True)
+        duplicate=local('/device/update',obj=payload,headers=ah)
+        check('repeat same offer on another ingress returns existing attempt',duplicate[:2]==(202,{'status':'requested','version':target}))
+        assert not (root.parent/'handoff').exists()
+    finally:
+        resume.touch()
     wait(lambda:(root.parent/'handoff').exists())
     check('native signed handoff marker matches exact offer once', (root.parent/'handoff').read_text()==fresh['id'])
     # Synthetic marker is not actual installation; no false success.
