@@ -431,6 +431,17 @@ impl Registry {
     }
 
     pub(in crate::relay) async fn short_wait(&self, s: &Relay, entry: &Arc<Entry>) -> Value {
+        self.short_wait_retained(s, entry, false).await
+    }
+
+    /// Forwarded calls cannot know whether the transient NATS reply reached
+    /// ingress. Keep the exact authorized immediate result for normal TTL.
+    pub(in crate::relay) async fn short_wait_retained(
+        &self,
+        s: &Relay,
+        entry: &Arc<Entry>,
+        retain_immediate: bool,
+    ) -> Value {
         let deadline = tokio::time::Instant::now() + SHORT_WAIT;
         loop {
             let notified = entry.changed.notified();
@@ -438,7 +449,9 @@ impl Registry {
             notified.as_mut().enable();
             match self.project(s, entry, true) {
                 Some((value, false)) => {
-                    self.discard(entry);
+                    if !retain_immediate {
+                        self.discard(entry);
+                    }
                     return value;
                 }
                 Some((value, true)) if tokio::time::Instant::now() >= deadline => return value,
@@ -451,7 +464,7 @@ impl Registry {
             {
                 return match self.project(s, entry, true) {
                     Some((value, pending)) => {
-                        if !pending {
+                        if !pending && !retain_immediate {
                             self.discard(entry);
                         }
                         value

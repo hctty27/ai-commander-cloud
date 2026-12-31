@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[allow(dead_code)]
 mod cluster_calls;
 #[allow(unused_imports)]
-pub(crate) use cluster_calls::ClusterAdmission;
+pub(crate) use cluster_calls::{ClusterAdmission, ForwardObservation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DevicePlatform {

@@ -85,5 +85,5 @@ if "$release_native"; then
   # isolated synthetic namespace endpoints are reachable from this child.
   bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
 else
-  python3 tests/tenant_account_http.py
+  AIC_TEST_FORWARD_FAULTS=1 python3 tests/tenant_account_http.py
 fi

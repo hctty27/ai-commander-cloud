@@ -523,12 +523,13 @@ pub(super) async fn maybe_call(
     device: Option<&Value>,
     tool: &str,
     mut args: Value,
+    parent: Option<&crate::storage::ClusterGuard>,
 ) -> Option<Value> {
     if !relay_enabled(s) {
         return None;
     }
     if s.cluster.is_some() {
-        return cluster::maybe_call(s, access, device, tool, args).await;
+        return cluster::maybe_call(s, access, device, tool, args, parent).await;
     }
     let actor = access.grant.as_ref()?;
     let raw = device?.as_str()?;
@@ -581,7 +582,7 @@ pub(super) async fn maybe_call(
         ));
     }
     let row = rows.remove(0);
-    submit_selection(s, actor, row, tool, args, Uuid::new_v4()).await
+    submit_selection(s, actor, row, tool, args, Uuid::new_v4(), false).await
 }
 
 async fn submit_selection(
@@ -591,6 +592,7 @@ async fn submit_selection(
     tool: &str,
     mut args: Value,
     call_id: Uuid,
+    retain_immediate: bool,
 ) -> Option<Value> {
     let native_args = args.as_object_mut()?;
     native_args.remove("deviceId");
@@ -711,7 +713,11 @@ async fn submit_selection(
         }
         return Some(fail("shared device busy; nothing ran"));
     }
-    Some(s.shared_results.short_wait(s, &entry).await)
+    Some(
+        s.shared_results
+            .short_wait_retained(s, &entry, retain_immediate)
+            .await,
+    )
 }
 
 fn settle(s: &Relay, actor: AccountId, id: Uuid, consumed: bool) {

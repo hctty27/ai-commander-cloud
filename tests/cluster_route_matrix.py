@@ -294,6 +294,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     until=time.monotonic()+15
                     while time.monotonic()<until and control_b('status')['connections']!=0:time.sleep(.1)
                 check('second synthetic native stops without disturbing A',control_a('status')['connections']==1 and control_b('status')['connections']==0)
+            if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
+                from cluster_forward_fault_matrix import exercise as forward_faults
+                agent=forward_faults(req,peer_req,rpc,completed,owner,sibling,foreign,device,root,prefix,agent,env,gateway,control_a,control_b,check,pathlib.Path(ca).parent/'forward-faults')
             # Native agent is connected only to node A. All requests below
             # enter node B via the exact TLS host with a different backend socket.
             result=rpc(peer_req,owner,'read_file',{'deviceId':'cluster-native-fixture','path':str(path)})
@@ -323,7 +326,11 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             check('foreign tenant cannot dispatch remote device',denied.get('isError',False) and marker not in json.dumps(denied))
             # Revoke through the non-owning HTTPS peer; the origin node must
             # no longer authorize the original family from its live shared DB.
-            assert peer_req('/revoke',form={'token':owner,'client_id':client})[0]==200
+            if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
+                from cluster_forward_fault_matrix import revoke_inflight
+                revoke_inflight(req,peer_req,rpc,owner,client,device,root,check,pathlib.Path(ca).parent/'forward-faults')
+            else:
+                assert peer_req('/revoke',form={'token':owner,'client_id':client})[0]==200
             st,_,_=req('/mcp',obj={'jsonrpc':'2.0','id':981,'method':'tools/call','params':{'name':'get_tool_result','arguments':{'call_id':cid}}},headers={'Authorization':'Bearer '+owner,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
             check('exact revoke from peer denies original token on owner node',st==401)
             check('sibling family remains usable',not rpc(peer_req,sibling,'list_devices',{}).get('isError',False))

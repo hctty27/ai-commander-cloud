@@ -22,6 +22,23 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Source-side failure class. Transport errors and malformed replies are
+/// ambiguous; only failures before the NATS request are known not sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwardFailure {
+    NotSent,
+    Unknown,
+}
+impl std::fmt::Display for ForwardFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotSent => "cluster forward not sent; nothing ran",
+            Self::Unknown => "cluster forwarded call outcome uncertain; do not retry automatically",
+        })
+    }
+}
+impl std::error::Error for ForwardFailure {}
+
 /// Immutable delegated authority; the account in ForwardRequest remains
 /// the actual member, never the physical owner.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

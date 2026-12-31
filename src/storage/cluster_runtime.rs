@@ -693,9 +693,24 @@ impl Runtime {
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
+        self.forward_admitted(request, None).await
+    }
+
+    /// A handler accepted before drain may finish that exact in-flight
+    /// request. A new request arriving on an old pinned connection cannot
+    /// acquire an unrelated work guard and receives a definitive refusal.
+    pub(crate) async fn forward_admitted(
+        &self,
+        request: &ForwardRequest,
+        parent: Option<&Guard>,
+    ) -> Result<serde_json::Value> {
         let _guard = self
             .admit(Work::Call)
-            .ok_or_else(|| anyhow::anyhow!("cluster node draining or unavailable; nothing ran"))?;
+            .or_else(|| parent.and_then(|guard| self.continue_connected(guard, Work::Call)))
+            .ok_or_else(|| {
+                super::broker::trace_forward_failure(request, "ingress_not_admitted");
+                super::forward::ForwardFailure::NotSent
+            })?;
         self.broker.forward(request).await
     }
 

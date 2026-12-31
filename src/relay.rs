@@ -1,3 +1,7 @@
+#[path = "relay_forward_fault_fixture.rs"]
+mod cluster_forward_fault_fixture;
+#[path = "relay_forward_recovery.rs"]
+mod cluster_forward_recovery;
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
@@ -2348,12 +2352,24 @@ impl Relay {
         )
         .await
     }
+    #[cfg(test)]
     async fn dispatch_mcp_scoped(
         &self,
         device: Uuid,
         tool: String,
         args: Value,
         access: &Access,
+    ) -> Value {
+        self.dispatch_mcp_scoped_with_parent(device, tool, args, access, None)
+            .await
+    }
+    async fn dispatch_mcp_scoped_with_parent(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        access: &Access,
+        parent: Option<&crate::storage::ClusterGuard>,
     ) -> Value {
         if let Some(cluster) = self.cluster.as_ref() {
             let Scope::Tenant(account) = access.scope else {
@@ -2393,9 +2409,7 @@ impl Relay {
             ) else {
                 return fail("cluster forward unavailable; nothing ran");
             };
-            return cluster.forward(&request).await.unwrap_or_else(|_| {
-                fail("cluster forwarded call outcome uncertain; do not retry automatically")
-            });
+            return self.forward_personal_call(request, access, parent).await;
         }
         self.dispatch_inner_scoped(device, tool, args, None, access.clone(), false)
             .await
@@ -2782,7 +2796,27 @@ impl Relay {
                 let cluster = cluster.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    use cluster_forward_fault_fixture::{Fault, Fixture};
+                    let fixture = Fixture::take(&inbound.request);
+                    if let Some(fixture) = &fixture {
+                        if fixture.kind == Fault::DropBefore {
+                            fixture.finish();
+                            return;
+                        }
+                        fixture.hold().await;
+                    }
                     let result = relay.execute_forwarded(&inbound.request).await;
+                    if let Some(fixture) = &fixture {
+                        if fixture.kind == Fault::DuplicateAfter {
+                            // Deliver the same authenticated broker envelope
+                            // twice to the actual receiver, not a mock job.
+                            let _ = relay.execute_forwarded(&inbound.request).await;
+                        }
+                        fixture.finish();
+                        if matches!(fixture.kind, Fault::DropAfter | Fault::DuplicateAfter) {
+                            return;
+                        }
+                    }
                     let _ = cluster.answer_forward(inbound, result).await;
                 });
             }
@@ -7353,6 +7387,14 @@ impl ServerHandler for Mcp {
                 || HISTORY_TOOLS.contains(&name)
                 || matches!(name, "ping" | "shutdown") =>
             {
+                // Count the authenticated handler before routing/selection.
+                // It can finish its exact remote forwarding after drain,
+                // without admitting unrelated work on an old connection.
+                let parent = self
+                    .0
+                    .cluster
+                    .as_ref()
+                    .and_then(|cluster| cluster.admit(crate::storage::ClusterWork::Call));
                 let id = self
                     .0
                     .select_cluster_device(a.get("deviceId"), &access)
@@ -7379,8 +7421,15 @@ impl ServerHandler for Mcp {
                     && (a.get("space_id").is_some_and(|v| !v.is_null())
                         || a.get("space_name").is_some_and(|v| !v.is_null()));
                 let delegated = if shared_by_id || shared_selector {
-                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
-                        .await
+                    shared_runtime::maybe_call(
+                        &self.0,
+                        &access,
+                        a.get("deviceId"),
+                        name,
+                        a.clone(),
+                        parent.as_ref(),
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -7394,6 +7443,7 @@ impl ServerHandler for Mcp {
                             &self.0,
                             &access,
                             a.get("deviceId"),
+                            parent.as_ref(),
                         )
                         .await
                     } else {
@@ -7412,15 +7462,27 @@ impl ServerHandler for Mcp {
                     let warning = read_argument_advisory(name, &a);
                     let mut result = self
                         .0
-                        .dispatch_mcp_scoped(id, tool.to_owned(), a, &access)
+                        .dispatch_mcp_scoped_with_parent(
+                            id,
+                            tool.to_owned(),
+                            a,
+                            &access,
+                            parent.as_ref(),
+                        )
                         .await;
                     if let Some(warning) = warning {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
-                } else if let Some(value) =
-                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
-                        .await
+                } else if let Some(value) = shared_runtime::maybe_call(
+                    &self.0,
+                    &access,
+                    a.get("deviceId"),
+                    name,
+                    a.clone(),
+                    parent.as_ref(),
+                )
+                .await
                 {
                     value
                 } else {

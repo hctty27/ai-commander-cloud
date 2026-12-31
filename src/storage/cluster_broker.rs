@@ -1,12 +1,16 @@
 //! Authenticated, TLS-verified node-addressed NATS Core control plane.
 //! The broker transports transient requests/replies only. Exact original
 //! authorization and fenced native dispatch remain receiver responsibilities.
-use super::forward::{ForwardReply, ForwardRequest, MAX_FORWARD_BYTES};
+use super::forward::{ForwardFailure, ForwardReply, ForwardRequest, MAX_FORWARD_BYTES};
 use super::http::{HttpForward, HttpReply, MAX_HTTP_WIRE};
 use anyhow::{Context, Result, ensure};
 use async_nats::{Client, ConnectOptions, Subscriber};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 const MAX_CONTROL_BYTES: usize = 4096;
@@ -58,9 +62,23 @@ pub(crate) struct InboundForward {
     pub(crate) request: ForwardRequest,
 }
 
-fn trace_forward_failure(request: &ForwardRequest, stage: &'static str) {
-    // Only disposable debug cluster fixtures may emit routing metadata.
-    // Never emit tool args, bearer/digest, response payload or credentials.
+pub(super) fn trace_forward_failure(request: &ForwardRequest, stage: &'static str) {
+    // Production diagnostics are bounded, category-only; never disclose a
+    // tenant, device, call ID, token/digest, arguments or output. Debug
+    // fixture route IDs are synthetic and retain the existing deep trace.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let last = LAST.load(Ordering::Relaxed);
+    if now > last
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        eprintln!("cluster forward stage={stage}");
+    }
     if cfg!(debug_assertions)
         && std::env::var("AIC_NAMED_HTTPS_MODE").ok().as_deref() == Some("fixture")
         && std::env::var("AIC_TEST_SHARED_CLUSTER_TRACE")
@@ -155,40 +173,43 @@ impl Broker {
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
         if !self.connected() || request.from != self.node {
             trace_forward_failure(request, "source_unavailable");
-            anyhow::bail!("cluster source unavailable");
+            return Err(ForwardFailure::NotSent.into());
         }
-        request.validate(request.route.node).map_err(|e| {
+        request.validate(request.route.node).map_err(|_| {
             trace_forward_failure(request, "invalid_request");
-            e
+            ForwardFailure::NotSent
         })?;
-        let body = serde_json::to_vec(request)?;
-        ensure!(
-            body.len() <= MAX_FORWARD_BYTES,
-            "invalid forwarded request size"
-        );
-        // Core NATS is not a durable queue. Never retry a timed-out send:
-        // the recipient may already have admitted the exact logical call.
+        let body = serde_json::to_vec(request).map_err(|_| ForwardFailure::NotSent)?;
+        if body.len() > MAX_FORWARD_BYTES {
+            trace_forward_failure(request, "invalid_request_size");
+            return Err(ForwardFailure::NotSent.into());
+        }
+        // NATS Core carries no durable acknowledgement. The caller may
+        // consult PostgreSQL's exact logical admission, never blindly retry.
         let response = self
             .client
-            .request(forward_subject(request.route.node), body.into())
+            .send_request(
+                forward_subject(request.route.node),
+                async_nats::Request::new()
+                    .timeout(Some(Duration::from_secs(5)))
+                    .payload(body.into()),
+            )
             .await
             .map_err(|_| {
                 trace_forward_failure(request, "nats_timeout_or_transport");
-                anyhow::anyhow!(
-                    "cluster forwarded call outcome uncertain; do not retry automatically"
-                )
+                ForwardFailure::Unknown
             })?;
-        ensure!(
-            response.payload.len() <= MAX_FORWARD_BYTES,
-            "forwarded reply too large"
-        );
+        if response.payload.len() > MAX_FORWARD_BYTES {
+            trace_forward_failure(request, "invalid_reply_size");
+            return Err(ForwardFailure::Unknown.into());
+        }
         let reply: ForwardReply = serde_json::from_slice(&response.payload).map_err(|_| {
             trace_forward_failure(request, "invalid_reply_encoding");
-            anyhow::anyhow!("invalid forwarded reply; outcome uncertain")
+            ForwardFailure::Unknown
         })?;
-        reply.into_result(request).map_err(|e| {
+        reply.into_result(request).map_err(|_| {
             trace_forward_failure(request, "reply_exact_identity_mismatch");
-            e
+            ForwardFailure::Unknown.into()
         })
     }
 

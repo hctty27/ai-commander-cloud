@@ -210,6 +210,7 @@ impl NamedServer {
                 "AIC_TEST_SHARED_SPACE",
                 "AIC_TEST_SHARED_CLUSTER",
                 "AIC_TEST_SHARED_CLUSTER_TRACE",
+                "AIC_TEST_FORWARD_FAULT_DIR",
                 "AIC_TEST_SHARED_HTTP",
                 "AIC_TEST_ROOT_SHARED",
                 "AIC_TEST_SHARED_OLD_AGENT",

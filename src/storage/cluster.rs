@@ -824,7 +824,7 @@ pub(super) fn exercise_actual_db_calls(
 ) -> Result<()> {
     use crate::{
         calls::{CallOrigin, RecordedCall},
-        db::ClusterAdmission,
+        db::{ClusterAdmission, ForwardObservation},
         oauth_db::{SavedToken, TenantSavedToken},
         oauth_issuer::TransferGrant,
         usage::Period,
@@ -867,6 +867,17 @@ pub(super) fn exercise_actual_db_calls(
         end: 8000,
     };
     let mut call = make_call();
+    let observe = |id, exact_route, tool, hash: &[u8; 32]| {
+        relay.tenant_observe_forward_call(&grant, id, device, exact_route, None, tool, hash)
+    };
+    assert_eq!(
+        observe(call.id, route, "read_file", &access.token.hash)?,
+        ForwardObservation::UnprovenAbsent
+    );
+    assert_eq!(
+        observe(call.id, route, "read_file", &refresh.token.hash)?,
+        ForwardObservation::Denied
+    );
     assert_eq!(
         relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false)?,
         ClusterAdmission::Admitted
@@ -876,10 +887,26 @@ pub(super) fn exercise_actual_db_calls(
         ClusterAdmission::Duplicate
     );
     assert_eq!(relay.usage(account, period)?.reserved, 1);
+    assert_eq!(
+        observe(call.id, route, "read_file", &access.token.hash)?,
+        ForwardObservation::Recorded
+    );
+    assert_eq!(
+        observe(call.id, route, "write_file", &access.token.hash)?,
+        ForwardObservation::Denied
+    );
     let wrong = Route {
         fence: route.fence + 1,
         ..route
     };
+    assert_eq!(
+        observe(call.id, wrong, "read_file", &access.token.hash)?,
+        ForwardObservation::Denied
+    );
+    assert_eq!(
+        observe(Uuid::new_v4(), wrong, "read_file", &access.token.hash)?,
+        ForwardObservation::FencedAbsent
+    );
     assert!(!relay.tenant_save_cluster_call(&grant, &call, wrong, None)?);
     call.status = "executing".into();
     assert!(relay.tenant_save_cluster_call(&grant, &call, route, None)?);
@@ -887,6 +914,10 @@ pub(super) fn exercise_actual_db_calls(
     call.finish_metadata(Some(5));
     assert!(relay.tenant_save_cluster_call(&grant, &call, route, Some(true))?);
     assert!(!relay.tenant_save_cluster_call(&grant, &call, route, Some(true))?);
+    assert_eq!(
+        observe(call.id, route, "read_file", &access.token.hash)?,
+        ForwardObservation::Recorded
+    );
     assert_eq!(relay.usage(account, period)?.used, 1);
     assert_eq!(
         relay.tenant_call(account, call.id)?.unwrap().status,
@@ -901,6 +932,10 @@ pub(super) fn exercise_actual_db_calls(
     lost.status = "executing".into();
     assert!(relay.tenant_save_cluster_call(&grant, &lost, route, None)?);
     assert!(auth.revoke_token_sql(&access.token.hash, &grant.client_id, now + 1, false)?);
+    assert_eq!(
+        observe(lost.id, route, "read_file", &access.token.hash)?,
+        ForwardObservation::Denied
+    );
     assert_eq!(
         relay.tenant_insert_cluster_call(&grant, &make_call(), route, Some(period), false)?,
         ClusterAdmission::Unavailable

@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # Rejection must occur before TLS/DB/OIDC config or network activity.
         clean={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}
         flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
-               'AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
+               'AIC_TEST_FORWARD_FAULT_DIR','AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
                'AIC_TEST_CLUSTER_SHARED_ONLY')
         for flag in flags:
             for value in ('1','0',''):
@@ -353,6 +353,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
+            if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
+                fault_dir=td/'forward-faults';fault_dir.mkdir(mode=0o700)
+                cluster_env['AIC_TEST_FORWARD_FAULT_DIR']=str(fault_dir)
             for env_key in ('AIC_TEST_NATS_ENDPOINT','AIC_TEST_NATS_USER','AIC_TEST_NATS_PASSWORD','AIC_TEST_NATS_CA'):
                 cluster_env[env_key]=os.environ[env_key]
             def control(path,op,peer=None):

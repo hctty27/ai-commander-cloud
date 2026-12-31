@@ -56,6 +56,20 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
               and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[first[0]])
     check("actual delegated read executes through both nodes",all(marker in json.dumps(call(r,member,"read_file",args))
           and not call(r,member,"read_file",args).get("isError",False) for r in (req,peer_req)))
+    if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
+        from cluster_forward_fault_matrix import controls, call_id
+        directory=pathlib.Path(env['AIC_TLS_CA']).parent/'forward-faults'
+        controls(directory,'write_file','duplicate_after')
+        marker_path=path.parent/'shared-forward-once.txt';marker_path.write_text('')
+        recovered=rpc(peer_req,member,'write_file',{**args,'path':str(marker_path),'mode':'append','content':'shared-once\n'})
+        cid=call_id(directory,recovered)
+        assert not recovered.get('isError'),recovered
+        final=completed(peer_req,member,recovered)
+        assert not final.get('isError') and marker_path.read_text()=='shared-once\n',final
+        for ingress in (req,peer_req):
+            for token in (owner,other_family):
+                assert rpc(ingress,token,'get_tool_result',{'call_id':cid}).get('isError')
+        check('shared lost reply and duplicate delivery recover only exact member result; file changed once',True)
     second=space("Cluster shared fixture two");confirm(second)
     wait(lambda:len(listing(peer_req,member)[device]["shared_spaces"])==2)
     check("cross-node list deduplicates device and exact space filter works",
