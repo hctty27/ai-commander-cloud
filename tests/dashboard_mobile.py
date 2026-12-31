@@ -77,7 +77,7 @@ def fixture(page):
 
 def assert_layout(page, label, touch=True):
     if page.locator("#app").is_visible():
-        mobile=page.evaluate("matchMedia('(max-width: 767px)').matches")
+        mobile=page.evaluate("matchMedia('(max-width: 767px), (pointer: coarse) and (orientation: landscape) and (max-width: 1100px) and (max-height: 500px)').matches")
         expect(page.locator(".mobile-shell" if mobile else ".desktop-shell")).to_have_count(1)
         expect(page.locator(".desktop-shell" if mobile else ".mobile-shell")).to_have_count(0)
     metrics = page.evaluate("""() => {
@@ -103,7 +103,7 @@ def assert_layout(page, label, touch=True):
         expect(page.locator('#reload')).to_have_accessible_name('刷新' if page.locator('html').get_attribute('lang')=='zh-CN' else 'Refresh')
         assert page.locator('#summary-total').inner_text().isdigit()
     if page.locator('#app').is_visible():
-        mobile=metrics['viewport']<768
+        mobile=page.evaluate("matchMedia('(max-width: 767px), (pointer: coarse) and (orientation: landscape) and (max-width: 1100px) and (max-height: 500px)').matches")
         assert page.locator('.mobile-shell' if mobile else '.desktop-shell').count()==1
         assert page.locator('.desktop-shell' if mobile else '.mobile-shell').count()==0
 

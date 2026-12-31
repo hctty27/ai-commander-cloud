@@ -7,7 +7,9 @@ import Dialogs from './Dialogs.vue'
 import AuthView from './AuthView.vue'
 import NoticeHost from './NoticeHost.vue'
 const s = useConsole(),
-  media = matchMedia('(max-width: 767px)'),
+  media = matchMedia(
+    '(max-width: 767px), (pointer: coarse) and (orientation: landscape) and (max-width: 1100px) and (max-height: 500px)'
+  ),
   mobile = ref(media.matches)
 function resize() {
   mobile.value = media.matches
