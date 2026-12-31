@@ -355,7 +355,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path=='/aic_cluster_http'
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}

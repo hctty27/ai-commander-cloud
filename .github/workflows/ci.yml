@@ -252,6 +252,7 @@ jobs:
           set -euo pipefail
           docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_http
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_http_mixed
           echo "AIC_TEST_PG_CONTAINER=$AIC_TEST_PG_CONTAINER" >> "$GITHUB_ENV"
       - name: Release-profile standalone shared native SQLite and migrated PostgreSQL19
         env:

@@ -88,10 +88,16 @@ if "$signed_web_update"; then
   python3 tests/tenant_account_http.py
 elif "$release_native"; then
   python3 .github/scripts/stage_test_old_cloud.py "$fixture/old-cloud"
-  export AIC_TEST_OLD_CLOUD_BIN="$fixture/old-cloud"
-  # Provider fixture uses actual public-IP classification and TLS, but only
-  # isolated synthetic namespace endpoints are reachable from this child.
+  # The complete rolling scenario retains authorized result leases. Do not
+  # clear them or weaken rollback fencing to let an obsolete node start.
+  # Run the real signed-old interoperability matrix in a second fresh,
+  # explicitly isolated database, skipping already-tested rolling/attachment
+  # branches; preserve the original mixed-mode sharing and transfer proofs.
+  test "${AIC_TEST_CLUSTER_PG_URL##*/}" = aic_cluster_http
   bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
+  AIC_TEST_CLUSTER_PG_URL="${AIC_TEST_CLUSTER_PG_URL%/aic_cluster_http}/aic_cluster_http_mixed" \
+    AIC_TEST_CLUSTER_MIXED_OLD_ONLY=1 AIC_TEST_OLD_CLOUD_BIN="$fixture/old-cloud" \
+    bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
 else
   AIC_TEST_FORWARD_FAULTS=1 python3 tests/tenant_account_http.py
 fi

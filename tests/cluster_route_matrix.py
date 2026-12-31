@@ -34,6 +34,8 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             if st==200 and any(r['id']==device and r['status']=='online' for r in rows):return
             time.sleep(.1)
         raise AssertionError('cluster native device never advertised ready')
+    mixed_old_only=os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1'
+    if mixed_old_only:assert gateway and old_cloud_peer is not None
     peer=None;pair=None;agent=None
     with tempfile.TemporaryDirectory(prefix='aic-cluster-native-') as td:
         root=pathlib.Path(td)
@@ -43,7 +45,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
         marker='cluster-forward-'+secrets.token_hex(12)
         path=root/'fixture.txt';path.write_text(marker+'\n')
         try:
-            if os.environ.get('AIC_TEST_VERSIONED_DEVICE_MATRIX') == '1':
+            if os.environ.get('AIC_TEST_VERSIONED_DEVICE_MATRIX') == '1' and not mixed_old_only:
                 assert gateway and control_a is not None and control_b is not None
                 from cluster_device_version_matrix import exercise as release_observation
                 release_observation(req,peer_req,rpc,owner,foreign,ah,bh,issuer,ca,gateway,control_a,control_b,check,share_email)
@@ -93,7 +95,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     item=next(d for d in json.loads(rpc(ingress,owner,'list_devices',{})['content'][0]['text']) if d['id']==device)
                     assert item['app_version'] is None
                 check('actual unversioned Agent remains unknown from both cluster ingress nodes',True)
-            if gateway and control_a is not None:
+            if gateway and control_a is not None and not mixed_old_only:
                 assert replace_node is not None
                 # A fresh native session has no cached user results or
                 # transfer status leases. Exercise both real replacements
@@ -246,7 +248,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 local_copy(req,peer_req,issuer,ca,ah,bh,owner,foreign,share_email,rpc,check,gateway,root,device,env,binary,stop,
                            member_sibling=member_sibling,http_connections=http_connections,new_http_family=new_http_family,renew_tokens=renew_tokens,cloud_memory=cloud_memory,inspect_access=inspect_access)
                 return
-            if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1":
+            if os.environ.get("AIC_TEST_SHARED_CLUSTER")=="1" and not mixed_old_only:
                 if renew_tokens: owner,sibling,foreign,member_sibling=renew_tokens()
                 from cluster_shared_runtime_matrix import execute as shared_runtime
                 def shared_handoff():
@@ -415,6 +417,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     until=time.monotonic()+15
                     while time.monotonic()<until and control_b('status')['connections']!=0:time.sleep(.1)
                 check('second synthetic native stops without disturbing A',control_a('status')['connections']==1 and control_b('status')['connections']==0)
+            if mixed_old_only:return
             if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
                 from cluster_forward_fault_matrix import exercise as forward_faults
                 agent=forward_faults(req,peer_req,rpc,completed,owner,sibling,foreign,device,root,prefix,agent,env,gateway,control_a,control_b,check,pathlib.Path(ca).parent/'forward-faults')
