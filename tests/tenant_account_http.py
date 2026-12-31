@@ -149,12 +149,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)
-        if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1' and p.stdout is not None:
+        if p.stdout is not None and (os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1' or os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1'):
             output=p.stdout.read()
             if isinstance(output,bytes):output=output.decode(errors="replace")
+            categories=[]
             for line in output.splitlines():
-                if line.startswith(("AIC_SYNTHETIC_CLUSTER_FORWARD ","AIC_SYNTHETIC_CLUSTER_TRANSFER ")):
+                if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1' and line.startswith(("AIC_SYNTHETIC_CLUSTER_FORWARD ","AIC_SYNTHETIC_CLUSTER_TRANSFER ")):
                     print(line,flush=True)
+                # Only static production-safe result migration categories;
+                # no credentials, IDs, command arguments, payloads or errors.
+                if re.fullmatch(r'cluster retained result stage=[a-z0-9_-]{1,60}',line) and line not in categories:
+                    categories.append(line)
+            for line in categories[:32]:print(line,flush=True)
     def cookie(h,name):
         return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith(name+'='))
     def flow_finish(url,flow,subject,session=None):
