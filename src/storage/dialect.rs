@@ -57,6 +57,7 @@ pub(super) fn query(sql: &str) -> Result<String> {
         .replace("json_extract(c.record_json,'$.id')", "(c.record_json::jsonb ->> 'id')")
         .replace("json_extract(c.record_json,'$.device')", "(c.record_json::jsonb ->> 'device')")
         .replace("json_extract(c.record_json,'$.status')", "(c.record_json::jsonb ->> 'status')")
+        .replace("json_extract(c.record_json,'$.tool')", "(c.record_json::jsonb ->> 'tool')")
         .replace("json_extract(c.record_json,'$.created')", "(c.record_json::jsonb ->> 'created')")
         .replace("json_remove(c.record_json,'$.result')", "(c.record_json::jsonb - 'result')::text")
         .replace("FROM sqlite_master WHERE type='table' AND name=", "FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE' AND table_name=")
@@ -77,6 +78,13 @@ mod tests {
         );
         assert!(query("SELECT ?").is_err());
         assert!(query("SELECT '").is_err());
+    }
+    #[test]
+    fn ordinary_call_counts_translate_internal_probe_exclusion() {
+        assert_eq!(
+            query("SELECT COALESCE(json_extract(c.record_json,'$.tool'),'')<>'device_memory_check'").unwrap(),
+            "SELECT COALESCE((c.record_json::jsonb ->> 'tool'),'')<>'device_memory_check'"
+        );
     }
     #[test]
     fn null_safe_identity_and_metadata() {
