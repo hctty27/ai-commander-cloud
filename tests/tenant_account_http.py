@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         verifier=secrets.token_urlsafe(32)
         params={'response_type':'code','client_id':client,'redirect_uri':callback,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)}
         st,b,_=req('/authorize?'+urllib.parse.urlencode(params),headers={'Cookie':cs,'Accept':'text/html'})
-        assert st==200 and 'name="consent_id"' in b['raw']
+        assert st==200 and 'name="consent_id"' in b['raw'] and 'name="client_alias"' in b['raw']
         ident=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         csrf=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         return ident,csrf,params,verifier

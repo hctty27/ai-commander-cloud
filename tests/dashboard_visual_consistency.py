@@ -260,6 +260,46 @@ def exercise(browser, width, height, locale, theme, touch=False):
     print("PASS console visual consistency", prefix, flush=True)
     ctx.close()
 
+def consent_visual(browser, width, height, locale, theme, touch):
+    """Use the actual consent template and embedded stylesheet, with synthetic
+    controls matching the real browser-decision form tested over HTTPS."""
+    zh = locale == "zh-CN"
+    label = "客户端别名（选填）" if zh else "Client alias (optional)"
+    duration = "授权有效期（天）" if zh else "Authorization duration (days)"
+    controls = f'<form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="synthetic"><label for="client-alias">{label}</label><input id="client-alias" name="client_alias" type="text" maxlength="80" autocomplete="off"><label for="grant-days">{duration}</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" value="30" required><div class="actions"><button name="decision" value="deny" class="secondary">{"拒绝" if zh else "Deny"}</button><button name="decision" value="allow" class="primary">{"授权" if zh else "Authorize"}</button></div></form>'
+    values = {"LANG":locale,"TITLE":"Authorize","ICON":(ROOT/"assets/ai-commander.svg").read_text(),
+              "BADGE":"Authorization","HEADING":"Connect AI assistant","LEAD":"Review requested access",
+              "APPLICATION":"Application","CLIENT":"Synthetic OAuth client","RESOURCE_LABEL":"Resource",
+              "RESOURCE":ORIGIN+"/mcp","REDIRECT_LABEL":"Return to","REDIRECT":"https://fixture.invalid/"+("callback"*8),
+              "PERMISSION_LABEL":"Permission","PERMISSION":"Use authorized remote tools","CONTROLS":controls,
+              "EXPIRY":"This one-time request expires in five minutes."}
+    html=(ROOT/"web/consent.html").read_text()
+    for key,value in values.items(): html=html.replace("{{"+key+"}}",value)
+    context=browser.new_context(locale=locale,color_scheme=theme,viewport={"width":width,"height":height},
+                                is_mobile=touch,has_touch=touch)
+    page=context.new_page()
+    def route(req):
+        if req.request.url==ORIGIN+"/consent":
+            return req.fulfill(content_type="text/html",body=html,headers={"Content-Security-Policy":"default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"})
+        if req.request.url==ORIGIN+"/assets/consent.css":
+            return req.fulfill(content_type="text/css",body=(ROOT/"web/consent.css").read_text())
+        return req.abort()
+    page.route("**/*", route)
+    page.goto(ORIGIN+"/consent")
+    alias=page.get_by_label(label);days=page.get_by_label(duration)
+    expect(alias).to_be_visible();expect(days).to_have_value("30")
+    assert alias.get_attribute("required") is None
+    alias.fill("Synthetic alias")
+    expect(alias).to_have_value("Synthetic alias")
+    assert alias.bounding_box()["width"]==days.bounding_box()["width"]
+    if touch: assert alias.bounding_box()["height"]>=44 and days.bounding_box()["height"]>=44
+    assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
+    assert page.locator("button.primary").evaluate("e=>getComputedStyle(e).backgroundColor") in ("rgb(36, 88, 213)","rgb(130, 180, 252)")
+    prefix=f"consent-{locale}-{theme}-{width}"
+    shot(page,prefix,"alias")
+    print("PASS OAuth consent optional alias visual",prefix,flush=True)
+    context.close()
+
 
 if __name__ == "__main__":
     engine = sys.argv[1]
@@ -279,4 +319,9 @@ if __name__ == "__main__":
         ]
         for width, height, locale, theme, touch in matrix:
             exercise(b, width, height, locale, theme, touch)
+        for width,height,locale,theme,touch in [
+            (1440,900,"en","light",False), (1440,900,"zh-CN","dark",False),
+            (390,844,"zh-CN","light",True),(320,640,"en","dark",True),
+        ]:
+            consent_visual(b,width,height,locale,theme,touch)
         b.close()
