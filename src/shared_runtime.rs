@@ -257,6 +257,7 @@ struct Selection {
     queue: mpsc::Sender<SharedCall>,
     stamp: FullRuntimeStamp,
     platform: Option<DevicePlatform>,
+    release_version: Option<String>,
     resource_streaming: bool,
     route: Option<crate::storage::ClusterRoute>,
 }
@@ -315,6 +316,7 @@ fn candidate_live(i: &Inner, c: &MemberDeviceAccess, admission: bool) -> Option<
         queue: shared.queue.clone(),
         stamp: stamp.clone(),
         platform: d.platform,
+        release_version: d.conn.as_ref()?.release_version.clone(),
         resource_streaming: d.conn.as_ref()?.resource_streaming,
         route: d.conn.as_ref()?.cluster_route,
     })
@@ -468,7 +470,7 @@ pub(super) fn extend_listing(s: &Relay, access: &Access, mut rows: Value, args: 
             continue;
         };
         let mut value = json!({"id":id,"device_name":row.name,"status":"online","ownership":"shared",
-            "shared_spaces":spaces,"app_version":Value::Null});
+            "shared_spaces":spaces,"app_version":row.release_version});
         if let Some(platform) = row.platform {
             value["platform"] = json!(platform.as_str());
         }

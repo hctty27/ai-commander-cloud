@@ -21,6 +21,8 @@ CASES=[
  ("stable-linux", "v0.2.0", "online"),
  ("stable-windows", "v0.2.1", "online"),
  ("stable-future", "v0.2.2", "online"),
+ ("remote-known", "v0.5.2", "online"),
+ ("remote-unknown", None, "online"),
  ("other-pre", "v0.1.0-rc.1", "online"),
  ("unknown", None, "online"),
  ("invalid", "v0.1.0-preview.01", "online"),
@@ -51,7 +53,8 @@ def fixture(page):
                 {"mode":"oidc","authenticated":True,"csrf":"fixture-csrf","mock":False}))
         elif path=="/devices":
             rows=[dict(id=name,device_name=name,status=status,**(
-                {} if version is None else {"release_version":version}))
+                {} if version is None else {"release_version":version}), **(
+                {"update_status_available":False} if name.startswith("remote-") else {}))
                 for name,version,status in CASES]
             r.fulfill(content_type="application/json",body=json.dumps(rows))
         else:
@@ -66,12 +69,16 @@ def check(page, lang, width):
     for name,version,status in CASES:
         version_box=row(name).locator(".row-version")
         text=version_box.locator(".version-label").text_content()
-        if name in ["unknown","invalid","injection","oversize","offline"]:
+        if name in ["unknown","invalid","injection","oversize","offline","remote-unknown"]:
             # WebKit innerText on a flex container appends a layout newline.
             # Assert exact DOM text AND no extra status/link elements instead.
             assert text==("版本未上报" if zh else "Version not reported"),(name,text)
             assert version_box.locator(".version-label").count()==1
             assert not version_box.locator(".version-status,.version-update").count()
+        elif name=="remote-known":
+            assert text==version
+            assert version_box.locator(".update-status-unknown").text_content()==("更新状态未知" if zh else "Update status unavailable")
+            assert not version_box.locator(".device-update,.version-update").count()
         elif name.startswith("stable"):
             assert text==version and version_box.locator('.version-label').get_attribute('data-channel')=='Stable',(name,text)
             assert not version_box.locator(".version-status,.version-update").count()

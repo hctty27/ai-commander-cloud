@@ -20,6 +20,7 @@ struct Candidate {
     route: ClusterRoute,
     name: String,
     platform: Option<DevicePlatform>,
+    release_version: Option<String>,
 }
 fn rows(
     s: &Relay,
@@ -91,9 +92,9 @@ async fn candidate(s: &Relay, caller: &Access, row: MemberDeviceAccess) -> Optio
         .ok()
         .flatten()?;
     let proof = SharedRouteProof::from_access(&row);
-    let (name, platform) = if route.node == cluster.node() {
+    let (name, platform, release_version) = if route.node == cluster.node() {
         let selected = local_selection(s, actor, &proof, route, false)?;
-        (selected.name, selected.platform)
+        (selected.name, selected.platform, selected.release_version)
     } else {
         let request = ForwardRequest::shared(
             cluster.node(),
@@ -112,6 +113,10 @@ async fn candidate(s: &Relay, caller: &Access, row: MemberDeviceAccess) -> Optio
         (
             result["name"].as_str()?.to_owned(),
             result["platform"].as_str().and_then(DevicePlatform::parse),
+            result["release_version"]
+                .as_str()
+                .filter(|v| crate::wire::valid_release_version(v))
+                .map(str::to_owned),
         )
     };
     let access = route_current(s, actor, &proof, route).ok().flatten()?;
@@ -120,6 +125,7 @@ async fn candidate(s: &Relay, caller: &Access, row: MemberDeviceAccess) -> Optio
         route,
         name,
         platform,
+        release_version,
     })
 }
 async fn candidates(
@@ -174,7 +180,7 @@ pub(in crate::relay) async fn extend_listing(
             continue;
         }
         let Some(row) = by_id.get(&id) else { continue };
-        let mut v = json!({"id":id,"device_name":row.name,"status":"online","ownership":"shared","shared_spaces":spaces,"app_version":Value::Null});
+        let mut v = json!({"id":id,"device_name":row.name,"status":"online","ownership":"shared","shared_spaces":spaces,"app_version":row.release_version});
         if let Some(platform) = row.platform {
             v["platform"] = json!(platform.as_str());
         }
@@ -316,7 +322,7 @@ pub(in crate::relay) async fn receive(
     match request.tool.as_str() {
         PRESENCE => {
             if request.args == json!({}) {
-                json!({"id":row.access.consent.device_id,"name":row.name,"platform":row.platform.map(|p|p.as_str())})
+                json!({"id":row.access.consent.device_id,"name":row.name,"platform":row.platform.map(|p|p.as_str()),"release_version":row.release_version})
             } else {
                 fail("invalid shared presence request")
             }

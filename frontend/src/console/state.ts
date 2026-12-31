@@ -262,10 +262,16 @@ export function useConsole() {
         status: d.status,
         reconnecting: d.status === 'offline' && d.reconnecting === true,
         version: tag ? d.release_version : '—',
+        updateStatusAvailable: d.update_status_available !== false,
         alias: typeof d.device_alias === 'string' ? d.device_alias : undefined
       }
       if (tag) row.versionLabel = tag.channel
-      if (d.status === 'online' && uuid(d.update?.id) && versionOffer(d.update?.version)) {
+      if (
+        d.status === 'online' &&
+        row.updateStatusAvailable &&
+        uuid(d.update?.id) &&
+        versionOffer(d.update?.version)
+      ) {
         row.update = d.update.version
         row.offerId = d.update.id
       }

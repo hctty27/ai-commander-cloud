@@ -495,7 +495,7 @@ impl Runtime {
     pub(crate) async fn account_routes(
         &self,
         account: crate::account_auth::AccountId,
-    ) -> Result<Vec<(Uuid, Route)>> {
+    ) -> Result<Vec<(Uuid, super::DeviceRouteMetadata)>> {
         self.controller
             .actor()
             .call(move |r| r.account_routes(account))
@@ -840,18 +840,27 @@ impl DeviceLease {
     }
 
     pub(crate) async fn publish(&self) -> Result<bool> {
-        self.publish_with_sharing(None).await
+        self.publish_with_sharing(None, None).await
     }
 
     pub(crate) async fn publish_with_sharing(
         &self,
         owner_managed_sharing: Option<bool>,
+        release_version: Option<String>,
     ) -> Result<bool> {
         let account = self.account;
         let device = self.device;
         let route = self.route;
         self.registry
-            .call(move |r| r.publish_with_sharing(account, device, route, owner_managed_sharing))
+            .call(move |r| {
+                r.publish_with_sharing(
+                    account,
+                    device,
+                    route,
+                    owner_managed_sharing,
+                    release_version,
+                )
+            })
             .await
     }
 
