@@ -70,12 +70,16 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             ready(peer_req,device)
             # The ordinary unversioned native build must not be stamped with
             # the previous signed fixture's real version or Cargo version.
-            for ingress in (req,peer_req):
-                item=next(d for d in ingress('/devices',headers=ah)[1] if d['id']==device)
-                assert 'release_version' not in item
-                item=next(d for d in json.loads(rpc(ingress,owner,'list_devices',{})['content'][0]['text']) if d['id']==device)
-                assert item['app_version'] is None
-            check('actual unversioned Agent remains unknown from both cluster ingress nodes',True)
+            cli_version=subprocess.check_output([str(binary),'version'],text=True).strip()
+            if os.environ.get('GITHUB_ACTIONS')=='true':
+                assert cli_version.endswith(' (development build)'), 'CI native fixture must remain intentionally unversioned'
+            if cli_version.endswith(' (development build)'):
+                for ingress in (req,peer_req):
+                    item=next(d for d in ingress('/devices',headers=ah)[1] if d['id']==device)
+                    assert 'release_version' not in item
+                    item=next(d for d in json.loads(rpc(ingress,owner,'list_devices',{})['content'][0]['text']) if d['id']==device)
+                    assert item['app_version'] is None
+                check('actual unversioned Agent remains unknown from both cluster ingress nodes',True)
             if gateway and control_a is not None:
                 assert replace_node is not None
                 # A fresh native session has no cached user results or

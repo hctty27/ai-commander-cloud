@@ -25,7 +25,7 @@ def run(browser,w,h,locale,theme):
  if w in (1440,390):p.screenshot(path=OUT/f'pairing-{w}-{theme}.png',animations='disabled')
  # All device rows remain solid: no per-row compositor filter.
  p.keyboard.press('Escape')
- assert p.locator('.device-card').first.evaluate("e=>[e,...e.querySelectorAll('*')].every(n=>getComputedStyle(n).backdropFilter==='none')")
+ assert p.locator('.device-card').first.evaluate("e=>[e,...e.querySelectorAll('*')].every(n=>{const st=getComputedStyle(n); return (st.backdropFilter||st.webkitBackdropFilter||'none')==='none'})")
  assert not errors and not external and not writes,(errors,external,writes);print('PASS',w,h,locale,theme,flush=True);ctx.close()
 if __name__=='__main__':
  with sync_playwright() as pw:
