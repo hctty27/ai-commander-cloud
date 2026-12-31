@@ -7,6 +7,8 @@
 - Exact terminal personal result payloads move over private authenticated peer TLS before a planned replacement. SQL retains coordination metadata only; the ephemeral contents are not persisted to PostgreSQL. Original result ID, authority, TTL, memory bounds and tenant isolation remain intact. A failed transfer keeps its source and prevents premature stop. Shared results that cannot safely migrate remain on the exact source until their existing valid lease ends; new forwarded immediate results receive a bounded short reply-recovery lease, while existing deferred results retain their normal lease.
 - Source-local admission refusals and ambiguous transport outcomes are distinct, including file-transfer no-send errors. Production logs emit bounded reason categories without tool arguments, credentials, tenant/device IDs or result payloads.
 
+- Owner web update status and exact signed offer requests work through either compatible Cloud ingress. Exact route/fence, browser session, CSRF and native consent are revalidated; compact PostgreSQL attempt metadata suppresses duplicate execution and restores status after browser refresh. Older peers report unknown rather than claim a capability. No NATS ACL or Agent wire change is required.
+
 ## Deployment
 
 Cloud-only release; no Agent upgrade, new component, Redis or additional server required. Existing HAProxy, PostgreSQL and NATS deployment remains supported. Apply one node at a time; do not force-stop a drain that is still holding active work, untransferred retained payloads or a non-quiescent ingress. During mixed old/new versions an unsupported handoff fails safely; update the other node before relying on the new migration path.

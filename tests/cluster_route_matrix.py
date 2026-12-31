@@ -36,7 +36,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
         raise AssertionError('cluster native device never advertised ready')
     peer=None;pair=None;agent=None
     with tempfile.TemporaryDirectory(prefix='aic-cluster-native-') as td:
-        root=pathlib.Path(td);root.chmod(0o700)
+        root=pathlib.Path(td)
+        if os.environ.get('AIC_TEST_CLUSTER_WEB_UPDATE')=='1':root=root/'device';root.mkdir(mode=0o700)
+        root.chmod(0o700)
         prefix=root/'installed'
         marker='cluster-forward-'+secrets.token_hex(12)
         path=root/'fixture.txt';path.write_text(marker+'\n')
@@ -66,9 +68,19 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             pair.communicate(timeout=20);assert pair.returncode==0
             device=json.loads((prefix/'os-user-pair.json').read_text())['device_id'];uuid.UUID(device)
             native_log=(root/"native-agent.log").open("wb") if os.environ.get("AIC_TEST_CLUSTER_LOCAL_COPY")=="1" else None
-            agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway else '--run-os-user','--prefix',str(prefix)],env=env,stdout=native_log or subprocess.DEVNULL,stderr=subprocess.STDOUT if native_log else subprocess.DEVNULL)
+            signed_update=os.environ.get('AIC_TEST_CLUSTER_WEB_UPDATE')=='1'
+            if signed_update:
+                assert gateway and control_a and control_b
+                subprocess.run([str(exe),'remote','--allow-web-updates','--prefix',str(prefix)],env=env,capture_output=True,check=True,timeout=20)
+                gateway.admin_state('b','drain')
+            agent=subprocess.Popen([str(exe),'remote','--resume-os-user' if gateway and not signed_update else '--run-os-user','--prefix',str(prefix)],env=env,stdout=native_log or subprocess.DEVNULL,stderr=subprocess.STDOUT if native_log else subprocess.DEVNULL)
             ready(req,device)
             ready(peer_req,device)
+            if signed_update:
+                gateway.admin_state('b','ready')
+                from cluster_web_update_matrix import exercise
+                exercise(req,peer_req,gateway_req,ah,bh,device,owner,rpc,completed,control_a,control_b,root,check)
+                return
             # The ordinary unversioned native build must not be stamped with
             # the previous signed fixture's real version or Cargo version.
             cli_version=subprocess.check_output([str(binary),'version'],text=True).strip()

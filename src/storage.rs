@@ -16,6 +16,8 @@ pub(crate) use cluster::lifecycle::{
 pub(crate) use cluster::retained_results as cluster_retained_results;
 pub(crate) use cluster::runtime as cluster_runtime;
 pub(crate) use cluster::transient as cluster_transient;
+pub(crate) use cluster::web_update as cluster_web_update;
+pub(crate) use cluster::web_update_wire as cluster_web_update_wire;
 mod dialect;
 pub mod migrate;
 mod pg;
