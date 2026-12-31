@@ -117,9 +117,32 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
           call(req,member,"read_file",args).get("isError",False)
           and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":second[0]}))
           and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[second[0]])
-    assert req(second[2]+"/cancel",obj={"device_id":device,"share_epoch":second[3]},headers=ah)[0]==200
+    # Delete an entire space while its background and foreground processes
+    # are live on another node. A freshly authorized sibling must survive.
+    third=space("Cluster shared delete sibling");confirm(third)
+    wait(lambda:{x["id"] for x in listing(req,member)[device]["shared_spaces"]}=={second[0],third[0]})
+    third_pid=start_background(third[0])
+    assert alive(second_pid) and alive(third_pid)
+    st,invite,_=req(second[1]+"/invite",obj={"email":email},headers=ah);assert st==200
+    assert peer_req(second[1]+"/delete",obj={},headers=bh)[0]==404
+    deleting_marker=path.parent/"cluster-shared-delete.ready"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running=pool.submit(rpc,req,member,"start_process",{"deviceId":device,"space_id":second[0],"command":"printf ready > "+shlex.quote(str(deleting_marker))+"; sleep 30","timeout_ms":6000})
+        wait(lambda:deleting_marker.exists() and deleting_marker.read_text()=="ready")
+        st,receipt,_=peer_req(second[1]+"/delete",obj={},headers=ah)
+        assert st==200 and receipt=={"deleted":True,"id":second[0]},(st,receipt.get("error"))
+        revoked=completed(peer_req,member,running.result(timeout=10))
+        check("cross-node whole-space deletion suppresses active shared foreground result",revoked.get("isError",False))
     wait(lambda:not alive(second_pid))
-    check("share withdrawal stops exact second native process",not alive(second_pid))
+    check("whole-space deletion stops native background process; sibling stays running",not alive(second_pid) and alive(third_pid))
+    check("whole-space deletion fences all access and preserves sibling owner/tenant authority",
+          call(req,member,"read_file",{**args,"space_id":second[0]}).get("isError",False)
+          and marker in json.dumps(call(peer_req,member,"read_file",{**args,"space_id":third[0]}))
+          and [x["id"] for x in listing(req,member)[device]["shared_spaces"]]==[third[0]]
+          and peer_req("/account/shared-spaces/accept",obj={"token":invite["token"]},headers=bh)[0]!=200)
+    assert req(third[2]+"/cancel",obj={"device_id":device,"share_epoch":third[3]},headers=ah)[0]==200
+    wait(lambda:not alive(third_pid))
+    check("share withdrawal stops exact remaining sibling native process",not alive(third_pid))
     check("shared device disappears on both nodes after withdrawal, owner stays authorized",
           device not in listing(req,member) and device not in listing(peer_req,member)
           and marker in json.dumps(call(peer_req,owner,"read_file",{"deviceId":device,"path":str(path)})))
