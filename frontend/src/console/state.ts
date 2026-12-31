@@ -62,6 +62,7 @@ export function useConsole() {
     busy = reactive(new Set<string>()),
     dialog = shallowRef<any>(null),
     notice = ref<{ text: string; kind: 'ok' | 'error' } | null>(null)
+  const noticeQueue: { text: string; kind: 'ok' | 'error' }[] = []
   const loadState = reactive({
     devices: 'loading',
     groups: 'loading',
@@ -181,20 +182,52 @@ export function useConsole() {
       void refreshSpaceDetails()
     }
   })
-  function toast(text: string, kind: 'ok' | 'error' = 'ok') {
-    notice.value = { text, kind }
+  function exposeNotice(next: { text: string; kind: 'ok' | 'error' } | null) {
     clearTimeout(noteTimer)
-    noteTimer = window.setTimeout(() => (notice.value = null), 4200)
+    notice.value = next
+    if (next) noteTimer = window.setTimeout(dismissNotice, next.kind === 'error' ? 7000 : 4200)
+  }
+  function dismissNotice() {
+    exposeNotice(noticeQueue.shift() ?? null)
+  }
+  function clearNotices() {
+    noticeQueue.length = 0
+    exposeNotice(null)
+  }
+  function toast(text: string, kind: 'ok' | 'error' = 'ok') {
+    if (!text) return text
+    const next = { text, kind }
+    const same = (item: typeof next) => item.text === text && item.kind === kind
+    if (notice.value && same(notice.value)) return text
+    if (noticeQueue.some(same)) return text
+    if (!notice.value || (kind === 'error' && notice.value.kind === 'ok')) {
+      exposeNotice(next)
+      return text
+    }
+    // Keep an error visible despite unrelated success feedback. Errors go first.
+    if (kind === 'error') {
+      const i = noticeQueue.findIndex((item) => item.kind === 'ok')
+      noticeQueue.splice(i < 0 ? noticeQueue.length : i, 0, next)
+    } else noticeQueue.push(next)
+    // Bound bursts caused by concurrent actions or network interruptions.
+    if (noticeQueue.length > 4) noticeQueue.pop()
+    return text
   }
   function report(key: string, error = false, v: Record<string, unknown> = {}) {
-    toast(tr(key, v), error ? 'error' : 'ok')
+    return toast(tr(key, v), error ? 'error' : 'ok')
+  }
+  function clearNotice(text: string) {
+    for (let i = noticeQueue.length - 1; i >= 0; i--) {
+      if (noticeQueue[i].text === text) noticeQueue.splice(i, 1)
+    }
+    if (notice.value?.text === text) dismissNotice()
   }
   function clearReport(key: string) {
-    if (notice.value?.text === tr(key)) notice.value = null
+    clearNotice(tr(key))
   }
   function showError(error: unknown) {
-    if (error instanceof StaleSession) return
-    report(
+    if (error instanceof StaleSession) return ''
+    return report(
       error instanceof UiError ? error.key : 'Request failed. Please try again.',
       true,
       error instanceof UiError ? error.values : {}
@@ -223,7 +256,7 @@ export function useConsole() {
     localUpdates.clear()
     busy.clear()
     dialog.value = null
-    notice.value = null
+    clearNotices()
     data.value = empty()
     group.value = 'all'
     search.value = ''
@@ -353,8 +386,10 @@ export function useConsole() {
       normalizeDevices()
     } catch (err) {
       if (e === session.epoch.value && rev === deviceRevision) {
+        const newlyFailed = loadState.devices !== 'error'
         loadState.devices = 'error'
-        if (force || !rawDevices.value.length) throw err
+        if (force || (newlyFailed && !rawDevices.value.length)) throw err
+        if (newlyFailed) showError(err)
       } else if (err instanceof StaleSession) throw err
     } finally {
       if (rev === deviceRevision) devicesLoading = false
@@ -372,8 +407,11 @@ export function useConsole() {
       groupRows.value = r
       loadState.groups = 'ready'
       normalizeDevices()
-    } catch {
-      if (e === session.epoch.value && rev === groupRevision) loadState.groups = 'error'
+    } catch (err) {
+      if (e === session.epoch.value && rev === groupRevision) {
+        if (loadState.groups !== 'error') showError(err)
+        loadState.groups = 'error'
+      }
     }
   }
   async function refresh(signal?: AbortSignal, e = session.epoch.value) {
@@ -449,8 +487,8 @@ export function useConsole() {
       if (e === session.epoch.value && rev === spaceRevision) {
         currentSpaceDetails.value = null
         syncSpaces()
+        if (loadState.spaces !== 'error') showError(err)
         loadState.spaces = 'error'
-        showError(err)
       }
     } finally {
       if (rev === spaceRevision) spaceLoading = false
@@ -562,6 +600,7 @@ export function useConsole() {
       if (e === session.epoch.value && rev === spaceRevision) {
         currentSpaceDetails.value = null
         syncSpaces()
+        if (loadState.spaces !== 'error') showError(err)
         loadState.spaces = 'error'
         void refreshSpaces()
       }
@@ -593,8 +632,9 @@ export function useConsole() {
       clientNavigation.value = { previous: result.previous, next: result.next }
       data.value.clients = result.rows.map(clientView)
       loadState.clients = 'ready'
-    } catch {
+    } catch (err) {
       if (e === session.epoch.value && rev === clientRevision) {
+        showError(err)
         loadState.clients = 'error'
         clientRows.value = []
         data.value.clients = []
@@ -663,8 +703,11 @@ export function useConsole() {
       if (!result) throw new UiError('Unexpected response')
       data.value.usage = result
       loadState.usage = 'ready'
-    } catch {
-      if (e === session.epoch.value && rev === usageRevision) loadState.usage = 'error'
+    } catch (err) {
+      if (e === session.epoch.value && rev === usageRevision) {
+        if (loadState.usage !== 'error') showError(err)
+        loadState.usage = 'error'
+      }
     } finally {
       if (rev === usageRevision) usageLoading = false
     }
@@ -679,7 +722,7 @@ export function useConsole() {
   }
   function go(next: Page) {
     if (!availableNav.value.some(([id]) => id === next)) next = 'devices'
-    notice.value = null
+    clearNotices()
     dialog.value = null
     page.value = next
     location.hash = next
@@ -782,7 +825,13 @@ export function useConsole() {
     report('Authorized. Waiting for the device to connect.')
     void refresh(undefined, e).catch(showError)
   }
-  async function action(kind: string, payload: any = {}, key = kind, success?: string) {
+  async function action(
+    kind: string,
+    payload: any = {},
+    key = kind,
+    success?: string,
+    onError?: (text: string) => void
+  ) {
     if (busy.has(key)) return null
     const e = session.epoch.value
     busy.add(key)
@@ -1038,27 +1087,29 @@ export function useConsole() {
       return { ok: true, ...out }
     } catch (err) {
       if (e === session.epoch.value) {
+        let message = ''
         if (kind === 'rename' && err instanceof UiError && err.values?.status === 409)
-          report('This name is already used by another device', true)
+          message = report('This name is already used by another device', true)
         else if (kind === 'rename' && err instanceof UiError && err.values?.status === 400)
-          report('Invalid device name', true)
+          message = report('Invalid device name', true)
         else if (
           ['new-group', 'rename-group'].includes(kind) &&
           err instanceof UiError &&
           err.values?.status === 409
         )
-          report('Group name already in use', true)
+          message = report('Group name already in use', true)
         else if (kind === 'rename-space' && err instanceof UiError && err.values?.status === 400)
-          toast(t('Invalid space name', '空间名称无效'), 'error')
+          message = toast(t('Invalid space name', '空间名称无效'), 'error')
         else if (kind === 'join-space')
-          toast(
+          message = toast(
             t(
               'Invitation unavailable. Use the invited account with a verified email, or sign in again with Google.',
               '邀请码不可用。请使用受邀且已验证邮箱的账户，或重新登录 Google。'
             ),
             'error'
           )
-        else showError(err)
+        else message = showError(err)
+        if (message) onError?.(message)
       }
       return null
     } finally {
@@ -1152,6 +1203,9 @@ export function useConsole() {
     toast,
     report,
     clearReport,
+    clearNotice,
+    clearNotices,
+    dismissNotice,
     capability,
     availableNav,
     grouping,

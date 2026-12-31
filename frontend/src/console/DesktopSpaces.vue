@@ -37,8 +37,7 @@ const spaceOptions = computed(() =>
         </button>
       </div>
     </header>
-    <p v-if="s.loadState.spaces === 'error'" class="inline-note" role="alert">
-      {{ s.tr('Request failed. Please try again.') }}
+    <p v-if="s.loadState.spaces === 'error'" class="inline-note">
       <button class="text-button" @click="s.refreshSpaces()">{{ s.tr('Try again') }}</button>
     </p>
     <div class="resource-space-picker">

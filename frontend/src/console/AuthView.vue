@@ -54,9 +54,7 @@ function onCredentialInput() {
         </template>
       </div>
       <template v-if="s.session.mode === 'loading'"
-        ><p class="auth-loading-error" role="alert">
-          {{ s.tr('Could not check sign-in status') }}
-        </p></template
+        ><h1>{{ s.tr('Sign in') }}</h1></template
       ><template v-else-if="s.session.mode === 'local'"
         ><div id="local-auth">
           <h1>{{ s.tr('Sign in') }}</h1>

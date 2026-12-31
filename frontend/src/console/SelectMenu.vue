@@ -31,6 +31,8 @@ const props = withDefaults(
     align?: 'start' | 'end'
     portal?: boolean
     menuClass?: string
+    invalid?: boolean
+    describedBy?: string
   }>(),
   {
     block: false,
@@ -57,6 +59,8 @@ function choose(value: string) {
       class="select-trigger"
       :class="{ 'select-block': block, 'is-filter-active': emphasized }"
       :aria-label="ariaLabel"
+      :aria-invalid="invalid || undefined"
+      :aria-describedby="describedBy"
       :title="block ? current : undefined"
       :disabled="!options.length"
     >
