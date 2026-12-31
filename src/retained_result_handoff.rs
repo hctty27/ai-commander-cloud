@@ -18,6 +18,14 @@ fn token_hash(token: &str) -> [u8; 32] {
 }
 
 impl Relay {
+    pub(crate) fn cluster_operator_authority_ready(&self) -> bool {
+        self.tenant
+            && self.cluster.is_some()
+            && self.pairing_issuer.is_some()
+            && self.oauth.is_some()
+            && self.admin_session.is_some()
+    }
+
     fn handoff_authority(
         &self,
         account: AccountId,
@@ -93,10 +101,15 @@ impl Relay {
         let Some(cluster) = self.cluster.as_ref() else {
             return;
         };
+        if !self.cluster_operator_authority_ready() {
+            eprintln!("cluster retained result stage=operator_authority_unavailable");
+            return;
+        }
         let eligible = matches!(cluster.retained_result_peer(peer).await, Ok(true));
+        let mut stages = std::collections::BTreeSet::new();
         // Run a bounded batch on the serialized local operator request; a
         // timed-out HTTP/CAS never releases its source entry.
-        let _=tokio::time::timeout(Duration::from_secs(8),async{
+        let timed=tokio::time::timeout(Duration::from_secs(8),async{
             for id in self.result_cache.candidates(32){
                 let _gate=self.result_cache.gate(id).await;
                 if let Some((authority,old,_))=self.result_cache.pending_move(id){
@@ -104,7 +117,7 @@ impl Relay {
                         let _=self.recover_retained_source(authority.account,id).await;
                     }
                 }
-                if !eligible {continue;}
+                if !eligible {stages.insert("peer_unavailable");continue;}
                 let Some(snapshot)=self.result_cache.snapshot_move(id,peer) else{continue;};
                 // A definitively ended original OAuth family cannot ever
                 // read this payload again. Drop only after a successful
@@ -114,23 +127,29 @@ impl Relay {
                     self.result_cache.remove_exact(id,&snapshot.data);
                     continue;
                 }
-                if self.handoff_authority(snapshot.authority.account,id,snapshot.authority.device).as_ref()!=Some(&snapshot.authority){continue;}
-                let Ok((bytes,_working))=snapshot.data.export() else{continue;};
+                if self.handoff_authority(snapshot.authority.account,id,snapshot.authority.device).as_ref()!=Some(&snapshot.authority){stages.insert("source_authority_unavailable");continue;}
+                let Ok((bytes,_working))=snapshot.data.export() else{stages.insert("export_unavailable");continue;};
                 let payload_hash:[u8;32]=Sha256::digest(&bytes).into();
-                let Ok(authority_hash)=snapshot.authority.digest() else{continue;};
+                let Ok(authority_hash)=snapshot.authority.digest() else{stages.insert("authority_digest_unavailable");continue;};
                 let ttl_ms=snapshot.expires.saturating_duration_since(Instant::now()).as_millis().min(RESULT_IDLE.as_millis()) as i64;
                 if ttl_ms==0 {continue;}
                 let offer=Offer{id,account:snapshot.authority.account,device:snapshot.authority.device,
                     attempt:snapshot.attempt.id,target:peer,token_hash:token_hash(&snapshot.attempt.token),
                     authority_hash,payload_hash,size:bytes.len() as i64,ttl_ms};
-                let Ok(Some(addr))=cluster.prepare_result_offer(offer,snapshot.expires).await else{continue;};
+                let Ok(Some(addr))=cluster.prepare_result_offer(offer,snapshot.expires).await else{stages.insert("offer_unavailable");continue;};
                 let ack=cluster.send_retained_result(addr,id,snapshot.attempt.id,&snapshot.attempt.token,bytes).await;
-                if !matches!(ack,Ok(digest) if digest==payload_hash){continue;}
+                if !matches!(ack,Ok(digest) if digest==payload_hash){stages.insert("peer_ack_unavailable");continue;}
                 if matches!(cluster.result_owner(snapshot.authority.account,id).await,Ok(Some((device,route))) if device==snapshot.authority.device && route.node==peer){
                     self.result_cache.remove_exact(id,&snapshot.data);
-                }
+                } else { stages.insert("owner_unconfirmed"); }
             }
         }).await;
+        if timed.is_err() {
+            stages.insert("batch_timeout");
+        }
+        for stage in stages {
+            eprintln!("cluster retained result stage={stage}");
+        }
     }
 }
 
@@ -139,6 +158,10 @@ pub(super) fn routes() -> Router<Relay> {
 }
 fn denied() -> Response {
     StatusCode::NOT_FOUND.into_response()
+}
+fn denied_authenticated(stage: &'static str) -> Response {
+    eprintln!("cluster retained result stage={stage}");
+    denied()
 }
 fn exact_token(headers: &HeaderMap) -> Option<&str> {
     if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
@@ -177,7 +200,7 @@ async fn receive(
         return denied();
     };
     if ticket.size == 0 || ticket.size > MAX_RESULT_BYTES {
-        return denied();
+        return denied_authenticated("receiver_size");
     }
     if headers
         .get(header::CONTENT_LENGTH)
@@ -185,13 +208,13 @@ async fn receive(
         .and_then(|v| v.parse::<usize>().ok())
         != Some(ticket.size)
     {
-        return denied();
+        return denied_authenticated("receiver_content_length");
     }
     let Some(authority) = relay.handoff_authority(ticket.account, id, ticket.device) else {
-        return denied();
+        return denied_authenticated("receiver_authority_unavailable");
     };
     if !matches!(authority.digest(),Ok(digest) if digest==ticket.authority_hash) {
-        return denied();
+        return denied_authenticated("receiver_authority_mismatch");
     }
     // Exact bounded allocation, before reading untrusted body data.
     let Ok(_working) = resources::global_memory_budget().reserve(
@@ -199,16 +222,16 @@ async fn receive(
             .saturating_mul(4)
             .saturating_add(resources::METADATA_BYTES),
     ) else {
-        return denied();
+        return denied_authenticated("receiver_memory_budget");
     };
     let Ok(Ok(bytes)) =
         tokio::time::timeout(Duration::from_secs(5), to_bytes(body, ticket.size)).await
     else {
-        return denied();
+        return denied_authenticated("receiver_body_unavailable");
     };
     if bytes.len() != ticket.size || <[u8; 32]>::from(Sha256::digest(&bytes)) != ticket.payload_hash
     {
-        return denied();
+        return denied_authenticated("receiver_checksum_mismatch");
     }
     let deadline = query_started + Duration::from_millis(ticket.ttl_ms);
     if deadline <= Instant::now() {

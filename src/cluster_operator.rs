@@ -204,6 +204,10 @@ pub(crate) fn start(
     runtime: Arc<Runtime>,
     ingress: Arc<IngressDrain>,
 ) -> Result<JoinHandle<()>> {
+    ensure!(
+        relay.cluster_operator_authority_ready(),
+        "cluster control requires the configured tenant issuer"
+    );
     let (listener, file) = bind(path)?;
     Ok(tokio::spawn(async move {
         let _file = file;
