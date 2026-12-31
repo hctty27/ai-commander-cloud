@@ -258,10 +258,18 @@ other nodes read the same live observation. During a mixed Cloud rollout, an
 older node without this metadata can still report an unknown version until the
 device reconnects to a supporting node. The existing MCP `app_version` field
 contains the same self-reported tag when known, or null when unknown.
-A device's dynamic signed web-update offer and attempt remain on its owning
-socket node; version visibility is not evidence of an available update. A
-remote cluster row explicitly reports `update_status_available: false` and
-must not imply that the installed version is already the latest.
+From Cloud v0.5.5, the exact authenticated socket owner publishes bounded
+signed-update offer/status metadata to PostgreSQL, so either compatible ingress
+shows the same status and can request the exact offer. An authenticated owner
+POST (with its original same-origin CSRF proof) is revalidated on the owning
+socket node before the existing signed native update exchange. The node reserves
+one logical attempt per offer; repeated clicks or uncertain transport outcomes
+are never automatically executed a second time. Successful installation is
+reported only after a new authenticated generation reports the target release.
+Offline, stale or mixed old-node observations remain explicitly unknown; version
+visibility alone is not evidence that an update is offered or is eligible. The
+internal typed control message uses the existing scoped TLS NATS call subject.
+No new broker permission or persisted browser credential is required.
 The dashboard only compares against explicitly recorded published release tags
 for the same release channel; it does not query a service or automatically
 download or execute updates. The current published preview is

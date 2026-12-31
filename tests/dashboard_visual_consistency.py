@@ -159,6 +159,47 @@ def layout(page, name, touch=False):
     assert not result["bad"] and not result["small"] and not result["badIcons"], (name, result)
 
 
+
+def mobile_chrome(page, label):
+    """Verify real layout and scroll geometry; no physical iPhone is implied."""
+    if not page.locator('.mobile-shell').is_visible():
+        return
+    pane=page.locator('.mobile-content')
+    def geometry():
+        return page.evaluate("""() => {
+          const shell=document.querySelector('.mobile-shell'), header=shell.querySelector('.mobile-brand'),
+                content=shell.querySelector('.mobile-content'), nav=shell.querySelector('.bottom-nav');
+          const rect=e=>{const r=e.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,height:r.height}};
+          return {header:rect(header),content:rect(content),nav:rect(nav),viewport:innerHeight,width:innerWidth,
+                  scrollY:window.scrollY,docHeight:document.scrollingElement.scrollHeight,
+                  top:content.scrollTop,extent:content.scrollHeight-content.clientHeight,
+                  radius:[getComputedStyle(header).borderRadius,getComputedStyle(nav).borderRadius],
+                  position:[getComputedStyle(header).position,getComputedStyle(nav).position],
+                  touch:getComputedStyle(content).touchAction};
+        }""")
+    def verify(g):
+        assert abs(g['header']['top']) <= 1 and abs(g['nav']['bottom']-g['viewport']) <= 1, (label,g)
+        assert abs(g['header']['bottom']-g['content']['top']) <= 1 and abs(g['content']['bottom']-g['nav']['top']) <= 1, (label,g)
+        assert all(abs(g[k]['left'])<=1 and abs(g[k]['right']-g['width'])<=1 for k in ('header','content','nav')), (label,g)
+        assert g['radius']==['0px','0px'] and g['position']==['relative','relative'], (label,g)
+        assert g['scrollY']==0 and g['docHeight']<=g['viewport']+1 and g['content']['height']>0,(label,g)
+    start=geometry();verify(start)
+    assert start['extent']>0 and start['top']==0,(label,start)
+    assert 'pan-y' in start['touch'] and 'pinch-zoom' not in start['touch'],(label,start)
+    assert page.locator('#device-search').evaluate('e=>parseFloat(getComputedStyle(e).fontSize)>=16')
+    # Native keyboard focus and trusted browser scrolling both stay inside the
+    # middle pane. Test exact last-row and pager reachability.
+    pane.evaluate('e=>e.scrollTop=e.scrollHeight')
+    end=geometry();verify(end)
+    assert end['header']==start['header'] and end['nav']==start['nav'] and abs(end['top']-end['extent'])<=1,(label,start,end)
+    assert page.locator('.device-pagination').evaluate("""e=>{const p=e.closest('.mobile-content').getBoundingClientRect(),r=e.getBoundingClientRect();return r.top>=p.top-1&&r.bottom<=p.bottom+1}""")
+    # Browser gesture event fallback in Safari; not a claim about physical OS
+    # assistive zoom. A real mobile pinch is tested separately on Chromium.
+    assert page.evaluate("!document.querySelector('.mobile-content').dispatchEvent(new Event('gesturestart',{bubbles:true,cancelable:true}))")
+    page.locator('[data-console-nav=devices]').click()
+    expect(page.locator('#device-search')).to_be_visible()
+    verify(geometry());assert geometry()['top']==0
+
 def shot(page, prefix, name):
     # Keep artifacts bounded: representative desktop/mobile sizes are enough;
     # all other sizes still run actual geometry and interaction assertions.
@@ -193,6 +234,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
             "e => e.scrollWidth <= e.clientWidth + 1"
         ), prefix
     shot(page, prefix, "devices")
+    mobile_chrome(page,prefix)
 
     # The page's visible filters/open actions must not require locating a hidden
     # hover-only control. Desktop-only menus are keyboard operable and clamped.
@@ -202,7 +244,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     menu.focus()
     expect(menu).to_be_focused()
     page.keyboard.press("Enter")
-    if width >= 768:
+    if page.locator('.desktop-shell').is_visible():
         expect(page.locator(".desktop-popover")).to_be_visible()
         expect(menu).to_have_attribute("aria-expanded", "true")
         expect(page.locator(".desktop-popover button").first).to_be_focused()
@@ -219,6 +261,12 @@ def exercise(browser, width, height, locale, theme, touch=False):
             # Actual landscape tap must open the desktop menu too. Reproduce
             # the delayed focus-scroll event after it opens without moving
             # the real anchor, then verify a real scroll still dismisses it.
+            # A taller coarse-pointer viewport may not scroll with a single
+            # filtered result; restore the real list and address the same row.
+            page.locator("#device-search").fill("")
+            expect(page.locator(".device-card")).to_have_count(24)
+            menu=page.locator('[data-device="00000000-0000-4000-8000-000000000003"] [data-action=device-menu]')
+            menu.scroll_into_view_if_needed()
             menu.tap()
             expect(page.locator(".desktop-popover")).to_be_visible()
             expect(menu).to_have_attribute("aria-expanded", "true")
@@ -251,15 +299,38 @@ def exercise(browser, width, height, locale, theme, touch=False):
     layout(page, prefix + "-spaces", touch)
     shot(page, prefix, "spaces")
     page.locator(".space-row-action").first.click()
+    page.locator(".space-actions-popover [role=menuitem]").first.click()
     expect(page.locator("dialog[open]")).to_be_visible()
     layout(page, prefix + "-space-confirmation", touch)
     page.keyboard.press("Escape")
+    for trigger, action in [
+        (".space-picker-more", "rename-space"),
+        (".space-picker-more", "delete-space"),
+        (".member-remove", "remove-member"),
+    ]:
+        page.locator(trigger).click()
+        page.locator(f".space-actions-popover [data-action={action}]").click()
+        expect(page.locator("dialog[open]")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("dialog[open]")).to_have_count(0)
+    page.locator("#space-select").click()
+    page.locator(f"[role=menuitemradio][data-value='{MEMBER_SPACE}']").click()
+    expect(page.locator(".member-remove")).to_have_count(0)
+    expect(page.locator("#request-share")).to_have_count(0)
+    page.locator(".space-picker-more").click()
+    page.locator(".space-actions-popover [data-action=leave-space]").click()
+    expect(page.locator("dialog[open]")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
 
     page.locator("[data-console-nav=clients]").click()
     expect(page.locator(".client-row")).to_have_count(2)
     assert page.locator("[data-client-tab=connect]").count() == 1
     layout(page, prefix + "-clients", touch)
     shot(page, prefix, "clients")
+    page.locator(".client-actions-trigger").last.click()
+    expect(page.locator(".client-revoke")).to_be_visible()
+    page.keyboard.press("Escape")
     page.locator("[data-client-tab=connect]").click()
     expect(page.locator("#connector-panel")).to_be_visible()
     layout(page, prefix + "-connect", touch)
@@ -267,6 +338,7 @@ def exercise(browser, width, height, locale, theme, touch=False):
     page.locator("#mobile-client-choice").select_option("claude") if width<768 else page.locator("[data-client-guide=claude]").click()
     expect(page.locator("#copy-client-prompt svg[data-icon=copy]")).to_be_visible()
     layout(page, prefix + "-prompt", touch)
+    shot(page, prefix, "copy-fields")
 
     page.locator("[data-console-nav=usage]").click()
     expect(page.locator("#usage-used")).to_have_text("8,200")
@@ -338,6 +410,7 @@ if __name__ == "__main__":
             (1180, 820, "zh-CN", "light", False),
             (1024, 768, "en", "dark", False),
             (768, 1024, "zh-CN", "light", False),
+            (844, 680, "en", "dark", True),
             (844, 390, "en", "dark", True),
             (430, 932, "en", "dark", True),
             (390, 844, "zh-CN", "light", True),

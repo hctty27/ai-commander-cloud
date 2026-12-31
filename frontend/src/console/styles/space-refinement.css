@@ -1,0 +1,296 @@
+/* Shared spaces use the same lightweight resource grid and glass controls.
+   Data rows are solid readable surfaces; only controls receive glass materials. */
+#shared-spaces-root .resource-space-picker,
+#shared-spaces-root .mobile-space-picker {
+  border: 0;
+  padding: 0;
+  margin: 0 0 22px;
+  gap: 10px;
+  min-width: 0;
+}
+#shared-spaces-root .resource-space-picker .select-trigger {
+  min-width: min(220px, 50%);
+  max-width: min(480px, 80%);
+  height: auto;
+  min-height: 42px;
+  white-space: normal;
+}
+#shared-spaces-root .space-picker-more {
+  flex: 0 0 auto;
+}
+#shared-spaces-root .space-section .panel-heading {
+  padding: 0 0 10px;
+  min-height: 42px;
+  gap: 10px;
+  background: transparent;
+}
+#shared-spaces-root .space-section .panel-heading h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 16px;
+}
+#shared-spaces-root .space-section .panel-heading .badge {
+  min-width: 22px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 11px;
+  padding: 1px 6px;
+  font-weight: 650;
+}
+
+.space-resource-list {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  min-width: 0;
+}
+.space-device-grid,
+.space-member-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(130px, 0.46fr) 55px;
+  gap: 16px;
+  align-items: center;
+  padding: 10px 14px;
+  min-width: 0;
+}
+.shared-devices-section[data-role='member'] .space-device-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(130px, 0.46fr) minmax(130px, 0.48fr);
+}
+.space-resource-list > .space-list-head {
+  background: var(--subtle);
+  border-radius: 13px 13px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding-block: 9px;
+}
+.space-resource-list > .device-row,
+.space-resource-list > .member-row {
+  border-top: 1px solid var(--line);
+  min-height: 58px;
+  padding: 10px 14px;
+}
+.space-resource-identity {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  min-width: 0;
+}
+.space-resource-icon.os-icon,
+.space-resource-icon.member-icon {
+  border-radius: 11px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  color: var(--muted-strong);
+}
+.space-resource-icon.windows {
+  color: #3378be;
+}
+.space-resource-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.35;
+}
+.space-resource-name small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 450;
+  margin-top: 4px;
+}
+.share-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.share-status.confirmed {
+  color: var(--green);
+}
+.share-status.pending {
+  color: var(--warning);
+}
+.share-state-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.space-member-role,
+.space-connection {
+  color: var(--muted-strong);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.space-action-trigger {
+  justify-self: end;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: var(--muted-strong);
+}
+#shared-spaces-root .space-section .space-action-trigger.space-row-action {
+  border-color: var(--glass-outline);
+  background: var(--glass-control);
+  padding: 0;
+}
+.space-actions-popover {
+  min-width: 170px;
+}
+.space-action-separator {
+  height: 1px;
+  margin: 4px 5px;
+  background: var(--line);
+}
+#shared-spaces-root .space-section + .space-section {
+  margin-top: 23px;
+}
+#shared-spaces-root .space-section .space-empty {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 21px 12px;
+  gap: 6px;
+}
+#shared-spaces-root .space-empty p {
+  margin: 0;
+}
+#shared-spaces-root .availability-note {
+  margin: 0 0 10px;
+}
+
+/* One copy-field material for a command or MCP URL. Content is still exactly
+   selectable; no nested grey input frame and no clipping of long strings. */
+.connector-workbench .connector-copy-field {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+  padding: 6px 7px 6px 12px;
+  border: 1px solid var(--glass-outline);
+  border-radius: 13px;
+  background: var(--glass-control);
+  box-shadow: inset 0 1px 0 var(--glass-rim);
+}
+.connector-workbench .connector-copy-field textarea,
+.connector-workbench .connector-copy-field pre {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  width: auto;
+  margin: 0;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.connector-workbench .connector-copy-field textarea:not(:focus-visible) {
+  box-shadow: none;
+}
+.connector-workbench .connector-copy-field textarea {
+  min-height: 34px;
+  field-sizing: content;
+}
+.connector-workbench .connector-copy-field .quiet {
+  min-height: 36px;
+  height: auto;
+  flex: 0 0 auto;
+  padding: 7px 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+@media (max-width: 767px) {
+  #shared-spaces-root .mobile-space-picker {
+    margin-bottom: 18px;
+  }
+  #shared-spaces-root .mobile-space-picker .select-trigger {
+    min-height: 44px;
+  }
+  #shared-spaces-root .space-section .panel-heading {
+    padding: 0 0 10px;
+  }
+  .space-resource-list {
+    border-radius: 14px;
+  }
+  .space-list-head {
+    display: none;
+  }
+  .space-resource-list > .device-row,
+  .space-resource-list > .member-row {
+    grid-template-columns: minmax(0, 1fr) 44px;
+    gap: 4px 10px;
+    padding: 11px 12px;
+    min-height: 64px;
+  }
+  .space-resource-list > .device-row:first-of-type,
+  .space-resource-list > .member-row:first-of-type {
+    border-top: 0;
+  }
+  .space-resource-list > .device-row:nth-child(2),
+  .space-resource-list > .member-row:nth-child(2) {
+    border-top: 0;
+  }
+  .shared-devices-section[data-role='member'] .space-resource-list > .device-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .space-resource-identity {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .space-device-state,
+  .space-member-role,
+  .space-connection {
+    grid-column: 1;
+    padding-left: 49px;
+  }
+  .space-action-trigger {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    min-width: 44px;
+    min-height: 44px;
+    align-self: center;
+  }
+  .space-actions-popover .locale-option {
+    min-height: 44px;
+  }
+  .connector-workbench .connector-copy-field {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 9px 10px;
+    gap: 5px;
+  }
+  .connector-workbench .connector-copy-field textarea {
+    width: 100%;
+  }
+  .connector-workbench .connector-copy-field .quiet {
+    align-self: flex-end;
+    min-height: 44px;
+  }
+}
+@media (pointer: coarse) {
+  #shared-spaces-root .resource-space-picker .select-trigger,
+  .connector-workbench .connector-copy-field .quiet {
+    min-height: 44px;
+  }
+  .space-action-trigger,
+  .space-actions-popover .locale-option {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

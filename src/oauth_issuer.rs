@@ -1522,7 +1522,11 @@ impl AuthorizationServer {
         relay: crate::relay::Relay,
         oauth: crate::oauth_resource::OAuthResource,
         fixture: bool,
-    ) -> Result<(Router, Vec<tokio::task::JoinHandle<()>>)> {
+    ) -> Result<(
+        Router,
+        Vec<tokio::task::JoinHandle<()>>,
+        crate::relay::Relay,
+    )> {
         ensure!(
             self.owner_hash.is_none()
                 && self
@@ -1562,7 +1566,9 @@ impl AuthorizationServer {
                 return Err(e);
             }
         }
-        Ok((public, forwarders))
+        // The operator must use this exact configured relay as well: its
+        // retained results are authorized through the same current issuer.
+        Ok((public, forwarders, relay))
     }
     fn client_with_db(&self, db: &AuthDb, i: &Inner, id: &str) -> Result<Option<RegisteredClient>> {
         tenant_client_record(
@@ -1950,6 +1956,62 @@ impl AuthorizationServer {
             .extend_refresh_family(hash, expected_expiry, days)
             .map_err(|_| anyhow::anyhow!("tenant grant extension unavailable"))?;
         Ok(Some(expiry))
+    }
+
+    pub(crate) fn revoke_account_client_family(
+        &self,
+        h: &HeaderMap,
+        client: &str,
+        selector: &str,
+        expected: i64,
+    ) -> Result<Option<bool>> {
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        let mut values = h.get_all("x-aic-csrf").iter();
+        let valid_csrf = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+            && values.next().is_none();
+        if !same_origin(self, h) || !valid_csrf {
+            return Ok(None);
+        }
+        if !crate::device_binding::valid_client_id(client) || selector.len() != 44 {
+            return Ok(Some(false));
+        }
+        let account = auth.principal.account_id();
+        let now = Utc::now().timestamp();
+        let mut db = i
+            .tokens
+            .db
+            .as_ref()
+            .context("tenant store unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let Some(row) = db.tenant_refresh_by_selector(account, client, selector, now)? else {
+            return Ok(Some(false));
+        };
+        let stored = i.tokens.stored_sql(&row)?;
+        if stored.grant.until.timestamp() != expected
+            || Self::family_selector(stored.family) != selector
+            || !self
+                .client_with_db(&db, &i, client)?
+                .is_some_and(|c| c.redirects.contains(&stored.grant.redirect_uri.to_string()))
+        {
+            return Ok(Some(false));
+        }
+        Ok(Some(db.revoke_account_client_family_sql(
+            &row, selector, expected, now,
+        )?))
     }
 
     // Revalidate the browser identity and CSRF under the same issuer lock

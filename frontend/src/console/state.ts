@@ -1043,12 +1043,23 @@ export function useConsole() {
           )
           await refreshSpaces()
           break
-        case 'revoke-client':
-          if (!c || !capability.value.authorizedClients) throw new UiError('Unexpected response')
-          out = await session.request('/account/clients/revoke', 'POST', { client_id: id })
+        case 'revoke-client': {
+          const family = c?.grant_families.find(
+            (f) => f.id === payload.family && f.expires_at === payload.expected
+          )
+          if (!family || !capability.value.authorizedClients)
+            throw new UiError('Authorization changed. Refresh and try again.')
+          // Never fall back to the older all-client endpoint, even during an
+          // adjacent-version rolling update. A 404 cannot broaden authorization.
+          out = await session.request('/account/clients/revoke-family', 'POST', {
+            client_id: id,
+            family_id: family.id,
+            expected_expires_at: family.expires_at
+          })
           if (out?.revoked !== true) throw new UiError('Unexpected response')
           await refreshClients()
           break
+        }
         case 'client-alias': {
           const family = c?.grant_families.find(
             (f) => f.id === payload.family && f.expires_at === payload.expected

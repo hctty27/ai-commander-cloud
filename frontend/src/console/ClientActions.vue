@@ -13,7 +13,7 @@ import type { ConsoleState } from './state'
 const props = defineProps<{
   s: ConsoleState
   client: Client
-  family?: Client['families'][number]
+  family: Client['families'][number]
 }>()
 const trigger = ref<InstanceType<typeof DropdownMenuTrigger> | null>(null)
 let pending: string | null = null
@@ -27,7 +27,7 @@ function afterClose(e: Event) {
   pending = null
   const button = trigger.value?.$el as HTMLElement | undefined
   button?.focus({ preventScroll: true })
-  props.s.open(kind, { client: props.client, ...(props.family ? { family: props.family } : {}) })
+  props.s.open(kind, { client: props.client, family: props.family })
 }
 </script>
 <template>
@@ -59,11 +59,7 @@ function afterClose(e: Event) {
       <DropdownMenuItem
         class="locale-option client-revoke danger-text"
         @select="select('revoke-client')"
-        ><Icon name="unlink" />{{
-          client.familyCount > 1
-            ? s.t('Revoke all client authorizations', '撤销该客户端全部授权')
-            : s.t('Revoke authorization', '撤销授权')
-        }}</DropdownMenuItem
+        ><Icon name="unlink" />{{ s.t('Revoke authorization', '撤销授权') }}</DropdownMenuItem
       >
     </DropdownMenuContent>
   </DropdownMenuRoot>

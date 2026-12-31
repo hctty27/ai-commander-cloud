@@ -32,20 +32,15 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
         <span>{{ s.t('Expires', '到期时间') }}</span>
         <span>{{ s.t('Status', '状态') }}</span><span>{{ s.t('Actions', '操作') }}</span>
       </div>
-      <div v-for="c in s.data.clients" :key="c.id" class="client-instance-group">
+      <template v-for="c in s.data.clients" :key="c.id">
         <div v-for="f in c.families" :key="f.id" class="client-row client-grant client-instance">
           <div class="client-identity">
             <ClientBrand :name="c.name" />
             <div class="client-identity-text">
               <strong
-                class="client-family-name"
+                class="client-name client-family-name"
                 :data-client-alias="f.alias !== undefined ? '' : undefined"
-                >{{ name(f.alias || c.name) }}</strong
-              >
-              <span v-if="f.alias" class="client-name">{{ name(c.name) }}</span>
-              <span v-else class="client-name sr-only">{{ name(c.name) }}</span>
-              <small v-if="c.familyCount > 1" class="client-instance-count"
-                >{{ c.familyCount }} {{ s.t('authorizations', '项授权') }}</small
+                >{{ f.alias || name(c.name) }}</strong
               >
             </div>
           </div>
@@ -58,16 +53,9 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
           >
           <ClientActions :s="s" :client="c" :family="f" />
         </div>
-        <div v-if="!c.families.length" class="client-row client-instance">
-          <div class="client-identity">
-            <ClientBrand :name="c.name" /><strong class="client-name">{{ name(c.name) }}</strong>
-          </div>
-          <span class="client-expiry">{{ s.tr('Authorization expiry unknown') }}</span>
-          <span class="client-status"
-            ><span class="client-status-dot" />{{ s.t('Authorized', '已授权') }}</span
-          >
-          <ClientActions :s="s" :client="c" />
-        </div>
+        <p v-if="!c.families.length" class="muted compact-empty">
+          {{ s.t('No current authorization on this page', '当前页没有有效授权') }}
+        </p>
         <div v-if="c.previous || c.next" class="pager family-page-nav">
           <small>{{ s.t('Authorization sessions', '授权会话') }}</small>
           <div class="pager-buttons">
@@ -88,7 +76,7 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
             </button>
           </div>
         </div>
-      </div>
+      </template>
       <div v-if="!s.data.clients.length" class="empty panel client-state">
         <Icon name="clients" :size="34" />
         <h3>{{ s.tr('No authorized clients yet.') }}</h3>

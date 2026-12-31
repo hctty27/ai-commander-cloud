@@ -72,6 +72,52 @@ pub(crate) async fn serve_named_private_proxy(
     serve_inner(router, addr, headline, true).await
 }
 
+/// Clustered nodes need connection-scoped retirement: the server-level
+/// axum-server shutdown handle stops all accepts, including live peer TLS.
+pub(crate) async fn serve_cluster(
+    router: Router,
+    addr: SocketAddr,
+    headline: &str,
+    private_proxy: bool,
+    drain: std::sync::Arc<crate::ingress::IngressDrain>,
+) -> Result<()> {
+    ensure!(
+        if private_proxy {
+            crate::named_server::private_proxy_listener(addr)
+        } else {
+            addr.ip().is_loopback()
+        },
+        "invalid cluster TLS listener"
+    );
+    ensure!(configured()?, "cluster ingress requires TLS");
+    let cert = read_bounded(
+        Path::new(&std::env::var_os("AIC_TLS_CERT").context("missing TLS certificate")?),
+        false,
+    )?;
+    let key = read_bounded(
+        Path::new(&std::env::var_os("AIC_TLS_KEY").context("missing TLS private key")?),
+        true,
+    )?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certificates =
+        rustls_pemfile::certs(&mut cert.as_slice()).collect::<std::io::Result<Vec<_>>>()?;
+    let private_key =
+        rustls_pemfile::private_key(&mut key.as_slice())?.context("missing TLS private key")?;
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("{headline} {} (HTTPS/WSS)", listener.local_addr()?);
+    crate::ingress::serve(
+        listener,
+        router,
+        tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)),
+        drain,
+    )
+    .await
+}
+
 async fn serve_inner(
     router: Router,
     addr: SocketAddr,

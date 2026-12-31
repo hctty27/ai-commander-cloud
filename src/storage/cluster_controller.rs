@@ -74,6 +74,13 @@ impl Controller {
         self.gate.admit(work)
     }
 
+    pub(crate) fn hold_result_read(&self) -> Option<Guard> {
+        let deadline = self.expires.lock().unwrap();
+        if !deadline.is_some_and(|deadline| Instant::now() < deadline) {
+            return None;
+        }
+        self.gate.retained_read()
+    }
     pub(crate) fn continue_work(&self, parent: &Guard, work: Work) -> Option<Guard> {
         let deadline = self.expires.lock().unwrap();
         if !deadline.is_some_and(|deadline| Instant::now() < deadline) {

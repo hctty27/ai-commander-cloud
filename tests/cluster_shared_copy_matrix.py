@@ -229,7 +229,7 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner_token, member_token,
                 sibling_space=sibling_space,create_space=create_space,add_device=add_device,
                 remove_member=remove_member,listing=listing,usage=usage,wait=wait,
                 http_connections=http_connections,new_http_family=new_http_family,mixed_copy=mixed_copy,old_cloud_peer=old_cloud_peer,renew_access=renew_http_access,cloud_memory=cloud_memory,inspect_access=inspect_access)
-            if os.environ.get('AIC_TEST_HTTP_BENCHMARK_ONLY')=='1':return
+            if os.environ.get('AIC_TEST_HTTP_BENCHMARK_ONLY')=='1' or os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1':return
         else:
             # Existing v0.5.0 compatibility fixture explicitly refuses raw
             # clustered HTTP unless the new synthetic fixture mode is on.

@@ -333,6 +333,22 @@ impl Runtime {
         self.controller.actor().call(|r| r.pending_handoffs()).await
     }
 
+    // The local incarnation may already be durably stopped while the HTTP
+    // response body drains. The exact replacement peer must still be ready
+    // before the operator receives final stop permission.
+    pub(crate) async fn verify_seal_peer(&self, peer: Uuid) -> bool {
+        peer != self.node()
+            && self.broker.connected()
+            && self.broker.probe(peer).await.is_ok()
+            && matches!(
+                self.controller
+                    .actor()
+                    .call(move |r| r.peer_ready(peer))
+                    .await,
+                Ok(true)
+            )
+    }
+
     pub(crate) async fn finish_drain(&self, peer: Uuid) -> Result<bool> {
         if !self.broker.connected() || self.broker.probe(peer).await.is_err() {
             return Ok(false);
@@ -693,9 +709,24 @@ impl Runtime {
     }
 
     pub(crate) async fn forward(&self, request: &ForwardRequest) -> Result<serde_json::Value> {
+        self.forward_admitted(request, None).await
+    }
+
+    /// A handler accepted before drain may finish that exact in-flight
+    /// request. A new request arriving on an old pinned connection cannot
+    /// acquire an unrelated work guard and receives a definitive refusal.
+    pub(crate) async fn forward_admitted(
+        &self,
+        request: &ForwardRequest,
+        parent: Option<&Guard>,
+    ) -> Result<serde_json::Value> {
         let _guard = self
             .admit(Work::Call)
-            .ok_or_else(|| anyhow::anyhow!("cluster node draining or unavailable; nothing ran"))?;
+            .or_else(|| parent.and_then(|guard| self.continue_connected(guard, Work::Call)))
+            .ok_or_else(|| {
+                super::broker::trace_forward_failure(request, "ingress_not_admitted");
+                super::forward::ForwardFailure::NotSent
+            })?;
         self.broker.forward(request).await
     }
 
@@ -1236,6 +1267,8 @@ mod tests {
         assert_eq!(a.snapshot().phase, Phase::Sealed);
         assert!(!a.ready());
         assert!(!a.transport_ready());
+        assert!(a.verify_seal_peer(b.node()).await);
+        assert!(!a.verify_seal_peer(a.node()).await);
         assert!(a.admit(Work::Call).is_none());
         let node = a.node().to_string();
         let state = a.controller.actor().call(move |r| {
@@ -1250,5 +1283,241 @@ mod tests {
         assert_eq!(a.lookup(account, device).await?, Some(next.route()));
         next.release().await?;
         Ok(())
+    }
+}
+
+impl Runtime {
+    pub(crate) async fn result_owner(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, Route)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.result_owner(account, id))
+            .await
+    }
+    pub(crate) async fn retained_result_peer(&self, peer: Uuid) -> Result<bool> {
+        if self.peer_data.get().is_none() {
+            return Ok(false);
+        }
+        self.controller
+            .actor()
+            .call(move |r| r.result_handoff_peer(peer))
+            .await
+    }
+    pub(crate) async fn prepare_result_offer(
+        &self,
+        mut offer: super::retained_results::Offer,
+        expires: Instant,
+    ) -> Result<Option<std::net::SocketAddr>> {
+        self.controller
+            .actor()
+            .call(move |r| {
+                offer.ttl_ms = expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(600_000) as i64;
+                if offer.ttl_ms == 0 {
+                    return Ok(None);
+                }
+                r.prepare_result_handoff(&offer)
+            })
+            .await
+    }
+    pub(crate) async fn read_result_ticket(
+        &self,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+    ) -> Result<Option<super::retained_results::Ticket>> {
+        self.controller
+            .actor()
+            .call(move |r| r.read_result_ticket(id, attempt, hash))
+            .await
+    }
+    pub(crate) async fn commit_result_ticket(
+        &self,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.commit_result_ticket(id, attempt, hash))
+            .await
+    }
+    pub(crate) async fn recover_result_handoff(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+        attempt: Uuid,
+        hash: [u8; 32],
+        ttl_ms: i64,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.recover_result_handoff(account, id, attempt, hash, ttl_ms))
+            .await
+    }
+    pub(crate) fn hold_result_read(&self) -> Option<Guard> {
+        self.transport_ready()
+            .then(|| self.controller.hold_result_read())
+            .flatten()
+    }
+    pub(crate) async fn forward_result_read(
+        &self,
+        request: &ForwardRequest,
+    ) -> Result<serde_json::Value> {
+        let _guard = self
+            .hold_result_read()
+            .context("retained result read unavailable")?;
+        ensure!(
+            request.tool == "get_tool_result" && request.shared.is_none(),
+            "invalid result read"
+        );
+        let id = request.args["call_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .context("invalid result read")?;
+        let account = crate::account_auth::AccountId::from_db(&request.account)?;
+        ensure!(
+            matches!(self.result_owner(account,id).await,Ok(Some((device,route))) if device==request.device && route==request.route),
+            "result route changed"
+        );
+        self.broker.forward(request).await
+    }
+    pub(crate) async fn cancel_uncommitted_result_ticket(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<()> {
+        self.controller
+            .actor()
+            .call(move |r| r.cancel_uncommitted_result_ticket(account, id))
+            .await
+    }
+    pub(crate) async fn touch_result_route(
+        &self,
+        account: crate::account_auth::AccountId,
+        id: Uuid,
+    ) -> Result<()> {
+        self.controller
+            .actor()
+            .call(move |r| r.touch_result_route(account, id))
+            .await
+    }
+    pub(crate) async fn send_retained_result(
+        &self,
+        addr: std::net::SocketAddr,
+        id: Uuid,
+        attempt: Uuid,
+        token: &str,
+        bytes: Vec<u8>,
+    ) -> Result<[u8; 32]> {
+        self.peer_data
+            .get()
+            .context("peer result data unavailable")?
+            .send_retained_result(addr, id, attempt, token, bytes)
+            .await
+    }
+}
+
+pub(crate) use super::broker::InboundWebUpdate;
+impl Runtime {
+    pub(crate) async fn account_web_updates(
+        &self,
+        account: crate::account_auth::AccountId,
+    ) -> Result<Vec<(Uuid, super::web_update::UpdateView)>> {
+        self.controller
+            .actor()
+            .call(move |r| r.account_web_updates(account))
+            .await
+    }
+    pub(crate) async fn publish_web_update(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        o: super::web_update::Observation,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.publish_web_update(account, device, route, o))
+            .await
+    }
+    pub(crate) async fn web_update_supported(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.web_update_supported(account, device, route))
+            .await
+    }
+    pub(crate) async fn reserve_web_update(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: Uuid,
+        binding: [u8; 32],
+    ) -> Result<super::web_update::Admission> {
+        self.controller
+            .actor()
+            .call(move |r| r.reserve_web_update(account, device, route, offer, binding))
+            .await
+    }
+    pub(crate) async fn web_update_current(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: super::web_update::OfferMetadata,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.web_update_current(account, device, route, offer))
+            .await
+    }
+    pub(crate) async fn set_web_update_phase(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        route: Route,
+        offer: Uuid,
+        phase: super::web_update::Phase,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.set_web_update_phase(account, device, route, offer, phase))
+            .await
+    }
+    pub(crate) fn decode_web_update(&self, m: async_nats::Message) -> Option<InboundWebUpdate> {
+        self.broker.decode_web_update(m)
+    }
+    pub(crate) async fn answer_web_update(
+        &self,
+        r: InboundWebUpdate,
+        o: super::web_update_wire::Outcome,
+    ) -> Result<()> {
+        self.broker.answer_web_update(r, o).await
+    }
+    pub(crate) async fn forward_web_update(
+        &self,
+        r: &super::web_update_wire::WebUpdateRequest,
+        parent: &Guard,
+    ) -> Result<super::web_update_wire::Outcome> {
+        // The exact authenticated browser request admitted before drain may
+        // complete its one forwarding attempt. Newly arriving work cannot.
+        let Some(_guard) = self
+            .admit(Work::Session)
+            .or_else(|| self.continue_connected(parent, Work::Session))
+        else {
+            return Ok(super::web_update_wire::Outcome::Busy);
+        };
+        self.broker.forward_web_update(r).await
     }
 }

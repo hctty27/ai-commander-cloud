@@ -1,3 +1,7 @@
+#[path = "relay_forward_fault_fixture.rs"]
+mod cluster_forward_fault_fixture;
+#[path = "relay_forward_recovery.rs"]
+mod cluster_forward_recovery;
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
@@ -20,6 +24,8 @@ pub(crate) fn shared_device_sharing_available() -> bool {
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
+#[path = "retained_result_handoff.rs"]
+mod retained_result_handoff;
 use crate::call_results::{MAX_RESULT_BYTES, PreparedResult, ResultAuthority, ResultCache};
 use crate::calls::{CallOrigin, RecordedCall};
 use crate::resources::{METADATA_BYTES, MemoryReservation, global_memory_budget};
@@ -1093,6 +1099,7 @@ impl Relay {
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
             .merge(file_transfer::routes())
+            .merge(retained_result_handoff::routes())
             .with_state(self);
         // No bundle retains all existing fixture/static route behavior.
         // The exact historic paths take precedence over version parameters.
@@ -1299,6 +1306,18 @@ impl Relay {
             return fail("cluster device routes unavailable");
         };
         let routes: HashMap<_, _> = routes.into_iter().collect();
+        // Bulk owner-only observation and compact update attempt metadata.
+        // MCP callers never see web update offers or attempt state.
+        let update_views: HashMap<_, _> = if access.is_none() {
+            cluster
+                .account_web_updates(account)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut latest = HashMap::new();
         for entry in events.iter().rev() {
             if entry.event == "agent_connection"
@@ -1380,10 +1399,45 @@ impl Relay {
                 row["last_connection_event_at_unix_seconds"] = json!(event.map(|entry| entry.time));
                 row["last_connection_event"] = json!(event.map(|entry| entry.outcome.as_str()));
             } else {
-                // Release metadata is cluster-wide, but signed update offers
-                // and attempt state are still owned by the live socket node.
-                // Explicitly distinguish unavailable state from no update.
-                row["update_status_available"] = json!(local_exact);
+                // An observation is meaningful only for the exact currently
+                // published ready route. Old/mixed peers explicitly report
+                // unknown; do not infer capability or an update from version.
+                if let Some(object) = row.as_object_mut() {
+                    for key in ["update", "manual_update_version", "update_progress"] {
+                        object.remove(key);
+                    }
+                }
+                let view = update_views.get(&device.id);
+                let binding = device
+                    .binding
+                    .as_ref()
+                    .and_then(|b| web_update::hash_binding(b));
+                let known = online
+                    && view.is_some_and(|v| {
+                        v.known
+                            && v.route.as_ref() == route
+                            && binding.as_ref().is_some_and(|b| {
+                                v.observed_binding.as_deref() == Some(b.as_slice())
+                            })
+                    });
+                row["update_status_available"] = json!(known);
+                if let Some(view) = view {
+                    if known {
+                        if let Some(offer) = &view.offer {
+                            row["update"] = offer.clone();
+                        }
+                        if let Some(version) = &view.manual_version {
+                            row["manual_update_version"] = json!(version);
+                        }
+                    }
+                    if let Some(progress) = &view.progress
+                        && binding
+                            .as_ref()
+                            .is_some_and(|b| view.attempt_binding.as_deref() == Some(b.as_slice()))
+                    {
+                        row["update_progress"] = progress.clone();
+                    }
+                }
                 if !online {
                     row["last_connection_event_at_unix_seconds"] =
                         json!(event.map(|entry| entry.time));
@@ -1913,8 +1967,26 @@ impl Relay {
         let Some(call) = call.filter(|c| Self::origin_matches(c, access)) else {
             return fail("unknown or expired call_id");
         };
-        match cluster.dispatch_owner(account, id).await {
+        // Freeze only the exact local cache entry while a peer may be
+        // staging it. A read after uncertain ACK cancels any uncommitted
+        // ticket before extending the source idle TTL.
+        let Some(_read_guard) = cluster.hold_result_read() else {
+            return self.durable_result_scoped(id, access);
+        };
+        let _result_gate = self.result_cache.gate(id).await;
+        if self.result_cache.has_attempt(id)
+            && cluster
+                .cancel_uncommitted_result_ticket(account, id)
+                .await
+                .is_err()
+        {
+            return fail("result owner unavailable; do not repeat the operation");
+        }
+        let result = match cluster.result_owner(account, id).await {
             Ok(Some((device, route))) if device == call.device && route.node != cluster.node() => {
+                // No stripe lock across a network round trip. The peer
+                // holds its own exact result gate and validates route CAS.
+                drop(_result_gate);
                 match cluster.peer_live(route.node).await {
                     Ok(true) => (),
                     Ok(false) => {
@@ -1932,6 +2004,12 @@ impl Relay {
                                     "call recovery unavailable; do not retry the operation",
                                 );
                             }
+                        }
+                        let _gate = self.result_cache.gate(id).await;
+                        if self.result_cache.has_attempt(id)
+                            && !self.recover_retained_source(account, id).await
+                        {
+                            return fail("result owner unavailable; do not repeat the operation");
                         }
                         return self.call_result_scoped(id, access);
                     }
@@ -1952,15 +2030,76 @@ impl Relay {
                 ) else {
                     return fail("unknown or expired call_id");
                 };
-                cluster
-                    .forward(&request)
-                    .await
-                    .unwrap_or_else(|_| self.call_result_scoped(id, access))
+                let value = cluster.forward_result_read(&request).await;
+                // Only retrieval may be rerouted after the exact owner
+                // changes; this never repeats execution.
+                if matches!(cluster.result_owner(account,id).await,Ok(Some((current_device,current))) if current_device==device && current!=route)
+                {
+                    if let Ok(Some((_, next))) = cluster.result_owner(account, id).await {
+                        if next.node == cluster.node() {
+                            let _gate = self.result_cache.gate(id).await;
+                            self.call_result_scoped(id, access)
+                        } else if let Ok(next_request) =
+                            crate::storage::cluster_forward::ForwardRequest::new(
+                                cluster.node(),
+                                next,
+                                account,
+                                device,
+                                grant,
+                                digest,
+                                "get_tool_result".into(),
+                                json!({"call_id":id}),
+                            )
+                        {
+                            cluster
+                                .forward_result_read(&next_request)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    fail("result owner unavailable; do not repeat the operation")
+                                })
+                        } else {
+                            fail("result owner unavailable; do not repeat the operation")
+                        }
+                    } else {
+                        fail("result owner unavailable; do not repeat the operation")
+                    }
+                } else {
+                    value.unwrap_or_else(|_| self.durable_result_scoped(id, access))
+                }
             }
             Ok(Some((device, _))) if device != call.device => fail("unknown or expired call_id"),
             Ok(_) => self.call_result_scoped(id, access),
             Err(_) => fail("call storage unavailable; do not retry the operation"),
+        };
+        if result["structuredContent"]["result_availability"] == "available"
+            && self.result_cache.needs_route_touch(id)
+            && cluster.touch_result_route(account, id).await.is_err()
+        {
+            return fail("result owner unavailable; do not repeat the operation");
         }
+        result
+    }
+    fn durable_result_scoped(&self, id: Uuid, access: &Access) -> Value {
+        if let Scope::Tenant(account) = access.scope {
+            let mut i = self.inner.lock().unwrap();
+            let Some(call) = i
+                .call(access.scope, id)
+                .ok()
+                .flatten()
+                .filter(|c| Self::origin_matches(c, access))
+            else {
+                return fail("unknown or expired call_id");
+            };
+            if !matches!(i.refresh_cluster_device(account, call.device), Ok(true)) {
+                return fail("unknown or expired call_id");
+            }
+        }
+        self.with_current_access(access, |i| {
+            Self::authorized_call(i, id, access, true)
+                .map(|call| call.as_tool_result())
+                .unwrap_or_else(|e| e)
+        })
+        .unwrap_or_else(|| fail("unknown or expired call_id"))
     }
     fn call_result_scoped(&self, id: Uuid, access: &Access) -> Value {
         if self.cluster.is_some() {
@@ -2348,12 +2487,24 @@ impl Relay {
         )
         .await
     }
+    #[cfg(test)]
     async fn dispatch_mcp_scoped(
         &self,
         device: Uuid,
         tool: String,
         args: Value,
         access: &Access,
+    ) -> Value {
+        self.dispatch_mcp_scoped_with_parent(device, tool, args, access, None)
+            .await
+    }
+    async fn dispatch_mcp_scoped_with_parent(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        access: &Access,
+        parent: Option<&crate::storage::ClusterGuard>,
     ) -> Value {
         if let Some(cluster) = self.cluster.as_ref() {
             let Scope::Tenant(account) = access.scope else {
@@ -2393,9 +2544,7 @@ impl Relay {
             ) else {
                 return fail("cluster forward unavailable; nothing ran");
             };
-            return cluster.forward(&request).await.unwrap_or_else(|_| {
-                fail("cluster forwarded call outcome uncertain; do not retry automatically")
-            });
+            return self.forward_personal_call(request, access, parent).await;
         }
         self.dispatch_inner_scoped(device, tool, args, None, access.clone(), false)
             .await
@@ -2465,8 +2614,14 @@ impl Relay {
             let Ok(request) = request else {
                 return fail("copy forwarding unavailable");
             };
-            return cluster.forward(&request).await.unwrap_or_else(|_| {
-                fail("cluster copy outcome uncertain; do not retry automatically")
+            return cluster.forward(&request).await.unwrap_or_else(|err| {
+                if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                    == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+                {
+                    fail("cluster copy not sent; nothing ran")
+                } else {
+                    fail("cluster copy outcome uncertain; do not retry automatically")
+                }
             });
         }
         if matches!(
@@ -2533,8 +2688,14 @@ impl Relay {
                 ) else {
                     return fail("cluster file transfer unavailable");
                 };
-                return cluster.forward(&request).await.unwrap_or_else(|_| {
-                    fail("cluster file transfer outcome uncertain; do not retry automatically")
+                return cluster.forward(&request).await.unwrap_or_else(|err| {
+                    if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                        == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+                    {
+                        fail("cluster file transfer not sent; nothing ran")
+                    } else {
+                        fail("cluster file transfer outcome uncertain; do not retry automatically")
+                    }
                 });
             }
         }
@@ -2576,8 +2737,14 @@ impl Relay {
         ) else {
             return fail("cluster file transfer unavailable");
         };
-        cluster.forward(&request).await.unwrap_or_else(|_| {
-            fail("cluster file transfer outcome uncertain; do not retry automatically")
+        cluster.forward(&request).await.unwrap_or_else(|err| {
+            if err.downcast_ref::<crate::storage::cluster_forward::ForwardFailure>()
+                == Some(&crate::storage::cluster_forward::ForwardFailure::NotSent)
+            {
+                fail("cluster file transfer not sent; nothing ran")
+            } else {
+                fail("cluster file transfer outcome uncertain; do not retry automatically")
+            }
         })
     }
 
@@ -2694,11 +2861,41 @@ impl Relay {
             else {
                 return fail("unknown or expired call_id");
             };
-            if !matches!(cluster.dispatch_owner(account,id).await,Ok(Some((device,route))) if device==request.device&&route==request.route)
+            if !self
+                .inner
+                .lock()
+                .unwrap()
+                .call(access.scope, id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| Self::origin_matches(&c, &access))
             {
                 return fail("unknown or expired call_id");
             }
-            return self.call_result_scoped(id, &access);
+            let Some(_read_guard) = cluster.hold_result_read() else {
+                return self.durable_result_scoped(id, &access);
+            };
+            let _result_gate = self.result_cache.gate(id).await;
+            if self.result_cache.has_attempt(id)
+                && cluster
+                    .cancel_uncommitted_result_ticket(account, id)
+                    .await
+                    .is_err()
+            {
+                return fail("result owner unavailable; do not repeat the operation");
+            }
+            if !matches!(cluster.result_owner(account,id).await,Ok(Some((device,route))) if device==request.device&&route==request.route)
+            {
+                return fail("unknown or expired call_id");
+            }
+            let result = self.call_result_scoped(id, &access);
+            if result["structuredContent"]["result_availability"] == "available"
+                && self.result_cache.needs_route_touch(id)
+                && cluster.touch_result_route(account, id).await.is_err()
+            {
+                return fail("result owner unavailable; do not repeat the operation");
+            }
+            return result;
         }
         if !matches!(cluster.lookup(account,request.device).await,Ok(Some(route)) if route==request.route)
         {
@@ -2740,6 +2937,7 @@ impl Relay {
             .context("cluster runtime unavailable")?
             .clone();
         let mut subscriber = cluster.subscribe_forward().await?;
+        let update_permits = Arc::new(tokio::sync::Semaphore::new(16));
         let relay = self.clone();
         let permits = Arc::new(tokio::sync::Semaphore::new(64));
         let recovery = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2769,7 +2967,26 @@ impl Relay {
                         continue;
                     }
                 };
-                let Some(inbound) = cluster.decode_forward(message) else {
+                let Some(inbound) = cluster.decode_forward(message.clone()) else {
+                    if let Some(inbound) = cluster.decode_web_update(message) {
+                        let Ok(permit) = update_permits.clone().try_acquire_owned() else {
+                            let _ = cluster
+                                .answer_web_update(
+                                    inbound,
+                                    crate::storage::cluster_web_update_wire::Outcome::Busy,
+                                )
+                                .await;
+                            continue;
+                        };
+                        let relay = relay.clone();
+                        let cluster = cluster.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let outcome =
+                                web_update::receive_cluster(&relay, &inbound.request).await;
+                            let _ = cluster.answer_web_update(inbound, outcome).await;
+                        });
+                    }
                     continue;
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -2782,7 +2999,27 @@ impl Relay {
                 let cluster = cluster.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    use cluster_forward_fault_fixture::{Fault, Fixture};
+                    let fixture = Fixture::take(&inbound.request);
+                    if let Some(fixture) = &fixture {
+                        if fixture.kind == Fault::DropBefore {
+                            fixture.finish();
+                            return;
+                        }
+                        fixture.hold().await;
+                    }
                     let result = relay.execute_forwarded(&inbound.request).await;
+                    if let Some(fixture) = &fixture {
+                        if fixture.kind == Fault::DuplicateAfter {
+                            // Deliver the same authenticated broker envelope
+                            // twice to the actual receiver, not a mock job.
+                            let _ = relay.execute_forwarded(&inbound.request).await;
+                        }
+                        fixture.finish();
+                        if matches!(fixture.kind, Fault::DropAfter | Fault::DuplicateAfter) {
+                            return;
+                        }
+                    }
                     let _ = cluster.answer_forward(inbound, result).await;
                 });
             }
@@ -5652,6 +5889,7 @@ async fn full_runtime_handshake(
         return;
     }
     drop(slot);
+    web_update::publish_cluster(&s, &stamp).await;
     full_runtime_conn(
         s,
         socket,
@@ -6128,6 +6366,7 @@ async fn full_runtime_conn(
     let mut pending_handoff: Option<HandoffBinding> = None;
     let mut handoff_sequence = 0u64;
     let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
+    let _update_observer = web_update::observe_cluster(&s, &stamp);
     let id = stamp.device_id();
     let generation = stamp.session_generation();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
@@ -6243,6 +6482,8 @@ async fn full_runtime_conn(
                     result = tokio::time::timeout(Duration::from_secs(80),
                         web_update::exchange(&s, &mut socket, &stamp, scope, update)) => result.ok().flatten(),
                 };
+                web_update::sync_cluster_attempt(&s,&stamp,scope).await;
+                web_update::publish_cluster(&s,&stamp).await;
                 if outcome.is_none() { break; }
                 last_heard = Instant::now();
             }
@@ -7353,6 +7594,14 @@ impl ServerHandler for Mcp {
                 || HISTORY_TOOLS.contains(&name)
                 || matches!(name, "ping" | "shutdown") =>
             {
+                // Count the authenticated handler before routing/selection.
+                // It can finish its exact remote forwarding after drain,
+                // without admitting unrelated work on an old connection.
+                let parent = self
+                    .0
+                    .cluster
+                    .as_ref()
+                    .and_then(|cluster| cluster.admit(crate::storage::ClusterWork::Call));
                 let id = self
                     .0
                     .select_cluster_device(a.get("deviceId"), &access)
@@ -7379,8 +7628,15 @@ impl ServerHandler for Mcp {
                     && (a.get("space_id").is_some_and(|v| !v.is_null())
                         || a.get("space_name").is_some_and(|v| !v.is_null()));
                 let delegated = if shared_by_id || shared_selector {
-                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
-                        .await
+                    shared_runtime::maybe_call(
+                        &self.0,
+                        &access,
+                        a.get("deviceId"),
+                        name,
+                        a.clone(),
+                        parent.as_ref(),
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -7394,6 +7650,7 @@ impl ServerHandler for Mcp {
                             &self.0,
                             &access,
                             a.get("deviceId"),
+                            parent.as_ref(),
                         )
                         .await
                     } else {
@@ -7412,15 +7669,27 @@ impl ServerHandler for Mcp {
                     let warning = read_argument_advisory(name, &a);
                     let mut result = self
                         .0
-                        .dispatch_mcp_scoped(id, tool.to_owned(), a, &access)
+                        .dispatch_mcp_scoped_with_parent(
+                            id,
+                            tool.to_owned(),
+                            a,
+                            &access,
+                            parent.as_ref(),
+                        )
                         .await;
                     if let Some(warning) = warning {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
-                } else if let Some(value) =
-                    shared_runtime::maybe_call(&self.0, &access, a.get("deviceId"), name, a.clone())
-                        .await
+                } else if let Some(value) = shared_runtime::maybe_call(
+                    &self.0,
+                    &access,
+                    a.get("deviceId"),
+                    name,
+                    a.clone(),
+                    parent.as_ref(),
+                )
+                .await
                 {
                     value
                 } else {

@@ -3,8 +3,8 @@
 //! No owner credential is accepted or constructed, and SQL contains metadata only.
 use super::*;
 use crate::storage::{
-    ClusterRoute,
-    cluster_forward::{ForwardRequest, SharedRouteProof},
+    ClusterGuard, ClusterRoute,
+    cluster_forward::{ForwardFailure, ForwardRequest, SharedRouteProof},
 };
 use futures_util::{StreamExt, stream};
 
@@ -83,7 +83,12 @@ fn local_selection(
     }
     Some(selection)
 }
-async fn candidate(s: &Relay, caller: &Access, row: MemberDeviceAccess) -> Option<Candidate> {
+async fn candidate(
+    s: &Relay,
+    caller: &Access,
+    row: MemberDeviceAccess,
+    parent: Option<&ClusterGuard>,
+) -> Option<Candidate> {
     let actor = caller.grant.as_ref()?;
     let cluster = s.cluster.as_ref()?;
     let route = cluster
@@ -106,7 +111,7 @@ async fn candidate(s: &Relay, caller: &Access, row: MemberDeviceAccess) -> Optio
             json!({}),
         )
         .ok()?;
-        let result = cluster.forward(&request).await.ok()?;
+        let result = cluster.forward_admitted(&request, parent).await.ok()?;
         if result["id"] != json!(row.consent.device_id) {
             return None;
         }
@@ -133,13 +138,14 @@ async fn candidates(
     caller: &Access,
     device: Option<Uuid>,
     space: Option<Uuid>,
+    parent: Option<&ClusterGuard>,
 ) -> Result<Vec<Candidate>> {
     let actor = caller
         .grant
         .as_ref()
         .context("member authorization unavailable")?;
     Ok(stream::iter(rows(s, actor, device, space)?)
-        .map(|row| candidate(s, caller, row))
+        .map(|row| candidate(s, caller, row, parent))
         .buffer_unordered(8)
         .filter_map(|v| async { v })
         .collect()
@@ -167,7 +173,7 @@ pub(in crate::relay) async fn extend_listing(
         .and_then(Value::as_str)
         .and_then(|v| v.parse().ok());
     let name = args.get("space_name").and_then(Value::as_str);
-    let Ok(candidates) = candidates(s, caller, None, space).await else {
+    let Ok(candidates) = candidates(s, caller, None, space, None).await else {
         return fail("shared authorization unavailable");
     };
     let projected = shared_projection(candidates.iter().map(|c| c.access.clone()), name);
@@ -193,6 +199,7 @@ pub(in crate::relay) async fn conflicts_owned_selection(
     s: &Relay,
     caller: &Access,
     device: Option<&Value>,
+    parent: Option<&ClusterGuard>,
 ) -> bool {
     if !enabled(s) {
         return false;
@@ -203,7 +210,7 @@ pub(in crate::relay) async fn conflicts_owned_selection(
     {
         return false;
     }
-    let Ok(rows) = candidates(s, caller, None, None).await else {
+    let Ok(rows) = candidates(s, caller, None, None, parent).await else {
         return true;
     };
     match device.and_then(Value::as_str) {
@@ -220,6 +227,7 @@ pub(super) async fn maybe_call(
     device: Option<&Value>,
     tool: &str,
     args: Value,
+    parent: Option<&ClusterGuard>,
 ) -> Option<Value> {
     if !enabled(s) {
         return None;
@@ -242,7 +250,7 @@ pub(super) async fn maybe_call(
         },
         None => None,
     };
-    let mut rows = match candidates(s, caller, by_id, space).await {
+    let mut rows = match candidates(s, caller, by_id, space, parent).await {
         Ok(rows) => rows,
         Err(_) => return Some(fail("shared authorization unavailable")),
     };
@@ -266,9 +274,9 @@ pub(super) async fn maybe_call(
         let Some(selection) = local_selection(s, actor, &proof, row.route, true) else {
             return Some(fail("shared device unavailable"));
         };
-        return submit_selection(s, actor, selection, tool, args, Uuid::new_v4()).await;
+        return submit_selection(s, actor, selection, tool, args, Uuid::new_v4(), false).await;
     }
-    let request = ForwardRequest::shared(
+    let mut request = ForwardRequest::shared(
         cluster.node(),
         row.route,
         actor,
@@ -278,20 +286,153 @@ pub(super) async fn maybe_call(
         args,
     )
     .ok()?;
-    let result = cluster
-        .forward(&request)
-        .await
-        .unwrap_or_else(|_| fail("shared call outcome uncertain; do not retry automatically"));
-    if route_current(s, actor, &proof, row.route)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return Some(fail(
-            "shared authorization changed; outcome may be uncertain",
+    let mut retried = false;
+    loop {
+        let response = cluster.forward_admitted(&request, parent).await;
+        let (negative, not_sent) = match response {
+            Ok(value) if cluster_forward_recovery::uncertain_forward_reply(&value) => (None, false),
+            Ok(value) if !cluster_forward_recovery::known_forward_rejection(&value) => {
+                if s.exact_forward_principal(caller, &request)
+                    && route_current(s, actor, &proof, request.route)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return Some(value);
+                }
+                // A handoff changed the original physical route. Never
+                // disclose its reply across an unverified shared epoch.
+                (None, false)
+            }
+            Ok(value) => (Some(value), false),
+            Err(error) => (
+                None,
+                error.downcast_ref::<ForwardFailure>() == Some(&ForwardFailure::NotSent),
+            ),
+        };
+        if !s.exact_forward_principal(caller, &request) {
+            return Some(fail(
+                "shared authorization changed; call outcome unavailable",
+            ));
+        }
+        // The shared tombstone protects against duplicate execution even
+        // before the native result entry is allocated. Its existence alone
+        // is NOT proof of accepted/executing/complete: ask the actual owner
+        // cache through normal exact shared result authorization.
+        let observe = || {
+            s.pairing_issuer
+                .as_ref()
+                .context("shared authorization unavailable")?
+                .with_shared_runtime_bearer(actor, &request.credential_digest, |store| {
+                    let access = store
+                        .member_device_access(
+                            actor.account,
+                            Some(request.device),
+                            Some(proof.consent.space_id),
+                        )?
+                        .into_iter()
+                        .find(|row| proof.matches(row));
+                    let Some(access) = access else {
+                        return Ok(None);
+                    };
+                    // Share admission takes these same physical device/route
+                    // locks under a live actor transaction before insertion.
+                    let old_live = store.cluster_owned_authority_current(
+                        access.owner,
+                        request.device,
+                        request.route,
+                    )?;
+                    let existing = store.cluster_shared_call(request.id, actor)?;
+                    Ok(Some((old_live, existing)))
+                })
+                .map(|v| v.flatten())
+        };
+        let mut observed = observe();
+        if !not_sent && negative.is_none() {
+            for delay in [40, 100, 200] {
+                if !matches!(observed, Ok(Some((true, None)))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                observed = observe();
+            }
+        }
+        let (old_live, existing) = match observed {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return Some(fail(
+                    "shared authorization changed; call outcome unavailable",
+                ));
+            }
+            Err(_) => {
+                return Some(if not_sent {
+                    fail("shared call not sent; nothing ran")
+                } else {
+                    cluster_forward_recovery::uncertain_forward(request.id, true)
+                });
+            }
+        };
+        if let Some((_, recorded_proof)) = existing {
+            if recorded_proof != proof {
+                return Some(fail(
+                    "shared authorization changed; call outcome unavailable",
+                ));
+            }
+            if let Some(value) = result(s, caller, request.id).await {
+                if value["structuredContent"]["call_id"] == json!(request.id) {
+                    if s.exact_forward_principal(caller, &request) {
+                        return Some(value);
+                    }
+                    return Some(fail(
+                        "shared authorization changed; call outcome unavailable",
+                    ));
+                }
+            }
+            return Some(cluster_forward_recovery::uncertain_forward(
+                request.id, true,
+            ));
+        }
+        if !retried && parent.is_some() && (!old_live || not_sent || negative.is_some()) {
+            if let Ok(Some(route)) = cluster.lookup(row.access.owner, request.device).await
+                && route != request.route
+                && s.exact_forward_principal(caller, &request)
+                && route_current(s, actor, &proof, route)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                retried = true;
+                if route.node == cluster.node() {
+                    let Some(selection) = local_selection(s, actor, &proof, route, true) else {
+                        return Some(fail("shared device unavailable; nothing ran"));
+                    };
+                    return submit_selection(
+                        s,
+                        actor,
+                        selection,
+                        tool,
+                        request.args,
+                        request.id,
+                        true,
+                    )
+                    .await;
+                }
+                request.route = route; // same ID, exact proof and original deadline
+                continue;
+            }
+        }
+        if let Some(value) = negative {
+            return Some(value);
+        }
+        if not_sent || !old_live {
+            return Some(fail(
+                "shared call not admitted; nothing ran; reconnect and retry the request",
+            ));
+        }
+        return Some(cluster_forward_recovery::uncertain_forward(
+            request.id, true,
         ));
     }
-    Some(result)
 }
 
 /// All entry points come from the authenticated cluster receiver, not a
@@ -352,7 +493,7 @@ pub(in crate::relay) async fn receive(
                 .get(s, caller, call_id)
                 .unwrap_or_else(|| fail("unknown or expired call_id"))
         }
-        tool => submit_selection(s, actor, row, tool, request.args.clone(), request.id)
+        tool => submit_selection(s, actor, row, tool, request.args.clone(), request.id, true)
             .await
             .unwrap_or_else(|| fail("invalid delegated request")),
     }

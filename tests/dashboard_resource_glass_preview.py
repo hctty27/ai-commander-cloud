@@ -98,6 +98,7 @@ def exercise(b,w,h,theme,primary=False):
     if primary: capture(page,f'spaces-{w}-{theme}')
     page.locator('[data-console-nav=clients]').click();expect(page.locator('.client-row')).to_have_count(4)
     expect(page.locator('[data-client-alias]').first).to_have_text('个人助手')
+    expect(page.locator('.client-original-name')).to_have_count(0)
     if primary: capture(page,f'clients-{w}-{theme}')
     page.locator('.client-alias-edit').first.click();expect(page.locator('dialog[open]')).to_be_visible();page.keyboard.press('Escape')
     page.locator('[data-console-nav=usage]').click();expect(page.locator('#usage-used')).to_have_text('4,820');check(page,'usage')

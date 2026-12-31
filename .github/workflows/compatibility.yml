@@ -78,6 +78,8 @@ jobs:
         run: python3 -u tests/dashboard_control_console.py ${{ matrix.engine }}
       - name: Unified console visual system, long names and keyboard/touch layout
         run: python3 -u tests/dashboard_visual_consistency.py ${{ matrix.engine }}
+      - name: Mobile edge-to-edge chrome, actual phone profiles and gesture regression
+        run: python3 -u tests/dashboard_mobile_shell.py ${{ matrix.engine }}
       - name: Slow session, early theme and accessible theme controls
         run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
       - name: App-owned field validation and actual pairing code format
@@ -217,3 +219,16 @@ jobs:
           if [ "$COMPONENT" = hot ]; then export AIC_TEST_HOT_RELOAD=1 AIC_TEST_COMPONENT_ROOT="$PWD/components"; fi
           if [ "$COMPONENT" = busy ] || [ "$COMPONENT" = busy-family ]; then export AIC_TEST_SIGNED_BUSY=1 AIC_TEST_BUSY_STAGE_ROOT="$PWD"; fi
           AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION="$TARGET" AIC_TENANT_RELAY_MATRIX=1 python3 -u cloud/tests/tenant_account_http.py
+          if [ "$COMPONENT" = busy-family ]; then
+            pgcid=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=disposable-only -e POSTGRES_DB=aic_cluster_http postgres:17)
+            trap 'kill "$pid" 2>/dev/null || true; docker rm -f "$pgcid" >/dev/null 2>&1 || true' EXIT
+            pgport=$(docker port "$pgcid" 5432/tcp | awk -F: 'NR==1{print $NF}')
+            for i in $(seq 1 30); do
+              if docker exec "$pgcid" pg_isready -U postgres -d aic_cluster_http; then break; fi
+              sleep 1
+            done
+            cd cloud
+            AIC_TEST_CLUSTER_PG_URL="postgresql://postgres:disposable-only@127.0.0.1:$pgport/aic_cluster_http" \
+              AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/agent" \
+              AIC_TEST_SIGNED_UPDATE_VERSION="$TARGET" bash .github/scripts/test_cluster_broker.sh --signed-web-update
+          fi

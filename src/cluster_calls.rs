@@ -14,6 +14,14 @@ pub(crate) enum ClusterAdmission {
     QuotaExhausted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwardObservation {
+    Recorded,
+    FencedAbsent,
+    UnprovenAbsent,
+    Denied,
+}
+
 impl Db {
     /// A new request may start only under the exact live node/fence, device,
     /// and authorized family. Keep token digests and tool payload out of the
@@ -82,6 +90,90 @@ impl Db {
         }
         tx.commit()?;
         Ok(ClusterAdmission::Admitted)
+    }
+
+    /// The same locks/order as native personal admission. A changed fence
+    /// cannot admit the old in-flight packet after this transaction. There
+    /// may still be no record while an exact live route is deciding; absence
+    /// alone is therefore never proof of no execution. Existing installations
+    /// already have these dispatch/record tables; no wire or schema change.
+    pub(crate) fn tenant_observe_forward_call(
+        &self,
+        grant: &TransferGrant,
+        id: Uuid,
+        device: Uuid,
+        route: ClusterRoute,
+        binding: Option<&BindingStamp>,
+        tool: &str,
+        bearer_digest: &[u8; 32],
+    ) -> Result<ForwardObservation> {
+        self.checked_tenant()?;
+        ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !tx
+            .query_row(
+                "SELECT t.family FROM aic_auth.auth_tokens t JOIN aic_auth.tenant_oauth_subjects s
+               ON s.subject=t.oauth_subject AND s.account_id=t.account_id
+             WHERE t.hash=?1 AND t.kind=0 AND t.account_id=?2 AND t.client_id=?3 AND t.family=?4
+               AND t.expires>floor(extract(epoch from clock_timestamp())) FOR SHARE OF t",
+                params![
+                    bearer_digest.as_slice(),
+                    grant.account.db(),
+                    grant.client_id.as_str(),
+                    grant.family.to_string()
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some()
+        {
+            return Ok(ForwardObservation::Denied);
+        }
+        // A draining node can admit an existing process/connection
+        // continuation. Do not classify it as fenced just by its phase.
+        let route_current = route_live(&tx, grant.account, device, route, false)?;
+        let dispatch = tx.query_row(
+            "SELECT account_id,device_id,node_id,generation,fence FROM aic_cluster.dispatches WHERE id=?1 FOR SHARE",
+            [id.to_string()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)),
+        ).optional()?;
+        let Some((account, actual_device, node, generation, fence)) = dispatch else {
+            return Ok(if route_current {
+                ForwardObservation::UnprovenAbsent
+            } else {
+                ForwardObservation::FencedAbsent
+            });
+        };
+        if account != grant.account.db()
+            || actual_device != device.to_string()
+            || node != route.node.to_string()
+            || generation != route.generation.to_string()
+            || fence != route.fence
+        {
+            return Ok(ForwardObservation::Denied);
+        }
+        let record = tx
+            .query_row(
+                "SELECT c.record_json,c.id,c.device_id,c.created,c.status FROM remote_calls c
+             JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
+             WHERE c.account_id=?1 AND c.id=?2 AND d.revoked=0",
+                params![grant.account.db(), id.to_string()],
+                Self::read_call,
+            )
+            .optional()?;
+        Ok(
+            if record.as_ref().is_some_and(|r| {
+                r.device == device
+                    && r.ephemeral_result
+                    && r.tool == tool
+                    && r.origin.as_ref() == Some(&CallOrigin::from_grant(grant))
+                    && r.binding_stamp.as_ref() == binding
+            }) {
+                ForwardObservation::Recorded
+            } else {
+                ForwardObservation::Denied
+            },
+        )
     }
 
     /// Persist a state transition only for the exact owner and live grant.

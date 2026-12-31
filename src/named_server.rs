@@ -210,6 +210,7 @@ impl NamedServer {
                 "AIC_TEST_SHARED_SPACE",
                 "AIC_TEST_SHARED_CLUSTER",
                 "AIC_TEST_SHARED_CLUSTER_TRACE",
+                "AIC_TEST_FORWARD_FAULT_DIR",
                 "AIC_TEST_SHARED_HTTP",
                 "AIC_TEST_ROOT_SHARED",
                 "AIC_TEST_SHARED_OLD_AGENT",
@@ -602,15 +603,23 @@ impl NamedServer {
             let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
             (issuer, oauth, relay)
         };
-        let control_relay = relay.clone();
-        let (router, mut forwarders) = issuer
+        let (router, mut forwarders, control_relay) = issuer
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
+        let ingress = self
+            .cluster_control
+            .as_ref()
+            .map(|_| crate::ingress::IngressDrain::new());
         if let Some(path) = &self.cluster_control {
             let runtime = control_relay
                 .cluster_runtime()
                 .context("cluster control runtime unavailable")?;
-            match crate::cluster_operator::start(path, control_relay, runtime) {
+            match crate::cluster_operator::start(
+                path,
+                control_relay,
+                runtime,
+                ingress.clone().expect("cluster control ingress"),
+            ) {
                 Ok(task) => forwarders.push(task),
                 Err(error) => {
                     for task in forwarders {
@@ -622,7 +631,20 @@ impl NamedServer {
         }
         drop(cluster_startup);
         let _web_watch = crate::relay::web_channel::start_from_env()?;
-        let served = if self.private_proxy {
+        let served = if let Some(ingress) = ingress {
+            crate::tls::serve_cluster(
+                router,
+                self.addr,
+                if self.private_proxy {
+                    "AI Commander named HTTPS private-proxy candidate on"
+                } else {
+                    "AI Commander named HTTPS loopback candidate on"
+                },
+                self.private_proxy,
+                ingress,
+            )
+            .await
+        } else if self.private_proxy {
             crate::tls::serve_named_private_proxy(
                 router,
                 self.addr,

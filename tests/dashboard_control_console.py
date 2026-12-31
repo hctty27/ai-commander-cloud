@@ -149,15 +149,17 @@ def exercise(browser,locale,width):
     state['sharing_modes']={TARGET:'owner_managed'}
     state['pending'][0]['state']='approved'
     expect(shared_row.locator('.device-state')).to_contain_text('共享已确认' if locale.startswith('zh') else 'Sharing confirmed',timeout=10000)
-    expect(shared_row.locator('button')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')
     shared_row.locator('button').click()
+    expect(page.locator('.space-actions-popover [data-action=revoke-share]')).to_have_text('撤销共享' if locale.startswith('zh') else 'Revoke sharing')
+    page.locator('.space-actions-popover [data-action=revoke-share]').click()
     expect(page.locator('dialog[open] .confirm-copy')).to_contain_text('成员将失去' if locale.startswith('zh') else 'Members will lose access')
     page.locator('#device-action-confirm').click()
     expect(shared_row).to_have_count(0)
     page.locator('#request-share').click();select_menu('#share-device',TARGET)
     page.locator('#device-action-confirm').click()
-    expect(shared_row.locator('button')).to_have_text('取消申请' if locale.startswith('zh') else 'Cancel request')
-    shared_row.locator('button').click();page.locator('#device-action-confirm').click()
+    shared_row.locator('button').click()
+    expect(page.locator('.space-actions-popover [data-action=cancel-share]')).to_have_text('取消申请' if locale.startswith('zh') else 'Cancel request')
+    page.locator('.space-actions-popover [data-action=cancel-share]').click();page.locator('#device-action-confirm').click()
     expect(shared_row).to_have_count(0)
     state['sharing_available']=False
     page.locator('.refresh-button').click()

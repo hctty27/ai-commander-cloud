@@ -40,18 +40,23 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     # Inspect only the new metadata schema and its exact current receipt/route
     # join; never print receipt JSON, capability, actor bearer, path or bytes.
     pg = urllib.parse.urlsplit(os.environ['AIC_TEST_CLUSTER_PG_URL'])
-    assert pg.hostname in ('localhost','127.0.0.1') and pg.path == '/aic_cluster_http'
+    mixed_old_only=os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1'
+    assert pg.hostname in ('localhost','127.0.0.1') and pg.path == ('/aic_cluster_http_mixed' if mixed_old_only else '/aic_cluster_http')
+    database=pg.path[1:]
     assert pg.username and pg.password and pg.port
     pg_env = dict(os.environ, PGPASSWORD=urllib.parse.unquote(pg.password))
-    def query(sql):
+    def query(sql,expected_error=None):
         if shutil.which('psql'):
-            command = ['psql','-X','-q','-At','-h',pg.hostname,'-p',str(pg.port),'-U',pg.username,'-d','aic_cluster_http','-c',sql]
+            command = ['psql','-X','-q','-At','-h',pg.hostname,'-p',str(pg.port),'-U',pg.username,'-d',database,'-c',sql]
         else:
             container = os.environ.get('AIC_TEST_PG_CONTAINER')
             assert container and all(c in '0123456789abcdef' for c in container), 'disposable PostgreSQL query unavailable'
             command = ['docker','exec','-e','PGPASSWORD',container,'psql','-X','-q','-At','-h','127.0.0.1',
-                       '-U',pg.username,'-d','aic_cluster_http','-c',sql]
+                       '-U',pg.username,'-d',database,'-c',sql]
         result = subprocess.run(command,env=pg_env,capture_output=True,text=True,timeout=15)
+        if expected_error:
+            assert result.returncode != 0 and expected_error in result.stderr, 'exact synthetic guard rejection missing'
+            return ''
         assert result.returncode == 0, 'synthetic metadata query failed'
         return result.stdout.strip()
 
@@ -326,8 +331,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
     # shared HTTP in that case. The release-native cluster still exercises
     # the exact old INSERT followed by the actual published old process.
     deletion_compatible = query('SELECT count(*) FROM aic_auth.shared_space_deletions') != '0'
+    result_compatible=query('SELECT count(*) FROM aic_cluster.retained_result_routes WHERE expires_at>clock_timestamp()')!='0'
     if old_cloud_peer is not None:
-        assert not deletion_compatible, 'actual obsolete Cloud must run before any deletion tombstone'
+        assert mixed_old_only and not deletion_compatible and not result_compatible, 'actual obsolete Cloud must run in fresh mixed-version fixture without live moved results or deletion tombstones'
     assert mixed_copy is not None
     legacy = str(uuid.uuid4())
     legacy_source = a_root / 'cluster-legacy-metadata-proof.txt'
@@ -362,12 +368,19 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
                 heartbeat_errors.append(type(exc).__name__)
                 return
     try:
+        cols='id,phase,expires_at,protocol_epoch'
+        vals=f"'{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1"
         if deletion_compatible:
-            assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1) "
-                         f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1,TRUE) RETURNING id") == legacy
-        else:
-            assert query(f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch) "
-                         f"VALUES('{legacy}','starting',clock_timestamp()+INTERVAL '30 seconds',1) RETURNING id") == legacy
+            cols+=',shared_space_delete_v1';vals+=',TRUE'
+        if result_compatible:
+            # An actual moved result still exists: prove the new rollback
+            # safety trigger rejects a pre-handoff-capability incarnation.
+            query(f"INSERT INTO aic_cluster.nodes({cols}) VALUES({vals}) RETURNING id",expected_error='obsolete Cloud cannot join while a handed-off result is retained')
+            check('live handed-off result prevents obsolete Cloud registration',True)
+            # The remaining fixture models a peer with retained-result
+            # capability but without shared HTTP, not the truly obsolete binary.
+            cols+=',retained_result_handoff_v1';vals+=',TRUE'
+        assert query(f"INSERT INTO aic_cluster.nodes({cols}) VALUES({vals}) RETURNING id") == legacy
         heartbeat=threading.Thread(target=heartbeat_legacy,daemon=True);heartbeat.start()
         refuse_mixed('starting')
         # Old exact publication shape, synthetic non-routable fixture peer.
@@ -478,6 +491,9 @@ def execute(req, peer_req, issuer, ca, ah, bh, owner, member, member_sibling,
         assert all(ingress(share_path,headers=ah)[1]['owner_managed_sharing_available'] for ingress in requests)
         assert req(temporary_path+'/delete',obj={},headers=ah)[:2]==(200,{'deleted':True,'id':temporary['id']})
         check('after obsolete node drains, both new web mutation capabilities resume',True)
+    if mixed_old_only:
+        assert old_cloud_peer is not None
+        return
 
     # Both nodes host distinct real native devices. A has two consent epochs;
     # omitting spaceId MUST be denied, not guessed by the ingress.

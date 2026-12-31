@@ -1,11 +1,17 @@
 //! An offer lives for exactly one authenticated connection. No caller
 //! supplies a path, command, package URL, version, or signing key.
 use super::*;
+use crate::storage::{
+    ClusterRoute,
+    cluster_web_update::{self as db_update, Observation, OfferMetadata},
+    cluster_web_update_wire::{Outcome, WebUpdateRequest},
+};
 use ai_commander_protocol::official_update::{
     ReleasePlatform, StableVersion, UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION, UPDATE_HEADER,
     UPDATE_VERSION, UpdateFrame, UpdateIntent, UpdateOutcome, VerifiedRelease, parse_update_frame,
     verify_release,
 };
+use sha2::{Digest, Sha256};
 
 // The public key is pinned at build time in the shared protocol crate.
 pub(super) const PUBLISHER_PUBLIC_KEY: [u8; 32] =
@@ -282,6 +288,12 @@ impl ConnectionUpdates {
         self.refresh();
         self.offer.as_ref().and_then(Offer::summary)
     }
+    fn metadata(&mut self) -> Option<OfferMetadata> {
+        self.refresh();
+        let offer = self.offer.as_ref()?;
+        offer.summary()?;
+        Some(offer.metadata())
+    }
     fn take_current(&mut self, id: Uuid) -> Option<Offer> {
         if self.in_flight() {
             return None;
@@ -315,9 +327,157 @@ impl ConnectionUpdates {
 }
 
 impl Offer {
+    fn metadata(&self) -> OfferMetadata {
+        OfferMetadata {
+            id: self.id,
+            version: self.release.version().canonical(),
+            manifest_hash: self.release.manifest_sha256().to_owned(),
+        }
+    }
     fn summary(&self) -> Option<Value> {
         (!self.tx.is_closed() && now() < self.release.expires_at())
             .then(|| json!({"id": self.id, "version": self.release.version().canonical()}))
+    }
+}
+
+fn binding_hash(d: &Device) -> Option<[u8; 32]> {
+    hash_binding(d.binding.as_ref()?)
+}
+pub(super) fn hash_binding(b: &crate::device_binding::DeviceBinding) -> Option<[u8; 32]> {
+    Some(Sha256::digest(serde_json::to_vec(&b.stamp()).ok()?).into())
+}
+fn observation(
+    s: &Relay,
+    stamp: &FullRuntimeStamp,
+) -> Option<(AccountId, ClusterRoute, Observation)> {
+    s.with_current_runtime(stamp, |i| {
+        if !i.durable_cluster_device_matches(stamp.device_id(), i.devices.get(&stamp.device_id())?)
+        {
+            return None;
+        }
+        let d = i.devices.get_mut(&stamp.device_id())?;
+        let Scope::Tenant(account) = d.scope else {
+            return None;
+        };
+        let binding_hash = binding_hash(d)?;
+        let conn = d.conn.as_mut()?;
+        let route = conn.cluster_route?;
+        let offer = conn.update.as_mut().and_then(ConnectionUpdates::metadata);
+        let manual_version = if offer.is_none() {
+            legacy_windows_manual_version(conn.release_version.as_deref(), d.platform)
+        } else {
+            None
+        };
+        Some((
+            account,
+            route,
+            Observation {
+                binding_hash,
+                offer,
+                manual_version,
+            },
+        ))
+    })
+}
+pub(super) struct ObservationTask(tokio::task::JoinHandle<()>);
+impl Drop for ObservationTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+pub(super) fn observe_cluster(s: &Relay, stamp: &FullRuntimeStamp) -> Option<ObservationTask> {
+    s.cluster_runtime()?;
+    let relay = s.clone();
+    let stamp = stamp.clone();
+    Some(ObservationTask(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if relay.with_current_runtime(&stamp, |_| Some(())).is_none() {
+                break;
+            }
+            publish_cluster(&relay, &stamp).await;
+        }
+    })))
+}
+pub(super) async fn publish_cluster(s: &Relay, stamp: &FullRuntimeStamp) {
+    let Some(cluster) = s.cluster_runtime() else {
+        return;
+    };
+    if let Some((account, route, observed)) = observation(s, stamp) {
+        // Display metadata failure never disrupts the native connection.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            cluster.publish_web_update(account, stamp.device_id(), route, observed),
+        )
+        .await;
+    }
+}
+pub(super) async fn sync_cluster_attempt(s: &Relay, stamp: &FullRuntimeStamp, scope: Scope) {
+    let Some(cluster) = s.cluster_runtime() else {
+        return;
+    };
+    let Scope::Tenant(account) = scope else {
+        return;
+    };
+    let state = {
+        let i = s.inner.lock().unwrap();
+        i.devices
+            .get(&stamp.device_id())
+            .filter(|d| d.scope == scope)
+            .and_then(|d| {
+                let route = d
+                    .conn
+                    .as_ref()
+                    .filter(|c| c.runtime.as_ref() == Some(stamp))?
+                    .cluster_route?;
+                let attempt = d.update_attempt.as_ref()?;
+                let phase = attempt.state.lock().ok()?.0;
+                let phase = match phase {
+                    Phase::Working | Phase::Handoff => db_update::Phase::Updating,
+                    Phase::Busy => db_update::Phase::Busy,
+                    Phase::Rejected => db_update::Phase::Rejected,
+                    Phase::Unknown => db_update::Phase::Unknown,
+                    Phase::Success => return None,
+                };
+                Some((route, attempt.id, phase))
+            })
+    };
+    if let Some((route, offer, phase)) = state {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            cluster.set_web_update_phase(account, stamp.device_id(), route, offer, phase),
+        )
+        .await;
+    }
+}
+fn response_for(outcome: Outcome) -> Response {
+    match outcome {
+        Outcome::Requested { version, accepted } => {
+            let mut response = private_json(json!({"status":"requested","version":version}));
+            if accepted {
+                *response.status_mut() = StatusCode::ACCEPTED;
+            }
+            response
+        }
+        Outcome::Unauthorized => status(StatusCode::UNAUTHORIZED, "owner session required"),
+        Outcome::Unavailable => status(StatusCode::NOT_FOUND, "update unavailable"),
+        Outcome::Stale => status(StatusCode::CONFLICT, "update unavailable"),
+        Outcome::Busy => status(StatusCode::CONFLICT, "update_busy"),
+        Outcome::Declined => status(StatusCode::CONFLICT, "update declined"),
+        Outcome::Unknown => status(StatusCode::BAD_GATEWAY, "update not confirmed"),
+    }
+}
+fn duplicate(version: String, phase: db_update::Phase) -> Outcome {
+    match phase {
+        db_update::Phase::Updating | db_update::Phase::Success => Outcome::Requested {
+            version,
+            accepted: true,
+        },
+        db_update::Phase::Busy => Outcome::Busy,
+        db_update::Phase::Rejected => Outcome::Declined,
+        db_update::Phase::Admitting | db_update::Phase::Unknown => Outcome::Unknown,
     }
 }
 
@@ -335,21 +495,107 @@ pub(super) async fn request(
     headers: HeaderMap,
     Json(selection): Json<Selection>,
 ) -> Response {
-    // Browser owner only. In particular a local fixture owner token or an
-    // MCP bearer with access to this device cannot authorize an update.
     let Some(scope) = s
         .admin_post(&headers)
         .filter(|_| s.admin_session.is_some() || s.tenant)
     else {
-        return status(StatusCode::UNAUTHORIZED, "owner session required");
+        return response_for(Outcome::Unauthorized);
     };
+    if let Some(cluster) = s.cluster_runtime() {
+        let Scope::Tenant(account) = scope else {
+            return response_for(Outcome::Unauthorized);
+        };
+        // Preserve the established explicit Busy response for a newly
+        // arriving browser request on a draining/pinned ingress. Acquire
+        // the real counted admission before any route/capability lookup.
+        let Some(ingress) = cluster.admit(crate::storage::ClusterWork::Session) else {
+            return response_for(Outcome::Busy);
+        };
+        let route = match cluster.lookup(account, selection.device_id).await {
+            Ok(Some(route)) => route,
+            Ok(None) => return response_for(Outcome::Unavailable),
+            Err(_) => return response_for(Outcome::Unknown),
+        };
+        if !matches!(
+            cluster
+                .web_update_supported(account, selection.device_id, route)
+                .await,
+            Ok(true)
+        ) {
+            return response_for(Outcome::Unavailable);
+        }
+        if route.node != cluster.node() {
+            let Ok(request) = WebUpdateRequest::new(
+                cluster.node(),
+                route,
+                account,
+                selection.device_id,
+                selection.offer_id,
+                selection.background,
+                &headers,
+            ) else {
+                return response_for(Outcome::Unauthorized);
+            };
+            // No automatic retry after NATS uncertainty. Poll the exact offer's
+            // durable attempt instead of issuing a second cloud update.
+            return response_for(
+                cluster
+                    .forward_web_update(&request, &ingress)
+                    .await
+                    .unwrap_or(Outcome::Unknown),
+            );
+        }
+        return response_for(request_local(&s, headers, selection, scope, Some(route)).await);
+    }
+    response_for(request_local(&s, headers, selection, scope, None).await)
+}
+
+pub(super) async fn receive_cluster(s: &Relay, request: &WebUpdateRequest) -> Outcome {
+    let Some(cluster) = s.cluster_runtime() else {
+        return Outcome::Unavailable;
+    };
+    let Ok((account, headers)) = request.validate(cluster.node()) else {
+        return Outcome::Unauthorized;
+    };
+    if !matches!(cluster.peer_live(request.from).await, Ok(true)) {
+        return Outcome::Unavailable;
+    }
+    let scope = Scope::Tenant(account);
+    if s.admin_post(&headers) != Some(scope) {
+        return Outcome::Unauthorized;
+    }
+    if !matches!(cluster.lookup(account,request.device).await,Ok(Some(route)) if route==request.route)
+    {
+        return Outcome::Stale;
+    }
+    request_local(
+        s,
+        headers,
+        Selection {
+            device_id: request.device,
+            offer_id: request.offer,
+            background: request.background,
+        },
+        scope,
+        Some(request.route),
+    )
+    .await
+}
+
+async fn request_local(
+    s: &Relay,
+    headers: HeaderMap,
+    selection: Selection,
+    scope: Scope,
+    expected_route: Option<ClusterRoute>,
+) -> Outcome {
     // Hold this admission through the queued native exchange, even after
     // an asynchronous browser request returns. A draining node cannot
     // accept a new update while preparing an idle device handoff.
     let cluster_guard = match s.cluster_runtime() {
         Some(cluster) => match cluster.admit(crate::storage::ClusterWork::Session) {
             Some(guard) => Some(guard),
-            None => return status(StatusCode::CONFLICT, "update_busy"),
+            None => return Outcome::Busy,
         },
         None => None,
     };
@@ -362,8 +608,61 @@ pub(super) async fn request(
             .and_then(|d| d.conn.as_ref()?.runtime.clone())
     };
     let Some(stamp) = stamp else {
-        return status(StatusCode::NOT_FOUND, "update unavailable");
+        return Outcome::Unavailable;
     };
+    let reservation = if let Some(cluster) = s.cluster_runtime() {
+        let Some((account, route, observed)) = observation(s, &stamp) else {
+            return Outcome::Unavailable;
+        };
+        if scope != Scope::Tenant(account) || expected_route != Some(route) {
+            return Outcome::Stale;
+        }
+        let binding = observed.binding_hash;
+        if !matches!(
+            cluster
+                .publish_web_update(account, selection.device_id, route, observed)
+                .await,
+            Ok(true)
+        ) {
+            return Outcome::Stale;
+        }
+        // SQL reservation is one exact offer on one ready socket. Replays
+        // observe its prior status without enqueueing a second native job.
+        match cluster
+            .reserve_web_update(
+                account,
+                selection.device_id,
+                route,
+                selection.offer_id,
+                binding,
+            )
+            .await
+        {
+            Ok(db_update::Admission::Reserved(version)) => Some((cluster, account, route, version)),
+            Ok(db_update::Admission::Existing(version, phase)) => return duplicate(version, phase),
+            Ok(db_update::Admission::Busy) => return Outcome::Busy,
+            Ok(db_update::Admission::Unavailable) => return Outcome::Stale,
+            Err(_) => return Outcome::Unknown,
+        }
+    } else {
+        None
+    };
+    // Original owner/browser credentials must still be live after all
+    // asynchronous routing and reservation work; never assume ingress auth.
+    if s.admin_post(&headers) != Some(scope) {
+        if let Some((cluster, account, route, _)) = &reservation {
+            let _ = cluster
+                .set_web_update_phase(
+                    *account,
+                    selection.device_id,
+                    *route,
+                    selection.offer_id,
+                    db_update::Phase::Rejected,
+                )
+                .await;
+        }
+        return Outcome::Unauthorized;
+    }
     let (done, rx) = oneshot::channel();
     // The transfer registry already acquires issuer->relay while
     // admitting new work. Keep the same order; no network await and no
@@ -373,16 +672,31 @@ pub(super) async fn request(
         .with_device_activity(selection.device_id, |transfer_busy| {
             s.with_current_runtime(&stamp, |i| {
                 let id = selection.device_id;
+                if !i.durable_cluster_device_matches(id, i.devices.get(&id)?) {
+                    return None;
+                }
                 let call_busy = i
                     .calls
                     .values()
                     .any(|call| call.scope == scope && call.device == id && !call.terminal());
                 let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
+                if expected_route.is_some() && conn.cluster_route != expected_route {
+                    return None;
+                }
+                if conn.handoff_pending {
+                    return None;
+                }
                 // Re-evaluate the current signed candidate at the confirmation
                 // boundary. A superseded offer ID cannot authorize a new release.
                 // An already accepted Offer is independent of future pointer changes.
                 let offer = conn.update.as_mut()?.take_current(selection.offer_id)?;
                 let version = offer.release.version().canonical();
+                if reservation
+                    .as_ref()
+                    .is_some_and(|(_, _, _, v)| v != &version)
+                {
+                    return None;
+                }
                 if transfer_busy || call_busy {
                     conn.update.as_mut()?.finish_current(&offer, true)?;
                     audit_for(i, scope, Some(id), "device_update", None, "busy");
@@ -418,28 +732,52 @@ pub(super) async fn request(
             })
         })
         .flatten();
+    let phase = match &result {
+        Some((_, true)) => db_update::Phase::Updating,
+        Some((_, false)) => db_update::Phase::Busy,
+        None => db_update::Phase::Rejected,
+    };
+    if let Some((cluster, account, route, _)) = &reservation {
+        if cluster
+            .set_web_update_phase(
+                *account,
+                selection.device_id,
+                *route,
+                selection.offer_id,
+                phase,
+            )
+            .await
+            .is_err()
+        {
+            publish_cluster(s, &stamp).await;
+            return Outcome::Unknown;
+        }
+        publish_cluster(s, &stamp).await;
+    }
     let Some((version, started)) = result else {
-        return status(StatusCode::CONFLICT, "update unavailable");
+        return Outcome::Stale;
     };
     if !started {
-        return status(StatusCode::CONFLICT, "update_busy");
+        return Outcome::Busy;
     }
     if selection.background {
         // Enqueued after exact owner/device/offer checks. The native socket
         // worker now owns the attempt; dropping the HTTP response is harmless.
-        let mut accepted = private_json(json!({"status":"requested","version":version}));
-        *accepted.status_mut() = StatusCode::ACCEPTED;
-        return accepted;
+        return Outcome::Requested {
+            version,
+            accepted: true,
+        };
     }
     // A sent commit is not an installation success. Only a subsequent
     // authenticated connection can report the new running version.
     match tokio::time::timeout(Duration::from_secs(85), rx).await {
-        Ok(Ok(RequestDisposition::Busy)) => status(StatusCode::CONFLICT, "update_busy"),
-        Ok(Ok(RequestDisposition::Rejected)) => status(StatusCode::CONFLICT, "update declined"),
-        Ok(Ok(RequestDisposition::Requested)) => {
-            private_json(json!({"status":"requested","version":version}))
-        }
-        _ => status(StatusCode::BAD_GATEWAY, "update not confirmed"),
+        Ok(Ok(RequestDisposition::Busy)) => Outcome::Busy,
+        Ok(Ok(RequestDisposition::Rejected)) => Outcome::Declined,
+        Ok(Ok(RequestDisposition::Requested)) => Outcome::Requested {
+            version,
+            accepted: false,
+        },
+        _ => Outcome::Unknown,
     }
 }
 
@@ -533,9 +871,33 @@ pub(super) async fn exchange(
     let authorized = || {
         now() < release.expires_at()
             && s.admin_post(&headers) == Some(scope)
-            && s.with_current_runtime(stamp, |_| Some(())).is_some()
+            && s.with_current_runtime(stamp, |i| {
+                i.durable_cluster_device_matches(
+                    stamp.device_id(),
+                    i.devices.get(&stamp.device_id())?,
+                )
+                .then_some(())
+            })
+            .is_some()
     };
-    if !authorized() {
+    let current_cluster = async || {
+        let Some(cluster) = s.cluster_runtime() else {
+            return true;
+        };
+        let Scope::Tenant(account) = scope else {
+            return false;
+        };
+        let Some((_, route, _)) = observation(s, stamp) else {
+            return false;
+        };
+        matches!(
+            cluster
+                .web_update_current(account, stamp.device_id(), route, offer.metadata())
+                .await,
+            Ok(true)
+        )
+    };
+    if !current_cluster().await || !authorized() {
         return None;
     }
     let intent = UpdateIntent {
@@ -583,6 +945,7 @@ pub(super) async fn exchange(
     };
     if archive_sha256 != release.artifact(offer.platform)?.archive().sha256()
         || now() >= intent.deadline_unix
+        || !current_cluster().await
         || !authorized()
     {
         return None;
@@ -666,6 +1029,37 @@ mod tests {
         observer.set(Phase::Working);
         drop(AttemptGuard(observer.clone()));
         assert_eq!(observer.summary(None).unwrap()["phase"], "unknown");
+    }
+
+    #[test]
+    fn windows_capability_never_fakes_an_automatic_offer_for_legacy_agent() {
+        let (tx, _rx) = mpsc::channel(1);
+        for old in [None, Some("v0.3.0"), Some("v0.3.2")] {
+            assert!(offer(true, true, old, Some(DevicePlatform::Windows), tx.clone()).is_none());
+        }
+        assert!(
+            offer(
+                false,
+                true,
+                Some("v0.5.1"),
+                Some(DevicePlatform::Windows),
+                tx.clone()
+            )
+            .is_none()
+        );
+        for current in ["v0.3.3", "v0.5.1"] {
+            let update = offer(
+                true,
+                true,
+                Some(current),
+                Some(DevicePlatform::Windows),
+                tx.clone(),
+            )
+            .unwrap();
+            assert_eq!(update.platform, ReleasePlatform::Windows);
+            assert_eq!(update.current.canonical(), current);
+            assert!(update.offer.is_none()); // only an actual eligible verified channel can fill it
+        }
     }
 
     #[test]
