@@ -517,8 +517,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     cancelled=control(c_socket,'cancel',a_status['node'])
                     check('explicit abort reopens exact draining node',cancelled['ok'] and cancelled['phase']=='ready' and cancelled['ready'] and cancelled['peer'] is None)
                     check('drain can be safely retried after abort',control(c_socket,'begin',a_status['node'])['ok'])
-                    c_done=control(c_socket,'finish',a_status['node'])
-                    check('empty drained node seals without stopping the process',c_done['ok'] and c_done['phase']=='sealed' and c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
+                    # Finish is a two-phase seal: the durable gate closes,
+                    # then the HTTPS listener and accepted streams retire.
+                    # Even an idle node can require one more operator poll.
+                    until=time.monotonic()+15
+                    while time.monotonic()<until:
+                        c_done=control(c_socket,'finish',a_status['node'])
+                        if c_done['ok']:break
+                        assert c.poll() is None and c_done['phase'] in ('draining','sealed'),c_done
+                        time.sleep(.1)
+                    assert c_done['ok'] and c_done['phase']=='sealed' and c_done['ingress_quiescent'] and c_done['ingress_connections']==0,c_done
+                    check('empty drained node seals without stopping the process',c.poll() is None and control(c_socket,'finish',a_status['node'])['ok'])
                     # Actual operator status after more than the 10s heartbeat
                     # interval: the terminal seal must remain inspectable.
                     time.sleep(11)
