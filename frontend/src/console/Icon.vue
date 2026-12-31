@@ -3,12 +3,14 @@ defineProps<{ name: string; size?: number }>()
 </script>
 <template>
   <svg
-    :width="size || 20"
-    :height="size || 20"
+    :width="size || 18"
+    :height="size || 18"
+    class="aic-icon"
+    :data-icon="name"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    stroke-width="1.65"
+    stroke-width="1.8"
     stroke-linecap="round"
     stroke-linejoin="round"
     aria-hidden="true"
@@ -32,11 +34,7 @@ defineProps<{ name: string; size?: number }>()
       <rect x="14" y="14" width="7" height="7" rx="2" />
     </template>
     <template v-else-if="name === 'clients'">
-      <path d="m8 8 8 8M8 16l8-8" />
-      <circle cx="6" cy="6" r="3" />
-      <circle cx="18" cy="18" r="3" />
-      <circle cx="6" cy="18" r="3" />
-      <circle cx="18" cy="6" r="3" />
+      <path d="m12 7-2-2a3.5 3.5 0 0 0-5 5l2 2m5 5 2 2a3.5 3.5 0 0 0 5-5l-2-2M9 15l6-6" />
     </template>
     <template v-else-if="name === 'usage'">
       <path d="M4 19V5M4 19h16M8 15v-4m4 4V7m4 8v-6m4 6V4" />
@@ -46,7 +44,7 @@ defineProps<{ name: string; size?: number }>()
       <path d="M4 21v-2c0-4 4-6 8-6s8 2 8 6v2" />
     </template>
     <template v-else-if="name === 'folder'">
-      <path d="M3 7h7l2 2h9v10H3z" stroke-linejoin="round" />
+      <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
     </template>
     <template v-else-if="name === 'search'">
       <circle cx="10.5" cy="10.5" r="6" />
@@ -54,9 +52,9 @@ defineProps<{ name: string; size?: number }>()
     </template>
     <template v-else-if="name === 'plus'"><path d="M12 5v14M5 12h14" /></template>
     <template v-else-if="name === 'more'">
-      <circle cx="5" cy="12" r="1" fill="currentColor" />
-      <circle cx="12" cy="12" r="1" fill="currentColor" />
-      <circle cx="19" cy="12" r="1" fill="currentColor" />
+      <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none" />
     </template>
     <template v-else-if="name === 'chevron'"><path d="m9 6 6 6-6 6" /></template>
     <template v-else-if="name === 'left'"><path d="m15 6-6 6 6 6" /></template>
@@ -109,6 +107,33 @@ defineProps<{ name: string; size?: number }>()
         d="M10 14l4-4m-6 7-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m4-2 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"
         transform="translate(1 0) scale(.9)"
       />
+    </template>
+    <template v-else-if="name === 'globe'">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18m-9-9c2.5 2.5 4 5.5 4 9s-1.5 6.5-4 9c-2.5-2.5-4-5.5-4-9s1.5-6.5 4-9Z" />
+    </template>
+    <template v-else-if="name === 'eye' || name === 'eye-off'">
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
+      <path v-if="name === 'eye-off'" d="m3 3 18 18" />
+    </template>
+    <template v-else-if="name === 'external'">
+      <path d="M13 5h6v6m0-6-9 9M19 14v5H5V5h5" />
+    </template>
+    <template v-else-if="name === 'edit'">
+      <path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19Z" />
+    </template>
+    <template v-else-if="name === 'trash'">
+      <path d="M4 7h16M10 11v6m4-6v6M7 7l1 14h8l1-14M9 7V4h6v3" />
+    </template>
+    <template v-else-if="name === 'unlink'">
+      <path
+        d="m8 16-2 2a3.5 3.5 0 0 1-5-5l4-4m11-1 2-2a3.5 3.5 0 0 1 5 5l-4 4M12 5V2M5 12H2m10 7v3m7-10h3"
+      />
+    </template>
+    <template v-else-if="name === 'disconnect'">
+      <path d="M7 3v5m10-5v5M5 8h14v3a7 7 0 0 1-7 7v3M12 18a7 7 0 0 1-7-7V8" />
+      <path d="m4 4 16 16" />
     </template>
     <template v-else-if="name === 'lock'">
       <rect x="5" y="10" width="14" height="11" rx="2" />

@@ -24,12 +24,24 @@ function showMenu(e: MouseEvent, space: any) {
   trigger = e.currentTarget as HTMLElement
   menu.value = {
     space,
-    x: Math.max(12, rect.right - 170),
-    y: rect.bottom + 5,
-    above: rect.bottom + 140 > innerHeight
+    x: Math.max(12, rect.right - 208),
+    y: rect.bottom + 6,
+    above: false
   }
-  if (menu.value.above) menu.value.y = rect.top - 5
-  nextTick(() => document.querySelector<HTMLElement>('.desktop-popover button')?.focus())
+  nextTick(() => {
+    const popup = document.querySelector<HTMLElement>('.desktop-popover')
+    if (!popup || !menu.value) return
+    const width = popup.offsetWidth
+    const height = popup.offsetHeight
+    const below = rect.bottom + 6
+    const above = rect.top - height - 6
+    menu.value.x = Math.max(8, Math.min(rect.right - width, innerWidth - width - 8))
+    menu.value.y = Math.max(
+      8,
+      Math.min(below + height <= innerHeight - 8 ? below : above, innerHeight - height - 8)
+    )
+    popup.querySelector<HTMLElement>('button')?.focus()
+  })
 }
 function closeMenu(restore = true) {
   if (menu.value) {
@@ -149,6 +161,7 @@ onUnmounted(() => {
           <button
             class="space-item shared-space-row"
             :data-space="space.id"
+            :title="space.name"
             :class="{ selected: s.selectedSpace === space.id }"
             @click="s.selectedSpace = space.id"
           >
@@ -163,6 +176,8 @@ onUnmounted(() => {
           <button
             data-action="space-menu"
             class="icon-btn slim space-more"
+            aria-haspopup="menu"
+            :aria-expanded="menu?.space?.id === space.id"
             :aria-label="s.t('Space actions', '空间操作') + ' ' + space.name"
             @click="showMenu($event, space)"
           >
@@ -193,13 +208,14 @@ onUnmounted(() => {
       >
         <template v-if="menu.space.role === 'owner'">
           <button role="menuitem" data-action="rename-space" @click="choose('rename-space')">
-            {{ s.t('Rename space', '重命名空间') }}</button><button
+            <Icon name="edit" :size="16" />{{ s.t('Rename space', '重命名空间') }}</button
+          ><button
             role="menuitem"
             data-action="delete-space"
             class="danger-text"
             @click="choose('delete-space')"
           >
-            {{ s.t('Delete space', '删除空间') }}
+            <Icon name="trash" :size="16" />{{ s.t('Delete space', '删除空间') }}
           </button>
         </template>
         <button
@@ -209,7 +225,7 @@ onUnmounted(() => {
           class="danger-text"
           @click="choose('leave-space')"
         >
-          {{ s.t('Leave space', '退出空间') }}
+          <Icon name="logout" :size="16" />{{ s.t('Leave space', '退出空间') }}
         </button>
       </div></Teleport
     >

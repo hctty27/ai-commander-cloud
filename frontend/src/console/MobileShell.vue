@@ -52,9 +52,9 @@ defineProps<{ s: ConsoleState }>()
         :aria-current="s.page === id ? 'page' : undefined"
         @click="s.go(id)"
       >
-        <Icon :name="id" :size="22" /><span>{{
+        <Icon :name="id" :size="20" /><span>{{
           s.t(
-            id === 'spaces' ? 'Spaces' : id === 'clients' ? 'AI' : en,
+            id === 'spaces' ? 'Spaces' : en,
             id === 'spaces' ? '共享' : id === 'clients' ? '客户端' : zh
           )
         }}</span>

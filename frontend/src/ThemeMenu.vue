@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Icon from './console/Icon.vue'
 import { computed } from 'vue'
 import {
   DropdownMenuRoot,
@@ -31,19 +32,7 @@ function choose(value: string) {
       :aria-label="label"
       :title="label"
     >
-      <svg class="icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24">
-        <g v-if="mode === 'system'">
-          <rect x="3" y="4" width="18" height="13" rx="2" />
-          <path d="M8 21h8m-4-4v4" />
-        </g>
-        <g v-else-if="mode === 'light'">
-          <circle cx="12" cy="12" r="4" />
-          <path
-            d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"
-          />
-        </g>
-        <path v-else d="M20.8 14.2A8.8 8.8 0 0 1 9.8 3.2a9 9 0 1 0 11 11Z" />
-      </svg>
+      <Icon :name="mode === 'system' ? 'devices' : mode === 'light' ? 'sun' : 'moon'" />
     </DropdownMenuTrigger>
     <DropdownMenuPortal>
       <DropdownMenuContent class="locale-menu" align="end" :side-offset="8" :collision-padding="12">
@@ -57,8 +46,8 @@ function choose(value: string) {
           >
             {{ labels[option] }}
             <DropdownMenuItemIndicator class="locale-check" aria-hidden="true"
-              >✓</DropdownMenuItemIndicator
-            >
+              ><Icon name="check" :size="14"
+            /></DropdownMenuItemIndicator>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>

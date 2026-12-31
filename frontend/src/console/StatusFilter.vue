@@ -16,6 +16,7 @@ function choose(value: string) {
   <SelectMenu
     id="device-status-filter"
     :model-value="s.status"
+    :emphasized="s.status !== 'all'"
     :options="options"
     :aria-label="s.t('Status filter', '状态筛选')"
     menu-class="status-menu"

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Icon from './console/Icon.vue'
 import { computed, ref, watch } from 'vue'
 import { useCopyFeedback } from './copy-feedback'
 import { clients, guide, setupPrompt, type ClientKind } from './client-guides'
@@ -74,6 +75,7 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
           :disabled="!endpoint"
           @click="promptCopy.copyValue(prompt)"
         >
+          <Icon :name="promptCopy.copied.value ? 'check' : 'copy'" :size="16" />
           <span aria-live="polite">{{
             t(promptCopy.copied.value ? 'Copied' : 'Copy setup prompt')
           }}</span>
@@ -99,6 +101,7 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
             :disabled="!endpoint"
             @click="commandCopy.copyValue(current.command)"
           >
+            <Icon :name="commandCopy.copied.value ? 'check' : 'copy'" :size="16" />
             <span aria-live="polite">{{
               t(commandCopy.copied.value ? 'Copied' : 'Copy command')
             }}</span>
@@ -114,15 +117,16 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
         :href="current.open"
         target="_blank"
         rel="noopener noreferrer"
-        >{{ t(current.openLabel || 'Official client documentation') }} ↗</a
-      >
+        >{{ t(current.openLabel || 'Official client documentation') }}
+        <Icon name="external" :size="15"
+      /></a>
     </div>
     <ol class="guide-steps">
       <li v-for="step in current.steps" :key="step">{{ step }}</li>
     </ol>
     <a :href="current.docs" target="_blank" rel="noopener noreferrer" class="client-guide-docs"
-      >{{ t('Official client documentation') }} ↗</a
-    >
+      >{{ t('Official client documentation') }} <Icon name="external" :size="15"
+    /></a>
   </section>
   <label for="endpoint">{{ t('MCP server URL') }}</label>
   <div class="endpoint-field">
@@ -134,10 +138,7 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
       @focus="($event.target as HTMLInputElement).select()"
     />
     <button id="copy-endpoint" type="button" class="quiet" @click="copyValue(endpoint)">
-      <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
-        <rect x="8" y="8" width="13" height="13" rx="2.5" />
-        <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2" />
-      </svg>
+      <Icon :name="copied ? 'check' : 'copy'" :size="16" />
       <span aria-live="polite">{{ t(copied ? 'Copied' : 'Copy') }}</span>
     </button>
   </div>

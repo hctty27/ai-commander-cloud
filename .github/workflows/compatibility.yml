@@ -76,6 +76,8 @@ jobs:
       - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
       - name: Scalable device console and asynchronous update
         run: python3 -u tests/dashboard_control_console.py ${{ matrix.engine }}
+      - name: Unified console visual system, long names and keyboard/touch layout
+        run: python3 -u tests/dashboard_visual_consistency.py ${{ matrix.engine }}
       - name: Slow session, early theme and accessible theme controls
         run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
       - name: App-owned field validation and actual pairing code format
@@ -125,6 +127,7 @@ jobs:
           path: |
             device-dialog-preview/*.png
             dashboard-mobile-screenshots/*.png
+            console-consistency-preview/*.png
             aic-dashboard-*.png
           if-no-files-found: warn
 

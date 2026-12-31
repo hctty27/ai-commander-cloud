@@ -26,7 +26,7 @@ defineProps<{ s: ConsoleState }>()
           :aria-current="s.page === id ? 'page' : undefined"
           @click="s.go(id)"
         >
-          <Icon :name="id" :size="19" /><span>{{ s.t(en, zh) }}</span>
+          <Icon :name="id" :size="20" /><span>{{ s.t(en, zh) }}</span>
         </button>
       </nav>
       <div class="sidebar-bottom">
@@ -55,7 +55,7 @@ defineProps<{ s: ConsoleState }>()
     <div class="desktop-main">
       <header class="desktop-top">
         <span
-          ><Icon name="logo" :size="17" /> <span>{{ s.t('Personal console', '个人控制台') }}</span>
+          ><span>{{ s.t('Personal console', '个人控制台') }}</span>
           <Icon name="chevron" :size="13" />
           <strong>{{
             s.t(nav.find((x) => x[0] === s.page)![1], nav.find((x) => x[0] === s.page)![2])
