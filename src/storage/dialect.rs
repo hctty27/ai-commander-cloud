@@ -82,7 +82,10 @@ mod tests {
     #[test]
     fn ordinary_call_counts_translate_internal_probe_exclusion() {
         assert_eq!(
-            query("SELECT COALESCE(json_extract(c.record_json,'$.tool'),'')<>'device_memory_check'").unwrap(),
+            query(
+                "SELECT COALESCE(json_extract(c.record_json,'$.tool'),'')<>'device_memory_check'"
+            )
+            .unwrap(),
             "SELECT COALESCE((c.record_json::jsonb ->> 'tool'),'')<>'device_memory_check'"
         );
     }
