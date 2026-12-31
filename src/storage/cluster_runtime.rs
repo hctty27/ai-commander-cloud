@@ -105,7 +105,7 @@ impl Runtime {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 timer.tick().await;
-                if heartbeat_controller.heartbeat().await.is_err() {
+                if !matches!(heartbeat_controller.heartbeat().await, Ok(true)) {
                     break;
                 }
                 heartbeat_flows
@@ -1213,6 +1213,24 @@ mod tests {
         assert!(next.publish().await?);
         assert_eq!(a.pending_handoffs().await?, 0);
         assert!(a.finish_drain(b.node()).await?);
+        assert_eq!(a.lookup(account, device).await?, Some(next.route()));
+        // Let the actual autonomous heartbeat execute after durable stop.
+        // It must stop normally without reviving or faulting this incarnation.
+        tokio::time::sleep(Duration::from_secs(LEASE_SECONDS as u64 / 3 + 1)).await;
+        assert_eq!(a.snapshot().phase, Phase::Sealed);
+        assert!(!a.ready());
+        assert!(!a.transport_ready());
+        assert!(a.admit(Work::Call).is_none());
+        let node = a.node().to_string();
+        let state = a.controller.actor().call(move |r| {
+            let row = r.client.query_one(
+                "SELECT phase,(SELECT COUNT(*) FROM aic_cluster.device_routes WHERE node_id=$1 AND expires_at>clock_timestamp()) FROM aic_cluster.nodes WHERE id=$1",
+                &[&node],
+            )?;
+            Ok((row.get::<_,String>(0),row.get::<_,i64>(1)))
+        }).await?;
+        assert_eq!(state, ("stopped".into(), 0));
+        assert!(b.ready());
         assert_eq!(a.lookup(account, device).await?, Some(next.route()));
         next.release().await?;
         Ok(())
