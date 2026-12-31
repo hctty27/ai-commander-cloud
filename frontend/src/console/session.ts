@@ -175,6 +175,10 @@ export function useSession(
         throw new UiError('Device has active tasks. Wait and manually retry the update.', {
           status: 409
         })
+      if (res.status === 409 && data?.error === 'owner_managed_sharing_upgrade_required')
+        throw new UiError('New sharing is temporarily unavailable during the Cloud upgrade.', {
+          status: 409
+        })
       if (res.status === 409 && data?.error === 'shared_space_upgrade_pending')
         throw new UiError(
           'Shared space deletion is temporarily unavailable during the Cloud upgrade.',

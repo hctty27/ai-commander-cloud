@@ -33,6 +33,7 @@ export type Space = {
   }[]
   available: boolean
   ownerManagedSharing?: boolean
+  ownerManagedAvailable?: boolean
 }
 export type Client = {
   id: string

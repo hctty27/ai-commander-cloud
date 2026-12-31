@@ -73,7 +73,7 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
             @click="s.open('client-alias', { client: c, family: f })"
             :aria-label="s.t('Edit client alias', '编辑客户端别名')"
           >
-            {{ s.t('Edit alias', '编辑别名') }}
+            <Icon name="edit" :size="14" />{{ s.t('Edit alias', '编辑别名') }}
           </button>
           <button
             class="text-button client-extend"

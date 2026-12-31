@@ -21,6 +21,7 @@ defineProps<{ s: ConsoleState }>()
             v-if="s.space.role === 'owner' && s.space.available"
             class="secondary"
             id="request-share"
+            :disabled="s.space.ownerManagedAvailable === false"
             @click="s.open('share-device', { space: s.space })"
           >
             <Icon name="plus" :size="16" />{{ s.t('Add device', '添加设备') }}
@@ -28,6 +29,18 @@ defineProps<{ s: ConsoleState }>()
         </header>
         <p v-if="!s.space.available" class="inline-note availability-note">
           {{ s.t('Device sharing is not enabled.', '设备共享暂未启用。') }}
+        </p>
+        <p
+          v-if="s.space.role === 'owner' && s.space.ownerManagedAvailable === false"
+          class="inline-note availability-note"
+          role="status"
+        >
+          {{
+            s.t(
+              'New sharing is temporarily unavailable during the Cloud upgrade.',
+              '云端滚动更新中，暂时无法添加共享设备。'
+            )
+          }}
         </p>
         <div v-for="d in s.space.devices" :key="d.id" class="compact-row device-row">
           <span class="os-icon" :class="d.platform"

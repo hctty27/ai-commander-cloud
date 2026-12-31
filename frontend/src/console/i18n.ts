@@ -100,6 +100,8 @@ const zh = {
   'Extend by': '延长时间',
   '{days} days': '{days} 天',
   'New expiration: {time}': '新的到期时间：{time}',
+  'New sharing is temporarily unavailable during the Cloud upgrade.':
+    '云端滚动更新中，暂时无法添加共享设备。',
   'Shared space deletion is temporarily unavailable during the Cloud upgrade.':
     '云端滚动更新中，暂时无法删除共享空间。',
   'Authorization changed. Refresh and try again.': '授权状态已变更，请刷新后重试。',

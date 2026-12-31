@@ -63,7 +63,7 @@ def fixture(page):
             "authorized_at": now - 86400,
             "expires_at": now + 86400,
             "grant_families": [
-                {"id": letter * 43 + "=", "redirect_uri": redirect, "expires_at": now + 86400}
+                {"id": letter * 43 + "=", "redirect_uri": redirect, "expires_at": now + 86400, "alias": "Work account on laptop" if n==0 else None}
             ],
         })
     errors, external, writes = [], [], []

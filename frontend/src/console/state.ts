@@ -82,6 +82,7 @@ export function useConsole() {
       devices: Space['devices']
       available: boolean
       ownerManagedSharing: boolean
+      ownerManagedAvailable?: boolean
     } | null>(null),
     spaceHint = ref(false)
   const localUpdates = reactive(
@@ -409,7 +410,11 @@ export function useConsole() {
       available:
         currentSpaceDetails.value?.id === s.id ? currentSpaceDetails.value.available : false,
       ownerManagedSharing:
-        currentSpaceDetails.value?.id === s.id && currentSpaceDetails.value.ownerManagedSharing
+        currentSpaceDetails.value?.id === s.id && currentSpaceDetails.value.ownerManagedSharing,
+      ownerManagedAvailable:
+        currentSpaceDetails.value?.id === s.id
+          ? currentSpaceDetails.value.ownerManagedAvailable
+          : undefined
     }))
   }
   function spacePath(id: string) {
@@ -457,7 +462,8 @@ export function useConsole() {
     let members: Space['members'] = [],
       devices: Space['devices'] = [],
       available = false,
-      ownerManagedSharing = false
+      ownerManagedSharing = false,
+      ownerManagedAvailable: boolean | undefined = undefined
     if (current.role === 'owner') {
       const [m, pending] = await Promise.all([
         session.request(spacePath(id) + '/members'),
@@ -473,6 +479,10 @@ export function useConsole() {
         )
         .map((v: any) => ({ id: v.account_id, email: v.email || tr('Unknown member') }))
       available = pending.device_sharing_available === true
+      ownerManagedAvailable =
+        typeof pending.owner_managed_sharing_available === 'boolean'
+          ? pending.owner_managed_sharing_available
+          : undefined
       ownerManagedSharing =
         !!pending.agent_sharing_modes &&
         typeof pending.agent_sharing_modes === 'object' &&
@@ -528,7 +538,14 @@ export function useConsole() {
         : []
     }
     if (rev === spaceRevision && selectedSpace.value === id && page.value === 'spaces') {
-      currentSpaceDetails.value = { id, members, devices, available, ownerManagedSharing }
+      currentSpaceDetails.value = {
+        id,
+        members,
+        devices,
+        available,
+        ownerManagedSharing,
+        ownerManagedAvailable
+      }
       syncSpaces()
       loadState.spaces = 'ready'
     }
@@ -927,6 +944,8 @@ export function useConsole() {
           out = { code: out.token, sent: out.sent === true }
           break
         case 'share-device':
+          if (currentSpaceDetails.value?.ownerManagedAvailable === false)
+            throw new UiError('New sharing is temporarily unavailable during the Cloud upgrade.')
           if (
             !currentSpaceDetails.value?.available ||
             currentSpaceDetails.value.id !== id ||

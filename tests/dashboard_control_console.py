@@ -16,7 +16,7 @@ def exercise(browser,locale,width):
     page=ctx.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     rows=[{'id':TARGET,'device_name':'Update workstation','platform':'windows','status':'online','release_version':'v0.4.2','update':{'id':OFFER,'version':'v0.4.3'}}]+[
         {'id':f'00000000-0000-4000-8000-{i:012d}','device_name':f'Node {i:03d}','platform':'linux','status':'online' if i%2 else 'offline','release_version':'v0.4.2'} for i in range(1,1000)]
-    state={'spaces':[],'pending':[],'sharing_available':True,'sharing_modes':{TARGET:'owner_managed'},'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
+    state={'spaces':[],'pending':[],'sharing_available':True,'sharing_modes':{TARGET:'owner_managed'},'sharing_gate':True,'member_devices':{},'update':None,'posts':[],'usage':{'used':8200,'reserved':1,'limit':10000,'remaining':1799,'period_start':1787700000,'resets_at':1790378400}}
     def route(r):
         path=r.request.url.removeprefix(ORIGIN)
         if path=='/':return r.fulfill(content_type='text/html',body=(ROOT/'web/index.html').read_text())
@@ -42,7 +42,7 @@ def exercise(browser,locale,width):
                 assert r.request.post_data_json=={'device_id':TARGET}
                 state['pending']=[{'device_id':TARGET,'share_epoch':OFFER,'created':1787700000,'state':'pending_local_consent'}]
                 body={'device_id':TARGET,'share_epoch':OFFER,'state':'pending_local_consent','device_sharing_available':state['sharing_available']}
-            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes']}
+            else:body={'requests':state['pending'],'device_sharing_available':state['sharing_available'],'agent_sharing_modes':state['sharing_modes'],'owner_managed_sharing_available':state['sharing_gate']}
         elif path=='/shared-spaces/'+GROUP+'/device-requests/cancel':
             assert r.request.headers.get('x-aic-csrf')=='fixture'
             assert r.request.post_data_json=={'device_id':TARGET,'share_epoch':OFFER}
@@ -133,6 +133,11 @@ def exercise(browser,locale,width):
     expect(page.locator('#invite-receipt')).to_have_value('A'*43)
     expect(page.locator('.invite-result small')).to_contain_text('邮件发送未确认' if locale.startswith('zh') else 'Email delivery not confirmed')
     page.locator('#device-action-cancel').click()
+    state['sharing_gate']=False
+    expect(page.locator('#request-share')).to_be_disabled(timeout=10000)
+    expect(page.locator('.availability-note')).to_contain_text('暂时无法添加共享设备' if locale.startswith('zh') else 'New sharing is temporarily unavailable')
+    state['sharing_gate']=True
+    expect(page.locator('#request-share')).to_be_enabled(timeout=10000)
     page.locator('#request-share').click();select_menu('#share-device',TARGET)
     page.locator('#device-action-confirm').click()
     expect(page.locator('.pending-label')).to_have_count(1)
