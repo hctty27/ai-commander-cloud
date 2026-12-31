@@ -11,7 +11,12 @@
 
 ## Authorized clients
 
-- Each exact OAuth authorization has its own row, original client name and optional alias, independent expiry and actions. Revoking one selected authorization does not revoke another active authorization from the same client. Existing authorizations and client metadata remain unchanged.
+- Each exact OAuth authorization has its own row, independent expiry and actions. An optional alias replaces the displayed client name; without an alias, the original client name is shown. Revoking one selected authorization does not revoke another active authorization from the same client. Existing authorizations and client metadata remain unchanged.
+
+## Console refinements
+
+- Shared spaces use a compact responsive selection and action layout that keeps membership, ownership, device sharing and revocation cues visible.
+- Connector setup command and MCP URL copy fields have consistent glass styling, retain exact clipboard text, and support desktop and touch layouts.
 
 ## Deployment
 

@@ -831,10 +831,7 @@ function groupGo(id: string) {
             v-if="d.kind === 'revoke-client' || d.kind === 'extend' || d.kind === 'client-alias'"
             class="muted"
           >
-            {{ d.client.name
-            }}{{
-              d.family?.alias ? t(' (' + d.family.alias + ')', '（' + d.family.alias + '）') : ''
-            }}
+            {{ d.family?.alias || d.client.name }}
           </p>
           <div v-if="d.kind === 'extend'" class="dialog-field">
             <span class="dialog-label">{{ t('Extend authorization by', '延长授权') }}</span>

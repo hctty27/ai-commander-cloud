@@ -34,12 +34,23 @@ def exercise(req, peer_req, rpc, owner, foreign, ah, bh, issuer, ca, gateway,
         assert not result.get('isError', False)
         return {row['id']: row for row in json.loads(result['content'][0]['text'])}
     def assert_same(expected, hosts, shared_device=None):
-        for ingress, local in ((req, hosts[0]), (peer_req, hosts[1])):
+        # v0.5.5 publishes exact authenticated update observations, including
+        # known/no-offer, from the ready device holder to both ingress nodes.
+        # Wait for the independently stamped route metadata, but do not infer
+        # capability from the version or accept a stale/unknown observation.
+        assert set(expected) == hosts[0] | hosts[1] and not hosts[0] & hosts[1]
+        def updates_ready(ingress):
+            rows = table(ingress, ah)
+            return all(rows.get(device, {}).get('update_status_available') is True for device in expected)
+        until(lambda: all(updates_ready(ingress) for ingress in (req, peer_req)))
+        updates = []
+        for ingress in (req, peer_req):
             rows = table(ingress, ah)
             actual = {device: rows.get(device, {}).get('release_version') for device in expected}
             assert actual == expected, (actual, expected)
             assert all(rows[device]['status'] == 'online' for device in expected)
-            assert all(rows[device]['update_status_available'] == (device in local) for device in expected)
+            assert all(rows[device]['update_status_available'] is True for device in expected)
+            updates.append({device:(rows[device].get('update'),rows[device].get('manual_update_version')) for device in expected})
             result = rpc(ingress, owner, 'list_devices', {})
             assert not result.get('isError', False)
             devices = {row['id']: row for row in json.loads(result['content'][0]['text'])}
@@ -51,6 +62,7 @@ def exercise(req, peer_req, rpc, owner, foreign, ah, bh, issuer, ca, gateway,
                 assert foreign_rows[shared_device]['ownership'] == 'shared'
                 assert foreign_rows[shared_device]['app_version'] == expected[shared_device]
                 assert 'group_id' not in foreign_rows[shared_device]
+        assert updates[0] == updates[1], updates
     def stop_agent(device):
         process = agents.pop(device, None)
         if process and process.poll() is None:
@@ -144,7 +156,7 @@ def exercise(req, peer_req, rpc, owner, foreign, ah, bh, issuer, ca, gateway,
             until(lambda: connections(3, 0) and offline(moving))
             for ingress in (req, peer_req):
                 rows = table(ingress, ah)
-                assert all('release_version' not in rows[d] for d in moving)
+                assert all('release_version' not in rows[d] and rows[d]['update_status_available'] is False for d in moving)
                 mcp = {r['id']: r for r in json.loads(rpc(ingress, owner, 'list_devices', {})['content'][0]['text'])}
                 assert all(mcp[d]['app_version'] is None for d in moving)
             check('disconnected signed devices never expose an old current version on either node', True)

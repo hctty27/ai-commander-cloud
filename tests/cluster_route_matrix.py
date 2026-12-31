@@ -128,7 +128,6 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     old=status_source('status');other=status_dest('status')
                     assert old['connections']==1 and other['connections']==0,(old,other)
                     idle=busy=None
-                    release_gate=None
                     # Force deterministic source for both persistent TLS sockets,
                     # then restore peer readiness before starting the drain.
                     if persistent_ingress:
@@ -142,14 +141,20 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         # Admit a native write once, with enough real running time
                         # to overlap begin/handoff. This file is fixture-owned.
                         token='planned-'+secrets.token_hex(10)
-                        release_gate=root/(token+'.release')
                         started_gate=root/(token+'.started')
-                        command='printf started > '+shlex.quote(str(started_gate))+'; while [ ! -f '+shlex.quote(str(release_gate))+' ]; do sleep 0.05; done; printf "%s\\n" '+shlex.quote(token)+' >> '+shlex.quote(str(roll_path))+' && printf %s '+shlex.quote(token)
+                        command='printf started > '+shlex.quote(str(started_gate))+'; sleep 8; printf "%s\\n" '+shlex.quote(token)+' >> '+shlex.quote(str(roll_path))+' && printf %s '+shlex.quote(token)
                         send_rpc(busy,sibling,'start_process',{'deviceId':device,'command':command,'timeout_ms':15000},712)
                         until=time.monotonic()+6
                         while time.monotonic()<until and (not started_gate.exists() or started_gate.read_text()!='started'):time.sleep(.03)
-                        assert started_gate.exists() and started_gate.read_text()=='started','native write did not start before drain'
-                        started_at=time.monotonic()
+                        if not started_gate.exists() or started_gate.read_text()!='started':
+                            # Capture actual synthetic tool response instead of
+                            # concealing policy or transport refusals in a timer.
+                            try:
+                                busy.sock.settimeout(1)
+                                diagnostic=recv_rpc(busy,712)
+                            except (OSError,AssertionError,http.client.HTTPException) as error:
+                                diagnostic=repr(error)
+                            raise AssertionError(('native write did not start before drain',diagnostic,status_source('status'),status_dest('status'),gateway.statuses(),agent.poll()))
                         assert status_source('status')['calls']>0,'in-flight write was not admitted before drain'
                     try:
                         check(f'{label}: begin planned drain',status_source('begin',other['node'])['ok'])
@@ -163,10 +168,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         check(f'{label}: permit exact idle handoff',status_source('handoff',other['node'])['ok'])
                         if persistent_ingress:
                             assert status_source('status')['calls']>0,'write did not overlap drain'
-                            # Exceed the 500 ms deferred threshold even on a
-                            # fast gateway; only the native command is gated.
-                            time.sleep(max(0,started_at+.75-time.monotonic()))
-                            release_gate.write_text('release\n')
+                            # Eight seconds of actual native execution exceed
+                            # the 500 ms deferred response threshold. No shell
+                            # loop or unsupported native policy bypass is used.
                             accepted=recv_rpc(busy,712)
                             cid=accepted.get('structuredContent',{}).get('call_id')
                             assert cid,'accepted long write should retain an exact deferred result'
@@ -205,7 +209,6 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                                         assert denied.get('isError',False) and expected_marker not in json.dumps(denied),denied
                             check(f'{label}: original deferred result exact ID survives replacement across ingress and remains family isolated',True)
                     finally:
-                        if release_gate and not release_gate.exists(): release_gate.write_text('release\n')
                         if idle:idle.close()
                         if busy:busy.close()
                 # Also cancel a real drain before any handoff is admitted.

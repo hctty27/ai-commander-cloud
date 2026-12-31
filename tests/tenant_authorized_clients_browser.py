@@ -97,7 +97,7 @@ def authorize(page,req,issuer,resource,client,alias=""):
     expect(page.locator('#app')).to_be_visible()
     return body['refresh_token']
 def display_name(name,alias,locale):
-    return name+('（'+alias+'）' if locale.startswith('zh') else ' ('+alias+')') if alias else name
+    return alias or name
 def expected_names(page,names):
     page.locator('[data-console-nav=clients]').click()
     card=page.locator('#authorized-clients')
@@ -118,7 +118,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
         second_shared=authorize(pb,req,issuer,resource,shared)
     ca=expected_names(pa,[display_name(shared_name,first_alias,locale_a),own_name]);cb=expected_names(pb,[shared_name])
     assert own_name not in cb.inner_text()
-    row=ca.locator('.client-row').filter(has_text=shared_name)
+    row=ca.locator('.client-row').filter(has=pa.locator('.client-name').filter(has_text=re.compile('^(?:'+re.escape(first_alias)+'|Synthetic renamed client <still literal>|'+re.escape(shared_name)+')$')))
     assert row.count()==1
     assert row.locator('summary').count()==0
     expect(row.locator('.client-id')).to_have_count(0)
@@ -126,6 +126,8 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert row.locator('a').count()==0
     expect(row.locator('[data-client-alias]')).to_have_text(display_name(shared_name,first_alias,locale_a))
     expect(cb.locator('[data-client-alias]')).to_have_text(shared_name)
+    expect(row.locator('.client-original-name')).to_have_count(0)
+    assert shared_name not in row.inner_text()
     assert first_alias not in cb.inner_text()
     # User-visible editor uses the actual scoped API and preserves identity,
     # exact expiry snapshot and the independent second-account grant.
@@ -151,6 +153,7 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     assert response.status==200 and response.json()=={'renamed':True}
     assert response.request.post_data_json=={**payload,'alias':None}
     expect(row.locator('[data-client-alias]')).to_have_text(shared_name)
+    expect(row.locator('.client-original-name')).to_have_count(0)
     check('actual consent optional alias and scoped browser editor restore declared name without changing OAuth identity or other account',True)
     check('actual browser account-specific grant list, declared names and exact callback identity',True)
     row.locator('.client-actions-trigger').click();row.locator('.client-revoke').click()
@@ -191,8 +194,10 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
         other_credential=authorize(pb,req,issuer,resource,duplicate,alias='Duplicate alias')
         ca=expected_names(pa,[own_name]+[display_name(duplicate_name,'Duplicate alias',locale_a)]*3)
         cb=expected_names(pb,[shared_name,display_name(duplicate_name,'Duplicate alias',locale_b)])
-        rows=ca.locator('.client-row').filter(has_text=duplicate_name);expect(rows).to_have_count(3)
+        rows=ca.locator('.client-row').filter(has=pa.locator('.client-name').filter(has_text=re.compile(r'^(Duplicate alias|Edited one)$')));expect(rows).to_have_count(3)
         assert ca.locator('.client-instance-count').count()==0 and rows.locator('.client-brand-mark').count()==3
+        expect(rows.locator('.client-original-name')).to_have_count(0)
+        assert duplicate_name not in ca.inner_text()
         initial=grants(pa);assert len(initial)==3
         def action(row,kind):
             row.locator('.client-actions-trigger').click();row.locator('.client-'+kind).click()
@@ -214,4 +219,11 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
         assert refresh(duplicate,tokens[initial[2]['id']])==400
         assert refresh(duplicate,tokens[initial[0]['id']])==200 and refresh(duplicate,tokens[initial[1]['id']])==200 and refresh(duplicate,other_credential)==200
         pb.reload();expected_names(pb,[shared_name,display_name(duplicate_name,'Duplicate alias',locale_b)])
-        check('actual same-client grants render original name(alias), independent alias/extend/revoke, duplicate labels retain exact family isolation',True)
+        check('actual same-client grants render only alias when set, independent alias/extend/revoke, duplicate labels retain exact family isolation',True)
+        # Keep subsequent cross-tab isolation fixture's intentionally single
+        # grant per account. Revoke only the new disposable fixture families.
+        for page in (pa,pb):
+            for grant in grants(page):
+                response=page.evaluate("""async ({client,grant})=>{const session=await fetch('/admin/session',{cache:'no-store'}).then(r=>r.json());return fetch('/account/clients/revoke-family',{method:'POST',headers:{'Content-Type':'application/json','X-AIC-CSRF':session.csrf},body:JSON.stringify({client_id:client,family_id:grant.id,expected_expires_at:grant.expires_at})}).then(r=>r.status)}""",{'client':duplicate[0],'grant':grant})
+                assert response==200
+            assert not grants(page)

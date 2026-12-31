@@ -1,5 +1,5 @@
 """Actual generated dashboard, exact synthetic account-scoped authorized client HTTP."""
-import json,sys,time,copy,urllib.parse
+import json,sys,time,copy,urllib.parse,re
 from pathlib import Path
 from dashboard_browser_runtime import launch,engines as test_engines
 from playwright.sync_api import sync_playwright,expect
@@ -159,12 +159,15 @@ def check(page,locale,width,engine):
     action(rows.nth(0),'alias-edit');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     page.locator('#client-alias-input').fill('<img src=x onerror=alert(1)>')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
-    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text(A['client_name_unverified']+('（<img src=x onerror=alert(1)>）' if zh else ' (<img src=x onerror=alert(1)>)'))
+    expect(rows.nth(0).locator('[data-client-alias]')).to_have_text('<img src=x onerror=alert(1)>')
+    assert A['client_name_unverified'] not in rows.nth(0).inner_text()
+    expect(rows.nth(0).locator('.client-original-name')).to_have_count(0)
     assert rows.nth(0).locator('img,script').count()==0
     layout()
     action(rows.nth(0),'alias-edit');page.locator('#client-alias-input').fill('')
     act(page.locator('#device-action-confirm'));expect(dialog).to_be_hidden()
     expect(rows.nth(0).locator('[data-client-alias]')).to_have_text(A['client_name_unverified'])
+    expect(rows.nth(0).locator('.client-original-name')).to_have_count(0)
     assert len([r for r in state['calls'] if r[0]=='/account/clients/alias'])==2
     action(rows.nth(0),'extend');dialog=page.get_by_role('dialog');expect(dialog).to_be_visible()
     def select_days(value):
@@ -255,16 +258,18 @@ def independent_rows(page,locale,width):
     zh=locale=='zh-CN';state=fixture(page);row=state['rows']['A'][0]
     row['grant_families']=[{**row['grant_families'][0],'id':letter*43+'=','alias':'Same alias'} for letter in 'ABC']
     page.goto(ORIGIN+'/');page.locator('[data-console-nav=clients]').click()
-    card=page.locator('#authorized-clients');rows=card.locator('.client-row').filter(has_text=A['client_name_unverified'])
+    card=page.locator('#authorized-clients');rows=card.locator('.client-row').filter(has=page.locator('.client-name').filter(has_text=re.compile(r'^(Same alias|Edited only A)$')))
     expect(rows).to_have_count(3)
-    label=A['client_name_unverified']+('（Same alias）' if zh else ' (Same alias)')
+    label='Same alias'
     expect(rows.locator('.client-name')).to_have_text([label]*3)
+    expect(rows.locator('.client-original-name')).to_have_count(0)
+    assert A['client_name_unverified'] not in card.inner_text()
     assert card.locator('.client-instance-count').count()==0 and rows.locator('.client-brand-mark').count()==3
     def act(locator):return locator.tap() if width<400 else locator.click()
     def action(index,name):
         act(rows.nth(index).locator('.client-actions-trigger'));item=rows.nth(index).locator('.client-'+name);expect(item).to_be_visible();act(item)
     action(0,'alias-edit');page.locator('#client-alias-input').fill('Edited only A');act(page.locator('#device-action-confirm'))
-    expect(rows.locator('.client-name')).to_have_text([A['client_name_unverified']+('（Edited only A）' if zh else ' (Edited only A)'),label,label])
+    expect(rows.locator('.client-name')).to_have_text(['Edited only A',label,label])
     action(1,'extend');act(page.locator('#client-extension-days'));act(page.locator('[role=menuitemradio][data-value="7"]'));act(page.locator('#device-action-confirm'))
     expect(page.get_by_role('dialog')).to_be_hidden()
     assert row['grant_families'][1]['expires_at']>row['grant_families'][2]['expires_at']

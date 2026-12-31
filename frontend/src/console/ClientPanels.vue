@@ -40,8 +40,7 @@ const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
               <strong
                 class="client-name client-family-name"
                 :data-client-alias="f.alias !== undefined ? '' : undefined"
-                >{{ name(c.name)
-                }}{{ f.alias ? s.t(' (' + f.alias + ')', '（' + f.alias + '）') : '' }}</strong
+                >{{ f.alias || name(c.name) }}</strong
               >
             </div>
           </div>

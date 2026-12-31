@@ -113,7 +113,7 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
         ></textarea>
         <div v-if="current.command" class="guide-command">
           <span class="guide-command-label">{{ t('Manual setup') }}</span>
-          <div class="guide-command-box">
+          <div class="guide-command-box connector-copy-field">
             <pre>{{ current.command }}</pre>
             <button
               id="copy-client-command"
@@ -149,7 +149,7 @@ watch([selected, () => props.endpoint, () => props.locale], () => {
         >{{ t('Official client documentation') }} <Icon name="external" :size="15"
       /></a>
       <label for="endpoint">{{ t('MCP server URL') }}</label>
-      <div class="endpoint-field">
+      <div class="endpoint-field connector-copy-field">
         <textarea
           id="endpoint"
           rows="2"
