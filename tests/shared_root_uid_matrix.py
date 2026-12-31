@@ -22,8 +22,12 @@ parent=pathlib.Path(sys.argv[1])
 uid=int(sys.argv[2]); binary=pathlib.Path(sys.argv[3]); action=sys.argv[4]; args=sys.argv[5:]
 assert os.geteuid()==0 and parent.is_absolute() and parent.name.startswith("aic-root-shared-fixture-")
 assert parent.resolve()==parent and stat.S_ISDIR(parent.lstat().st_mode) and parent.lstat().st_uid==uid
-run=pathlib.Path("/run"); assert run.resolve()==run and run.lstat().st_uid==0 and run.lstat().st_mode&0o022==0
-root=run/parent.name; artifact=root/"artifact-agent"; exe=root/"installed"/"agent"
+base=pathlib.Path("/root")
+for ancestor in (base,base.parent):
+    st=ancestor.lstat()
+    assert ancestor.resolve()==ancestor and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o022==0
+assert not (os.statvfs(base).f_flag&os.ST_NOEXEC)
+root=base/parent.name; artifact=root/"artifact-agent"; exe=root/"installed"/"agent"
 names=("install","pair","runtime","confirm-one","confirm-two","withdraw")
 def root_metadata():
     st=root.lstat(); assert root.resolve()==root and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0
@@ -125,8 +129,12 @@ parent=pathlib.Path(sys.argv[1]); uid=int(sys.argv[2]); binary=pathlib.Path(sys.
 name=sys.argv[5]; exe=pathlib.Path(sys.argv[6]); args=sys.argv[7:]
 assert os.geteuid()==0 and parent.is_absolute() and parent.name.startswith("aic-root-shared-fixture-")
 assert parent.resolve()==parent and stat.S_ISDIR(parent.lstat().st_mode) and parent.lstat().st_uid==uid
-run=pathlib.Path("/run");assert run.resolve()==run and run.lstat().st_uid==0 and run.lstat().st_mode&0o022==0
-root=run/parent.name;st=root.lstat()
+base=pathlib.Path("/root")
+for ancestor in (base,base.parent):
+    st=ancestor.lstat()
+    assert ancestor.resolve()==ancestor and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o022==0
+assert not (os.statvfs(base).f_flag&os.ST_NOEXEC)
+root=base/parent.name;st=root.lstat()
 assert root.resolve()==root and stat.S_ISDIR(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0
 marker=root/".fixture-owner"; m=marker.lstat()
 assert marker.resolve()==marker and stat.S_ISREG(m.st_mode) and m.st_uid==0 and m.st_mode&0o077==0
@@ -190,8 +198,11 @@ def install_failure(returncode, captured):
         lines = re.findall(r'File "<string>", line ([0-9]+)', raw)
         kind = 'launcher_assertion_line_' + lines[-1] if lines and int(lines[-1]) <= len(ROOT_LAUNCH.splitlines()) else 'launcher_assertion'
     # A mount can be noexec without exposing a filesystem path or contents.
-    noexec = bool(os.statvfs('/run').f_flag & os.ST_NOEXEC)
-    return f'actual UID0 installation refused (code={returncode}, class={kind}, run_noexec={noexec})'
+    try:
+        noexec = bool(os.statvfs('/root').f_flag & os.ST_NOEXEC)
+    except OSError:
+        noexec = None
+    return f'actual UID0 installation refused (code={returncode}, class={kind}, fixture_base_noexec={noexec})'
 
 
 def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
@@ -302,9 +313,11 @@ def execute(req, issuer, ca, A, Acsrf, B, Bcsrf, owner, owner_sibling,
 
     with tempfile.TemporaryDirectory(prefix='aic-root-shared-fixture-', dir=runner) as td:
         parent = pathlib.Path(td).resolve()
-        # The real root installer refuses ordinary-writable ancestors. /run
-        # is a trusted volatile root-owned parent on the disposable runner.
-        root = pathlib.Path('/run') / parent.name
+        # The actual root installer refuses ordinary-writable ancestors.
+        # The disposable runner may mount /run noexec. Use a random private
+        # directory below its root home; the privileged helper independently
+        # verifies root-owned canonical ancestors and an executable mount.
+        root = pathlib.Path('/root') / parent.name
         artifact = root / 'artifact-agent'
         prefix = root / 'installed'
         exe = prefix / 'agent'

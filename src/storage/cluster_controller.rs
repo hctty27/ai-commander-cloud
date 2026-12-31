@@ -8,7 +8,10 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use std::{
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -20,6 +23,9 @@ pub(crate) struct Controller {
     // renewal request is earlier than the database-side update. The SQL
     // registry remains authoritative for all cross-node ownership decisions.
     expires: Mutex<Option<Instant>>,
+    // Local sealing precedes the durable registry transaction. Only a
+    // confirmed stopped row may terminate the node heartbeat normally.
+    durably_stopped: AtomicBool,
     transitions: tokio::sync::Mutex<()>,
 }
 
@@ -30,6 +36,7 @@ impl Controller {
             registry,
             gate: Gate::new(),
             expires: Mutex::new(None),
+            durably_stopped: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
         })
     }
@@ -125,8 +132,14 @@ impl Controller {
         }
     }
 
-    pub(crate) async fn heartbeat(&self) -> Result<()> {
+    // False is normal termination after a successful durable stop, not a
+    // failed renewal. A locally sealed but still live incarnation must keep
+    // renewing until its separate final registry transaction succeeds.
+    pub(crate) async fn heartbeat(&self) -> Result<bool> {
         let _transition = self.transitions.lock().await;
+        if self.durably_stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         ensure!(
             matches!(
                 self.gate.snapshot().phase,
@@ -134,7 +147,8 @@ impl Controller {
             ),
             "node not accepting heartbeats"
         );
-        self.renew_locked().await
+        self.renew_locked().await?;
+        Ok(true)
     }
 
     pub(crate) async fn begin_drain(&self, peer: Uuid) -> Result<bool> {
@@ -204,6 +218,7 @@ impl Controller {
         let stopped = self.registry.call(|r| r.finish_drain()).await?;
         if stopped {
             *self.expires.lock().unwrap() = None;
+            self.durably_stopped.store(true, Ordering::Release);
         }
         Ok(stopped)
     }
@@ -233,11 +248,27 @@ pub(super) fn exercise(config: &PostgresConfig) -> Result<()> {
             drop(running);
             assert!(!a.finish_drain(b.node()).await?);
             drop(continuation);
+            assert!(a.gate.try_seal());
+            // Local sealing alone is not durable stop evidence.
+            assert!(a.heartbeat().await?);
             assert!(a.finish_drain(b.node()).await?);
+            assert_eq!(a.snapshot().phase, Phase::Sealed);
+            assert!(!a.actor().call(|r| r.heartbeat()).await?);
+            assert!(!a.heartbeat().await?);
             assert_eq!(a.snapshot().phase, Phase::Sealed);
             assert!(a.admit(Work::Call).is_none());
             assert!(b.ready());
             assert!(b.heartbeat().await.is_ok());
+            // An unexpected durable stop (no successful local finish ACK)
+            // must still be reported as a real heartbeat fault.
+            let c = Controller::open(config.clone()).await?;
+            c.activate().await?;
+            assert!(c.begin_drain(b.node()).await?);
+            assert!(c.gate.try_seal());
+            assert!(c.actor().call(|r| r.finish_drain()).await?);
+            assert!(c.heartbeat().await.is_err());
+            assert_eq!(c.snapshot().phase, Phase::Faulted);
+            assert!(c.admit(Work::Call).is_none());
             Ok(())
         })
 }

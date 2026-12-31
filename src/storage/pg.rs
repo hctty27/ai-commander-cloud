@@ -3,12 +3,13 @@
 use anyhow::{Context, Result, ensure};
 use bytes::BytesMut;
 use postgres::{
-    Client, Config, NoTls,
+    Client, Config, NoTls, Statement,
     config::SslMode,
     types::{IsNull, ToSql, Type, to_sql_checked},
 };
 use rusqlite::types::Value;
 use std::{
+    collections::HashMap,
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -190,7 +191,73 @@ pub(super) fn redact_error(e: anyhow::Error) -> anyhow::Error {
         e
     }
 }
-type Job = Box<dyn FnOnce(&mut Client) + Send>;
+// Per-connection SQL preparation only. The hot shared HTTP fences repeatedly
+// execute these exact static, parameterized reads. Never cache rows, grant
+// decisions, transactions, or bound values; each invocation still locks and
+// reads the current database snapshot. Limit retention independently of load.
+const MAX_PREPARED_FENCE_QUERIES: usize = 32;
+struct PreparedFences {
+    enabled: bool,
+    statements: HashMap<String, Statement>,
+}
+impl PreparedFences {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            statements: HashMap::new(),
+        }
+    }
+    fn eligible(sql: &str) -> bool {
+        // The only unfenced lookups here are the tenant migration identity and
+        // dynamic client record, which are also read afresh for every check.
+        let sql = sql.trim_start();
+        (sql.starts_with("SELECT ") || sql.starts_with("WITH "))
+            && (sql.contains("FOR SHARE")
+                || matches!(
+                    sql,
+                    "SELECT m.legacy_account,m.config_digest,m.phase,m.version,m.old_identity,i.identity FROM tenant_auth_migration m JOIN auth_identity i ON i.id=1 WHERE m.id=1"
+                        | "SELECT record_json FROM auth_clients WHERE id=$1"
+                ))
+    }
+    fn batch(&mut self, sql: &str) {
+        // The runtime transactions do not alter schema/query resolution.
+        // Clear plans before every other batch, including startup migrations.
+        if !matches!(
+            sql,
+            "BEGIN ISOLATION LEVEL READ COMMITTED"
+                | "BEGIN ISOLATION LEVEL SERIALIZABLE"
+                | "COMMIT"
+                | "ROLLBACK"
+        ) {
+            self.statements.clear();
+        }
+    }
+    fn query(
+        &mut self,
+        c: &mut Client,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<postgres::Row>> {
+        if !self.enabled || !Self::eligible(sql) {
+            return Ok(c.query(sql, params)?);
+        }
+        if !self.statements.contains_key(sql) {
+            if self.statements.len() >= MAX_PREPARED_FENCE_QUERIES {
+                self.statements.clear();
+            }
+            self.statements.insert(sql.to_owned(), c.prepare(sql)?);
+        }
+        let result = c.query(&self.statements[sql], params);
+        // Never retry an authorization check or a transaction on error.
+        // Dropping this statement allows a later, independent call to prepare
+        // a fresh plan if a migration or connection error invalidated it.
+        if result.is_err() {
+            self.statements.remove(sql);
+        }
+        Ok(result?)
+    }
+}
+type Job = Box<dyn FnOnce(&mut Client, &mut PreparedFences) + Send>;
 pub(crate) struct Connection {
     shared_cluster: bool,
     tasks: Option<mpsc::Sender<Job>>,
@@ -213,7 +280,7 @@ impl Connection {
                 Ok(c)
             })();
             match result{
-                Ok(mut c)=>{if init.send(Ok(())).is_ok(){for job in rx {job(&mut c);}}},
+                Ok(mut c)=>{if init.send(Ok(())).is_ok(){let mut prepared=PreparedFences::new(shared_cluster && matches!(schema, Schema::Auth));for job in rx {job(&mut c, &mut prepared);}}},
                 Err(e)=>{let _=init.send(Err(redact_error(e)));}
             }
         })?;
@@ -231,14 +298,14 @@ impl Connection {
     }
     fn call<T: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Client) -> Result<T> + Send + 'static,
+        job: impl FnOnce(&mut Client, &mut PreparedFences) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tasks
             .as_ref()
             .context("PostgreSQL connection closed")?
-            .send(Box::new(move |c| {
-                let _ = tx.send(job(c).map_err(redact_error));
+            .send(Box::new(move |c, prepared| {
+                let _ = tx.send(job(c, prepared).map_err(redact_error));
             }))
             .map_err(|_| anyhow::anyhow!("PostgreSQL connection stopped"))?;
         rx.recv()
@@ -246,11 +313,14 @@ impl Connection {
     }
     pub(super) fn batch(&self, sql: &str) -> Result<()> {
         let sql = sql.to_owned();
-        self.call(move |c| Ok(c.batch_execute(&sql)?))
+        self.call(move |c, prepared| {
+            prepared.batch(&sql);
+            Ok(c.batch_execute(&sql)?)
+        })
     }
     pub(super) fn execute(&self, sql: &str, values: Vec<Value>) -> Result<usize> {
         let sql = sql.to_owned();
-        self.call(move |c| {
+        self.call(move |c, _prepared| {
             let params: Vec<_> = values.into_iter().map(Param).collect();
             let params: Vec<&(dyn ToSql + Sync)> = params.iter().map(|v| v as _).collect();
             Ok(c.execute(&sql, &params)?.try_into()?)
@@ -258,10 +328,14 @@ impl Connection {
     }
     pub(super) fn query(&self, sql: &str, values: Vec<Value>) -> Result<Vec<Vec<Value>>> {
         let sql = sql.to_owned();
-        self.call(move |c| {
+        self.call(move |c, prepared| {
             let params: Vec<_> = values.into_iter().map(Param).collect();
             let params: Vec<&(dyn ToSql + Sync)> = params.iter().map(|v| v as _).collect();
-            c.query(&sql, &params)?.iter().map(row_values).collect()
+            prepared
+                .query(c, &sql, &params)?
+                .iter()
+                .map(row_values)
+                .collect()
         })
     }
 }
@@ -337,4 +411,51 @@ pub(super) fn row_values(r: &postgres::Row) -> Result<Vec<Value>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn exercise_prepared_fences(config: &PostgresConfig) -> Result<()> {
+    // This is a connection-local temporary table in the disposable PostgreSQL
+    // fixture; no application schema or durable records are modified.
+    let mut c = config.connect()?;
+    c.batch_execute("CREATE TEMP TABLE prepared_fence_probe (id BIGINT PRIMARY KEY, live BOOLEAN NOT NULL); INSERT INTO prepared_fence_probe VALUES (1,TRUE),(2,TRUE)")?;
+    let mut prepared = PreparedFences::new(true);
+    const FENCE: &str = "SELECT id FROM prepared_fence_probe WHERE id=$1 AND live FOR SHARE";
+    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")?;
+    assert_eq!(
+        prepared.query(&mut c, FENCE, &[&1i64])?[0].get::<_, i64>(0),
+        1
+    );
+    assert_eq!(prepared.statements.len(), 1);
+    assert_eq!(
+        prepared.query(&mut c, FENCE, &[&2i64])?[0].get::<_, i64>(0),
+        2
+    );
+    c.batch_execute("COMMIT")?;
+    c.execute(
+        "UPDATE prepared_fence_probe SET live=FALSE WHERE id=$1",
+        &[&1i64],
+    )?;
+    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")?;
+    // The exact same statement and former identity must see revocation.
+    assert!(prepared.query(&mut c, FENCE, &[&1i64])?.is_empty());
+    assert_eq!(
+        prepared.query(&mut c, FENCE, &[&2i64])?[0].get::<_, i64>(0),
+        2
+    );
+    assert_eq!(prepared.statements.len(), 1);
+    c.batch_execute("COMMIT")?;
+    for i in 0..MAX_PREPARED_FENCE_QUERIES * 2 {
+        let sql = format!("{FENCE} /* disposable shape {i} */");
+        assert!(prepared.query(&mut c, &sql, &[&1i64])?.is_empty());
+        assert!(prepared.statements.len() <= MAX_PREPARED_FENCE_QUERIES);
+    }
+    prepared.batch("ALTER TABLE prepared_fence_probe ADD COLUMN extra BIGINT");
+    assert!(prepared.statements.is_empty());
+    // No silent retry or stale success even when preparation itself succeeds
+    // but the current execution fails.
+    let failing = "SELECT id FROM prepared_fence_probe WHERE id=CAST($1 AS BIGINT) / CAST($2 AS BIGINT) AND live FOR SHARE";
+    assert!(prepared.query(&mut c, failing, &[&1i64, &0i64]).is_err());
+    assert!(!prepared.statements.contains_key(failing));
+    Ok(())
 }
