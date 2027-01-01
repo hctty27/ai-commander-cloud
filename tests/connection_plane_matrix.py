@@ -106,6 +106,21 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             pair.communicate(timeout=20);assert pair.returncode==0
             before=(prefix/'os-user-pair.json').read_bytes()
             device=json.loads(before)['device_id'];uuid.UUID(device)
+            # Follow the installer sequence on both signed and development Agents.
+            # Verify must prove the pending grant without activating the device.
+            def assert_dormant():
+                query=("SELECT b.wire_pending, (SELECT count(*) FROM aic_cluster.device_routes r WHERE r.device_id=b.device_id) "
+                       "FROM aic_relay.device_bindings b JOIN aic_relay.devices d ON d.id=b.device_id "
+                       f"WHERE b.device_id='{device}' AND d.revoked=0")
+                state=subprocess.check_output(['docker','exec',pg,'psql','-XAt','-U','aic_ci','-d',database,'-c',query],text=True,timeout=5)
+                assert state.strip()=='1|0', 'expected pending binding and no route'
+                status,rows,_=request('/devices',headers=headers)
+                assert status==200 and any(r['id']==device and r['status']=='offline' for r in rows)
+                assert (prefix/'os-user-pair.json').read_bytes()==before
+            assert_dormant()
+            verified=native_ctl(prefix,'--verify-os-user',b'Dormant grant verified.')
+            assert_dormant()
+            check('native Verify succeeds without activation, route or receipt change',verified)
             native=subprocess.Popen([str(exe),'remote','--resume-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             processes.append(native)
             deadline=time.monotonic()+20
