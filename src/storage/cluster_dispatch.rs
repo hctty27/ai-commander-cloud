@@ -164,16 +164,20 @@ fn reserve_quota(
     period: crate::usage::Period,
 ) -> Result<bool> {
     ensure!(period.start < period.end, "invalid quota period");
-    let max = tx
-        .query_opt(
-            "SELECT monthly_limit FROM aic_relay.account_usage_limits WHERE account_id=$1",
-            &[&account],
-        )
-        .map_err(|e| redact_error(e.into()))?
-        .map(|r| r.get::<_, i64>(0))
-        .unwrap_or(crate::usage::DEFAULT_MONTHLY_LIMIT);
-    ensure!(max >= 0, "invalid monthly allowance");
-    let max = if max == 0 { i64::MAX } else { max };
+    tx.query_one(
+        "SELECT account_id FROM aic_relay.tenant_owners WHERE account_id=$1 FOR SHARE",
+        &[&account],
+    )
+    .map_err(|e| redact_error(e.into()))?;
+    let row=tx.query_one("SELECT CASE WHEN c.active=0 THEN COALESCE(l.monthly_limit,10000) WHEN m.plan='pro' AND m.expires_at>floor(extract(epoch from clock_timestamp())) THEN 0 WHEN m.revision IS NOT NULL THEN c.free_monthly_limit ELSE COALESCE(l.monthly_limit,c.free_monthly_limit) END, CASE WHEN c.active=1 THEN COALESCE(b.bonus_calls,0) ELSE 0 END FROM aic_relay.membership_config c LEFT JOIN aic_relay.account_membership m ON m.account_id=$1 LEFT JOIN aic_relay.account_usage_limits l ON l.account_id=$1 LEFT JOIN aic_relay.account_usage_bonuses b ON b.account_id=$1 AND b.period_start=$2 WHERE c.id=1", &[&account,&period.start]).map_err(|e|redact_error(e.into()))?;
+    let base: i64 = row.get(0);
+    let bonus: i64 = row.get(1);
+    ensure!(base >= 0 && bonus >= 0, "invalid monthly allowance");
+    let max = if base == 0 {
+        i64::MAX
+    } else {
+        base.checked_add(bonus).context("allowance overflow")?
+    };
     tx.execute(
         "INSERT INTO aic_relay.account_usage_periods(account_id,period_start,period_end,used,reserved)
         VALUES($1,$2,$3,0,0) ON CONFLICT(account_id,period_start) DO NOTHING",

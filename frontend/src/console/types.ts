@@ -44,6 +44,12 @@ export type Client = {
   previous: string | null
   next: string | null
 }
+export type Membership = {
+  effectivePlan: 'free' | 'pro'
+  expires: string | null
+  freeLimit: number
+  price: string | null
+}
 export type Snapshot = {
   devices: Device[]
   groups: Group[]
@@ -57,6 +63,7 @@ export type Snapshot = {
     reset: string
     start: string
     history: { start: string; used: number }[]
+    membership: Membership | null
   }
   account: {
     email: string

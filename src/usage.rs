@@ -31,7 +31,10 @@ impl std::fmt::Display for Exhausted {
     }
 }
 impl std::error::Error for Exhausted {}
-pub(crate) const SCHEMA: &str = include_str!("storage/sql/account_usage.sql");
+pub(crate) const SCHEMA: &str = concat!(
+    include_str!("storage/sql/account_usage.sql"),
+    include_str!("storage/sql/membership.sql")
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Period {
     pub start: i64,
@@ -105,21 +108,52 @@ pub(crate) struct Usage {
     /// usage endpoint (the bare current-period read leaves it empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryPeriod>,
+    pub membership: crate::membership::State,
 }
-fn limit(conn: &Connection, account: AccountId) -> Result<Option<i64>> {
-    let n = conn
-        .query_row(
+fn limit(
+    conn: &Connection,
+    account: AccountId,
+    p: Period,
+    now: i64,
+) -> Result<(Option<i64>, crate::membership::State)> {
+    crate::membership::lock_account(conn, account, false)?;
+    let membership = crate::membership::state(conn, account, now)?;
+    if membership.device_memory {
+        return Ok((None, membership));
+    }
+    let base = if membership.active {
+        membership.free_monthly_limit
+    } else {
+        DEFAULT_MONTHLY_LIMIT
+    };
+    let n = if membership.active && membership.revision > 0 {
+        base
+    } else {
+        conn.query_row(
             "SELECT monthly_limit FROM account_usage_limits WHERE account_id=?1",
             [account.db()],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
-        .unwrap_or(DEFAULT_MONTHLY_LIMIT);
+        .unwrap_or(base)
+    };
     ensure!(n >= 0, "invalid monthly allowance");
-    Ok((n != 0).then_some(n))
+    let cap = if n == 0 {
+        None
+    } else {
+        Some(
+            n.checked_add(if membership.active {
+                crate::membership::bonus(conn, account, p)?
+            } else {
+                0
+            })
+            .context("allowance overflow")?,
+        )
+    };
+    Ok((cap, membership))
 }
 pub(crate) fn read(conn: &Connection, account: AccountId, p: Period) -> Result<Usage> {
-    let limit = limit(conn, account)?;
+    let (limit, membership) = limit(conn, account, p, chrono::Utc::now().timestamp())?;
     let (used,reserved)=conn.query_row("SELECT used,reserved FROM account_usage_periods WHERE account_id=?1 AND period_start=?2 AND period_end=?3",params![account.db(),p.start,p.end],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()?.unwrap_or((0,0));
     Ok(Usage {
         period_start: p.start,
@@ -129,6 +163,7 @@ pub(crate) fn read(conn: &Connection, account: AccountId, p: Period) -> Result<U
         limit,
         remaining: limit.map(|n| n.saturating_sub(used).saturating_sub(reserved).max(0)),
         history: Vec::new(),
+        membership,
     })
 }
 /// Used calls for the most recent six periods including the current one.
@@ -168,7 +203,9 @@ pub(crate) fn history(
 /// Caller owns an immediate/serializable transaction. Account/period row
 /// update enforces the cap even when more than one operation is in flight.
 pub(crate) fn reserve(conn: &Connection, account: AccountId, p: Period, id: Uuid) -> Result<bool> {
-    let max = limit(conn, account)?.unwrap_or(i64::MAX);
+    let max = limit(conn, account, p, chrono::Utc::now().timestamp())?
+        .0
+        .unwrap_or(i64::MAX);
     conn.execute("INSERT INTO account_usage_periods(account_id,period_start,period_end,used,reserved) VALUES(?1,?2,?3,0,0) ON CONFLICT(account_id,period_start) DO NOTHING",params![account.db(),p.start,p.end])?;
     let changed=conn.execute("UPDATE account_usage_periods SET reserved=reserved+1 WHERE account_id=?1 AND period_start=?2 AND period_end=?3 AND used<?4 AND reserved<?4-used",params![account.db(),p.start,p.end,max])?;
     if changed == 0 {

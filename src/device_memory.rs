@@ -99,6 +99,7 @@ pub(crate) struct DueProbe {
     pub family: Uuid,
     pub space: Option<Uuid>,
     pub settings_revision: i64,
+    pub membership_revision: i64,
     pub due: i64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,7 +167,9 @@ impl<'a> Store<'a> {
         } else {
             "SELECT enabled,entitled,revision FROM device_memory_settings WHERE account_id=?1"
         };
-        Ok(self
+        let (entitled, _) =
+            crate::membership::memory_state(self.conn, account, chrono::Utc::now().timestamp())?;
+        let mut settings = self
             .conn
             .query_row(sql, [account.db()], |r| {
                 Ok(Settings {
@@ -176,7 +179,11 @@ impl<'a> Store<'a> {
                 })
             })
             .optional()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if let Some(entitled) = entitled {
+            settings.entitled = entitled;
+        }
+        Ok(settings)
     }
 
     /// Browser account setting, never an MCP route and never accepts an
@@ -191,6 +198,9 @@ impl<'a> Store<'a> {
             expected >= 0 && expected < i64::MAX,
             "invalid settings revision"
         );
+        if enabled && !self.settings(account)?.entitled {
+            return Ok(Change::Disabled);
+        }
         if expected == 0
             && self.conn.execute(
                 "INSERT INTO device_memory_settings(account_id,enabled,entitled,revision)
@@ -201,7 +211,7 @@ impl<'a> Store<'a> {
             return Ok(Change::Updated { revision: 1 });
         }
         let n = self.conn.execute(
-            "UPDATE device_memory_settings SET enabled=?2,revision=revision+1 WHERE account_id=?1 AND revision=?3 AND (entitled=1 OR ?2=0)",
+            "UPDATE device_memory_settings SET enabled=?2,revision=revision+1 WHERE account_id=?1 AND revision=?3",
             params![account.db(), i64::from(enabled), expected],
         )?;
         Ok(if n == 1 {
@@ -228,18 +238,6 @@ impl<'a> Store<'a> {
                 Ok((Uuid::parse_str(&r.get::<_, String>(0)?)?, r.get(1)?))
             })?
             .collect()
-    }
-
-    /// Future billing/admin integration calls this server-only operation;
-    /// user/browser/MCP inputs never set entitlement. Fences old claims
-    /// even when a subscription expires and is later restored.
-    #[allow(dead_code)]
-    pub(crate) fn set_entitled(&self, account: AccountId, entitled: bool) -> Result<()> {
-        self.conn.execute("INSERT INTO device_memory_settings(account_id,enabled,entitled,revision) VALUES(?1,0,?2,1)
-         ON CONFLICT(account_id) DO UPDATE SET entitled=excluded.entitled,revision=device_memory_settings.revision+1
-         WHERE device_memory_settings.entitled<>excluded.entitled",
-         params![account.db(),i64::from(entitled)])?;
-        Ok(())
     }
 
     pub(crate) fn has_collection(&self, account: AccountId, device: Uuid) -> Result<bool> {
@@ -539,6 +537,9 @@ impl<'a> Store<'a> {
         if let Some(failure) = self.permit(account, settings, browser)? {
             return Ok(failure);
         }
+        if browser && !self.settings(account)?.entitled && edits.iter().any(|e| e.id.is_none()) {
+            return Ok(Change::Disabled);
+        }
         // Validate all edits before advancing CAS. Callers must use a single
         // transaction; an error rolls back the full batch.
         for id in ids {
@@ -604,11 +605,16 @@ impl<'a> Store<'a> {
     // accounts or note contents. An actual probe must separately validate
     // exact actor and device authority, and claim its current settings epoch.
     pub(crate) fn due(&self, device: Uuid, now: i64) -> Result<Vec<DueProbe>> {
-        let mut q=self.conn.prepare(
-            "SELECT e.account_id,e.id,e.probe_path,e.probe_client,e.probe_family,e.probe_space,s.revision,e.probe_due
-               FROM device_memory_entries e JOIN device_memory_settings s ON s.account_id=e.account_id
+        let expiry_clock = if self.conn.is_postgres() {
+            "floor(extract(epoch from clock_timestamp()))"
+        } else {
+            "?2"
+        };
+        let mut q=self.conn.prepare(&format!(
+            "SELECT e.account_id,e.id,e.probe_path,e.probe_client,e.probe_family,e.probe_space,s.revision,e.probe_due,CASE WHEN c.active=1 THEN m.revision ELSE 0 END
+               FROM device_memory_entries e JOIN device_memory_settings s ON s.account_id=e.account_id CROSS JOIN aic_relay.membership_config c LEFT JOIN aic_relay.account_membership m ON m.account_id=e.account_id
                WHERE e.device_id=?1 AND e.probe_path IS NOT NULL AND e.probe_client IS NOT NULL AND e.probe_family IS NOT NULL AND e.probe_due<=?2
-                 AND s.enabled=1 AND s.entitled=1 ORDER BY e.probe_due,e.account_id,e.id LIMIT 8")?;
+                 AND s.enabled=1 AND ((c.active=0 AND s.entitled=1) OR (c.active=1 AND m.plan='pro' AND m.expires_at>{expiry_clock})) ORDER BY e.probe_due,e.account_id,e.id LIMIT 8"))?;
         q.query_map(params![device.to_string(), now], |r| {
             let path: String = r.get(2)?;
             ensure!(valid_probe_path(&path), "invalid registered path");
@@ -624,12 +630,18 @@ impl<'a> Store<'a> {
                     .map(|s| Uuid::parse_str(&s))
                     .transpose()?,
                 settings_revision: r.get(6)?,
+                membership_revision: r.get(8)?,
                 due: r.get(7)?,
             })
         })?
         .collect()
     }
     pub(crate) fn claim(&self, p: &DueProbe, now: i64) -> Result<Option<Uuid>> {
+        let (active, epoch) = crate::membership::memory_state(self.conn, p.account, now)?;
+        if active == Some(false) || epoch != p.membership_revision {
+            return Ok(None);
+        }
+
         if self
             .permit(p.account, p.settings_revision, false)?
             .is_some()
@@ -651,6 +663,11 @@ impl<'a> Store<'a> {
         observation: Option<Metadata>,
         now: i64,
     ) -> Result<bool> {
+        let (active, epoch) = crate::membership::memory_state(self.conn, p.account, now)?;
+        if active == Some(false) || epoch != p.membership_revision {
+            return Ok(false);
+        }
+
         if self
             .permit(p.account, p.settings_revision, false)?
             .is_some()
@@ -712,12 +729,17 @@ impl<'a> Store<'a> {
         Ok(true)
     }
     pub(crate) fn defer_unavailable(&self, p: &DueProbe, now: i64) -> Result<()> {
+        let (active, epoch) = crate::membership::memory_state(self.conn, p.account, now)?;
+        if active == Some(false) || epoch != p.membership_revision {
+            return Ok(());
+        }
+
         // Rejected grant/route: no device I/O, no memory disclosure. Postpone
         // this exact due record so an offline/revoked entry cannot starve
         // other authorized accounts or paths. No status or content mutation.
         self.conn.execute("UPDATE device_memory_entries SET probe_due=?4,probe_claim=NULL WHERE account_id=?1 AND device_id=?2 AND id=?3 AND probe_due=?5
               AND probe_path=?6 AND probe_client=?7 AND probe_family=?8
-              AND EXISTS(SELECT 1 FROM device_memory_settings s WHERE s.account_id=?1 AND s.enabled=1 AND s.entitled=1 AND s.revision=?9)",
+              AND EXISTS(SELECT 1 FROM device_memory_settings s WHERE s.account_id=?1 AND s.enabled=1 AND s.revision=?9)",
             params![p.account.db(),p.device.to_string(),p.id.to_string(),now+PROBE_INTERVAL,p.due,p.path,p.client,p.family.to_string(),p.settings_revision])?;
         Ok(())
     }
@@ -771,11 +793,17 @@ mod tests {
         db.enable_foreign_keys()?;
         db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
         db.execute_batch(SCHEMA)?;
+        db.execute("ATTACH DATABASE ':memory:' AS aic_relay", [])?;
+        db.execute_batch("CREATE TABLE aic_relay.account_membership(account_id TEXT PRIMARY KEY,plan TEXT,expires_at BIGINT,revision BIGINT); CREATE TABLE aic_relay.membership_config(id BIGINT PRIMARY KEY,active BIGINT); INSERT INTO aic_relay.membership_config VALUES(1,1)")?;
         let account = AccountId::new();
         let other = AccountId::new();
         let device = Uuid::new_v4();
         for a in [account, other] {
             db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [a.db()])?;
+            db.execute(
+                "INSERT INTO aic_relay.account_membership VALUES(?1,'pro',9223372036854775807,1)",
+                [a.db()],
+            )?;
         }
         let store = Store::new(&db);
         store.set_enabled(account, 0, true)?;
@@ -894,11 +922,17 @@ mod tests {
         db.enable_foreign_keys()?;
         db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
         db.execute_batch(SCHEMA)?;
+        db.execute("ATTACH DATABASE ':memory:' AS aic_relay", [])?;
+        db.execute_batch("CREATE TABLE aic_relay.account_membership(account_id TEXT PRIMARY KEY,plan TEXT,expires_at BIGINT,revision BIGINT); CREATE TABLE aic_relay.membership_config(id BIGINT PRIMARY KEY,active BIGINT); INSERT INTO aic_relay.membership_config VALUES(1,1)")?;
         let account = AccountId::new();
         let other = AccountId::new();
         let device = Uuid::new_v4();
         for a in [account, other] {
             db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [a.db()])?;
+            db.execute(
+                "INSERT INTO aic_relay.account_membership VALUES(?1,'pro',9223372036854775807,1)",
+                [a.db()],
+            )?;
         }
         let store = Store::new(&db);
         let now = chrono::Utc::now().timestamp();
@@ -1002,11 +1036,17 @@ mod tests {
         db.enable_foreign_keys()?;
         db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
         db.execute_batch(SCHEMA)?;
+        db.execute("ATTACH DATABASE ':memory:' AS aic_relay", [])?;
+        db.execute_batch("CREATE TABLE aic_relay.account_membership(account_id TEXT PRIMARY KEY,plan TEXT,expires_at BIGINT,revision BIGINT); CREATE TABLE aic_relay.membership_config(id BIGINT PRIMARY KEY,active BIGINT); INSERT INTO aic_relay.membership_config VALUES(1,1)")?;
         let a = AccountId::new();
         let b = AccountId::new();
         let d = Uuid::new_v4();
         for account in [a, b] {
             db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [account.db()])?;
+            db.execute(
+                "INSERT INTO aic_relay.account_membership VALUES(?1,'pro',9223372036854775807,1)",
+                [account.db()],
+            )?;
         }
         let store = Store::new(&db);
         assert!(store.view(a, d, None, 0, false)?.is_none());

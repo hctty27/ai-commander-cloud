@@ -132,6 +132,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     if os.environ.get('AIC_TEST_SHARED_CLUSTER_TRACE')=='1':base['AIC_TEST_SHARED_CLUSTER_TRACE']='1'
     if family_proxy:base['AIC_NAMED_LOOPBACK_PROXY']='1'
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
+    # Operator hash is scoped solely to synthetic fixtures; never production.
+    from operator_console_matrix import PHC as OPERATOR_PHC
+    tenant['AIC_OPERATOR_PASSWORD_HASH']=OPERATOR_PHC
     if os.environ.get('AIC_TEST_HOT_RELOAD')=='1':
         root=pathlib.Path(os.environ['AIC_TEST_COMPONENT_ROOT']).resolve()
         assert root.is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
@@ -460,10 +463,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
+            if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1':
+                cluster_env.update(AIC_ABUSE_CALLS_PER_SECOND='1', AIC_ABUSE_CALL_BURST='4')
             if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
                 fault_dir=td/'forward-faults';fault_dir.mkdir(mode=0o700)
                 cluster_env['AIC_TEST_FORWARD_FAULT_DIR']=str(fault_dir)
@@ -610,6 +615,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 return result
             gateway=None
             try:
+                if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1':
+                    from cluster_abuse_matrix import execute as abuse_execute
+                    abuse_execute(req,peer_req,owner,sibling,foreign,check)
+                    raise SystemExit(0)
+                if not shared_only and not os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1':
+                    from operator_console_matrix import execute as operator_execute
+                    operator_execute(req,issuer,cluster_identities[2]['account_id'],B,foreign,check,peer_req)
                 first_google_registration_matrix('cluster PostgreSQL',client,[cluster_identities[0]['account_id'],cluster_identities[2]['account_id']],peer_req)
                 if gateway_port:
                     if local_copy:from cluster_local_gateway import Gateway
@@ -775,6 +787,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         existing_b,_=exchange(B,shared)
+        from operator_console_matrix import execute as operator_execute
+        operator_execute(req,issuer,introspect(existing_b)['account_id'],B,existing_b,check,exercise_browser=os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1')
         first_google_registration_matrix('SQLite',shared,[introspect(oldA)['account_id'],introspect(existing_b)['account_id']])
         # Remove the temporary B grant created for the exact independent ID
         # check, leaving the historical later fixtures' family counts intact.
@@ -962,6 +976,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         ai,bi=introspect(A2),introspect(Btoken)
         old_ai=introspect(oldA)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        def membership_grant(label,expiry):
+            from membership_fixture import grant
+            # Synthetic verified account IDs, never production.
+            grant((ai if label=='A' else bi)['account_id'],expiry,os.environ.get('AIC_TEST_PG_URL'),relaydb)
         def inspect_privacy_result(cid,marker,backend):
             import uuid,sqlite3
             assert str(uuid.UUID(cid))==cid and re.fullmatch(r'[a-z0-9-]+',marker)
@@ -1086,7 +1104,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 primary,sibling=introspect(Btoken),introspect(same_member_family)
                 assert primary['active'] and sibling['active'] and same_member_family!=Btoken
                 assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,membership_grant=membership_grant)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -1242,6 +1260,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        from operator_console_matrix import PASSWORD as OPERATOR_PASSWORD
+        st,op_session,op_head=req('/operator-api/session',obj={'password':OPERATOR_PASSWORD},headers={'Origin':issuer});assert st==200,(st,op_session)
+        op_cookie=cookie(op_head,'__Host-aic_operator')
+        st,op_audit,_=req('/operator-api/audit',headers={'Cookie':op_cookie});assert st==200
+        check(backend+' operator audit survives migration or restart',{'membership','bonus','plan_config','suspend','account_disabled'}<={r['action'] for r in op_audit['entries']})
+        assert req('/operator-api/logout',obj={},headers={'Cookie':op_cookie,'Origin':issuer,'X-Aic-Operator-Csrf':op_session['csrf']})[0]==204
         if pg_url:first_google_registration_matrix(backend,shared,[ai['account_id'],bi['account_id']])
         exact_family_grants(backend)
         for path in ('/devices','/device-groups','/account/usage','/account/clients','/account/shared-spaces'):
@@ -1311,7 +1335,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 return tuple(row[0] for row in relay_families)+(None,)*(4-len(relay_families))
             A2,Btoken,onlyToken,same_member_family=renew_relay_access()
             oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,renew_access=renew_relay_access)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,renew_access=renew_relay_access,membership_grant=membership_grant)
             (A2,A2refresh),(Btoken,Brefresh),(onlyToken,onlyRefresh)=(tuple(row[:2]) for row in relay_families[:3])
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 

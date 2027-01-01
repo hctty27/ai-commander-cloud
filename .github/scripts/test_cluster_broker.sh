@@ -100,4 +100,8 @@ elif "$release_native"; then
     bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
 else
   AIC_TEST_FORWARD_FAULTS=1 python3 tests/tenant_account_http.py
+  if [ -n "${AIC_TEST_ABUSE_PG_URL:-}" ]; then
+    test "${AIC_TEST_ABUSE_PG_URL##*/}" = aic_cluster_abuse
+    AIC_TEST_ABUSE_ONLY=1 AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_ABUSE_PG_URL" python3 tests/tenant_account_http.py
+  fi
 fi
