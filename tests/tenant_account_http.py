@@ -668,6 +668,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                         connections[index]=new;control_paths[index]=next_socket
                         gateway.admin_state(f'stable{index+1}','ready')
                         return control(next_socket,'status')
+                    # v0.7.1 production already has commercial authority active.
+                    # Exercise the actual new split topology under that same state,
+                    # not merely the staged compatibility default. The dedicated
+                    # fixture database is disposable; no production grants exist.
+                    from membership_fixture import grant
+                    for account_id in (cluster_identities[0]['account_id'],cluster_identities[2]['account_id']):
+                        grant(account_id,int(time.time())+86400,pg_url=cluster_pg)
+                    if connection_count==2 and os.environ.get('AIC_TEST_STANDBY_ONLY')!='1':
+                        from operator_console_matrix import execute as operator_execute
+                        operator_execute(req,issuer,cluster_identities[2]['account_id'],B,foreign,check,peer_req)
+                    check('active Pro unlimited usage is authoritative across both business nodes',
+                          all(worker('/account/usage',headers={'Cookie':cs})[1]['limit'] is None for worker in (req,peer_req) for cs in (A,B)))
                     exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,email,
                              lambda op,target=None:control(a_socket,op,target),
                              lambda op,target=None:control(b_socket,op,target),

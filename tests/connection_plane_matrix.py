@@ -68,7 +68,12 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
         return result
     check('split gateway denies internal endpoints',request('/internal/retained-result/00000000-0000-0000-0000-000000000000/1',obj={})[0]==403)
     check('business listener rejects agent route before handshake',business_a('/agent')[0]==404 and business_b('/agent')[0]==404)
-    check('connection listener refuses business API and public install',all(connection_req(path)[0]==404 for path in ('/','/devices','/install/linux.sh','/.well-known/oauth-authorization-server')))
+    check('connection listener refuses business API and public install',all(connection_req(path)[0]==404 for path in ('/','/product','/operator','/operator-api/session','/devices','/install/linux.sh','/.well-known/oauth-authorization-server')))
+    for worker in (request,business_a,business_b):
+        status,body,_=worker('/product')
+        assert status==200 and 'AI Commander' in body['raw'] and '/product/site.js' in body['raw'] and 'console-root' not in body['raw']
+        assert worker('/')[0]==200 and worker('/product/site.css')[0]==200 and worker('/product/site.js')[0]==200
+    check('public product and legacy console ingress reach business services only',True)
     with tempfile.TemporaryDirectory(prefix='aic-plane-native-') as td:
         root=pathlib.Path(td);root.chmod(0o700)
         processes=[]
@@ -382,6 +387,27 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 initial=memory(owner)
                 rpc(owner,'update_device_memory',{'deviceId':device,'settings_revision':initial['settings']['revision'],'revision':initial['revision'],'entries':[{'title':'split-plane note','content':'owner memory survives split'}]})
                 check('member device memory stays independent before release',memory(member,space_id,worker=business_b)['entries']==[])
+                # Distinct OAuth family on real business ingress; explicit
+                # owner memory edit does not grant or leak to shared member.
+                time.sleep(2.1)
+                info_args={'deviceId':device,'path':str(preflight)}
+                raw=complete(sibling,rpc(sibling,'read_file',info_args,requester=business_a))
+                assert 'split-plane preflight' in json.dumps(raw) and 'Device memory context' not in json.dumps(raw)
+                hints=[]
+                for worker in (business_a,business_b,business_a,business_b):
+                    result=complete(sibling,rpc(sibling,'get_file_info',info_args,requester=worker))
+                    hints.extend(b['text'] for b in result.get('content',[]) if b.get('type')=='text' and b['text'].startswith('Device memory context'))
+                assert len(hints)==1 and 'owner memory survives split' in hints[0],hints
+                check('one private compact memory context across distinct business nodes, raw content unchanged',True)
+                with tempfile.TemporaryDirectory(prefix='aic-split-verified-',dir=pathlib.Path.home()) as evidence:
+                    directory=pathlib.Path(evidence)/'project-dir';directory.mkdir()
+                    before=info('get_monthly_usage',{})['used']
+                    listing=complete(owner,rpc(owner,'list_directory',{'deviceId':device,'path':str(directory)},requester=business_a))
+                    assert not listing.get('isError')
+                    wait_condition(lambda:any(e.get('title')=='Verified directory (automatic)' and str(directory) in e['preview'] for e in memory(owner,worker=business_b)['entries']))
+                    assert info('get_monthly_usage',{})['used']==before+1
+                    assert not any(str(directory) in e.get('preview','') for e in memory(member,space_id,worker=business_a)['entries'])
+                    check('typed directory observation through separate business/connection services persists privately without extra charge',True)
 
             download=info('download_device_file',{'deviceId':device,'path':str(path)})
             wait_transfer(download['transfer_id'],'ready')
