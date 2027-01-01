@@ -9,7 +9,7 @@ production redirect or a published release.
 
 The editorial visual direction is a single responsive screen: product copy and
 one console CTA alongside an illustrative AI-to-device operation on desktop;
-a compact vertical composition on phone. A small support rail immediately below
+a quiet vertical composition without the terminal vignette on phone. A small support rail immediately below
 the hero aligns client compatibility and factual Agent/kernel proof with the
 main composition; it is not a separately scrolled page or detached footer.
 There is no section navigation, simulated application chrome, separate

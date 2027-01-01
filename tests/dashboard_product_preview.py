@@ -79,6 +79,8 @@ with sync_playwright() as p:
             assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 1
             assert page.locator('a[href*="52068519086/job/160998854537"]').count() == 1
             assert page.locator(".terminal-demo").count() == 1
+            assert page.locator(".operation").is_visible() == (width > 760)
+            assert page.locator(".terminal-demo").is_visible() == (width > 760)
             assert "systemctl is-active nginx" in page.locator(".terminal-body").inner_text()
             assert page.locator(".terminal-result strong").inner_text() == "active"
             assert page.locator("main section").count() == 1
