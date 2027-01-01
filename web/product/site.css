@@ -130,3 +130,36 @@ html[lang="zh-CN"] h1 { font-size: clamp(43px,4.8vw,68px); line-height: 1.14; le
   .button:hover { transform: none; }
   .terminal-result, .handoff-track:after { animation: none; }
 }
+/* Editorial mobile composition, including grouped compatibility facts. */
+@media (max-width: 760px) {
+  body { background: linear-gradient(180deg, #fff 0%, #fafafa 100%); }
+  .topbar { background: #fff; border-color: #e9e9e9; }
+  .wrap { width: calc(100% - 48px); }
+  .nav { min-height: 60px; }
+  main { align-items: center; padding: 28px 0; }
+  .hero { grid-template-rows: auto auto; max-width: 420px; gap: 44px; }
+  .hero-copy { text-align: left; padding-top: 12px; position: relative; }
+  .platforms { display: inline-flex; color: #646464; gap: 10px; padding: 0; background: transparent; font-size: 12px; letter-spacing: .1em; }
+  h1, html[lang="zh-CN"] h1 { font-size: clamp(38px,11.3vw,49px); letter-spacing: -.07em; font-weight: 680; line-height: 1.1; margin: 21px 0 20px; }
+  h1>span:first-child { font-size: 1em; font-weight: inherit; margin-bottom: 3px; color: #777; }
+  .lead { font-size: 15px; text-wrap: auto; margin: 0; max-width: 285px; line-height: 1.75; }
+  .button { min-height: 50px; margin-top: 28px; border-radius: 11px; padding-inline: 18px; font-size: 14px; width: 100%; justify-content: space-between; }
+  .hero-support { padding: 19px 16px; border: 1px solid #e9e9e9; border-radius: 14px; background: #fff; text-align: left; gap: 15px; }
+  .hero-support .proof-label { display: block; margin-bottom: 7px; color: #666; font-size: 11px; }
+  .proof { border-top: 1px solid #ececec; padding-top: 14px; }
+  .supported { justify-content: flex-start; font-size: 13px; gap: 8px; color: #282828; }
+  .supported>span { display: none; }
+  .client-note { font-size: 12px; color: #656565; margin-top: 7px; }
+  .proof { font-size: 13px; }
+  .kernel-proof { font-size: 12px; margin-top: 7px; }
+}
+@media (max-width: 370px) {
+  .wrap { width: calc(100% - 36px); }
+  .hero { gap: 27px; }
+  .hero-copy { padding-top: 8px; }
+  h1, html[lang="zh-CN"] h1 { font-size: 36px; margin-block: 16px; }
+  .lead { font-size: 14px; }
+  .button { margin-top: 22px; min-height: 43px; }
+  .hero-support { gap: 11px; padding: 14px 11px; }
+  .supported { font-size: 12px; gap: 6px; }
+}
