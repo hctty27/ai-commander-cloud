@@ -981,6 +981,9 @@ impl Relay {
         let mcp = self.mcp_router(origin);
         let router = Router::new()
             .route("/", get(dashboard))
+            .route("/product", get(product_site))
+            .route("/product/site.css", get(product_css))
+            .route("/product/site.js", get(product_js))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
             .route("/assets/commander-icon.svg", get(dashboard_icon))
@@ -3832,6 +3835,27 @@ pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
         MIME,
         HTML.replacen("<html ", &format!("<html {attributes}"), 1),
     )
+}
+// The product preview is intentionally independent of the existing console
+// entrypoint, authenticated routes, release channels, and signed web overrides.
+async fn product_site(headers: HeaderMap) -> Response {
+    const HTML: &str = include_str!("../web/product/index.html");
+    let body = if let Some(language) = regional_language(&headers) {
+        HTML.replacen(
+            "<html ",
+            &format!("<html data-regional-language=\"{language}\" "),
+            1,
+        )
+    } else {
+        HTML.to_owned()
+    };
+    web_asset("text/html; charset=utf-8", body)
+}
+async fn product_css() -> Response {
+    web_asset("text/css; charset=utf-8", include_str!("../web/product/site.css"))
+}
+async fn product_js() -> Response {
+    web_asset("text/javascript; charset=utf-8", include_str!("../web/product/site.js"))
 }
 async fn dashboard_css(headers: HeaderMap) -> Response {
     dashboard_assets::CSS.respond(&headers)
@@ -8071,6 +8095,50 @@ mod read_advisory_tests {
 mod installer_routes_tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn product_preview_is_independent_and_public() {
+        let relay = Relay::new(&secret()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, relay.router()).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let product = client
+            .get(format!("{origin}/product"))
+            .header("cf-ipcountry", "CN")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(product.status(), StatusCode::OK);
+        assert_eq!(product.headers()["content-security-policy"], CSP);
+        assert_eq!(product.headers()["cache-control"], "no-store");
+        assert!(!product.headers().contains_key("set-cookie"));
+        let html = product.text().await.unwrap();
+        assert!(html.contains("data-regional-language=\"zh-CN\""));
+        assert!(html.contains("/product/site.css"));
+        assert!(html.contains("/product/site.js"));
+        assert!(!html.contains("console-root"));
+        for (path, mime) in [
+            ("/product/site.css", "text/css; charset=utf-8"),
+            ("/product/site.js", "text/javascript; charset=utf-8"),
+        ] {
+            let response = client
+                .get(format!("{origin}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], mime);
+            assert_eq!(response.headers()["content-security-policy"], CSP);
+            assert!(!response.headers().contains_key("set-cookie"));
+        }
+        let console = client.get(&origin).send().await.unwrap().text().await.unwrap();
+        assert!(console.contains("console-root"));
+        task.abort();
+    }
 
     #[tokio::test]
     async fn dashboard_brand_and_early_theme_are_exact_public_assets() {

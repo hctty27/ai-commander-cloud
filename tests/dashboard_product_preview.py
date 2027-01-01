@@ -1,0 +1,88 @@
+"""Real-browser product preview, independent of the existing dashboard.
+
+Only checked-in public assets are served; no user information or outside
+services are requested. The Rust route test separately validates real HTTP.
+"""
+from pathlib import Path
+import sys
+
+from dashboard_browser_runtime import launch
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+ORIGIN = "https://product.test"
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+       "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+FILES = {
+    "/product": ("web/product/index.html", "text/html"),
+    "/product/site.css": ("web/product/site.css", "text/css"),
+    "/product/site.js": ("web/product/site.js", "text/javascript"),
+    "/assets/commander-icon.svg": ("assets/ai-commander.svg", "image/svg+xml"),
+}
+OUT = Path("product-website-preview")
+OUT.mkdir(exist_ok=True)
+
+
+def fixture(page, requests):
+    def route(r):
+        assert r.request.url.startswith(ORIGIN + "/"), r.request.url
+        path = r.request.url[len(ORIGIN):]
+        requests.append(path)
+        name, mime = FILES[path]
+        r.fulfill(content_type=mime, body=(ROOT / name).read_bytes(),
+                  headers={"Content-Security-Policy": CSP, "Cache-Control": "no-store"})
+    page.route("**/*", route)
+
+
+def check_layout(page):
+    result = page.evaluate("""() => {
+      const viewport = document.documentElement.clientWidth;
+      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.hero-visual,.comparison,.endpoint code')]
+        .filter(e => e.getClientRects().length)
+        .filter(e => { const r=e.getBoundingClientRect(); return r.left < -1 || r.right > viewport+1; })
+        .map(e=>e.id||e.className||e.tagName);
+      return { viewport, scroll: document.documentElement.scrollWidth, bad };
+    }""")
+    assert result["scroll"] == result["viewport"] and not result["bad"], result
+
+
+engine = sys.argv[1]
+assert engine in ("chromium", "webkit")
+with sync_playwright() as p:
+    browser = launch(getattr(p, engine))
+    for width, height in ((1440, 920), (390, 844), (320, 720)):
+        for language in ("zh-CN", "en"):
+            options = {"locale": language, "viewport": {"width": width, "height": height},
+                       "reduced_motion": "reduce", "device_scale_factor": 1}
+            if width < 400:
+                options.update({"has_touch": True, "is_mobile": True})
+            context = browser.new_context(**options)
+            page = context.new_page()
+            errors, requests = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            fixture(page, requests)
+            page.goto(ORIGIN + "/product")
+            page.evaluate("document.fonts.ready")
+            assert page.locator("html").get_attribute("lang") == language
+            assert page.locator('a.button-dark[href="/"]').count() == 3
+            assert page.locator("#endpoint").text_content() == "https://ai-commander.hcsi.cc/mcp"
+            assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 3
+            check_layout(page)
+            name = f"{engine}-{width}-{language}"
+            page.screenshot(path=OUT / f"{name}-full.png", full_page=True, animations="disabled")
+            page.screenshot(path=OUT / f"{name}-hero.png", animations="disabled")
+            page.locator("#copy").click()
+            page.locator("#copy-status").wait_for(state="visible")
+            assert page.locator("#copy-status").text_content() in (
+                "已复制", "已选中地址，请手动复制", "Copied", "URL selected. Copy it manually.")
+            page.locator("#language").click()
+            alternate = "en" if language == "zh-CN" else "zh-CN"
+            assert page.locator("html").get_attribute("lang") == alternate
+            check_layout(page)
+            page.reload()
+            assert page.locator("html").get_attribute("lang") == alternate
+            assert not errors, errors
+            assert set(requests).issubset(FILES), requests
+            context.close()
+            print(name, "PASS")
+    browser.close()

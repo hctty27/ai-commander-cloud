@@ -116,6 +116,14 @@ jobs:
             apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
             apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
           if-no-files-found: warn
+      - name: Independent product website, 1440/390/320 and both languages
+        run: python3 -u tests/dashboard_product_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: product-website-${{ matrix.engine }}-preview
+          path: product-website-preview/*.png
+          if-no-files-found: warn
       - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
         run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
       - name: Existing desktop locale and session/copy behavior
