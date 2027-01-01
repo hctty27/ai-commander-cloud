@@ -58,7 +58,7 @@ No independent storage service or unbounded per-request history.
 Existing local cluster-control status adds `relay_payload_bytes_in`,
 `relay_payload_bytes_out`, and `ingress_throttled`. They are per-process,
 saturating counters, reset on restart; count handled data legs (native and
-HTTP, including cluster peer streams), not quoted billing traffic. A direct
+HTTP, including external attachment downloads and cluster peer streams), not quoted billing traffic. A direct
 peer-to-peer copy does not add relay payload bytes; fallback counts only its
 relay leg. Actual memory/disk checks and transfer streaming remain unchanged.
 
@@ -74,3 +74,7 @@ two independently connected workers at the same synthetic timestamp admitted
 128 of 260 calls in total (not per connection). Query P50/P95 0.035/0.149 ms.
 500 paced standalone queries: P50/P95 0.010/0.017 ms. This does not include
 Rust runtime, OAuth, PostgreSQL transport, or actual production hardware.
+
+During a rolling upgrade only upgraded ingress nodes enforce the new policy;
+finish updating all ingress nodes before announcing cluster-wide enforcement.
+Existing work admitted before the operator pause is allowed to complete.

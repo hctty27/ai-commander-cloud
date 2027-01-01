@@ -196,7 +196,12 @@ fn ingress_class(path: &str) -> Option<usize> {
     } else if path.starts_with("/signin/")
         || path.starts_with("/authorize")
         || path.starts_with("/account/")
-        || matches!(path, "/token" | "/register" | "/revoke" | "/introspect")
+        || path.starts_with("/admin/")
+        || path.starts_with("/shared-spaces/")
+        || matches!(
+            path,
+            "/token" | "/register" | "/revoke" | "/introspect" | "/devices" | "/audit"
+        )
     {
         Some(1)
     } else if path == "/agent" || path.starts_with("/device/") || path.starts_with("/review/") {
@@ -344,8 +349,8 @@ mod tests {
                 }
                 Ok(admitted)
             };
-            let left = s.spawn(|| worker(a));
-            let right = s.spawn(|| worker(b));
+            let left = s.spawn(move || worker(a));
+            let right = s.spawn(move || worker(b));
             Ok((left.join().unwrap()?, right.join().unwrap()?))
         })?;
         assert_eq!(counts.0 + counts.1, 4);
@@ -365,6 +370,21 @@ mod tests {
             params![account.db(), separate.db()],
         )?;
         Ok(())
+    }
+    #[test]
+    fn perimeter_classes_keep_health_and_peer_streams_separate() {
+        assert_eq!(ingress_class("/mcp"), Some(0));
+        assert_eq!(ingress_class("/account/login"), Some(1));
+        assert_eq!(ingress_class("/devices"), Some(1));
+        assert_eq!(ingress_class("/shared-spaces/a/devices"), Some(1));
+        assert_eq!(ingress_class("/agent"), Some(2));
+        assert_eq!(ingress_class("/file-transfer/download/a"), Some(3));
+        assert_eq!(ingress_class("/file-transfer/internal-copy/a/data"), None);
+        assert_eq!(ingress_class("/health/ready"), None);
+        let mut bucket = Bucket::new(2.0);
+        assert!(bucket.take(0.0, 2.0));
+        assert!(bucket.take(0.0, 2.0));
+        assert!(!bucket.take(0.0, 2.0));
     }
     #[test]
     fn denies_are_local_and_bounded() {

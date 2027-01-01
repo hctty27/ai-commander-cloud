@@ -49,6 +49,9 @@ def execute(req, peer_req, owner, sibling, foreign, check):
     assert code(call(peer_req, foreign, "read_file", args)) != "account_temporarily_throttled"
     check("separate account keeps access while abusive account cools down", True)
     assert not call(req, sibling, "list_devices", {}).get("isError")
+    assert code(call(req, owner, "get_tool_result", {"call_id": str(uuid.uuid4())})) != "account_temporarily_throttled"
+    assert code(call(peer_req, sibling, "cancel_file_transfer", {"transferId": str(uuid.uuid4())})) != "account_temporarily_throttled"
+    print("two-ingress synthetic burst elapsed_seconds=%.3f admitted=%d refused=%d" % (elapsed, len(admitted), len(results)-len(admitted)), flush=True)
     after = call(peer_req, owner, "get_monthly_usage", {})
     assert before["content"] == after["content"]
     check("usage and device listing remain accessible; no charge for rejected work", True)
