@@ -28,3 +28,19 @@ The route test exercises the real relay. The screenshot matrix uses the
 checked-in public page, strict CSP and a synthetic same-origin HTTPS browser
 fixture; it has no account or live device access. CI captures both Chromium
 and WebKit at 1440, 390 and 320 CSS pixels in English and Simplified Chinese.
+
+
+## Verified older Linux evidence
+
+The current Agent documentation at 85f6bb411f1bbf0ec5d25889b29b08257b10bdca
+states that no Node.js, npm, Python or Rust toolchain is required on target;
+its published Linux build is statically linked x86_64 musl. The separate
+[historical actual legacy CI job](https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537)
+completed successfully and reports the exact guest kernel
+`3.10.0-1160.el7.x86_64` and `AIC_LEGACY_VM_PASS` twice. The page links that
+evidence and does not promise that every old distribution, hardware or later
+release has been tested or that legacy system security is maintained by the Agent.
+The product demo is local, interactive and explicitly illustrative; it does
+not execute any real command. Motion is optional, CSS transform/opacity only,
+and suppressed under reduced-motion preference. No additional runtime or network
+dependency is introduced.

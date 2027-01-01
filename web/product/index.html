@@ -17,6 +17,7 @@
       <a class="brand" href="/product" aria-label="AI Commander"><img src="/assets/commander-icon.svg" width="32" height="32" alt=""><span>AI Commander</span></a>
       <div class="nav-links">
         <a href="#capabilities" data-zh="功能">Capabilities</a>
+        <a href="#compatibility" data-zh="兼容性">Compatibility</a>
         <a href="#use-cases" data-zh="场景">Use cases</a>
         <a href="#compare" data-zh="对比">Compare</a>
       </div>
@@ -29,40 +30,40 @@
   <main id="main">
     <section class="hero wrap">
       <div class="hero-text">
-        <p class="eyebrow"><span class="signal"></span><span data-zh="连接 AI 与真实设备">THE AI DEVICE CONNECTION LAYER</span></p>
-        <h1><span data-zh="让 AI 不止回答。">Beyond answers.</span><br><span class="gradient-text" data-zh="让 AI 真正动手。">Into action.</span></h1>
-        <p class="lead" data-zh="把你使用的 AI 连接到实际的电脑与服务器。执行命令、处理文件、管理设备，让想法直接变成行动。">Connect the AI you already use to your real computers and servers. Run commands, work with files, manage devices. Turn intent into action.</p>
+        <p class="eyebrow hero-label"><span class="signal"></span><span data-zh="AI 的设备操作层 · Windows / Linux">THE DEVICE LAYER FOR AI · WINDOWS / LINUX</span></p>
+        <h1><span data-zh="你的设备。">Your devices.</span><br><span class="gradient-text" data-zh="你的 AI。">Your AI.</span></h1>
+        <p class="lead" data-zh="不止对话。让你已经在用的 AI 直接操作电脑、服务器和开发环境，从自然语言到真实任务，一次连接即可开始。">Go beyond conversation. Connect the AI you already use to computers, servers and development environments, and turn natural language into real work.</p>
         <div class="hero-actions">
-          <a href="/" class="button button-dark"><span data-zh="开始使用">Get started</span><span aria-hidden="true">→</span></a>
+          <a href="/" class="button button-dark"><span data-zh="开始使用">Get started</span><span aria-hidden="true">↗</span></a>
           <a href="#how" class="button button-outline"><span data-zh="了解如何连接">See how it works</span><span aria-hidden="true">↓</span></a>
         </div>
-        <p class="platform-note"><span class="badge"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.6 7 3v4.8H2zm6-1L14 2v5.8H8zM2 8.7h5v4.8l-5-.6zm6 0h6V14l-6-.6z"/></svg> Windows</span><span class="badge"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4 4 4-4 4m5 0h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg> Linux</span><span data-zh="· 开源 Agent">· Open-source Agent</span></p>
       </div>
-      <div class="hero-visual" aria-label="Illustrative AI Commander connection workflow">
-        <div class="orb orb-1"></div><div class="orb orb-2"></div>
-        <div class="network-top">
-          <span><span class="status-dot"></span><span data-zh="连接示意">CONNECTION MAP</span></span>
-          <span class="sample" data-zh="场景示意">ILLUSTRATION</span>
+      <div class="showcase">
+        <div class="showcase-bar"><div class="window-caption"><span class="window-icon"><img src="/assets/commander-icon.svg" width="19" height="19" alt=""></span> AI Commander</div><span class="demo-warning"><span class="sample-label" data-zh="交互示意 · 非实时设备">INTERACTIVE EXAMPLE · NOT LIVE</span></span></div>
+        <div class="showcase-body">
+          <div class="showcase-side">
+            <div class="product-label" data-zh="设备">DEVICES</div>
+            <div class="side-heading"><span data-zh="我的设备">My devices</span><span class="side-count">3</span></div>
+            <div class="device-tree"><span class="group-title" data-zh="生产环境">Production</span>
+              <button type="button" class="device-selector active" data-example="server" aria-pressed="true"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></svg></span><span><strong data-zh="生产服务器">Production server</strong><small>CentOS 7 · Linux</small></span><i></i></button>
+            <span class="group-title" data-zh="开发环境">Development</span>
+              <button type="button" class="device-selector" data-example="work" aria-pressed="false"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span><span><strong data-zh="工作电脑">Work PC</strong><small>Windows</small></span><i></i></button>
+              <button type="button" class="device-selector" data-example="dev" aria-pressed="false"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="m2 20 2-4h16l2 4z"/></svg></span><span><strong data-zh="开发服务器">Dev machine</strong><small>Ubuntu · Linux</small></span><i></i></button>
+            </div>
+            <div class="side-footer"><svg viewBox="0 0 20 20"><path d="M3 6h14m-14 8h14M7 3v6m6 2v6"/></svg><span data-zh="按设备分组与授权">Groups &amp; access</span></div>
+          </div>
+          <div class="showcase-main">
+            <div class="showcase-title"><div><span class="product-label" data-zh="AI 客户端">AI CLIENT</span><h2 data-zh="让 AI 处理设备上的任务。">Give AI a task on your device.</h2></div><span class="mcp-pill"><span class="status-dot"></span> MCP</span></div>
+            <div class="client-example">
+              <div class="user-message"><span class="user-label" data-zh="你">YOU</span><p id="example-request" data-zh="查看生产服务器的 nginx 是否正在运行，不要重启。">Check whether nginx is running on the production server. Do not restart it.</p></div>
+              <div class="tool-call"><div class="tool-heading"><span class="terminal-symbol" aria-hidden="true">›_</span><strong>start_process</strong><span class="device-label" id="example-target">prod-server</span></div><div class="tool-output"><code id="example-command">systemctl is-active nginx</code><div><span aria-hidden="true">↳</span> <strong id="example-result">active</strong><span class="result-label" data-zh="执行结果">RESULT</span></div></div></div>
+              <div class="result-message"><img src="/assets/commander-icon.svg" width="21" height="21" alt=""><p id="example-summary" data-zh="nginx 正在运行，未重启服务。">nginx is active. No service was restarted.</p></div>
+            </div>
+          </div>
         </div>
-        <div class="ai-node glass">
-          <span class="node-icon sparkle" aria-hidden="true">✧</span>
-          <div><strong data-zh="你常用的 AI">Your AI</strong><small>ChatGPT · Claude · Codex · OpenCode</small></div>
-          <span class="node-tag">MCP</span>
-        </div>
-        <div class="connector"><span></span></div>
-        <div class="cloud-node glass">
-          <img src="/assets/commander-icon.svg" alt="" width="42" height="42">
-          <div><strong>AI Commander</strong><small data-zh="身份认证 · 设备连接 · 任务中转">Identity · routing · device access</small></div>
-          <span class="cloud-pill"><span class="status-dot"></span> Cloud</span>
-        </div>
-        <svg class="branch-lines" viewBox="0 0 400 55" preserveAspectRatio="none" aria-hidden="true"><path d="M200 0v20H50v35M200 20v35M200 20h150v35" fill="none" stroke="#9e93c5" stroke-width="1.4" stroke-dasharray="4 4"/></svg>
-        <div class="device-nodes">
-          <div class="device glass"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span><strong data-zh="工作电脑">Work PC</strong><small>Windows</small></div>
-          <div class="device glass"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></svg></span><strong data-zh="生产服务器">Server</strong><small>Linux</small></div>
-          <div class="device glass"><span class="device-icon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="m2 20 2-4h16l2 4z"/></svg></span><strong data-zh="开发环境">Dev machine</strong><small>Linux / Windows</small></div>
-        </div>
-        <div class="visual-caption"><span class="terminal-symbol" aria-hidden="true">›_</span><span data-zh="任务在目标设备上执行，结果返回给 AI。">Tasks execute on the selected device. Results return to your AI.</span></div>
+        <div class="showcase-footer"><span class="flow-route"><span>AI</span><i class="flow-track" aria-hidden="true"></i><span>Cloud</span><i class="flow-track second-track" aria-hidden="true"></i><span data-zh="目标 Agent">Target Agent</span></span><span data-zh="点击设备切换示例">Select a device to explore</span></div>
       </div>
+      <div class="hero-proof"><div><span class="proof-mark">3.10</span><span data-zh="真实旧内核验证">Real legacy kernel test</span></div><div><span class="proof-mark">Rust</span><span data-zh="原生开源 Agent">Native open-source Agent</span></div><div><span class="proof-mark">0</span><span data-zh="Node.js 运行时依赖">Node.js runtime dependency</span></div></div>
     </section>
     <section class="client-strip">
       <div class="wrap client-inner">
@@ -71,31 +72,30 @@
         <small data-zh="* 取决于客户端对自定义 MCP 与身份认证的支持。">* Subject to each client's custom MCP and authentication support.</small>
       </div>
     </section>
+    <section class="legacy-section" id="compatibility">
+      <div class="wrap legacy-inner">
+        <div class="legacy-copy">
+          <p class="eyebrow" data-zh="兼容性，不只面向新系统">ENGINEERED FOR THE MACHINES YOU HAVE</p>
+          <h2 data-zh="旧服务器，也能连接新 AI。">Older servers. New AI possibilities.</h2>
+          <p data-zh="现有业务服务器不一定能升级到最新操作系统。Linux Agent 使用 x86_64 静态 musl 原生构建，目标设备无需安装 Node.js、npm、Python 或 Rust 工具链。">Not every existing server can move to the latest OS. Our Linux Agent is a native x86_64 static musl build, with no Node.js, npm, Python or Rust toolchain required on the target.</p>
+          <a href="https://github.com/hctty27/ai-commander/blob/85f6bb411f1bbf0ec5d25889b29b08257b10bdca/docs/device-install.md" class="legacy-link"><span data-zh="查看兼容性与安装说明">Read compatibility and installation notes</span> <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="legacy-evidence">
+          <div class="evidence-label"><span class="status-dot"></span><span data-zh="真实签名内核 · 隔离虚拟机验证">SIGNED REAL KERNEL · ISOLATED VM TEST</span></div>
+          <div class="kernel-number">3.10<span>.0</span></div>
+          <div class="kernel-os">CentOS 7.9 <span>· x86_64</span></div>
+          <div class="kernel-test"><span><span class="checkmark">✓</span> <span data-zh="原生 Agent 运行">Native Agent execution</span></span><span><span class="checkmark">✓</span> <span data-zh="实际隔离集成测试">Isolated integration test</span></span></div>
+          <a href="https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537" data-zh="查看实际 CI 验证记录 ↗">See the actual CI evidence ↗</a>
+          <p data-zh="历史实测内核：3.10.0-1160.el7.x86_64。并非所有旧发行版、架构和环境的认证；系统安全更新仍需独立维护。">Verified kernel: 3.10.0-1160.el7.x86_64 (historical test). Not certification of every older distribution, architecture or configuration; maintain OS security separately.</p>
+        </div>
+      </div>
+    </section>
     <section class="section wrap" id="capabilities">
       <div class="section-heading"><p class="eyebrow" data-zh="一套连接，多种能力">ONE CONNECTION. MANY CAPABILITIES.</p><h2 data-zh="设备不再是 AI 的边界。">Your devices are no longer the boundary.</h2><p data-zh="不需要换 AI，也不需要为每台机器单独搭建一套工具。">Keep your preferred AI. Work across your connected environment.</p></div>
-      <div class="feature-grid">
-        <article class="feature-card featured">
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></div>
-          <div><h3 data-zh="真实操作，而非仅提供建议">Real work, not just advice</h3><p data-zh="让 AI 在目标设备上读取与编辑文件、搜索目录、执行终端命令并查看结果。">Read and edit files, search directories, execute terminal commands and inspect results on the target device.</p></div>
-          <div class="code-preview"><div class="code-top"><span class="traffic"></span><span data-zh="执行示例">Illustrative execution</span></div><code><span class="prompt">$</span> systemctl is-active nginx<br><span class="code-success">active</span><br><span class="prompt">$</span> df -h /<br><span class="muted-code">Filesystem&nbsp;&nbsp; Use%</span><br>/dev/sda1&nbsp;&nbsp;&nbsp; <span class="code-success">42%</span></code></div>
-        </article>
-        <article class="feature-card">
-          <div class="feature-icon purple"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="15" width="7" height="7" rx="1.5"/><path d="M14 18.5h7m-3.5-3.5v7"/></svg></div>
-          <h3 data-zh="多设备，一个入口">All your devices. One place.</h3><p data-zh="按名称和分组组织 Windows 与 Linux 设备，让 AI 选择合适的目标，不必在多个终端之间来回切换。">Organize Windows and Linux devices by names and groups, then choose the target without juggling terminal sessions.</p>
-          <div class="mini-list"><div><span><i></i><span data-zh="开发环境">Development</span></span><span>Windows</span></div><div><span><i></i><span data-zh="生产环境">Production</span></span><span>Linux</span></div></div>
-        </article>
-        <article class="feature-card">
-          <div class="feature-icon green"><svg viewBox="0 0 24 24"><path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/></svg></div>
-          <h3 data-zh="文件跨设备流转">Move files across devices</h3><p data-zh="上传、下载与设备间复制；兼容设备和网络条件允许时尝试直连，否则使用云端中继。">Upload, download and copy between devices. Eligible peers can attempt a direct transfer, with relay fallback.</p>
-        </article>
-        <article class="feature-card accent-card">
-          <div class="feature-icon"><svg viewBox="0 0 24 24"><path d="M9 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm6 1a2.5 2.5 0 1 0 0-5M3 20v-2a6 6 0 0 1 12 0v2m3-8a5 5 0 0 1 3 5v2"/></svg></div>
-          <h3 data-zh="共享空间">Shared spaces</h3><p data-zh="将选定设备加入共享空间，邀请成员共同使用。设备归属不变，成员访问可以撤销。">Invite members to access selected devices together. Ownership stays with the original owner and access can be revoked.</p>
-        </article>
-        <article class="feature-card memory-card">
-          <div class="feature-icon purple"><svg viewBox="0 0 24 24"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM9 8h6m-6 4h6m-6 4h4"/></svg></div>
-          <h3 data-zh="每台设备，都有独立记忆">A memory for every device</h3><p data-zh="保存环境、路径和操作知识。先读简述，需要时再查询细节；共享设备的个人记忆彼此独立。记忆不代表实时状态，也不授予操作权限。">Save environment details, paths and operational knowledge. Read a summary, then retrieve details as needed. Memory remains private per account, even on shared devices. It is not live state or execution authority.</p>
-        </article>
+      <div class="feature-story">
+        <article class="feature-row"><div class="feature-copy"><span class="section-index">01 / <span data-zh="设备与执行">DEVICE &amp; EXECUTION</span></span><h3 data-zh="从指令到执行结果。">From intent to execution.</h3><p data-zh="在选定设备上读取、编辑和搜索文件，运行终端命令并检查结果。Windows 与 Linux 可按名称和分组管理，AI 不必反复确认是哪台机器。">Read, edit and search files, run terminal commands and check the results on the selected device. Organize Windows and Linux machines by names and groups.</p></div><div class="feature-visual command-board"><div class="code-top"><span class="traffic"></span><span data-zh="执行示例">ILLUSTRATIVE EXECUTION</span></div><div class="command-output"><span class="example-prefix">prod-server / bash</span><code><span class="prompt">$</span> df -h /<br><span class="muted-code">Filesystem&nbsp;&nbsp; Use%</span><br>/dev/sda1&nbsp;&nbsp;&nbsp; <span class="code-success">42%</span></code></div><div class="command-meta"><span><span class="status-dot"></span> <span data-zh="返回结果给 AI">Return results to AI</span></span><span>start_process</span></div></div></article>
+        <article class="feature-row reverse"><div class="feature-copy"><span class="section-index">02 / <span data-zh="文件与协作">FILES &amp; COLLABORATION</span></span><h3 data-zh="设备之间，不必绕路。">Move work between devices.</h3><p data-zh="上传、下载与跨设备复制；兼容设备和网络条件允许时尝试直连，否则使用云端中继。通过共享空间邀请成员使用选定设备，原设备归属不变，访问可以撤销。">Upload, download and copy files between devices. Eligible peers attempt direct transfer with relay fallback. Invite members to selected devices through shared spaces; device ownership stays unchanged and access can be revoked.</p></div><div class="feature-visual transfer-board"><div class="transfer-top"><span data-zh="跨设备传输 · 示意">DEVICE TRANSFER · EXAMPLE</span><span class="transfer-icon">↗</span></div><div class="transfer-flow"><div><span class="transfer-symbol"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span><strong data-zh="工作电脑">Work PC</strong><small>Windows</small></div><div class="transfer-path"><span>→</span><small>release.zip</small></div><div><span class="transfer-symbol"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></svg></span><strong data-zh="服务器">Server</strong><small>Linux</small></div></div><div class="transfer-caption"><span class="status-dot"></span><span data-zh="条件满足时直连 · 否则中继">Direct when eligible · otherwise relay</span></div></div></article>
+        <article class="feature-row"><div class="feature-copy"><span class="section-index">03 / <span data-zh="设备记忆">DEVICE MEMORY</span></span><h3 data-zh="不必每次，都从零开始。">Start with context, not from scratch.</h3><p data-zh="保存环境、路径和操作知识。AI 可以先读简述，需要时再查询详情。即使是共享设备，每个账号的设备记忆也彼此独立；记忆不是实时状态，也不授予操作权限。">Save paths, environment details and operational knowledge. AI can read a summary and fetch details when needed. Device memory is private per account, even on shared devices; it does not represent live state or grant execution authority.</p></div><div class="feature-visual memory-board"><div class="memory-head"><span class="memory-icon"><svg viewBox="0 0 24 24"><path d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM9 8h6m-6 4h6m-6 4h4"/></svg></span><div><strong data-zh="设备记忆">Device memory</strong><small data-zh="个人 · 示意内容">Private · illustrative knowledge</small></div></div><div class="memory-note"><span data-zh="项目目录">Project path</span><code>/opt/app</code></div><div class="memory-note"><span data-zh="部署方式">Deployment</span><code>Docker Compose</code></div><div class="memory-note"><span data-zh="最新验证">Last verification</span><span class="memory-check" data-zh="操作前核对">Check before acting</span></div></div></article>
       </div>
     </section>
     <section class="use-section" id="use-cases">
@@ -114,15 +114,16 @@
       <div class="endpoint"><span><span class="status-dot"></span> <span data-zh="远程 MCP 地址">REMOTE MCP ENDPOINT</span></span><code id="endpoint">https://ai-commander.hcsi.cc/mcp</code><button type="button" id="copy" class="button button-outline button-small" data-zh="复制地址">Copy URL</button><span class="copy-status" role="status" id="copy-status"></span></div>
     </section>
     <section class="compare-section" id="compare"><div class="wrap section">
-      <div class="section-heading"><p class="eyebrow" data-zh="为什么选择 AI Commander">A DIFFERENT EMPHASIS</p><h2 data-zh="熟悉的 MCP 能力，更关注设备协作。">Familiar MCP capabilities. A focus on devices.</h2><p data-zh="Desktop Commander 与 AI Commander 都能连接 AI 和真实计算机。按你的设备环境与协作需求选择，而非笼统的速度排名。">Desktop Commander and AI Commander both connect AI to real computers. Choose for your environment and collaboration needs, not an unsupported speed ranking.</p></div>
+      <div class="section-heading"><p class="eyebrow" data-zh="为什么选择 AI Commander">A DIFFERENT EMPHASIS</p><h2 data-zh="同样的 MCP，更关注设备协作。">Familiar MCP capabilities. A focus on devices.</h2><p data-zh="Desktop Commander 与 AI Commander 都能连接 AI 和真实计算机。按你的设备环境与协作需求选择，而非笼统的速度排名。">Desktop Commander and AI Commander both connect AI to real computers. Choose for your environment and collaboration needs, not an unsupported speed ranking.</p></div>
       <div class="comparison" role="region" aria-label="Product comparison">
         <div class="compare-row compare-header"><span data-zh="对比维度">Dimension</span><strong><img src="/assets/commander-icon.svg" width="23" height="23" alt="">AI Commander</strong><strong>Desktop Commander</strong></div>
         <div class="compare-row"><h3 data-zh="共同基础">Core capabilities</h3><p data-zh="MCP 文件、终端与远程设备操作">MCP files, terminal and remote device access</p><p data-zh="MCP 文件、终端与远程设备操作">MCP files, terminal and remote device access</p></div>
         <div class="compare-row"><h3 data-zh="设备平台">Device platforms</h3><p>Windows · Linux</p><p>Windows · macOS · Linux</p></div>
         <div class="compare-row"><h3 data-zh="设备端">Agent architecture</h3><p data-zh="Rust 原生开源 Agent，本地 MCP 可独立运行">Open-source native Rust Agent; standalone local MCP</p><p data-zh="开源本地 MCP，公开提供 Node.js 远程设备安装方式">Open-source local MCP; documented Node.js remote installation</p></div>
+        <div class="compare-row"><h3 data-zh="Linux 运行环境">Linux runtime</h3><p data-zh="x86_64 静态 musl；已真实验证 CentOS 7 Linux 3.10 内核，无 Node.js 运行时依赖">x86_64 static musl; real CentOS 7 Linux 3.10 test, no Node.js runtime dependency</p><p data-zh="公开远程安装方式使用 Node.js；以官方环境要求为准">Documented remote installer uses Node.js; see official system requirements</p></div>
         <div class="compare-row"><h3 data-zh="产品侧重点">Product focus</h3><p data-zh="设备分组、跨设备文件传输、共享空间、个人设备记忆">Device groups, file transfer, shared spaces and private device memory</p><p data-zh="本地及远程工作、文件与终端操作、结构化文档处理">Local and remote work, terminal and filesystem access, structured documents</p></div>
       </div>
-      <p class="footnote"><span data-zh="依据双方公开文档总结，仅列出有公开依据的特性，不代表未列出的能力不存在。实际功能以各版本与客户端为准。">Based on public documentation; omissions are not claims of missing functionality. Availability depends on release and client.</span> <a href="https://desktopcommander.app/help/getting-started/what-is-desktop-commander" data-zh="Desktop Commander 官方说明">Desktop Commander help ↗</a> · <a href="https://github.com/hctty27/ai-commander" data-zh="Agent 源码">Agent source ↗</a></p>
+      <p class="footnote"><span data-zh="依据双方公开文档总结，仅列出有公开依据的特性，不代表未列出的能力不存在。实际功能以各版本与客户端为准。">Based on public documentation; omissions are not claims of missing functionality. Availability depends on release and client.</span> <a href="https://desktopcommander.app/help/getting-started/what-is-desktop-commander" data-zh="Desktop Commander 官方说明">Desktop Commander help ↗</a> · <a href="https://github.com/wonderwhy-er/DesktopCommanderMCP/blob/main/scripts/remote/README.md" data-zh="官方安装说明">Installation reference ↗</a> · <a href="https://github.com/hctty27/ai-commander" data-zh="Agent 源码">Agent source ↗</a></p>
     </div></section>
     <section class="section wrap trust"><div class="trust-icon"><svg viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg></div><div><p class="eyebrow" data-zh="你的设备，你的控制权">YOUR DEVICES. YOUR CONTROL.</p><h2 data-zh="了解设备上运行的代码。">Know what runs on your devices.</h2><p data-zh="设备端 Agent 开源，可审查代码；Cloud 是独立的设备连接与管理服务。操作在目标设备的系统用户权限内执行。连接、共享和授权可在控制台管理。">The device-side Agent is open source and inspectable; Cloud is a separate device connection and management service. Operations run with the target device's OS user privileges. Manage connections, sharing and authorizations in the console.</p><a class="text-link" href="https://github.com/hctty27/ai-commander"><span data-zh="查看 Agent 源码">Explore the Agent source</span> →</a></div></section>
     <section class="wrap closing"><div><p class="eyebrow" data-zh="准备好连接你的设备了吗">READY TO CONNECT?</p><h2 data-zh="让 AI 成为真正的助手。">Make your AI a real assistant.</h2><p data-zh="连接第一台设备，开始你的下一项任务。">Connect your first device and start your next task.</p></div><a class="button button-dark" href="/"><span data-zh="进入控制台">Open console</span> →</a></section>
