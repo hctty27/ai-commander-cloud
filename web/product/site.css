@@ -33,15 +33,33 @@ html[lang="zh-CN"] h1 { font-size: clamp(39px, 5.65vw, 76px); line-height: 1.15;
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 11px; font-size: 14px; font-weight: 620; border-radius: 7px; min-height: 44px; padding: 0 21px; margin-top: 25px; transition: transform .18s, opacity .18s; }
 .button-primary { background: var(--accent); color: white; }
 .button:hover { transform: translateY(-1px); opacity: .92; }
-.connection { display: grid; grid-template-columns: minmax(85px,1fr) 85px minmax(100px,1fr) 85px minmax(85px,1fr); max-width: 515px; align-items: start; margin: 51px auto 25px; }
-.connection-node { display: flex; flex-direction: column; align-items: center; gap: 7px; min-width: 0; color: #696969; font-size: 12px; font-weight: 550; line-height: 1.4; white-space: nowrap; }
-.connection-icon { display: grid; place-items: center; width: 43px; height: 43px; color: #777; }
-.connection-icon svg { width: 32px; height: 32px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.brand-mark img { border-radius: 9px; }
-.connection-line { --travel: 79px; position: relative; height: 1px; background: #ddd; margin-top: 21px; }
-.connection-line::after { content: ""; position: absolute; width: 5px; height: 5px; left: 0; top: -2px; border-radius: 50%; background: var(--accent); opacity: 0; animation: travel .4s .25s ease-out both; }
-.second-line::after { animation-delay: .65s; }
-@keyframes travel { 0% { opacity: 0; transform: translateX(0); } 20%, 80% { opacity: 1; } 100% { opacity: 0; transform: translateX(var(--travel)); } }
+.terminal-demo {
+  max-width: 500px; margin: 40px auto 26px; text-align: left;
+  background: #242424; color: #f0f0f0; border: 1px solid #323232;
+  border-radius: 11px; overflow: hidden; box-shadow: 0 12px 32px #00000013;
+}
+.terminal-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 11px 16px; border-bottom: 1px solid #414141;
+  color: #d1d1d1; font: 11px ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.terminal-title { display: flex; align-items: center; gap: 7px; font-weight: 650; }
+.terminal-title>span { color: #aaa; font-size: 15px; line-height: 1; }
+.demo-label { color: #aaa; font: 10px system-ui, sans-serif; white-space: nowrap; }
+.terminal-body { padding: 16px; display: grid; gap: 13px; }
+.terminal-body>code { color: #f0f0f0; font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+.terminal-prompt { color: #9b9b9b; margin-right: 4px; }
+.terminal-result {
+  display: flex; align-items: center; gap: 8px; color: #e2e2e2;
+  font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  animation: result-in .3s .18s ease-out both;
+}
+.terminal-result>span:first-child { color: #aaa; }
+.result-label { margin-left: auto; color: #b6b6b6; font: 10px system-ui, sans-serif; }
+@keyframes result-in {
+  from { opacity: .65; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .supported { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 auto 6px; color: #6b6b6b; font-size: 14px; }
 .supported strong { font-weight: 610; }
 .supported>span { color: #b6b6b6; font-size: 11px; }
@@ -64,12 +82,12 @@ html[lang="zh-CN"] h1 { font-size: clamp(39px, 5.65vw, 76px); line-height: 1.15;
   .lead { font-size: 15px; line-height: 1.65; }
   .lead span { display: inline-block; }
   .button { min-height: 41px; margin-top: 21px; font-size: 13px; padding-inline: 17px; }
-  .connection { grid-template-columns: minmax(63px,1fr) 32px minmax(83px,1fr) 32px minmax(63px,1fr); margin: 37px auto 20px; max-width: 330px; }
-  .connection-node { font-size: 10px; gap: 6px; }
-  .connection-icon { width: 37px; height: 37px; }
-  .connection-icon svg { width: 27px; height: 27px; }
-  .brand-mark img { width: 30px; height: 30px; border-radius: 8px; }
-  .connection-line { --travel: 26px; margin-top: 18px; }
+  .terminal-demo { max-width: 355px; margin: 30px auto 21px; border-radius: 9px; }
+  .terminal-head { padding: 9px 12px; font-size: 10px; }
+  .terminal-body { padding: 13px 12px; gap: 10px; }
+  .terminal-body>code { font-size: 12px; }
+  .terminal-result { font-size: 11px; }
+  .result-label { font-size: 10px; }
   .supported { font-size: 12px; gap: 5px; }
   .supported>span { font-size: 9px; }
   .client-note { font-size: 9px; }
@@ -82,17 +100,16 @@ html[lang="zh-CN"] h1 { font-size: clamp(39px, 5.65vw, 76px); line-height: 1.15;
   .nav-actions { gap: 7px; }
   html[lang="zh-CN"] h1 { font-size: 33px; }
   .lead { font-size: 14px; }
-  .connection { grid-template-columns: minmax(58px,1fr) 23px minmax(79px,1fr) 23px minmax(58px,1fr); }
-  .connection-line { --travel: 17px; }
+  .terminal-demo { margin-top: 25px; }
   .supported { font-size: 11px; gap: 4px; }
 }
 @media (max-height: 720px) and (max-width: 760px) {
   main { padding: 19px 0; }
-  .connection { margin-top: 27px; margin-bottom: 16px; }
+  .terminal-demo { margin-top: 23px; margin-bottom: 16px; }
   .button { margin-top: 17px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .button { transition: none; }
   .button:hover { transform: none; }
-  .connection-line::after { animation: none; }
+  .terminal-result { animation: none; }
 }

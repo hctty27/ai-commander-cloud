@@ -26,12 +26,12 @@
     <h1 data-zh="让 AI 操作你的设备。">Let AI work on your devices.</h1>
     <p class="lead"><span data-zh="连接你常用的 AI。">Connect the AI you already use.</span> <span data-zh="执行命令、处理文件、跨设备协作。">Run commands, manage files and collaborate.</span></p>
     <a href="/" class="button button-primary"><span data-zh="进入控制台">Open console</span><span aria-hidden="true">↗</span></a>
-    <div class="connection" role="img" aria-label="AI client connects to Commander Cloud, then paired devices">
-      <div class="connection-node"><span class="connection-icon"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3l3.2 9.8L29 16l-9.8 3.2L16 29l-3.2-9.8L3 16l9.8-3.2Z"/></svg></span><span data-zh="你的 AI">Your AI</span></div>
-      <span class="connection-line" aria-hidden="true"></span>
-      <div class="connection-node"><span class="connection-icon brand-mark"><img src="/assets/commander-icon.svg" width="36" height="36" alt=""></span><span>AI Commander</span></div>
-      <span class="connection-line second-line" aria-hidden="true"></span>
-      <div class="connection-node"><span class="connection-icon"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="19" height="14" rx="2"/><path d="M7 24h9m-4-4v4"/><rect x="23" y="6" width="7" height="18" rx="1.5"/><path d="M26.5 10h.1m-.1 4h.1"/></svg></span><span data-zh="你的设备">Your devices</span></div>
+    <div class="terminal-demo" aria-label="Illustrative Linux command execution, not a live device">
+      <div class="terminal-head"><span class="terminal-title"><span aria-hidden="true">›_</span> start_process</span><span class="demo-label" data-zh="Linux · 执行示意">Linux · Example</span></div>
+      <div class="terminal-body">
+        <code><span class="terminal-prompt">$</span> systemctl is-active nginx</code>
+        <div class="terminal-result"><span aria-hidden="true">↳</span><strong>active</strong><span class="result-label" data-zh="服务正在运行">Service is running</span></div>
+      </div>
     </div>
     <p class="supported" aria-label="AI clients with custom MCP support"><strong>ChatGPT</strong><span>·</span><strong>Claude</strong><span>·</span><strong>Codex</strong><span>·</span><strong>OpenCode</strong><span>·</span><strong>Gemini*</strong></p>
     <p class="client-note" data-zh="* 客户端需支持自定义 MCP 和身份认证。">* Clients require custom MCP and authentication support.</p>

@@ -47,7 +47,7 @@ def fixture(page, requests):
 def check_layout(page):
     result = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
-      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.connection,.footer,.nav,.endpoint code')]
+      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.terminal-demo,.footer,.nav,.endpoint code')]
         .filter(e => e.getClientRects().length)
         .filter(e => { const r=e.getBoundingClientRect(); return r.left < -1 || r.right > viewport+1; })
         .map(e=>e.id||e.className||e.tagName);
@@ -78,10 +78,12 @@ with sync_playwright() as p:
             assert page.locator('a.console-link[href="/"]').count() == 1
             assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 1
             assert page.locator('a[href*="52068519086/job/160998854537"]').count() == 1
-            assert page.locator(".connection-node").count() == 3
+            assert page.locator(".terminal-demo").count() == 1
+            assert "systemctl is-active nginx" in page.locator(".terminal-body").inner_text()
+            assert page.locator(".terminal-result strong").inner_text() == "active"
             assert page.locator("main section").count() == 1
             assert page.locator(".showcase,.tool-call,.device-selector,.nav-links,#how,#capabilities,#compatibility,#compare").count() == 0
-            assert page.evaluate("getComputedStyle(document.querySelector('.connection-line'),'::after').animationName") == "none"
+            assert page.evaluate("getComputedStyle(document.querySelector('.terminal-result')).animationName") == "none"
             check_layout(page)
             viewport = page.evaluate("({ viewport: innerHeight, scroll: document.documentElement.scrollHeight })")
             assert viewport["scroll"] <= viewport["viewport"] + 1, (width, height, language, viewport)

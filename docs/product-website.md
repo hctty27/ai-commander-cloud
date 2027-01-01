@@ -8,14 +8,14 @@ APIs and release routes are unchanged. It is a review candidate, not a
 production redirect or a published release.
 
 The final visual direction is a single light screen with the product headline,
-short explanation, one console CTA, a simple connection illustration, supported
+short explanation, one console CTA, a compact illustrative terminal, supported
 clients and two concise source/compatibility links. No section navigation,
-faux console, terminal, comparisons, dark content blocks, copy-address guide
+faux console chrome, extra comparisons, large dark content blocks, copy-address guide
 or separate features page is added. The device-side Agent is open source;
 Cloud is a separate service, not marketed as a supported self-hosted product.
 No Android availability or public-directory claim is made. CSS uses neutral
 surfaces, one restrained violet accent, and a one-shot transform/opacity
-animation that respects reduced-motion preference.
+result animation that respects reduced-motion preference. The terminal is clearly labeled as illustrative and never executes a real command.
 
 ## Verified older Linux evidence
 
