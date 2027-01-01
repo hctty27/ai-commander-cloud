@@ -386,6 +386,36 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 old_node,new_node=connection_status()
                 assert idle_route.split('|')[0]==busy_route.split('|')[0]==old_node['node']
                 assert old_node['routable_connections']==2 and new_node['routable_connections']==0
+                # The peer remains healthy in PostgreSQL, but the public
+                # route to its WSS is intentionally unavailable. A negotiated
+                # preflight failure must not cause the old Agent to disconnect.
+                gateway.admin_state('stable2','drain')
+                assert connection_control(0,'begin',new_node['node'])['ok']
+                gateway.wait('stable1','DOWN')
+                assert connection_control(0,'handoff',new_node['node'])['ok']
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline:
+                    rows=connection_status()
+                    if rows[0]['handoff_busy']>old_node['handoff_busy']:break
+                    time.sleep(.1)
+                check('failed standby preflight never closes either old Agent',rows[0]['handoff_busy']>old_node['handoff_busy'] and exact_route(idle_id)==idle_route and exact_route(busy_id)==busy_route and idle_proc.poll() is None and busy_proc.poll() is None)
+                # Keep target unavailable until the source cancels; otherwise a
+                # later probe could legitimately prepare a different socket.
+                # Stop offering probes before opening source admission. If
+                # another prepare is already in progress, wait for its exact
+                # outcome; do not force the source up prematurely.
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline:
+                    cancelled=connection_control(0,'cancel',new_node['node'])
+                    if cancelled['ok']:break
+                    time.sleep(.05)
+                assert cancelled['ok'],cancelled
+                gateway.wait('stable1','UP')
+                gateway.admin_state('stable2','ready')
+                # Both sessions were retained during the unavailable-peer
+                # test; its abort must not move a device.
+                assert exact_route(idle_id)==idle_route and exact_route(busy_id)==busy_route
+                old_node,new_node=connection_status()
                 fresh_marker=secrets.token_hex(16);finished_file=busy_root/'terminal-marker'
                 cmd='sleep 16; printf %s '+shlex.quote(fresh_marker)+' >> '+shlex.quote(str(finished_file))+'; printf %s '+shlex.quote(fresh_marker)
                 started=complete(sibling,rpc(sibling,'start_process',{'deviceId':busy_id,'command':cmd,'timeout_ms':6000}))

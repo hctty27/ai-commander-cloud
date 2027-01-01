@@ -150,6 +150,7 @@ pub struct Relay {
     service_role: crate::connection_plane::ServiceRole,
     standby_prepared: Arc<std::sync::atomic::AtomicU64>,
     standby_promoted: Arc<std::sync::atomic::AtomicU64>,
+    standby_admission: Arc<tokio::sync::RwLock<()>>,
     shared_results: Arc<shared_runtime::results::Registry>,
 }
 struct CallResources {
@@ -446,6 +447,21 @@ fn terminal_handoff_is_quiet(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= TERMINAL_HANDOFF_QUIET)
 }
 #[test]
+fn prepared_standby_blocks_operator_begin_but_not_another_preflight() {
+    let relay = Relay::empty(None);
+    let first = relay.standby_admission.clone().try_read_owned().unwrap();
+    let second = relay.standby_admission.clone().try_read_owned().unwrap();
+    assert!(relay.standby_drain_gate().is_none());
+    drop(first);
+    assert!(relay.standby_drain_gate().is_none());
+    drop(second);
+    let drain = relay.standby_drain_gate().unwrap();
+    assert!(relay.standby_admission.clone().try_read_owned().is_err());
+    drop(drain);
+    assert!(relay.standby_admission.clone().try_read_owned().is_ok());
+}
+
+#[test]
 fn terminal_handoff_waits_for_recent_native_output_collection() {
     let now = Instant::now();
     assert!(terminal_handoff_activity("read_process_output"));
@@ -630,6 +646,7 @@ impl Relay {
             service_role: crate::connection_plane::ServiceRole::Unified,
             standby_prepared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             standby_promoted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            standby_admission: Arc::new(tokio::sync::RwLock::new(())),
             shared_results: Arc::new(shared_runtime::results::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
@@ -680,6 +697,10 @@ impl Relay {
 
     pub(crate) fn cluster_retained_families(&self) -> usize {
         self.runtime_families.retained_live()
+    }
+
+    pub(crate) fn standby_drain_gate(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.standby_admission.clone().try_write_owned().ok()
     }
 
     pub(crate) fn standby_handoff_activity(&self) -> (u64, u64) {
@@ -3525,49 +3546,69 @@ impl Relay {
                 let Ok(disk) = i.tenant_db().and_then(Db::reserve_call_storage) else {
                     return Err(fail("database disk pressure; call was not dispatched"));
                 };
-                let (cluster_guard, cluster_call, drain_continuation) = if let Some(cluster) =
-                    &self.cluster
-                {
-                    let Some(route) = c.cluster_route else {
-                        return Err(fail("cluster device route unavailable; nothing ran"));
-                    };
-                    let Some(grant) = access.grant.as_ref() else {
-                        return Err(fail("cluster call requires authenticated OAuth family"));
-                    };
-                    let (guard, continuation) = if let Some(guard) =
-                        cluster.admit(crate::storage::ClusterWork::Call)
-                    {
-                        (guard, false)
-                    } else {
-                        if !c.family_runtime
-                            || (!c.standby_handoff && !drain_continuation_tool(&tool, &job.args))
-                        {
-                            return Err(fail("cluster node draining or unavailable; nothing ran"));
-                        }
-                        let Some(guard) = c.cluster_parent.as_ref().and_then(|parent| {
-                            cluster.continue_connected(parent, crate::storage::ClusterWork::Call)
-                        }) else {
-                            return Err(fail("existing device session unavailable; nothing ran"));
+                use crate::db::ClusterCallAdmissionMode;
+                let (cluster_guard, cluster_call, drain_continuation, admission_mode) =
+                    if let Some(cluster) = &self.cluster {
+                        let Some(route) = c.cluster_route else {
+                            return Err(fail("cluster device route unavailable; nothing ran"));
                         };
-                        (guard, !c.standby_handoff)
+                        let Some(grant) = access.grant.as_ref() else {
+                            return Err(fail("cluster call requires authenticated OAuth family"));
+                        };
+                        let (guard, continuation, mode) = if let Some(guard) =
+                            cluster.admit(crate::storage::ClusterWork::Call)
+                        {
+                            (guard, false, ClusterCallAdmissionMode::ReadyOnly)
+                        } else {
+                            if !c.family_runtime
+                                || (!c.standby_handoff
+                                    && !drain_continuation_tool(&tool, &job.args))
+                            {
+                                return Err(fail(
+                                    "cluster node draining or unavailable; nothing ran",
+                                ));
+                            }
+                            let Some(guard) = c.cluster_parent.as_ref().and_then(|parent| {
+                                cluster
+                                    .continue_connected(parent, crate::storage::ClusterWork::Call)
+                            }) else {
+                                return Err(fail(
+                                    "existing device session unavailable; nothing ran",
+                                ));
+                            };
+                            let mode = if c.standby_handoff {
+                                ClusterCallAdmissionMode::NegotiatedStandbyConnection
+                            } else {
+                                ClusterCallAdmissionMode::ExistingHandle
+                            };
+                            (guard, !c.standby_handoff, mode)
+                        };
+                        (
+                            Some(guard),
+                            Some((route, grant.clone())),
+                            continuation,
+                            mode,
+                        )
+                    } else {
+                        (None, None, false, ClusterCallAdmissionMode::ReadyOnly)
                     };
-                    (Some(guard), Some((route, grant.clone())), continuation)
-                } else {
-                    (None, None, false)
-                };
+                let mut unavailable = false;
                 let admission = i.tenant_db().and_then(|db| {
                     if let Some((route, grant)) = &cluster_call {
-                        match db.tenant_insert_cluster_call(
+                        match db.tenant_insert_cluster_call_mode(
                             grant,
                             &record,
                             *route,
                             quota_period,
-                            drain_continuation,
+                            admission_mode,
                         )? {
                             crate::db::ClusterAdmission::Admitted => Ok(Some(true)),
                             crate::db::ClusterAdmission::QuotaExhausted => Ok(None),
                             crate::db::ClusterAdmission::Duplicate => Ok(Some(false)),
-                            crate::db::ClusterAdmission::Unavailable => Ok(Some(false)),
+                            crate::db::ClusterAdmission::Unavailable => {
+                                unavailable = true;
+                                Ok(Some(false))
+                            }
                         }
                     } else {
                         match quota_period {
@@ -3597,6 +3638,9 @@ impl Relay {
                         return Err(monthly_limit_error(
                             quota_period.expect("metered admission").end,
                         ));
+                    }
+                    Ok(Some(false)) if unavailable => {
+                        return Err(fail("cluster node draining or unavailable; nothing ran"));
                     }
                     Ok(Some(false)) => return Err(fail("call ID already used; nothing ran")),
                     Err(_) => {
@@ -6174,6 +6218,18 @@ async fn full_runtime_handshake(
         device: id,
         generation,
     };
+    // Never begin a planned target drain after it has offered standby
+    // readiness. Multiple peers can prepare concurrently; the short bounded
+    // handshake holds a read-side gate, operator Begin takes the write side.
+    let standby_gate = if standby_source.is_some() {
+        let Ok(guard) = s.standby_admission.clone().try_read_owned() else {
+            send_agent_close(&mut socket, 1013, "standby target draining").await;
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
     if let Some(source_generation) = standby_source {
         use ai_commander_protocol::idle_handoff::StandbyFrame;
         let (Some(cluster), Scope::Tenant(account)) = (&s.cluster, scope) else {
@@ -6501,6 +6557,7 @@ async fn full_runtime_handshake(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     drop(slot);
+    drop(standby_gate);
     web_update::publish_cluster(&s, &stamp).await;
     full_runtime_conn(
         s,
@@ -7023,6 +7080,7 @@ async fn full_runtime_conn(
         HandoffBinding, HandoffFrame, HandoffOutcome, is_handoff_frame, parse_handoff_frame,
     };
     let mut pending_handoff: Option<HandoffBinding> = None;
+    let mut planned_standby_release = false;
     let mut handoff_sequence = 0u64;
     let mut terminal_activity = None;
     let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
@@ -7062,6 +7120,7 @@ async fn full_runtime_conn(
                                 if s.with_current_runtime(&stamp, |i| { let conn=i.devices.get_mut(&id)?.conn.as_mut()?; conn.handoff_pending = false; conn.handoff_busy = conn.handoff_busy.saturating_add(1); Some(()) }).is_none() { authorization_lost = true; break; }
                             }
                             if outcome == HandoffOutcome::IdleClosed {
+                                planned_standby_release=s.with_current_runtime(&stamp,|i|Some(i.devices.get(&id)?.conn.as_ref()?.standby_handoff)).unwrap_or(false);
                                 // Native proves all owned live resources were idle
                                 // and cleaned. No old generation can be retained.
                                 families.take();
@@ -7274,9 +7333,18 @@ async fn full_runtime_conn(
         }
     }
     s.shared_results.purge_generation(id, generation);
-    disconnect(&s, id, scope, generation);
-    if let Some(lease) = cluster_lease {
-        let _ = lease.release().await;
+    if planned_standby_release {
+        // Keep the local handoff-pending gate until the durable exact route
+        // release; an operator abort cannot slip between those two events.
+        if let Some(lease) = cluster_lease {
+            let _ = lease.release().await;
+        }
+        disconnect(&s, id, scope, generation);
+    } else {
+        disconnect(&s, id, scope, generation);
+        if let Some(lease) = cluster_lease {
+            let _ = lease.release().await;
+        }
     }
 }
 async fn runtime_exchange(socket: &mut WebSocket, job: FullRuntimeJob) -> Result<FullRuntimeReply> {

@@ -200,6 +200,18 @@ or Cloud release until the integrated candidate and real native matrix pass.
 No new public endpoint, listener, infrastructure, or database schema is
 introduced. The existing `/agent` endpoint and TLS origin are unchanged.
 
+Roll out the compatible Cloud binary to **both** connection workers before
+considering the new path available, and then upgrade the independently
+versioned Agent. The first rollout itself necessarily uses the prior drain
+behavior for legacy peers; do not advertise it as already invisible. In a
+fleet with more than two connection workers the ready destination chosen by
+HAProxy can be any eligible distinct connection worker, not an arbitrary
+public endpoint. The operator's selected peer remains the required ready
+survivor for seal verification; all actual target routes still prove a
+strictly higher fence. Single-connection installations cannot preconnect a
+separate target; add a second healthy worker before initiating handoff.
+
+
 * New Windows/Linux Agent and a split **connection** worker negotiate an
   additive `x-aic-standby-handoff: 1` capability. Unified/old Cloud and old
   Agents use their existing v1 behavior; there is no unnegotiated frame.
@@ -217,6 +229,9 @@ introduced. The existing `/agent` endpoint and TLS origin are unchanged.
   runnable native grant, published route, or stored payload. Maximum one
   pending local handshake per device; preparation is bounded to three seconds
   client-side, five seconds server-side, and ordinary TLS validation remains.
+  The target reserves a shared local preparation gate; an operator cannot
+  begin its own planned drain while it is holding an already-prepared socket.
+  Concurrent distinct standby handshakes can hold that gate together.
 * If target preparation fails, the old Agent replies Busy and keeps its
   original WSS; it does not fall back to disconnecting a negotiated standby
   session. On success old sends its exact IdleClosed proof and old lease is
@@ -240,6 +255,10 @@ introduced. The existing `/agent` endpoint and TLS origin are unchanged.
   seals only after all active guards, pending handoffs, retained results and
   transfers are resolved. If a resource is still retained, abort the drain
   and preserve the old WSS rather than forcing an upgrade.
+  A committed release is distinct from an idle refusal: cancellation waits
+  through the short promotion window or target's pending lease expiry so it
+  cannot invalidate an already prepared candidate mid-commit. If the target
+  never completes, the bounded expiry allows ordinary reconnect recovery.
 
 This is **safe deferred handoff**, not migration of a running native family.
 A process may still be running during the drain, and its output/transfer is

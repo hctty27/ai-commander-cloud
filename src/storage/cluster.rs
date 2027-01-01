@@ -250,7 +250,14 @@ impl Registry {
             .transaction()
             .map_err(|e| redact_error(e.into()))?;
         let changed = tx.execute(
-            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
+            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()
+             AND NOT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+                JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+                WHERE p.source_node=$1 AND d.revoked=0 AND NOT r.ready AND (
+                    (r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+                     AND r.expires_at>clock_timestamp()-INTERVAL '8 seconds')
+                    OR (r.node_id<>p.source_node AND r.fence>p.fence AND r.expires_at>clock_timestamp())))",
             &[&node],
         ).map_err(|e| redact_error(e.into()))?;
         if changed == 1 {
@@ -934,7 +941,7 @@ pub(super) fn exercise_actual_db_calls(
 ) -> Result<()> {
     use crate::{
         calls::{CallOrigin, RecordedCall},
-        db::{ClusterAdmission, ForwardObservation},
+        db::{ClusterAdmission, ClusterCallAdmissionMode, ForwardObservation},
         oauth_db::{SavedToken, TenantSavedToken},
         oauth_issuer::TransferGrant,
         usage::Period,
@@ -1034,6 +1041,65 @@ pub(super) fn exercise_actual_db_calls(
         "completed"
     );
     assert!(relay.tenant_call(other, call.id)?.is_none());
+    // Only the negotiated exact live connection can accept a new normal
+    // request while draining. Legacy existing-handle mode stays restricted.
+    assert!(node.begin_drain_with_peer(peer.node())?);
+    let mut standby_call = make_call();
+    standby_call.tool = "get_file_info".into();
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::ReadyOnly
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::ExistingHandle
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            wrong,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Admitted
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Duplicate
+    );
+    standby_call.status = "completed".into();
+    standby_call.finish_metadata(Some(1));
+    assert!(relay.tenant_save_cluster_call(&grant, &standby_call, route, None)?);
+    assert!(node.cancel_drain()?);
     let mut lost = make_call();
     assert_eq!(
         relay.tenant_insert_cluster_call(&grant, &lost, route, Some(period), false)?,

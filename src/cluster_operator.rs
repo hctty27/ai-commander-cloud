@@ -134,10 +134,14 @@ async fn request(
                 runtime.snapshot().phase == ClusterPhase::Draining
             } else if peer.is_some() || target.is_nil() || target == runtime.node() {
                 false
-            } else if runtime.begin_drain(target).await.unwrap_or(false) {
-                ingress.begin();
-                *peer = Some(target);
-                true
+            } else if let Some(_gate) = relay.standby_drain_gate() {
+                if runtime.begin_drain(target).await.unwrap_or(false) {
+                    ingress.begin();
+                    *peer = Some(target);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
