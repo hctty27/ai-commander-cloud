@@ -202,9 +202,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         until=time.monotonic()+30
                         while time.monotonic()<until:
                             src=status_source('status');dst=status_dest('status')
-                            if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0:break
+                            if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and src['routable_connections']==0 and dst['routable_connections']==1:break
                             time.sleep(.15)
-                        check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
+                        check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and src['routable_connections']==0 and dst['routable_connections']==1 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
                         if persistent_ingress:
                             # New TLS reaches the survivor, including exact marker
                             # output from the original accepted write. No replay.
@@ -513,9 +513,9 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                 started=time.monotonic();deadline=started+25
                 while time.monotonic()<deadline:
                     aa=control_a('status');bb=control_b('status')
-                    if aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0:break
+                    if aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0 and aa['routable_connections']==0 and bb['routable_connections']==1:break
                     time.sleep(.15)
-                check('actual Agent hands off A to B with same process and pairing',aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0 and agent.pid==agent_pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==pair_before)
+                check('actual Agent hands off A to B with same process and pairing',aa['connections']==0 and bb['connections']==1 and aa['pending_handoffs']==0 and aa['routable_connections']==0 and bb['routable_connections']==1 and agent.pid==agent_pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==pair_before)
                 print('MEASURE planned idle handoff seconds',round(time.monotonic()-started,3),flush=True)
                 read=rpc(gateway_req,sibling,'read_file',{'deviceId':device,'path':str(path)})
                 until=time.monotonic()+10
