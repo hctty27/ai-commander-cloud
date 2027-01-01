@@ -25,8 +25,11 @@ formats are unchanged.
   `AIC_ABUSE_CALL_BURST` (1..10000) must match across nodes. Rate is independent
   of monthly usage. Tune with disposable two-node benchmarks and measured load
   before production reliance. Per-node public request rate/burst defaults:
-  MCP 512/1024; account/OAuth 64/128; Agent pairing/review 128/256;
-  external file transfer HTTP 256/512. These are workload admission rates,
+  MCP 512/1024; identity/password/mail/OIDC 64/128; Agent pairing/review 128/256;
+  external file transfer HTTP 256/512; OAuth consent/token/introspection
+  512/1024; authenticated user console 256/512; unauthenticated DCR 128/256.
+  Keeping cheap OAuth/DCR separate from expensive login prevents legitimate
+  bulk client registration and grant rotation from consuming KDF capacity. These are workload admission rates,
   not configured device-count caps. Existing live connections stay intact.
 - The new-work gate is **not** applied to device listing, usage, existing
   asynchronous results, transfer status/cancel or active process/search/file
