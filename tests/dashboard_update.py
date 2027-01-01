@@ -166,6 +166,7 @@ def compact_mobile_row(browser, language, width):
             page.screenshot(path=out/f'{width}-{language}-{label}.png',animations='disabled')
         return size
     baseline=measure('normal')
+    assert baseline == (72,72.0), (language,width,baseline)
     for phase in ('available','updating','success','busy','unknown','rejected','unavailable','offline','reconnecting','normal'):
         device.pop('update',None);device.pop('update_progress',None);device.pop('update_status_available',None);device.pop('reconnecting',None)
         device['status']='offline' if phase in ('offline','reconnecting') else 'online'
