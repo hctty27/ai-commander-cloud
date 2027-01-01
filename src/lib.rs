@@ -17,6 +17,7 @@ mod oauth_db;
 pub mod oauth_issuer;
 pub mod oauth_resource;
 mod oidc_login;
+mod operator_admin_store;
 pub mod relay;
 #[path = "file_transfer_resources.rs"]
 mod resources;
