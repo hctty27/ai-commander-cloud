@@ -106,6 +106,24 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             pair.communicate(timeout=20);assert pair.returncode==0
             before=(prefix/'os-user-pair.json').read_bytes()
             device=json.loads(before)['device_id'];uuid.UUID(device)
+            if os.environ.get('AIC_TEST_DORMANT_VERIFY_REGRESSION')=='1':
+                assert legacy_split and database=='aic_cluster_legacy_plane'
+                def read_pending_only():
+                    query=(f"SELECT b.wire_pending, (SELECT count(*) FROM aic_cluster.device_routes r WHERE r.device_id=b.device_id) "
+                           f"FROM aic_relay.device_bindings b JOIN aic_relay.devices d ON d.id=b.device_id "
+                           f"WHERE b.device_id='{device}' AND d.revoked=0")
+                    result=subprocess.check_output(['docker','exec',pg,'psql','-XAt','-U','aic_ci','-d',database,'-c',query],text=True,timeout=5).strip()
+                    state,rows,_=request('/devices',headers=headers)
+                    assert state==200 and not any(r['id']==device and r['status']=='online' for r in rows)
+                    return result
+                assert read_pending_only()=='1|0' and exact_route(device,required=False) is None
+                # Existing official Agent command; no crafted WSS frames or
+                # authorization override. Verify is required to remain dormant,
+                # with the same receipt, no active route and unchanged pending.
+                proof=subprocess.run([str(exe),'remote','--verify-os-user','--prefix',str(prefix)],env=env,capture_output=True,timeout=30)
+                assert read_pending_only()=='1|0' and exact_route(device,required=False) is None and (prefix/'os-user-pair.json').read_bytes()==before
+                print('Official signed dormant Verify: returncode='+str(proof.returncode)+'; pending=1; route_count=0; unchanged receipt; device offline',flush=True)
+                assert proof.returncode==0 and b'Dormant grant verified. Device remains inactive; no tool access was enabled.' in proof.stdout, 'Official signed dormant Verify unexpectedly failed without activation; no route was created'
             native=subprocess.Popen([str(exe),'remote','--resume-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             processes.append(native)
             deadline=time.monotonic()+20
