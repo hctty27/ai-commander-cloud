@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub(crate) const SCHEMA: &str = include_str!("storage/sql/device_memory.sql");
 const PAGE: i64 = 32;
 const SUMMARY_CHARS: usize = 1600;
+const PREVIEW_CHARS: usize = 160;
+const SEARCH_BUDGET_BYTES: usize = 16 * 1024;
 const PROBE_INTERVAL: i64 = 1800;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -266,6 +268,7 @@ impl<'a> Store<'a> {
         query: &str,
         offset: i64,
         limit: i64,
+        preview: bool,
     ) -> Result<Vec<Entry>> {
         let pattern = format!(
             "%{}%",
@@ -274,12 +277,20 @@ impl<'a> Store<'a> {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let mut statement = self.conn.prepare(
-            "SELECT id,title,content,check_state,checked,updated,probe_path FROM device_memory_entries
+        // The search predicate still matches the complete note, but the
+        // preview projection never returns the entire note from the database.
+        let content = if preview {
+            "SUBSTR(content,1,161)"
+        } else {
+            "content"
+        };
+        let sql = format!(
+            "SELECT id,title,{content},check_state,checked,updated,probe_path FROM device_memory_entries
              WHERE account_id=?1 AND device_id=?2
              AND (LOWER(title) LIKE LOWER(?3) ESCAPE '\\' OR LOWER(content) LIKE LOWER(?3) ESCAPE '\\')
              ORDER BY updated DESC,id LIMIT ?4 OFFSET ?5"
-        )?;
+        );
+        let mut statement = self.conn.prepare(&sql)?;
         statement
             .query_map(
                 params![account.db(), device.to_string(), pattern, limit, offset],
@@ -296,6 +307,102 @@ impl<'a> Store<'a> {
                 },
             )?
             .collect()
+    }
+
+    fn entry(&self, account: AccountId, device: Uuid, id: Uuid) -> Result<Option<Entry>> {
+        Ok(self.conn.query_row(
+            "SELECT id,title,content,check_state,checked,updated,probe_path FROM device_memory_entries
+             WHERE account_id=?1 AND device_id=?2 AND id=?3",
+            params![account.db(), device.to_string(), id.to_string()],
+            |r| Ok(Entry {
+                id: Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                title: r.get(1)?,
+                content: r.get(2)?,
+                check_state: r.get(3)?,
+                checked: r.get(4)?,
+                updated: r.get(5)?,
+                probe_path: r.get(6)?,
+            }),
+        ).optional()?)
+    }
+
+    /// MCP-only projection. Browser editing/export retains the full view.
+    /// Exact IDs are scoped to the same authenticated account AND device.
+    pub(crate) fn mcp_view(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        query: Option<&str>,
+        offset: i64,
+        entry_id: Option<Uuid>,
+        include_content: bool,
+    ) -> Result<Option<Value>> {
+        ensure!(
+            offset >= 0 && offset <= i64::MAX - PAGE,
+            "invalid page offset"
+        );
+        ensure!(
+            entry_id.is_none_or(|id| !id.is_nil())
+                && (entry_id.is_none() || (query.is_none() && offset == 0 && !include_content))
+                && (!include_content || query.is_some()),
+            "ambiguous memory read"
+        );
+        if let Some(id) = entry_id {
+            let settings = self.settings(account)?;
+            if !settings.active() {
+                return Ok(None);
+            }
+            let revision = self.revision(account, device)?;
+            let Some(mut entry) = self.entry(account, device, id)? else {
+                return Ok(None);
+            };
+            project_staleness(&mut entry);
+            return Ok(Some(serde_json::json!({
+                "revision": revision, "settings": settings, "summary": "",
+                "entries": [entry], "next_offset": null, "mode": "detail"
+            })));
+        }
+        if include_content || query.is_none() {
+            let Some(view) = self.view(account, device, query, offset, false)? else {
+                return Ok(None);
+            };
+            let mut value = serde_json::to_value(view)?;
+            value["mode"] = serde_json::json!(if include_content { "full" } else { "brief" });
+            return Ok(Some(value));
+        }
+        let Some(view) = self.view(account, device, None, 0, false)? else {
+            return Ok(None);
+        };
+        let rows = self.entries(account, device, query.unwrap_or(""), offset, PAGE + 1, true)?;
+        let n = rows.len();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        for mut row in rows.into_iter().take(PAGE as usize) {
+            project_staleness(&mut row);
+            let changed = row.check_state == "changed";
+            let truncated = changed || row.content.chars().count() > PREVIEW_CHARS;
+            let preview: String = if changed {
+                "[linked object changed; verify before using this note]".into()
+            } else {
+                row.content.chars().take(PREVIEW_CHARS).collect()
+            };
+            let entry = serde_json::json!({
+                "id": row.id, "title": row.title, "preview": preview,
+                "truncated": truncated, "check_state": row.check_state,
+                "checked": row.checked, "updated": row.updated,
+            });
+            // Use the actual encoded size, including escaped characters.
+            bytes += serde_json::to_vec(&entry)?.len() + 1;
+            if bytes > SEARCH_BUDGET_BYTES {
+                break;
+            }
+            entries.push(entry);
+        }
+        let next_offset = (entries.len() < n).then_some(offset + entries.len() as i64);
+        Ok(Some(serde_json::json!({
+            "revision": view.revision, "settings": view.settings, "summary": view.summary,
+            "entries": entries, "next_offset": next_offset, "mode": "search"
+        })))
     }
 
     pub(crate) fn view(
@@ -315,7 +422,7 @@ impl<'a> Store<'a> {
             return Ok(None);
         }
         let revision = self.revision(account, device)?;
-        let mut recent = self.entries(account, device, "", 0, 8)?;
+        let mut recent = self.entries(account, device, "", 0, 8, true)?;
         for entry in &mut recent {
             project_staleness(entry);
         }
@@ -329,7 +436,7 @@ impl<'a> Store<'a> {
                     .content
                     .replace('\n', " ")
                     .chars()
-                    .take(160)
+                    .take(PREVIEW_CHARS)
                     .collect::<String>()
             };
             let line = format!(
@@ -343,7 +450,14 @@ impl<'a> Store<'a> {
             summary.extend(line.chars().take(remaining));
         }
         let mut entries = if browser || query.is_some() {
-            self.entries(account, device, query.unwrap_or(""), offset, PAGE + 1)?
+            self.entries(
+                account,
+                device,
+                query.unwrap_or(""),
+                offset,
+                PAGE + 1,
+                false,
+            )?
         } else {
             vec![]
         };
@@ -651,6 +765,129 @@ fn project_staleness(entry: &mut Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_mcp_search_and_exact_read_preserve_private_content() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
+        db.execute_batch(SCHEMA)?;
+        let account = AccountId::new();
+        let other = AccountId::new();
+        let device = Uuid::new_v4();
+        for a in [account, other] {
+            db.execute("INSERT INTO local_accounts(id) VALUES(?1)", [a.db()])?;
+        }
+        let store = Store::new(&db);
+        store.set_enabled(account, 0, true)?;
+        store.set_enabled(other, 0, true)?;
+        let content = format!("{}-tail-%_keyword", "设备🙂\n".repeat(1280));
+        let new_entries = |start: usize, end: usize| {
+            (start..end)
+                .map(|i| Edit {
+                    id: None,
+                    title: format!("note {i}"),
+                    content: content.clone(),
+                    probe_path: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            store.update(account, device, 1, 0, &new_entries(0, 25), false, 1)?,
+            Change::Updated { revision: 1 }
+        );
+        assert_eq!(
+            store.update(account, device, 1, 1, &new_entries(25, 40), false, 2)?,
+            Change::Updated { revision: 2 }
+        );
+        let brief = store
+            .mcp_view(account, device, None, 0, None, false)?
+            .unwrap();
+        assert_eq!(brief["mode"], "brief");
+        assert_eq!(brief["entries"], serde_json::json!([]));
+        let mut ids = std::collections::HashSet::new();
+        let mut offset = 0;
+        let mut first = None;
+        loop {
+            // The literal match is beyond the preview and includes SQL wildcard characters.
+            let page = store
+                .mcp_view(account, device, Some("%_keyword"), offset, None, false)?
+                .unwrap();
+            assert_eq!(page["mode"], "search");
+            let rows = page["entries"].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() <= PAGE as usize);
+            assert!(serde_json::to_vec(rows)?.len() <= SEARCH_BUDGET_BYTES + 2);
+            for row in rows {
+                let id = Uuid::parse_str(row["id"].as_str().unwrap())?;
+                assert!(ids.insert(id));
+                first.get_or_insert(id);
+                assert!(row.get("content").is_none());
+                assert!(row["preview"].as_str().unwrap().chars().count() <= PREVIEW_CHARS);
+                assert_eq!(row["truncated"], true);
+            }
+            let Some(next) = page["next_offset"].as_i64() else {
+                break;
+            };
+            assert_eq!(next, offset + rows.len() as i64);
+            offset = next;
+        }
+        assert_eq!(ids.len(), 40);
+        let id = first.unwrap();
+        let exact = store
+            .mcp_view(account, device, None, 0, Some(id), false)?
+            .unwrap();
+        assert_eq!(exact["mode"], "detail");
+        assert_eq!(
+            exact["entries"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
+        assert!(
+            store
+                .mcp_view(other, device, None, 0, Some(id), false)?
+                .is_none()
+        );
+        assert!(
+            store
+                .mcp_view(account, Uuid::new_v4(), None, 0, Some(id), false)?
+                .is_none()
+        );
+        assert!(
+            store
+                .mcp_view(account, device, Some("note"), 0, Some(id), false)
+                .is_err()
+        );
+        let legacy = store
+            .mcp_view(account, device, Some("%_keyword"), 0, None, true)?
+            .unwrap();
+        assert_eq!(
+            legacy["entries"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
+        let preview = store
+            .mcp_view(account, device, Some("%_keyword"), 0, None, false)?
+            .unwrap();
+        let compact_bytes = serde_json::to_vec(&preview)?.len();
+        let full_bytes = serde_json::to_vec(&legacy)?.len();
+        eprintln!(
+            "synthetic memory search first page: compact={compact_bytes} bytes, full={full_bytes} bytes"
+        );
+        assert!(compact_bytes < full_bytes / 5);
+        assert_eq!(
+            store.view(account, device, None, 0, true)?.unwrap().entries[0].content,
+            content
+        );
+        store.set_enabled(account, 1, false)?;
+        assert!(
+            store
+                .mcp_view(account, device, Some("note"), 0, None, false)?
+                .is_none()
+        );
+        assert!(
+            store
+                .mcp_view(account, device, None, 0, Some(id), false)?
+                .is_none()
+        );
+        Ok(())
+    }
     #[test]
     fn metadata_probe_epoch_and_changes_are_fenced() -> Result<()> {
         let db = Connection::open_in_memory()?;
