@@ -136,6 +136,16 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
             wait(lambda:any(e.get('title')=='Verified directory (automatic)' and str(directory) in e['preview'] for e in mread(peer_req,owner,None)['entries']))
             assert req('/account/usage',headers=ah)[1]['used']==before_auto+1
             check('automatic typed directory fact appears in exact owner collection without an extra metered call',True)
+            member_before=req('/account/usage',headers=bh)[1]['used']
+            shared_list=call(peer_req,member,'list_directory',{'deviceId':device,'space_id':first[0],'path':str(directory)})
+            assert not shared_list.get('isError'),shared_list
+            wait(lambda:any(e.get('title')=='Verified directory (automatic)' and str(directory) in e['preview'] for e in mread(req,member,first[0])['entries']))
+            assert req('/account/usage',headers=bh)[1]['used']==member_before+1
+            member_view=mread(req,member,first[0]);owner_view=mread(peer_req,owner,None)
+            assert 'member-private-context' in member_view['summary'] and 'owner-private-context' not in str(member_view)
+            assert 'owner-private-context' in owner_view['summary'] and 'member-private-context' not in str(owner_view)
+            check('shared directory observation remains independently private for each account and non-metered',True)
+
         before=req('/account/usage',headers=bh)[1]
         assert before['limit'] is None
         for ingress in (req,peer_req):

@@ -55,3 +55,9 @@ older Agents without metadata capability, ambiguous shared access, concurrent
 manual edits and storage/transport errors skip automatic observation. Semantic
 knowledge about deployments, services or operating procedures still requires
 AI or user-selected `update_device_memory`; no model service or raw log ingestion.
+
+Synthetic compact context sizing measured with o200k_base / cl100k_base:
+empty reminder 125 / 124 tokens; near-cap English 257 / 256, Chinese
+281 / 337, mixed 279 / 323, emoji-heavy 398 / 479. This is a tokenizer-specific
+sample, not a guaranteed provider token count; the hard UTF-8 byte bound is
+1,350. The real two-ingress fixture reports actual first-batch/repeat latency.

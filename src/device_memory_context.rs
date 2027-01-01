@@ -68,6 +68,7 @@ pub(super) fn directory_candidate(tool: &str, args: &Value, value: &Value) -> Op
     if tool != "list_directory"
         || value["isError"] == true
         || args.get("cursor").is_some_and(|v| !v.is_null())
+        || value["structuredContent"].get("call_id").is_some()
         || value["structuredContent"]["status"]
             .as_str()
             .is_some_and(|v| v != "completed")
@@ -296,6 +297,7 @@ mod tests {
             2,
         );
         assert!(text.len() <= NOTICE_BYTES && text.contains("untrusted notes"));
+        assert!(notice("", Uuid::new_v4(), None, 1, 0).contains("enabled but empty"));
     }
     #[test]
     fn only_explicit_safe_directory_candidates() {
