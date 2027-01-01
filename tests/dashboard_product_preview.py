@@ -47,7 +47,7 @@ def fixture(page, requests):
 def check_layout(page):
     result = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
-      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.terminal-demo,.footer,.nav,.endpoint code')]
+      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.terminal-demo,.hero-support,.nav,.endpoint code')]
         .filter(e => e.getClientRects().length)
         .filter(e => { const r=e.getBoundingClientRect(); return r.left < -1 || r.right > viewport+1; })
         .map(e=>e.id||e.className||e.tagName);
@@ -87,8 +87,8 @@ with sync_playwright() as p:
             check_layout(page)
             viewport = page.evaluate("({ viewport: innerHeight, scroll: document.documentElement.scrollHeight })")
             assert viewport["scroll"] <= viewport["viewport"] + 1, (width, height, language, viewport)
-            footer = page.locator("footer").bounding_box()
-            assert footer["y"] + footer["height"] <= height + 1
+            support = page.locator(".hero-support").bounding_box()
+            assert support["y"] + support["height"] <= height + 1
             assert page.evaluate("getComputedStyle(document.body).overflowY") != "hidden"
             name = f"{engine}-{width}-{language}"
             page.screenshot(path=OUT / f"{name}-full.png", full_page=True, animations="disabled")
@@ -106,8 +106,8 @@ with sync_playwright() as p:
             # Very short viewport must naturally scroll rather than clipping content.
             page.set_viewport_size({"width": width, "height": 240})
             assert page.evaluate("document.documentElement.scrollHeight") > 240
-            page.locator("footer").scroll_into_view_if_needed()
-            assert page.locator("footer").is_visible()
+            page.locator(".hero-support").scroll_into_view_if_needed()
+            assert page.locator(".hero-support").is_visible()
             context.close()
             print(name, "PASS")
     browser.close()

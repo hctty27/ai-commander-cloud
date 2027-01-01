@@ -7,15 +7,17 @@ canonical product icon. `/` remains the console. MCP, OAuth, installers,
 APIs and release routes are unchanged. It is a review candidate, not a
 production redirect or a published release.
 
-The final visual direction is a single light screen with the product headline,
-short explanation, one console CTA, a compact illustrative terminal, supported
-clients and two concise source/compatibility links. No section navigation,
-faux console chrome, extra comparisons, large dark content blocks, copy-address guide
-or separate features page is added. The device-side Agent is open source;
+The editorial visual direction is a single responsive screen: product copy and
+one console CTA alongside an illustrative AI-to-device operation on desktop;
+a compact vertical composition on phone. A small support rail immediately below
+the hero aligns client compatibility and factual Agent/kernel proof with the
+main composition; it is not a separately scrolled page or detached footer.
+There is no section navigation, simulated application chrome, separate
+comparison, or extra onboarding area. The device-side Agent is open source;
 Cloud is a separate service, not marketed as a supported self-hosted product.
 No Android availability or public-directory claim is made. CSS uses neutral
-surfaces, one restrained violet accent, and a one-shot transform/opacity
-result animation that respects reduced-motion preference. The terminal is clearly labeled as illustrative and never executes a real command.
+surfaces, canonical branding and a restrained transform/opacity animation.
+The terminal is labeled as illustrative and never executes real commands.
 
 ## Verified older Linux evidence
 

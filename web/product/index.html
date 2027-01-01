@@ -13,33 +13,45 @@
 <body>
 <header class="topbar">
   <nav class="wrap nav" aria-label="Main navigation">
-    <a href="/product" class="brand" aria-label="AI Commander"><img src="/assets/commander-icon.svg" alt="" width="30" height="30">AI Commander</a>
-    <div class="nav-actions">
-      <button class="language" id="language" type="button" aria-label="Switch to Chinese">中文</button>
-      <a href="/" class="console-link"><span data-zh="控制台">Console</span> <span aria-hidden="true">↗</span></a>
-    </div>
+    <a href="/product" class="brand" aria-label="AI Commander"><img src="/assets/commander-icon.svg" alt="" width="31" height="31">AI Commander</a>
+    <div class="nav-actions"><button class="language" id="language" type="button" aria-label="Switch to Chinese">中文</button><a href="/" class="console-link"><span data-zh="控制台">Console</span><span aria-hidden="true">↗</span></a></div>
   </nav>
 </header>
 <main id="main">
   <section class="hero wrap">
-    <p class="kicker">WINDOWS · LINUX</p>
-    <h1 data-zh="让 AI 操作你的设备。">Let AI work on your devices.</h1>
-    <p class="lead"><span data-zh="连接你常用的 AI。">Connect the AI you already use.</span> <span data-zh="执行命令、处理文件、跨设备协作。">Run commands, manage files and collaborate.</span></p>
-    <a href="/" class="button button-primary"><span data-zh="进入控制台">Open console</span><span aria-hidden="true">↗</span></a>
-    <div class="terminal-demo" aria-label="Illustrative Linux command execution, not a live device">
-      <div class="terminal-head"><span class="terminal-title"><span aria-hidden="true">›_</span> start_process</span><span class="demo-label" data-zh="Linux · 执行示意">Linux · Example</span></div>
-      <div class="terminal-body">
-        <code><span class="terminal-prompt">$</span> systemctl is-active nginx</code>
-        <div class="terminal-result"><span aria-hidden="true">↳</span><strong>active</strong><span class="result-label" data-zh="服务正在运行">Service is running</span></div>
+    <div class="hero-copy">
+      <span class="platforms"><span>WINDOWS</span><span class="platform-divider"></span><span>LINUX</span></span>
+      <h1><span data-zh="让 AI">Let AI work</span><span data-zh="操作你的设备。">on your devices.</span></h1>
+      <p class="lead" data-zh="执行命令、管理文件、跨设备协作。">Run commands, manage files and work across devices.</p>
+      <a href="/" class="button button-primary"><span data-zh="进入控制台">Open console</span><svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4 10h10m-4-4 4 4-4 4"/></svg></a>
+    </div>
+
+    <figure class="operation">
+      <figcaption><span data-zh="AI 操作设备">AI AT WORK</span><span data-zh="场景示意">ILLUSTRATION</span></figcaption>
+      <div class="request">
+        <span class="ai-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z"/></svg></span>
+        <div><span class="request-label" data-zh="来自你的 AI">YOUR AI</span><p data-zh="检查服务器上的 nginx 状态。">Check nginx on the server.</p></div>
+      </div>
+      <div class="handoff"><span>AI Commander</span><span class="handoff-track" aria-hidden="true"></span><span><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2" width="10" height="5" rx="1"/><rect x="3" y="9" width="10" height="5" rx="1"/><path d="M5.5 4.5h.1M5.5 11.5h.1"/></svg> Linux</span></div>
+      <div class="terminal-demo" aria-label="Illustrative Linux command execution, not a live device">
+        <div class="terminal-head"><span class="terminal-title"><span aria-hidden="true">›_</span> start_process</span><span class="terminal-target">prod-server</span></div>
+        <div class="terminal-body"><code><span class="terminal-prompt">$</span> systemctl is-active nginx</code><div class="terminal-result"><span aria-hidden="true">↳</span><strong>active</strong><span class="result-label" data-zh="服务正在运行">Service is running</span></div></div>
+      </div>
+    </figure>
+
+    <div class="hero-support">
+      <div class="clients">
+        <p class="proof-label" data-zh="使用你熟悉的 AI">WORKS WITH YOUR AI</p>
+        <p class="supported"><strong>ChatGPT</strong><span>·</span><strong>Claude</strong><span>·</span><strong>Codex</strong><span>·</span><strong>OpenCode</strong><span>·</span><strong>Gemini*</strong></p>
+        <p class="client-note" data-zh="* 客户端需支持自定义 MCP 和身份认证。">* Requires custom MCP and sign-in support.</p>
+      </div>
+      <div class="proof">
+        <p class="proof-label" data-zh="为你现有的设备而生">BUILT FOR YOUR DEVICES</p>
+        <p><a href="https://github.com/hctty27/ai-commander" data-zh="开源 Rust Agent">Open-source Rust Agent</a><span class="dot">·</span><span data-zh="独立 Cloud 服务">Separate Cloud service</span></p>
+        <p class="kernel-proof"><a href="https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537" data-zh="CentOS 7.9 · Linux 3.10.0 历史实测 ↗">CentOS 7.9 · Linux 3.10.0 historical test ↗</a></p>
       </div>
     </div>
-    <p class="supported" aria-label="AI clients with custom MCP support"><strong>ChatGPT</strong><span>·</span><strong>Claude</strong><span>·</span><strong>Codex</strong><span>·</span><strong>OpenCode</strong><span>·</span><strong>Gemini*</strong></p>
-    <p class="client-note" data-zh="* 客户端需支持自定义 MCP 和身份认证。">* Clients require custom MCP and authentication support.</p>
   </section>
 </main>
-<footer class="wrap footer">
-  <p><a href="https://github.com/hctty27/ai-commander" data-zh="开源 Rust Agent">Open-source Rust Agent</a><span class="dot">·</span><span data-zh="独立 Cloud 服务">Separate Cloud service</span></p>
-  <p><a href="https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537" data-zh="CentOS 7.9 / Linux 3.10.0 历史实测 ↗">CentOS 7.9 / Linux 3.10.0 tested ↗</a></p>
-</footer>
 </body>
 </html>
