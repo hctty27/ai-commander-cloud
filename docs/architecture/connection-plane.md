@@ -253,7 +253,13 @@ separate target; add a second healthy worker before initiating handoff.
 * Local operator `standby_prepared` and `standby_promoted` counters distinguish
   actual second-socket proof from successful publication. The operator still
   seals only after all active guards, pending handoffs, retained results and
-  transfers are resolved. If a resource is still retained, abort the drain
+  transfers are resolved. Run the independent native fixture with real
+  terminal and transfer status leases: verify the old status is still usable
+  even after the device route changes, then require its natural expiry and
+  actual connection-worker seal/replacement without shortening that lease.
+  The existing 10-minute terminal transfer-status lease can therefore delay
+  a connection-worker replacement; normal business releases do not wait for it.
+  If a resource is still retained, abort the drain
   and preserve the old WSS rather than forcing an upgrade.
   A committed release is distinct from an idle refusal: cancellation waits
   through the short promotion window or target's pending lease expiry so it

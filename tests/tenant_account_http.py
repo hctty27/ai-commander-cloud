@@ -1,6 +1,6 @@
 """Actual named HTTPS multi-account migration, email/Google and shared DCR proof.
 All mail, OIDC signing credentials and files are synthetic and private."""
-import contextlib,base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+import contextlib,base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request,uuid
 from tls_fixture import ca,leaf
 
 BIN=pathlib.Path(os.environ.get('AIC_TEST_CLOUD_BIN_DIR',pathlib.Path(__file__).resolve().parents[1]/'target/debug')).resolve()
@@ -463,7 +463,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             parsed=urllib.parse.urlsplit(cluster_pg)
             assert parsed.hostname in ('localhost','127.0.0.1')
             if split_plane:
-                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single')
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff')
             else:
                 assert parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
@@ -658,7 +658,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     def replace_connection(index,expected):
                         assert control(control_paths[index],'status')['node']==expected and control(control_paths[index],'status')['phase']=='sealed'
                         stop(connections[index])
-                        next_socket=td/f'new-connection-{index}.sock'
+                        next_socket=td/f'new-connection-{index}-{uuid.uuid4().hex[:8]}.sock'
                         new=launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(next_socket)},f'127.0.0.1:{connection_ports[index]}')
                         connections[index]=new;control_paths[index]=next_socket
                         gateway.admin_state(f'stable{index+1}','ready')

@@ -142,6 +142,7 @@ jobs:
           docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane_single
           AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Split connection plane — two native devices across business replacement
+        id: split_two
         if: success() || (failure() && steps.split_single.outcome == 'failure')
         env:
           AIC_POSTGRES_TLS: disable
@@ -150,7 +151,18 @@ jobs:
         run: |
           set -euo pipefail
           docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane
-          AIC_TEST_STANDBY_HANDOFF=1 AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+      - name: Independent two-worker standby — native continuation, real expiry and replacements
+        if: success() || (failure() && steps.split_two.outcome == 'failure')
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_handoff
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_CONNECTION_PLANE_NODES: "2"
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_handoff
+          AIC_TEST_STANDBY_ONLY=1 AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable

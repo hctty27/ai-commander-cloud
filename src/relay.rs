@@ -2273,7 +2273,31 @@ impl Relay {
                         fail("result owner unavailable; do not repeat the operation")
                     }
                 } else {
-                    value.unwrap_or_else(|_| self.durable_result_scoped(id, access))
+                    match value {
+                        Ok(value) if value == fail("unknown or expired call_id") => {
+                            // A read-only result request may meet a transient
+                            // owner snapshot while the exact durable call is
+                            // already admitted. Revalidate the original caller
+                            // and current device authority; never replay the
+                            // native command or invent a terminal payload.
+                            let durable = self.durable_result_scoped(id, access);
+                            if durable["isError"] == true {
+                                durable
+                            } else if matches!(
+                                durable["structuredContent"]["status"].as_str(),
+                                Some("pending" | "executing")
+                            ) {
+                                durable
+                            } else if matches!(cluster.result_owner(account,id).await,Ok(Some((device,current))) if device==call.device && current==route)
+                            {
+                                cluster.forward_result_read(&request).await.unwrap_or(value)
+                            } else {
+                                value
+                            }
+                        }
+                        Ok(value) => value,
+                        Err(_) => self.durable_result_scoped(id, access),
+                    }
                 }
             }
             Ok(Some((device, _))) if device != call.device => fail("unknown or expired call_id"),
