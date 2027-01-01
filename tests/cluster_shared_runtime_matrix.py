@@ -187,8 +187,8 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check('renewal restores unlimited calls without discarding prior consumption',
               all(r('/account/usage',headers=bh)[1]['limit'] is None and r('/account/usage',headers=bh)[1]['used']==before['used']+2
                   for r in (req,peer_req)))
-        search=mread(req,member,first[0]);entry_id=search['entries'][0]['id']
-        check('search returns previews and exact cross-node detail stays private',search['mode']=='search' and 'content' not in search['entries'][0] and mread(peer_req,member,first[0],entry_id)['entries'][0]['content']=='member-private-context' and mread(req,owner,None,entry_id) is None)
+        search=mread(req,member,first[0]);note=next(e for e in search['entries'] if e['title']=='Cluster member note');entry_id=note['id']
+        check('search returns previews and exact cross-node detail stays private',search['mode']=='search' and all('content' not in e for e in search['entries']) and mread(peer_req,member,first[0],entry_id)['entries'][0]['content']=='member-private-context' and mread(req,owner,None,entry_id) is None)
     if handoff is not None:
         handoff()
         wait(lambda:device in listing(req,member) and device in listing(peer_req,member))
