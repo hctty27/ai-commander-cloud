@@ -172,20 +172,27 @@ impl Bucket {
         }
     }
 }
+// Distinct cost and authority classes: do not let a burst of ordinary
+// OAuth grants/DCR registrations consume expensive password/KDF capacity, or
+// conversely throttle valid bulk client registration behind login traffic.
+const INGRESS_RATES: [(f64, f64); 7] = [
+    (512.0, 1024.0), // MCP transport
+    (64.0, 128.0),   // identity/password/mail/OIDC
+    (128.0, 256.0),  // Agent pairing/review
+    (256.0, 512.0),  // external file HTTP
+    (512.0, 1024.0), // OAuth consent/token/introspection
+    (256.0, 512.0),  // authenticated user console
+    (128.0, 256.0),  // unauthenticated DCR (separate from tokens)
+];
 struct Ingress {
-    buckets: [Mutex<Bucket>; 4],
+    buckets: [Mutex<Bucket>; INGRESS_RATES.len()],
     denied: AtomicU64,
 }
 impl Ingress {
     fn global() -> &'static Self {
         static LIMITS: std::sync::OnceLock<Ingress> = std::sync::OnceLock::new();
         LIMITS.get_or_init(|| Ingress {
-            buckets: [
-                Mutex::new(Bucket::new(1024.0)),
-                Mutex::new(Bucket::new(128.0)),
-                Mutex::new(Bucket::new(256.0)),
-                Mutex::new(Bucket::new(512.0)),
-            ],
+            buckets: std::array::from_fn(|i| Mutex::new(Bucket::new(INGRESS_RATES[i].1))),
             denied: AtomicU64::new(0),
         })
     }
@@ -194,14 +201,15 @@ fn ingress_class(path: &str) -> Option<usize> {
     if path == "/mcp" {
         Some(0)
     } else if path.starts_with("/signin/")
-        || path.starts_with("/authorize")
-        || path.starts_with("/account/")
-        || path.starts_with("/admin/")
-        || path.starts_with("/operator-api/")
-        || path.starts_with("/shared-spaces/")
+        || path == "/operator-api/session"
         || matches!(
             path,
-            "/token" | "/register" | "/revoke" | "/introspect" | "/devices" | "/audit"
+            "/account/login"
+                | "/account/register"
+                | "/account/reset"
+                | "/account/reset/request"
+                | "/account/verify"
+                | "/account/link/google"
         )
     {
         Some(1)
@@ -211,6 +219,18 @@ fn ingress_class(path: &str) -> Option<usize> {
         && !path.starts_with("/file-transfer/internal-copy/")
     {
         Some(3)
+    } else if path.starts_with("/authorize") || matches!(path, "/token" | "/revoke" | "/introspect")
+    {
+        Some(4)
+    } else if path.starts_with("/account/")
+        || path.starts_with("/admin/")
+        || path.starts_with("/operator-api/")
+        || path.starts_with("/shared-spaces/")
+        || matches!(path, "/devices" | "/audit")
+    {
+        Some(5)
+    } else if path == "/register" {
+        Some(6)
     } else {
         None
     }
@@ -226,12 +246,7 @@ pub(crate) async fn guard_ingress(
     let limits = Ingress::global();
     // Provisional conservative node-wide request thresholds. Keep peer
     // transfer streams and internal cluster forwarding out of this gate.
-    let (rate, burst) = [
-        (512.0, 1024.0),
-        (64.0, 128.0),
-        (128.0, 256.0),
-        (256.0, 512.0),
-    ][class];
+    let (rate, burst) = INGRESS_RATES[class];
     let ok = limits.buckets[class]
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -376,8 +391,12 @@ mod tests {
     fn perimeter_classes_keep_health_and_peer_streams_separate() {
         assert_eq!(ingress_class("/mcp"), Some(0));
         assert_eq!(ingress_class("/account/login"), Some(1));
-        assert_eq!(ingress_class("/devices"), Some(1));
-        assert_eq!(ingress_class("/shared-spaces/a/devices"), Some(1));
+        assert_eq!(ingress_class("/authorize"), Some(4));
+        assert_eq!(ingress_class("/token"), Some(4));
+        assert_eq!(ingress_class("/introspect"), Some(4));
+        assert_eq!(ingress_class("/register"), Some(6));
+        assert_eq!(ingress_class("/devices"), Some(5));
+        assert_eq!(ingress_class("/shared-spaces/a/devices"), Some(5));
         assert_eq!(ingress_class("/agent"), Some(2));
         assert_eq!(ingress_class("/file-transfer/download/a"), Some(3));
         assert_eq!(ingress_class("/file-transfer/internal-copy/a/data"), None);

@@ -76,10 +76,22 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check('cross-node stale memory revision cannot overwrite the other node',msave(req,member,first[0],'stale edit','must not persist',old).get('isError'))
         assert not msave(req,owner,None,'Cluster owner note','owner-private-context').get('isError')
         check('real PG cluster shares storage for same account only',all('member-private-context' in mread(r,member,first[0])['summary'] and 'owner-private-context' not in str(mread(r,member,first[0])) and 'member-private-context' not in str(mread(r,owner)) for r in (req,peer_req)))
-        grant(identity[1],int(time.time())-1,pg_url=pg)
-        check('both cluster nodes immediately observe Pro expiry on shared private memory',
-              all(mread(r,member,first[0]) is None and r('/account/usage',headers=bh)[1]['limit']==20000 for r in (req,peer_req)))
-        grant(identity[1],int(time.time())+86400,pg_url=pg)
+        before=req('/account/usage',headers=bh)[1]
+        assert before['limit'] is None
+        for ingress in (req,peer_req):
+            result=call(ingress,member,'read_file',args)
+            assert not result.get('isError') and marker in json.dumps(result)
+        check('actual Pro calls through both nodes remain metered',
+              all(r('/account/usage',headers=bh)[1]['used']==before['used']+2 for r in (req,peer_req)))
+        grant(identity[1],int(time.time())-1,pg_url=pg,free_limit=1)
+        check('both cluster nodes immediately observe Pro expiry on shared private memory and over-quota calls',
+              all(mread(r,member,first[0]) is None and r('/account/usage',headers=bh)[1]['limit']==1 and
+                  call(r,member,'read_file',args).get('structuredContent',{}).get('code')=='monthly_usage_limit'
+                  for r in (req,peer_req)))
+        grant(identity[1],int(time.time())+86400,pg_url=pg,free_limit=20000)
+        check('renewal restores unlimited calls without discarding prior consumption',
+              all(r('/account/usage',headers=bh)[1]['limit'] is None and r('/account/usage',headers=bh)[1]['used']==before['used']+2
+                  for r in (req,peer_req)))
         search=mread(req,member,first[0]);entry_id=search['entries'][0]['id']
         check('search returns previews and exact cross-node detail stays private',search['mode']=='search' and 'content' not in search['entries'][0] and mread(peer_req,member,first[0],entry_id)['entries'][0]['content']=='member-private-context' and mread(req,owner,None,entry_id) is None)
     if handoff is not None:

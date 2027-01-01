@@ -717,12 +717,13 @@ mod selector_migration_tests {
     fn legacy_usage_schema_without_membership_is_accepted_but_partial_is_denied() -> Result<()> {
         let source = Connection::open_in_memory()?;
         let tables = &[
+            ("audit", &[][..]),
             ("account_usage_limits", &[][..]),
             ("account_membership", &[][..]),
             ("membership_config", &[][..]),
             ("account_usage_bonuses", &[][..]),
         ];
-        source.execute_batch("CREATE TABLE account_usage_limits(x INTEGER)")?;
+        source.execute_batch("CREATE TABLE audit(id INTEGER PRIMARY KEY AUTOINCREMENT); CREATE TABLE account_usage_limits(x INTEGER)")?;
         table_set(&source, tables, true)?;
         source.execute_batch("CREATE TABLE account_membership(x INTEGER)")?;
         assert!(table_set(&source, tables, true).is_err());
