@@ -6012,7 +6012,7 @@ async fn agent(
         return status(StatusCode::UNAUTHORIZED, "device token required");
     };
     let sha = digest(token);
-    let (id, scope, wire) = {
+    let (id, scope, wire, android_grant) = {
         let mut i = s.inner.lock().unwrap();
         if i.cluster_enabled {
             match i.refresh_cluster_credential(&sha) {
@@ -6076,7 +6076,14 @@ async fn agent(
         {
             return status(StatusCode::CONFLICT, "device already connected");
         }
-        (*id, d.scope, wire)
+        (
+            *id,
+            d.scope,
+            wire,
+            d.binding.as_ref().is_some_and(|b| {
+                b.access_mode() == crate::wire::AccessMode::AndroidAccessibilityV1
+            }),
+        )
     };
     // Read the optional claim only after validating the device credential;
     // duplicates and malformed values are simply unknown, never a policy input.
@@ -6087,13 +6094,19 @@ async fn agent(
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
     let platform = authenticated_platform_claim(&h);
-    if platform == Some(DevicePlatform::Android) && wire != AgentWire::Runtime {
+    // Android pairing verification also uses a typed, authenticated WSS
+    // transcript before activating the separate runtime. No legacy grant
+    // or desktop credential may advertise this platform.
+    if android_grant != (platform == Some(DevicePlatform::Android)) {
         return status(
             StatusCode::BAD_REQUEST,
-            "Android requires typed native runtime",
+            "device platform does not match authenticated runtime grant",
         );
     }
-    if s.cluster.is_some() && wire != AgentWire::Runtime {
+    if s.cluster.is_some()
+        && wire != AgentWire::Runtime
+        && !(android_grant && wire == AgentWire::Verify)
+    {
         return status(
             StatusCode::SERVICE_UNAVAILABLE,
             "cluster native runtime required",

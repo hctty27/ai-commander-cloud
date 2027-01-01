@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import ssl
 import struct
 import threading
@@ -19,7 +20,7 @@ HANDSHAKE = "full_grant_runtime_v1"
 
 
 class Peer:
-    def __init__(self, issuer, ca_cert, token, platform):
+    def __init__(self, issuer, ca_cert, token, platform, handshake=HANDSHAKE):
         origin = urllib.parse.urlparse(issuer)
         ctx = ssl.create_default_context(cafile=str(ca_cert))
         self.sock = ctx.wrap_socket(socket.create_connection((origin.hostname, origin.port), timeout=10), server_hostname=origin.hostname)
@@ -29,7 +30,7 @@ class Peer:
         fields = [
             "GET /agent HTTP/1.1", f"Host: {origin.netloc}", f"Authorization: Bearer {token}",
             "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", f"Sec-WebSocket-Key: {key}",
-            f"X-Aic-Handshake: {HANDSHAKE}", f"X-Aic-Platform: {platform}",
+            f"X-Aic-Handshake: {handshake}", f"X-Aic-Platform: {platform}",
             "X-Aic-Release-Version: v0.1.0",
         ]
         self.sock.sendall(("\r\n".join(fields) + "\r\n\r\n").encode())
@@ -83,7 +84,7 @@ class Peer:
         self.close()
 
 
-def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, foreign_token, check):
+def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, foreign_token, check, relaydb):
     verifier = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     st, start, _ = req("/device/start", obj={"name": "synthetic-android", "code_challenge": challenge, "requested_access": MODE})
@@ -123,6 +124,17 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
     try:
         with Peer(issuer, ca_cert, token, "linux") as peer:
             check("Android grant cannot claim desktop platform", peer.status == 400)
+        # Match the Kotlin Agent's explicit Verify transcript before Start.
+        with Peer(issuer, ca_cert, token, "android", "full_grant_handshake_v1") as peer:
+            assert peer.status == 101
+            verify_hello = {"type":"full_grant_hello_v1", "device_id":device, "access_grant":grant, "client_nonce":secrets.token_urlsafe(32)}
+            peer.send(verify_hello)
+            challenge = peer.recv()
+            assert challenge["type"] == "full_grant_challenge_v1" and challenge["access_grant"] == grant
+            peer.send({**challenge, "type":"full_grant_confirm_v1"})
+            verified = peer.recv()
+            check("Android typed Verify succeeds before runtime activation", verified == {**challenge, "type":"full_grant_verified_v1", "status":"pending_activation"} and peer.recv() == ("close",1000))
+        time.sleep(.1)
         with Peer(issuer, ca_cert, token, "android") as peer:
             assert peer.status == 101
             check("Android does not negotiate desktop file/family/share/update headers", all(not x.startswith(("x-aic-file", "x-aic-runtime-family", "x-aic-shared", "x-aic-update")) for x in peer.headers))
@@ -166,6 +178,24 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
             thread.join(10)
             assert not thread.is_alive() and "error" not in output
             check("Actual MCP Android snapshot round-trip through typed WSS", sentinel in json.dumps(output["result"]))
+            private_input = "SYNTHETIC-ANDROID-INPUT-" + secrets.token_hex(8)
+            output.clear()
+            def invoke_action():
+                try:
+                    output["result"] = complete(mcp(owner_token, "android_action", {"deviceId":device, "revision":"synthetic-rev", "action":"set_text", "nodeId":"0.1", "text":private_input}))
+                except Exception as exc:
+                    output["error"] = exc
+            thread = threading.Thread(target=invoke_action, daemon=True)
+            thread.start()
+            call = peer.recv()
+            assert call["tool"] == "android_action" and call["args"]["text"] == private_input
+            peer.send({k:call[k] for k in ("id","device_id","session_generation","access_grant")} | {"result":{"content":[{"type":"text","text":"synthetic action done"}]}})
+            thread.join(10)
+            assert not thread.is_alive() and "error" not in output
+            with sqlite3.connect(relaydb) as db:
+                rows = [json.loads(raw) for (raw,) in db.execute("SELECT record_json FROM remote_calls WHERE id IN (?,?)", (job["id"], call["id"]))]
+                audit = "\n".join(raw for (raw,) in db.execute("SELECT event_json FROM audit"))
+            check("Android input and snapshot payload are absent from durable call records and audit", len(rows)==2 and all(row.get("result") is None and row.get("ephemeral_result") is True for row in rows) and all(secret not in json.dumps(rows)+audit for secret in (private_input, sentinel)))
             check("Owner revokes Android binding", req("/device/revoke", obj={"device_id":device}, headers=owner_headers)[0] == 200)
             check("Native Android socket observes revocation", peer.recv()[0] == "close")
         with Peer(issuer, ca_cert, token, "android") as peer:
