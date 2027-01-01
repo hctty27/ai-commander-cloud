@@ -119,7 +119,7 @@ select:not(:focus-visible):not([aria-invalid='true']),
   border-radius: 9px;
 }
 .desktop-popover button:not(.danger-text):hover,
-.locale-menu .locale-option:not(.danger-text):hover,
+.locale-menu .locale-option:not(.danger-text):not([data-state='checked']):hover,
 .action-menu button:not(.danger-text):hover {
   background: var(--glass-selection);
 }

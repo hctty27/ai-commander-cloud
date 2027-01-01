@@ -10,7 +10,9 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
     pg=os.environ['AIC_TEST_PG_CONTAINER']
     assert re.fullmatch('[a-f0-9]{64}',pg)
     database=urllib.parse.urlsplit(os.environ['AIC_TEST_CLUSTER_PG_URL']).path.lstrip('/')
-    assert database in ('aic_cluster_plane','aic_cluster_plane_single','aic_cluster_handoff')
+    assert database in ('aic_cluster_plane','aic_cluster_plane_single','aic_cluster_handoff','aic_cluster_legacy_plane')
+    legacy_split=os.environ.get('AIC_TEST_LEGACY_SPLIT_ONLY')=='1'
+    assert legacy_split==(database=='aic_cluster_legacy_plane')
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
     if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':env['AIC_TEST_SHARED_SPACE']='1'
     headers={'Cookie':cookie,'Origin':issuer,'X-AIC-CSRF':csrf}
@@ -68,7 +70,9 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
         return result
     check('split gateway denies internal endpoints',request('/internal/retained-result/00000000-0000-0000-0000-000000000000/1',obj={})[0]==403)
     check('business listener rejects agent route before handshake',business_a('/agent')[0]==404 and business_b('/agent')[0]==404)
-    check('connection listener refuses business API and public install',all(connection_req(path)[0]==404 for path in ('/','/product','/operator','/operator-api/session','/devices','/install/linux.sh','/.well-known/oauth-authorization-server')))
+    business_paths=('/','/product','/operator','/operator-api/session','/devices','/install/linux.sh','/.well-known/oauth-authorization-server')
+    if not legacy_split:
+        check('connection listener refuses business API and public install',all(connection_req(path)[0]==404 for path in business_paths))
     for worker in (request,business_a,business_b):
         status,body,_=worker('/product')
         assert status==200 and 'AI Commander' in body['raw'] and '/product/site.js' in body['raw'] and 'console-root' not in body['raw']
@@ -280,7 +284,60 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             check('post-replacement native read verifies unchanged exact terminal marker and uploaded bytes',fresh_marker in json.dumps(read) and finished_file.read_text()==fresh_marker and (busy_root/'handoff-file.bin').read_bytes()==body)
             for ident in (busy_id,idle_id):
                 st,_,_=request('/device/revoke',obj={'device_id':ident},headers=headers);assert st==200
+        def legacy_split_exercise():
+            assert stable_count==2
+            assert subprocess.check_output([str(binary),'version'],text=True).strip()=='AI Commander v0.6.0'
+            first,second=connection_status()
+            assert first['service_role']=='unified' and second['service_role']=='connection'
+            gateway.admin_state('stable2','drain')
+            try:
+                ident,prefix,receipt,native,route=pair_native(root,'signed-legacy-split')
+            finally:gateway.admin_state('stable2','ready')
+            assert route.split('|')[0]==first['node']
+            marker=secrets.token_hex(16);path=root/'legacy-read-only.txt';path.write_text(marker)
+            def read(worker):
+                result=complete(owner,rpc(owner,'read_file',{'deviceId':ident,'path':str(path)},requester=worker))
+                assert marker in json.dumps(result) and path.read_text()==marker
+            read(business_a)
+            check('published signed v0.6.0 paired on unified owner reaches real ordinary MCP through business role',True)
+            def move(source,target,source_node,target_node,previous):
+                assert connection_control(source,'begin',target_node)['ok']
+                gateway.wait(f'stable{source+1}','DOWN')
+                assert connection_control(source,'handoff',target_node)['ok']
+                deadline=time.monotonic()+45;next_route=None
+                while time.monotonic()<deadline:
+                    candidate=exact_route(ident,required=False)
+                    if candidate and candidate.split('|')[0]==target_node and candidate!=previous:
+                        next_route=candidate;break
+                    assert native.poll() is None
+                    time.sleep(.15)
+                assert next_route and int(next_route.split('|')[2])>int(previous.split('|')[2]),next_route
+                assert native.poll() is None and (prefix/'os-user-pair.json').read_bytes()==receipt
+                deadline=time.monotonic()+45
+                while time.monotonic()<deadline:
+                    sealed=connection_control(source,'finish',target_node)
+                    if sealed['ok']:break
+                    assert native.poll() is None
+                    time.sleep(.25)
+                assert sealed['ok'] and sealed['phase']=='sealed' and sealed['connections']==0 and sealed['routable_connections']==0 and sealed['ingress_quiescent'],sealed
+                return next_route
+            new_route=move(0,1,first['node'],second['node'],route)
+            read(business_b)
+            assert exact_route(ident)==new_route and connection_status()[1]['standby_promoted']==0
+            check('old Agent ordinary read survives unified-to-connection migration, same PID and pairing and higher fence',True)
+            fresh=replace_connection(0,first['node'])
+            assert fresh['service_role']=='connection' and fresh['ready'] and fresh['node']!=first['node']
+            check('replaced unified worker is now connection-only; old Agent remains on survivor',
+                  exact_route(ident)==new_route and all(connection_req(path)[0]==404 for path in business_paths))
+            final_route=move(1,0,second['node'],fresh['node'],new_route)
+            read(business_a)
+            check('old Agent reverse migration works between true split connection nodes without re-pair or standby claim',
+                  exact_route(ident)==final_route and native.poll() is None and (prefix/'os-user-pair.json').read_bytes()==receipt and connection_status()[0]['standby_promoted']==0)
+            assert request('/device/revoke',obj={'device_id':ident},headers=headers)[0]==200
         try:
+            if legacy_split:
+                legacy_split_exercise()
+                return
             if os.environ.get('AIC_TEST_STANDBY_ONLY')=='1':
                 standby_exercise()
                 return
@@ -401,11 +458,11 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 check('one private compact memory context across distinct business nodes, raw content unchanged',True)
                 with tempfile.TemporaryDirectory(prefix='aic-split-verified-',dir=pathlib.Path.home()) as evidence:
                     directory=pathlib.Path(evidence)/'project-dir';directory.mkdir()
-                    before=info('get_monthly_usage',{})['used']
+                    usage_before_auto=info('get_monthly_usage',{})['used']
                     listing=complete(owner,rpc(owner,'list_directory',{'deviceId':device,'path':str(directory)},requester=business_a))
                     assert not listing.get('isError')
                     wait_condition(lambda:any(e.get('title')=='Verified directory (automatic)' and str(directory) in e['preview'] for e in memory(owner,worker=business_b)['entries']))
-                    assert info('get_monthly_usage',{})['used']==before+1
+                    assert info('get_monthly_usage',{})['used']==usage_before_auto+1
                     assert not any(str(directory) in e.get('preview','') for e in memory(member,space_id,worker=business_a)['entries'])
                     check('typed directory observation through separate business/connection services persists privately without extra charge',True)
 

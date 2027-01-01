@@ -623,14 +623,14 @@ select {
 .locale-option[data-state='checked'] {
   background: var(--accent-bg);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 650;
 }
 .locale-option[data-state='checked'] .select-option-meta {
   background: var(--surface);
   border-color: var(--line);
 }
-.locale-option:hover,
-.locale-option[data-highlighted],
+.locale-option:not([data-state='checked']):hover,
+.locale-option[data-highlighted]:not([data-state='checked']),
 .desktop-popover button:hover {
   background: var(--hover);
   outline: none;
@@ -658,19 +658,6 @@ select {
 }
 .desktop-popover button.danger-text:hover {
   background: var(--danger-bg);
-}
-.locale-check-slot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  flex: none;
-}
-.locale-check {
-  display: inline-flex;
-  margin-left: auto;
-  color: var(--accent);
-  flex: none;
 }
 
 /* Segmented control */

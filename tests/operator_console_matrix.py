@@ -84,7 +84,7 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                 storage_state=None
                 for width,height in ((390,844),(320,640),(844,390),(1440,900)):
                     is_mobile=width!=1440
-                    context=browser.new_context(ignore_https_errors=True,has_touch=is_mobile,is_mobile=is_mobile,viewport={'width':width,'height':height},storage_state=storage_state)
+                    context=browser.new_context(ignore_https_errors=True,has_touch=is_mobile,is_mobile=is_mobile,viewport={'width':width,'height':height},storage_state=storage_state,color_scheme='dark' if width in (320,1440) else 'light')
                     page=context.new_page()
                     page.goto(issuer+'/operator')
                     directory=pathlib.Path(os.environ['RUNNER_TEMP'])/'aic-operator-screens' if os.environ.get('RUNNER_TEMP') else None
@@ -123,8 +123,75 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                     page.get_by_text('全部用户').wait_for()
                     fit()
                     shot('overview')
+                    if is_mobile:
+                        assert page.evaluate("getComputedStyle(document.body).touchAction") in ("pan-x pan-y", "pan-y pan-x")
+                        assert page.evaluate("document.querySelector('meta[name=viewport]').content") == "width=device-width, initial-scale=1, viewport-fit=cover"
+                        assert page.evaluate("""() => {
+                          const gesture = new Event('gesturestart', {cancelable:true})
+                          window.dispatchEvent(gesture)
+                          return gesture.defaultPrevented
+                        }""")
+                        if engine.name == 'chromium' and width == 390:
+                            cdp = context.new_cdp_session(page)
+                            for typ, distances in [('touchStart',[-25,25]),('touchMove',[-55,55]),('touchMove',[-90,90]),('touchEnd',[])]:
+                                cdp.send('Input.dispatchTouchEvent',{'type':typ,'touchPoints':[{'x':195+dx,'y':250,'id':i} for i,dx in enumerate(distances)]})
+                            page.wait_for_timeout(200)
+                            assert abs(page.evaluate('window.visualViewport.scale')-1)<0.01
+                            page.touchscreen.tap(25,95)
+                            page.touchscreen.tap(25,95)
+                            page.wait_for_timeout(200)
+                            assert abs(page.evaluate('window.visualViewport.scale')-1)<0.01
+                        assert page.evaluate("""() => {
+                          window.scrollTo(0,500)
+                          return window.scrollY > 0
+                        }""")
+                        page.evaluate('window.scrollTo(0,0)')
                     expect(page.locator('.mobile-nav' if is_mobile else '.desktop-sidebar')).to_be_visible()
                     expect(page.locator('.desktop-sidebar' if is_mobile else '.mobile-nav')).not_to_be_visible()
+                    # Hold a user-list response while switching to Plans. The
+                    # loading state must replace old controls immediately and
+                    # a late result/failure cannot replace the current page.
+                    if width in (390,1440):
+                        held=[]
+                        pattern="**/operator-api/users?*"
+                        page.route(pattern,lambda route:held.append(route))
+                        nav('用户与会员')
+                        expect(page.locator('#content .view-spinner')).to_be_visible()
+                        expect(page.locator('#content')).to_have_attribute('aria-busy','true')
+                        expect(page.get_by_text('全部用户')).not_to_be_visible()
+                        expect(page.locator('#title')).to_have_text('用户与会员')
+                        shot('loading')
+                        nav('套餐设置')
+                        expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                        assert len(held)==1
+                        held[0].fulfill(status=503,content_type='application/json',body='{"error":"operator_unavailable"}')
+                        page.unroute(pattern)
+                        page.wait_for_timeout(120)
+                        expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                        expect(page.locator('#content .view-state')).not_to_be_visible()
+                        expect(page.locator('#notice')).not_to_be_visible()
+                        held.clear()
+                        page.route(pattern,lambda route:held.append(route))
+                        nav('用户与会员')
+                        expect(page.locator('#content .view-spinner')).to_be_visible()
+                        nav('套餐设置')
+                        expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                        assert len(held)==1
+                        held[0].fulfill(content_type='application/json',body='{"users":[],"more":false}')
+                        page.unroute(pattern)
+                        page.wait_for_timeout(120)
+                        expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                        # A current request failure offers retry, not a stale
+                        # page or a logout; a retry uses the same active route.
+                        page.route("**/operator-api/audit?*",lambda route:route.fulfill(status=503,content_type='application/json',body='{"error":"operator_unavailable"}'))
+                        nav('操作记录')
+                        expect(page.get_by_role('button',name='重试',exact=True)).to_be_visible()
+                        expect(page.locator('#content')).not_to_have_attribute('aria-busy','true')
+                        page.unroute("**/operator-api/audit?*")
+                        page.get_by_role('button',name='重试',exact=True).click()
+                        expect(page.locator('.view-state')).not_to_be_visible()
+                        nav('概览')
+                        expect(page.get_by_text('全部用户')).to_be_visible()
                     nav('用户与会员')
                     page.locator('#search').fill(account_id)
                     page.get_by_role('button',name='搜索').click()

@@ -13,7 +13,7 @@ case "${1:-}" in
     connection_plane=true
     test -n "${AIC_TEST_PG_CONTAINER:-}"
     case "${AIC_TEST_CLUSTER_PG_URL##*/}" in
-      aic_cluster_plane|aic_cluster_plane_single|aic_cluster_handoff) ;;
+      aic_cluster_plane|aic_cluster_plane_single|aic_cluster_handoff|aic_cluster_legacy_plane) ;;
       *) echo "split fixture requires a disposable plane database" >&2; exit 2 ;;
     esac
     ;;

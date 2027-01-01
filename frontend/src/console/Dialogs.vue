@@ -481,30 +481,30 @@ function groupGo(id: string) {
         <template v-else-if="d.kind === 'groups'"
           ><div class="action-menu sheet-groups-menu">
             <div class="sheet-group-row" :class="{ selected: s.group === 'all' }">
-              <button class="sheet-group-item" data-group="all" @click="groupGo('all')">
+              <button
+                class="sheet-group-item"
+                data-group="all"
+                :aria-pressed="s.group === 'all'"
+                @click="groupGo('all')"
+              >
                 <Icon name="devices" :size="16" class="sheet-group-icon" />
                 <span class="sheet-group-name">{{ t('All devices', '全部设备') }}</span>
                 <small class="sheet-group-count">{{ s.data.devices.length }}</small>
-                <span class="sheet-group-check-slot" aria-hidden="true"
-                  ><Icon v-if="s.group === 'all'" name="check" :size="15" class="sheet-group-check"
-                /></span>
               </button>
               <span v-if="s.data.groups.length" class="sheet-action-slot" aria-hidden="true" />
             </div>
             <div class="sheet-group-row" :class="{ selected: s.group === 'none' }">
-              <button class="sheet-group-item" data-group="none" @click="groupGo('none')">
+              <button
+                class="sheet-group-item"
+                data-group="none"
+                :aria-pressed="s.group === 'none'"
+                @click="groupGo('none')"
+              >
                 <Icon name="folder" :size="16" class="sheet-group-icon" />
                 <span class="sheet-group-name">{{ t('Ungrouped', '未分组') }}</span>
                 <small class="sheet-group-count">{{
                   s.data.devices.filter((x) => !x.group).length
                 }}</small>
-                <span class="sheet-group-check-slot" aria-hidden="true"
-                  ><Icon
-                    v-if="s.group === 'none'"
-                    name="check"
-                    :size="15"
-                    class="sheet-group-check"
-                /></span>
               </button>
               <span v-if="s.data.groups.length" class="sheet-action-slot" aria-hidden="true" />
             </div>
@@ -515,15 +515,17 @@ function groupGo(id: string) {
               class="sheet-group-row"
               :class="{ selected: s.group === g.id }"
             >
-              <button class="sheet-group-item" :data-group="g.id" @click="groupGo(g.id)">
+              <button
+                class="sheet-group-item"
+                :data-group="g.id"
+                :aria-pressed="s.group === g.id"
+                @click="groupGo(g.id)"
+              >
                 <Icon name="folder" :size="16" class="sheet-group-icon" />
                 <span class="sheet-group-name">{{ g.name }}</span>
                 <small class="sheet-group-count">{{
                   s.data.devices.filter((x) => x.group === g.id).length
                 }}</small>
-                <span class="sheet-group-check-slot" aria-hidden="true"
-                  ><Icon v-if="s.group === g.id" name="check" :size="15" class="sheet-group-check"
-                /></span>
               </button>
               <button
                 data-action="group-menu"

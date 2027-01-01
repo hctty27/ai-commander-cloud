@@ -28,6 +28,17 @@ connection plane, and private device-memory context and maintenance.
   does not promise zero-latency migration or live migration of open native
   handles. See [connection-plane rollout and rollback](../architecture/connection-plane.md).
 
+## Mobile console refinements
+
+- Mobile Devices, Shared Spaces and AI Clients follow the Account page's
+  grouped card style. Compact update indications preserve normal row height.
+  Single-choice menus retain selected highlighting and accessibility semantics
+  without redundant check marks. Desktop layouts remain unchanged.
+- The standalone operator page uses the same touch zoom behavior as the user
+  console. Navigation switches immediately, renders a centered loading state,
+  and ignores previous-view responses so stale data or errors cannot replace
+  the current page.
+
 ## Device memory
 
 - A compact, bounded private memory context may accompany appropriate ordinary

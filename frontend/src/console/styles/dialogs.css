@@ -122,7 +122,7 @@ dialog.device-dialog::backdrop {
   background: var(--hover);
 }
 .sheet-group-row.selected {
-  background: var(--hover);
+  background: var(--accent-bg);
 }
 .action-menu button.sheet-group-item {
   flex: 1;
@@ -136,7 +136,8 @@ dialog.device-dialog::backdrop {
   background: transparent;
 }
 .sheet-group-row.selected .sheet-group-item {
-  font-weight: 600;
+  color: var(--accent);
+  font-weight: 650;
 }
 .sheet-group-icon {
   color: var(--muted);
@@ -167,17 +168,6 @@ dialog.device-dialog::backdrop {
   background: var(--surface);
   color: var(--ink);
   border: 1px solid var(--line);
-}
-.sheet-group-check-slot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  flex: none;
-}
-.sheet-group-check {
-  color: var(--ink);
-  flex: none;
 }
 .sheet-action-slot {
   width: 34px;

@@ -1,6 +1,10 @@
 "use strict";
 const $=s=>document.querySelector(s), content=$("#content"), editor=$("#editor");
 const mobile=window.matchMedia("(max-width:700px), (hover:none) and (pointer:coarse) and (max-width:950px)");
+// Match mobile console page-gesture policy without interfering with scrolling or OS magnification.
+function preventPageGesture(event){if(mobile.matches&&event.cancelable)event.preventDefault()}
+window.addEventListener("gesturestart",preventPageGesture,{passive:false});
+window.addEventListener("gesturechange",preventPageGesture,{passive:false});
 let csrf="",tab="overview",offset=0,query="",account=null,mutation=null,noticeTimer,requestGeneration=0;
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n};
 const add=(p,...nodes)=>{p.append(...nodes);return p};
@@ -11,9 +15,9 @@ const quantity=v=>{const t=Number(v);if(String(v).trim()===""||!Number.isSafeInt
 const date=s=>s?new Date(s*1000).toLocaleString():"—", num=n=>Number(n||0).toLocaleString(), format=n=>n==null?"不限":num(n);
 function notice(t){const n=$("#notice");if(editor.open)editor.prepend(n);else document.body.prepend(n);n.textContent=t;n.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>n.hidden=true,4000)}
 const msgs={operator_authentication_required:"密码错误或会话已过期",operator_unavailable:"运营后台暂不可用",operator_login_rate_limit:"尝试过多，请一分钟后重试",operator_login_busy:"请求繁忙，请稍后重试",stale_revision:"数据已变更，请刷新后重试",operator_change_failed:"变更未完成，请检查参数",invalid_operator_csrf:"会话验证失败，请重新登录"};
-function showLogin(){csrf="";lastData=null;lastView="";++requestGeneration;$("#console").hidden=true;$("#login").hidden=false;editor.open&&editor.close()}
+function showLogin(){csrf="";lastData=null;lastView="";++requestGeneration;content.replaceChildren();content.removeAttribute("aria-busy");$("#console").hidden=true;$("#login").hidden=false;editor.open&&editor.close()}
 function showConsole(){ $("#login").hidden=true;$("#console").hidden=false }
-async function api(path,body){const response=await fetch("/operator-api"+path,{credentials:"same-origin",headers:body!==undefined?{"Content-Type":"application/json","X-Aic-Operator-Csrf":csrf}:{},method:body!==undefined?"POST":"GET",...(body!==undefined?{body:JSON.stringify(body)}:{})});if(response.status===204)return null;const obj=await response.json();if(!response.ok){if(response.status===401&&path!=="/session")showLogin();throw Error(msgs[obj.error]||"服务暂不可用")}return obj}
+async function api(path,body){const session=csrf;const response=await fetch("/operator-api"+path,{credentials:"same-origin",headers:body!==undefined?{"Content-Type":"application/json","X-Aic-Operator-Csrf":csrf}:{},method:body!==undefined?"POST":"GET",...(body!==undefined?{body:JSON.stringify(body)}:{})});if(response.status===204)return null;const obj=await response.json();if(!response.ok){if(response.status===401&&path!=="/session"&&session===csrf)showLogin();throw Error(msgs[obj.error]||"服务暂不可用")}return obj}
 async function guarded(f){try{await f()}catch(e){notice(e.message)}}
 function field(label,name,value,type="text"){const div=el("div"),input=el("input");input.name=name;input.type=type;input.value=value??"";if(type==="number"){input.required=true;input.min="0";input.max="1000000000";input.step="1"}if(type==="datetime-local")input.required=true;input.id="edit-"+name;const caption=el("label",label);caption.htmlFor=input.id;return add(div,caption,input)}
 editor.addEventListener("close",()=>{const n=$("#notice");if(n.parentNode===editor){n.hidden=true;document.body.prepend(n)}});
@@ -40,5 +44,38 @@ let lastData=null,lastView="";const viewKey=()=>tab+":"+(account?.id||"")+":"+of
 const render=d=>({overview,users:account?userDetail:users,plans,audit})[tab](d);
 function onLayout(){if(!$("#console").hidden&&lastData&&lastView===viewKey())render(lastData)}
 if(mobile.addEventListener)mobile.addEventListener("change",onLayout);else mobile.addListener(onLayout);
-async function load(){const gen=++requestGeneration;$("#title").textContent=({overview:"概览",users:account?"用户详情":"用户与会员",plans:"套餐设置",audit:"操作记录"})[tab];const path=tab==="users"?(account?"/users/"+account.id:"/users?offset="+offset+"&q="+encodeURIComponent(query)):tab==="audit"?"/audit?offset="+offset:"/"+tab;const data=await api(path);if(gen!==requestGeneration)return;lastData=data;lastView=viewKey();render(data)}
+// Replace the old view immediately. Only the latest request may publish its
+// result or error, including after rapid navigation or a responsive resize.
+function loadState(error){
+  const state=el("div",undefined,"view-state");
+  if(error){
+    state.append(el("p",error),button("重试",()=>guarded(load)));
+    state.setAttribute("role","status");
+    content.removeAttribute("aria-busy");
+  }else{
+    const spinner=el("span",undefined,"view-spinner");
+    spinner.setAttribute("aria-hidden","true");
+    state.append(spinner,el("span","加载中…"));
+    state.setAttribute("role","status");
+    content.setAttribute("aria-busy","true");
+  }
+  content.replaceChildren(state);
+}
+async function load(){
+  const gen=++requestGeneration,key=viewKey();
+  lastData=null;lastView="";
+  $("#title").textContent=({overview:"概览",users:account?"用户详情":"用户与会员",plans:"套餐设置",audit:"操作记录"})[tab];
+  const path=tab==="users"?(account?"/users/"+account.id:"/users?offset="+offset+"&q="+encodeURIComponent(query)):tab==="audit"?"/audit?offset="+offset:"/"+tab;
+  loadState();
+  try{
+    const data=await api(path);
+    if(gen!==requestGeneration||key!==viewKey())return;
+    lastData=data;lastView=key;
+    content.removeAttribute("aria-busy");
+    render(data);
+  }catch(error){
+    if(gen!==requestGeneration||key!==viewKey())return;
+    loadState(error.message||"加载失败，请重试");
+  }
+}
 (async()=>{try{csrf=(await api("/session")).csrf;showConsole();await load()}catch(e){showLogin()}})();

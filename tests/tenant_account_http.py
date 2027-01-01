@@ -466,7 +466,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             parsed=urllib.parse.urlsplit(cluster_pg)
             assert parsed.hostname in ('localhost','127.0.0.1')
             if split_plane:
-                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff')
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff','/aic_cluster_legacy_plane')
             else:
                 assert parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
@@ -583,8 +583,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 gateway=None
                 new_business=[]
                 try:
-                    for connection_port,control_path in zip(connection_ports,control_paths):
-                        connections.append(launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(control_path)},f'127.0.0.1:{connection_port}'))
+                    legacy_split=os.environ.get('AIC_TEST_LEGACY_SPLIT_ONLY')=='1'
+                    if legacy_split:
+                        assert connection_count==2 and parsed.path=='/aic_cluster_legacy_plane'
+                    for index,(connection_port,control_path) in enumerate(zip(connection_ports,control_paths)):
+                        role='unified' if legacy_split and index==0 else 'connection'
+                        connections.append(launch({**cluster_env,'AIC_SERVICE_ROLE':role,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(control_path)},f'127.0.0.1:{connection_port}'))
                     gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert,connection_ports,cert,tls_key)
                     external=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
                     def public_req(path,**kwargs):return req(path,requester=external,**kwargs)
@@ -675,7 +679,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     from membership_fixture import grant
                     for account_id in (cluster_identities[0]['account_id'],cluster_identities[2]['account_id']):
                         grant(account_id,int(time.time())+86400,pg_url=cluster_pg)
-                    if connection_count==2 and os.environ.get('AIC_TEST_STANDBY_ONLY')!='1':
+                    if connection_count==2 and os.environ.get('AIC_TEST_STANDBY_ONLY')!='1' and not legacy_split:
                         from operator_console_matrix import execute as operator_execute
                         operator_execute(req,issuer,cluster_identities[2]['account_id'],B,foreign,check,peer_req)
                     check('active Pro unlimited usage is authoritative across both business nodes',

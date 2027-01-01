@@ -137,6 +137,16 @@ def fixture(page):
     return errors, external, writes
 
 
+def assert_group_block(page, selector):
+    block = page.locator(selector)
+    expect(block).to_be_visible()
+    assert block.evaluate("""e => {
+        const style = getComputedStyle(e)
+        return parseFloat(style.borderTopLeftRadius) >= 12 &&
+            style.borderTopStyle === 'solid' && style.backgroundColor !== 'rgba(0, 0, 0, 0)'
+    }"""), selector
+
+
 def layout(page, name, touch=False):
     result = page.evaluate("""(touch) => {
         const w = document.documentElement.clientWidth;
@@ -234,6 +244,11 @@ def exercise(browser, width, height, locale, theme, touch=False):
             "e => e.scrollWidth <= e.clientWidth + 1"
         ), prefix
     shot(page, prefix, "devices")
+    if page.locator(".mobile-shell").is_visible():
+        expect(page.locator(".mobile-device .device-identity small").first).not_to_be_visible()
+        expect(page.locator(".mobile-device .os-icon[aria-label=Windows]").first).to_be_visible()
+        assert_group_block(page, ".mobile-device-filters")
+        assert_group_block(page, ".mobile-device-results")
     mobile_chrome(page,prefix)
 
     # The page's visible filters/open actions must not require locating a hidden
@@ -290,7 +305,11 @@ def exercise(browser, width, height, locale, theme, touch=False):
     page.locator("[data-status=all]").click()
     page.locator("#device-group-filter").click()
     expect(page.get_by_role("menuitemradio").first).to_be_visible()
-    assert page.locator(".locale-menu svg[data-icon=check]").count() >= 1
+    selected=page.locator(".locale-menu [role=menuitemradio][aria-checked=true]")
+    expect(selected).to_have_count(1)
+    assert selected.evaluate("e=>parseFloat(getComputedStyle(e).fontWeight)>=600 && getComputedStyle(e).backgroundColor!=='rgba(0, 0, 0, 0)'")
+    assert page.locator(".locale-menu [role=menuitemradio] svg[data-icon=check]").count() == 0
+    shot(page, prefix, "group-selection")
     page.keyboard.press("Escape")
 
     page.locator("[data-console-nav=spaces]").click()
@@ -298,6 +317,11 @@ def exercise(browser, width, height, locale, theme, touch=False):
     expect(page.locator(".member-row")).to_have_count(1)
     layout(page, prefix + "-spaces", touch)
     shot(page, prefix, "spaces")
+    if page.locator(".mobile-shell").is_visible():
+        expect(page.locator(".space-resource-name small").first).not_to_be_visible()
+        expect(page.locator(".space-resource-icon[aria-label=Windows]").first).to_be_visible()
+        assert_group_block(page, "#shared-spaces-root .shared-devices-section")
+        assert_group_block(page, "#shared-spaces-root .space-members-section")
     page.locator(".space-row-action").first.click()
     page.locator(".space-actions-popover [role=menuitem]").first.click()
     expect(page.locator("dialog[open]")).to_be_visible()
@@ -328,6 +352,8 @@ def exercise(browser, width, height, locale, theme, touch=False):
     assert page.locator("[data-client-tab=connect]").count() == 1
     layout(page, prefix + "-clients", touch)
     shot(page, prefix, "clients")
+    if page.locator(".mobile-shell").is_visible():
+        assert_group_block(page, "#authorized-client-rows")
     page.locator(".client-actions-trigger").last.click()
     expect(page.locator(".client-revoke")).to_be_visible()
     page.keyboard.press("Escape")
@@ -335,7 +361,10 @@ def exercise(browser, width, height, locale, theme, touch=False):
     expect(page.locator("#connector-panel")).to_be_visible()
     layout(page, prefix + "-connect", touch)
     shot(page, prefix, "connect")
-    page.locator("#mobile-client-choice").select_option("claude") if width<768 else page.locator("[data-client-guide=claude]").click()
+    if page.locator(".mobile-shell").is_visible():
+        assert_group_block(page, ".connector-workbench .mobile-client-picker")
+        assert_group_block(page, ".connector-workbench .client-guide-panel")
+    page.locator("#mobile-client-choice").select_option("claude") if page.locator(".mobile-shell").is_visible() else page.locator("[data-client-guide=claude]").click()
     expect(page.locator("#copy-client-prompt svg[data-icon=copy]")).to_be_visible()
     layout(page, prefix + "-prompt", touch)
     shot(page, prefix, "copy-fields")

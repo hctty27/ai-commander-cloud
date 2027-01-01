@@ -33,31 +33,33 @@ const spaceOptions = computed(() =>
         <Icon name="plus" />{{ s.t('Create', '创建') }}
       </button>
     </header>
-    <div class="mobile-space-actions">
-      <button class="secondary" @click="s.open('join-space')">
-        {{ s.t('Join space', '加入空间') }}</button><button
-        class="icon-btn border refresh-button"
-        :aria-label="s.tr('Refresh')"
-        @click="s.refreshSpaces()"
-      >
-        <Icon name="refresh" :size="17" />
-      </button>
-    </div>
-    <p v-if="s.loadState.spaces === 'error'" class="inline-note">
-      <button class="text-button" @click="s.refreshSpaces()">{{ s.tr('Try again') }}</button>
-    </p>
-    <div class="mobile-space-picker">
-      <SelectMenu
-        id="space-select"
-        v-model="s.selectedSpace"
-        :options="spaceOptions"
-        icon="spaces"
-        block
-        align="start"
-        :placeholder="s.t('No shared spaces', '没有共享空间')"
-        :aria-label="s.t('Select space', '选择空间')"
-      />
-      <SpaceActions v-if="s.space" :s="s" :space="s.space" />
+    <div class="mobile-resource-block mobile-space-controls">
+      <div class="mobile-space-actions">
+        <button class="secondary" @click="s.open('join-space')">
+          {{ s.t('Join space', '加入空间') }}</button><button
+          class="icon-btn border refresh-button"
+          :aria-label="s.tr('Refresh')"
+          @click="s.refreshSpaces()"
+        >
+          <Icon name="refresh" :size="17" />
+        </button>
+      </div>
+      <p v-if="s.loadState.spaces === 'error'" class="inline-note">
+        <button class="text-button" @click="s.refreshSpaces()">{{ s.tr('Try again') }}</button>
+      </p>
+      <div class="mobile-space-picker">
+        <SelectMenu
+          id="space-select"
+          v-model="s.selectedSpace"
+          :options="spaceOptions"
+          icon="spaces"
+          block
+          align="start"
+          :placeholder="s.t('No shared spaces', '没有共享空间')"
+          :aria-label="s.t('Select space', '选择空间')"
+        />
+        <SpaceActions v-if="s.space" :s="s" :space="s.space" />
+      </div>
     </div>
     <SpaceDetails :s="s" />
   </section>

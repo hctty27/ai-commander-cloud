@@ -1,0 +1,618 @@
+/* Mobile resources use the Account page's grouped, solid reading surfaces.
+   The mobile shell selector (rather than width alone) also covers phones
+   in landscape while leaving the desktop views entirely unchanged. */
+.mobile-shell
+  .mobile-content:has(
+    > [data-console-view='devices'],
+    > [data-console-view='spaces'],
+    > [data-console-view='clients']
+  ) {
+  background: var(--sidebar-bg);
+}
+
+.mobile-shell .mobile-resource-block,
+.mobile-shell #shared-spaces-root .space-section,
+.mobile-shell #shared-spaces-root .space-placeholder,
+.mobile-shell #authorized-client-rows,
+.mobile-shell #authorized-clients > .client-state,
+.mobile-shell .connector-workbench .mobile-client-picker,
+.mobile-shell .connector-workbench .client-guide-panel {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  box-shadow: none;
+}
+
+.mobile-shell .mobile-resource-block + .mobile-resource-block {
+  margin-top: 12px;
+}
+.mobile-shell .mobile-device-filters {
+  padding: 0 12px 12px;
+  margin-bottom: 12px;
+}
+.mobile-shell .mobile-device-filters .resource-tabs {
+  margin: 0 0 8px;
+  padding-top: 0;
+}
+.mobile-shell .mobile-device-filters .mobile-search {
+  margin-bottom: 8px;
+}
+.mobile-shell .mobile-device-filters .mobile-search #device-search:not([aria-invalid='true']) {
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+}
+.mobile-shell .mobile-device-filters .group-manage .aic-icon:first-child {
+  display: block;
+}
+.mobile-shell .mobile-device-filters .mobile-filters {
+  margin-bottom: 0;
+}
+.mobile-shell .mobile-device-results > .panel-heading {
+  padding: 8px 12px;
+}
+.mobile-shell .mobile-device-results .mobile-list {
+  border: 0;
+  gap: 0;
+}
+.mobile-shell .mobile-device-results .mobile-device {
+  padding: 8px 12px;
+  border-bottom: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.mobile-shell .mobile-device-results .device-identity {
+  gap: 10px;
+}
+.mobile-shell .mobile-device-results .device-identity .os-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--subtle);
+}
+.mobile-shell .mobile-device-results .mobile-row-meta {
+  padding-left: 46px;
+}
+.mobile-shell .mobile-device-results .mobile-row-main .icon-btn {
+  border: 1px solid var(--glass-outline);
+  background: var(--glass-control);
+}
+.mobile-shell .mobile-device-results .mobile-device + .mobile-device {
+  border-top: 1px solid var(--line);
+}
+.mobile-shell .mobile-device-results .device-pagination {
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+}
+.mobile-shell .mobile-device-results .empty {
+  padding: 16px 12px;
+}
+
+.mobile-shell .mobile-space-controls {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+.mobile-shell #shared-spaces-root .mobile-space-controls .mobile-space-picker {
+  margin: 0;
+}
+.mobile-shell #shared-spaces-root .space-section + .space-section {
+  margin-top: 12px;
+}
+.mobile-shell #shared-spaces-root .space-section .panel-heading {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.mobile-shell #shared-spaces-root .space-section .panel-heading h3 {
+  font-size: 14px;
+}
+.mobile-shell #shared-spaces-root .space-section .panel-heading .secondary {
+  min-height: 44px;
+  flex: none;
+}
+.mobile-shell #shared-spaces-root .space-resource-list {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.mobile-shell #shared-spaces-root .space-list-head {
+  display: none;
+}
+.mobile-shell #shared-spaces-root .space-resource-list > .device-row,
+.mobile-shell #shared-spaces-root .space-resource-list > .member-row {
+  grid-template-columns: minmax(0, 1fr) 44px;
+  padding: 8px 12px;
+  gap: 4px 10px;
+  border: 0;
+}
+.mobile-shell #shared-spaces-root .space-resource-list > .device-row + .device-row,
+.mobile-shell #shared-spaces-root .space-resource-list > .member-row + .member-row {
+  border-top: 1px solid var(--line);
+}
+.mobile-shell #shared-spaces-root .shared-devices-section[data-role='member'] .device-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+.mobile-shell #shared-spaces-root .space-resource-identity {
+  grid-row: 1;
+  grid-column: 1;
+}
+.mobile-shell #shared-spaces-root .space-device-state,
+.mobile-shell #shared-spaces-root .space-member-role,
+.mobile-shell #shared-spaces-root .space-connection {
+  grid-column: 1;
+  padding-left: 49px;
+}
+.mobile-shell #shared-spaces-root .space-action-trigger {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  min-width: 44px;
+  min-height: 44px;
+  align-self: center;
+}
+.mobile-shell #shared-spaces-root .space-section .space-empty {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+}
+.mobile-shell #shared-spaces-root .space-section .availability-note {
+  margin: 8px;
+}
+
+.mobile-shell #authorized-client-rows .client-column-head {
+  display: none;
+}
+.mobile-shell #authorized-client-rows .client-instance {
+  grid-template-columns: minmax(0, 1fr) 44px;
+  gap: 4px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.mobile-shell #authorized-client-rows .client-instance:last-child {
+  border-bottom: 0;
+}
+.mobile-shell #authorized-client-rows .client-identity {
+  grid-column: 1;
+  grid-row: 1;
+}
+.mobile-shell #authorized-client-rows .client-instance .client-expiry {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: baseline;
+  margin-left: 48px;
+}
+.mobile-shell #authorized-client-rows .client-instance .client-expiry small {
+  display: inline;
+}
+.mobile-shell #authorized-client-rows .client-instance .client-status {
+  grid-column: 1;
+  grid-row: 3;
+  margin-left: 48px;
+}
+.mobile-shell #authorized-client-rows .client-actions-trigger {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  width: 44px;
+  height: 44px;
+}
+.mobile-shell #authorized-client-rows .client-state {
+  border: 0;
+  background: transparent;
+}
+.mobile-shell #authorized-client-rows .family-page-nav,
+.mobile-shell #authorized-client-rows .compact-empty {
+  margin: 0;
+  padding: 8px 12px;
+}
+.mobile-shell .connector-workbench {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.mobile-shell .connector-workbench .client-groups {
+  display: none;
+}
+.mobile-shell .connector-workbench .mobile-client-picker {
+  display: grid;
+  padding: 12px;
+  gap: 8px;
+}
+.mobile-shell .connector-workbench .mobile-client-picker select {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-outline);
+  background: var(--glass-control);
+  padding: 7px 12px;
+}
+.mobile-shell .connector-workbench .client-guide-panel {
+  padding: 12px;
+}
+.mobile-shell .connector-workbench .connector-copy-field {
+  flex-direction: column;
+  align-items: stretch;
+}
+.mobile-shell .connector-workbench .connector-copy-field textarea {
+  width: 100%;
+}
+.mobile-shell .connector-workbench .connector-copy-field .quiet {
+  align-self: flex-end;
+  min-height: 44px;
+}
+
+/* Two visual lines: name and menu, then status/group/version/update.
+   The independent 44px update/menu targets occupy separate grid columns,
+   so no interactive hitboxes overlap and state changes cannot resize a row.
+   Exceptional manual-update instructions remain explicit beneath the row. */
+.mobile-shell .mobile-device-results .mobile-device {
+  --mobile-update-width: 52px;
+  position: relative;
+  padding: 8px 12px;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) var(--mobile-update-width) 44px;
+  grid-template-rows: 22px 22px;
+  gap: 0 6px;
+  align-items: center;
+}
+.mobile-shell .mobile-device-results .mobile-row-main,
+.mobile-shell .mobile-device-results .mobile-row-main .device-identity,
+.mobile-shell .mobile-device-results .mobile-device-meta {
+  display: contents;
+}
+.mobile-shell .mobile-device-results .device-identity small,
+.mobile-shell #shared-spaces-root .space-resource-name small {
+  display: none;
+}
+.mobile-shell .mobile-device-results .device-identity .os-icon {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.mobile-shell .mobile-device-results .identity-text {
+  grid-column: 2 / 4;
+  grid-row: 1;
+  min-width: 0;
+  /* The update target occupies the upper part of its own column, too.
+     Keep names readable without placing text under that target. */
+  padding-right: calc(var(--mobile-update-width) + 6px);
+}
+.mobile-shell .mobile-device-results .mobile-row-main .row-name {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+.mobile-shell .mobile-device-results .mobile-row-main .icon-btn {
+  grid-column: 4;
+  grid-row: 1 / span 2;
+  align-items: flex-start;
+  padding-top: 2px;
+}
+.mobile-shell .mobile-device-facts {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+  height: 22px;
+  white-space: nowrap;
+}
+.mobile-shell .mobile-device-connection {
+  display: contents;
+}
+.mobile-shell .mobile-device-connection .status {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 54%;
+  white-space: nowrap;
+  font-size: 12px;
+  gap: 4px;
+}
+.mobile-shell .mobile-device-connection .status > span:last-child,
+.mobile-shell .mobile-device-connection .mobile-group-name,
+.mobile-shell .mobile-version-value .version-label {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+.mobile-shell .mobile-device-connection .mobile-row-group {
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 3px;
+  font-size: 12px;
+}
+.mobile-shell .mobile-device-connection .mobile-row-group > svg {
+  flex: none;
+}
+.mobile-shell .mobile-version-value {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  gap: 3px;
+  min-width: 0;
+  max-width: 50%;
+}
+.mobile-shell .mobile-version-value .badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 3px;
+  font-size: 12px;
+}
+.mobile-shell .mobile-update-slot {
+  position: relative;
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  height: 44px;
+  min-width: 0;
+  padding-bottom: 3px;
+  font-size: 12px;
+  line-height: 14px;
+}
+.mobile-shell .mobile-device-meta .mobile-update-action {
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 3px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  padding: 0 2px 3px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-size: 12px;
+}
+.mobile-shell .mobile-device-meta .mobile-update-action:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+.mobile-shell .mobile-device-meta .mobile-update-action:hover:not(:disabled) {
+  background: var(--subtle);
+}
+.mobile-shell .mobile-update-text,
+.mobile-shell .mobile-update-warning,
+.mobile-shell .mobile-update-status {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.mobile-shell .mobile-update-text > svg,
+.mobile-shell .mobile-update-warning > svg,
+.mobile-shell .mobile-update-status > .spinner {
+  flex: none;
+}
+.mobile-shell .mobile-update-warning {
+  color: var(--warning);
+}
+.mobile-shell .mobile-update-status {
+  color: var(--accent);
+  padding: 3px 5px;
+  background: var(--accent-bg);
+  border-radius: 7px;
+}
+.mobile-shell .mobile-update-slot .row-spinner {
+  width: 12px;
+  height: 12px;
+}
+.mobile-shell .mobile-update-slot .update-status-unknown {
+  font-size: 12px;
+  color: var(--muted);
+}
+.mobile-shell .mobile-update-action:has(.mobile-update-warning) .mobile-update-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.mobile-shell .mobile-manual-update {
+  grid-column: 2 / -1;
+  grid-row: 3;
+  display: grid;
+  gap: 3px;
+  padding-top: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 360px) {
+  .mobile-shell .mobile-device-results .mobile-device {
+    --mobile-update-width: 44px;
+  }
+  .mobile-shell .mobile-device-connection .mobile-row-group > svg {
+    display: none;
+  }
+  .mobile-shell .mobile-update-action .mobile-update-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* Three-dot targets stay 44px for touch, but the normal visual treatment is
+   a small glyph rather than a separate large framed glass control. */
+.mobile-shell .mobile-device-results .mobile-row-main .icon-btn,
+.mobile-shell #shared-spaces-root .space-section .space-action-trigger.space-row-action,
+.mobile-shell #shared-spaces-root .space-section .space-action-trigger.member-remove,
+.mobile-shell #shared-spaces-root .mobile-space-picker .space-action-trigger.space-picker-more,
+.mobile-shell #authorized-client-rows .client-actions-trigger {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted-strong);
+}
+.mobile-shell .mobile-device-results .mobile-row-main .icon-btn:focus-visible,
+.mobile-shell #shared-spaces-root .space-action-trigger:focus-visible,
+.mobile-shell #authorized-client-rows .client-actions-trigger:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+.mobile-shell .mobile-device-filters .select-trigger .select-trigger-meta {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 20px;
+  padding-inline: 5px;
+}
+.mobile-shell .mobile-device-filters .mobile-search,
+.mobile-shell .mobile-device-filters .select-trigger,
+.mobile-shell .mobile-device-filters .group-manage,
+.mobile-shell .mobile-device-filters #reload {
+  box-shadow: none;
+}
+/* Match the established account hierarchy instead of compressing type to fit
+   narrow screens. Ordinary device identities ellipsize on one line; controls stay finger-sized. */
+.mobile-shell
+  :is([data-console-view='devices'], [data-console-view='spaces'], [data-console-view='clients']) {
+  --mobile-card-title: 15px;
+  --mobile-resource-name: 15px;
+  --mobile-control-type: 13px;
+  --mobile-detail-type: 12px;
+}
+.mobile-shell .mobile-device-results .panel-heading h3,
+.mobile-shell #shared-spaces-root .space-section .panel-heading h3 {
+  font-size: var(--mobile-card-title);
+}
+.mobile-shell .mobile-device-results .row-name,
+.mobile-shell #shared-spaces-root .space-resource-name,
+.mobile-shell #authorized-client-rows .client-name {
+  font-size: var(--mobile-resource-name);
+  line-height: 1.35;
+}
+.mobile-shell .mobile-device-filters .tab-count,
+.mobile-shell #shared-spaces-root .space-section .panel-heading .badge {
+  font-size: var(--mobile-detail-type);
+}
+.mobile-shell .mobile-device-filters .select-trigger,
+.mobile-shell #shared-spaces-root .mobile-space-controls .select-trigger,
+.mobile-shell #shared-spaces-root .space-section .panel-heading .secondary {
+  font-size: var(--mobile-control-type);
+}
+.mobile-shell .mobile-device-connection .status,
+.mobile-shell .mobile-device-connection .mobile-row-group,
+.mobile-shell .mobile-device-connection .mobile-group-name {
+  font-size: var(--mobile-detail-type);
+  line-height: 13px;
+}
+.mobile-shell .mobile-device-meta .mobile-update-action,
+.mobile-shell .mobile-update-slot,
+.mobile-shell .mobile-update-slot .update-status-unknown,
+.mobile-shell .mobile-update-warning {
+  font-size: var(--mobile-detail-type);
+}
+.mobile-shell .mobile-version-value .badge {
+  font-size: var(--mobile-detail-type);
+}
+.mobile-shell #authorized-client-rows .client-instance .client-expiry,
+.mobile-shell #authorized-client-rows .client-instance .client-expiry small,
+.mobile-shell #authorized-client-rows .client-instance .client-status {
+  font-size: var(--mobile-detail-type);
+}
+.mobile-shell .connector-workbench .mobile-client-picker,
+.mobile-shell .connector-workbench label[for='endpoint'],
+.mobile-shell .connector-workbench .guide-steps,
+.mobile-shell .connector-workbench .client-guide-docs {
+  font-size: var(--mobile-control-type);
+}
+
+/* Common mobile spacing: 8px inside rows, 12px between panels and around
+   the content, larger touch targets retained. Account/usage keep structure. */
+.mobile-shell .mobile-content {
+  padding-block: 12px;
+  padding-inline: max(12px, env(safe-area-inset-left, 0px))
+    max(12px, env(safe-area-inset-right, 0px));
+}
+.mobile-shell :is(.mobile-page-head, .page-heading) {
+  min-height: 44px;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mobile-shell .client-tabs.resource-tabs {
+  margin-bottom: 12px;
+}
+.mobile-shell .mobile-space-actions {
+  margin-bottom: 8px;
+}
+.mobile-shell .connector-workbench .client-guide-panel {
+  gap: 12px;
+}
+.mobile-shell .connector-workbench .selected-client-heading {
+  padding-bottom: 8px;
+  gap: 8px;
+}
+.mobile-shell [data-console-view='account'] .account-card,
+.mobile-shell [data-console-view='usage'] :is(.usage-panel, .usage-chart-panel) {
+  border-radius: 13px;
+}
+.mobile-shell [data-console-view='account'] .account-card {
+  margin-bottom: 12px;
+}
+.mobile-shell #account-root .account-panel {
+  padding: 12px;
+}
+.mobile-shell :is([data-console-view='account'], [data-console-view='usage']) .panel-heading {
+  padding: 8px 12px;
+}
+.mobile-shell :is([data-console-view='account'], [data-console-view='usage']) .panel-heading h3 {
+  font-size: 15px;
+}
+.mobile-shell [data-console-view='account'] .compact-row {
+  padding: 8px 12px;
+  gap: 8px;
+}
+.mobile-shell [data-console-view='account'] .row-grow strong {
+  font-size: 14px;
+}
+.mobile-shell [data-console-view='usage'] .usage-panel {
+  padding: 12px;
+  gap: 12px;
+}
+.mobile-shell [data-console-view='usage'] .usage-split {
+  gap: 12px;
+  padding-top: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+}
+.mobile-shell [data-console-view='usage'] .usage-chart {
+  padding: 12px;
+}
+html:has(.mobile-shell) .locale-menu {
+  padding: 4px;
+}
+html:has(.mobile-shell) .locale-menu .locale-option {
+  min-height: 44px;
+  padding-inline: 8px;
+  gap: 8px;
+  font-size: 13px;
+}
+html:has(.mobile-shell) .locale-menu .locale-option-label {
+  padding-block: 4px;
+}

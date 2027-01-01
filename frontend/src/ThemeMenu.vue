@@ -7,8 +7,7 @@ import {
   DropdownMenuPortal,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuItemIndicator
+  DropdownMenuRadioItem
 } from 'reka-ui'
 type Theme = 'system' | 'light' | 'dark'
 const props = defineProps<{ locale: 'en' | 'zh-CN'; mode: Theme }>()
@@ -45,9 +44,6 @@ function choose(value: string) {
             :value="option"
           >
             {{ labels[option] }}
-            <DropdownMenuItemIndicator class="locale-check" aria-hidden="true"
-              ><Icon name="check" :size="14"
-            /></DropdownMenuItemIndicator>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
