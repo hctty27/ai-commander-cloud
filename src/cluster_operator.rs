@@ -98,9 +98,10 @@ async fn status(
     // Distinguish active guards (including handshake) from published routes.
     let routable_connections = runtime.routable_connections().await.ok();
     let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
+    let (standby_prepared, standby_promoted) = relay.standby_handoff_activity();
     json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,"service_role":role.as_str(),
         "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"routable_connections":routable_connections,"calls":state.active[1],"sessions":state.active[2],
-        "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
+        "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy,"standby_prepared":standby_prepared,"standby_promoted":standby_promoted})
 }
 
 async fn request(
@@ -133,10 +134,14 @@ async fn request(
                 runtime.snapshot().phase == ClusterPhase::Draining
             } else if peer.is_some() || target.is_nil() || target == runtime.node() {
                 false
-            } else if runtime.begin_drain(target).await.unwrap_or(false) {
-                ingress.begin();
-                *peer = Some(target);
-                true
+            } else if let Some(_gate) = relay.standby_drain_gate() {
+                if runtime.begin_drain(target).await.unwrap_or(false) {
+                    ingress.begin();
+                    *peer = Some(target);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
