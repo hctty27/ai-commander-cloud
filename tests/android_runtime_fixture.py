@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 
 MODE = "android_accessibility_v1"
 HANDSHAKE = "full_grant_runtime_v1"
@@ -165,19 +166,26 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
             output = {}
             def invoke():
                 try:
-                    output["result"] = complete(mcp(owner_token, "android_snapshot", {"deviceId":device, "screenshot":False}))
+                    output["result"] = complete(mcp(owner_token, "android_snapshot", {"deviceId":device, "screenshot":True}))
                 except Exception as exc:
                     output["error"] = exc
             thread = threading.Thread(target=invoke, daemon=True)
             thread.start()
             job = peer.recv()
             assert job["device_id"] == device and job["access_grant"] == grant and job["session_generation"] == ready["session_generation"]
-            assert job["tool"] == "android_snapshot" and job["args"] == {"screenshot":False}
+            assert job["tool"] == "android_snapshot" and job["args"] == {"screenshot":True}
             sentinel = "synthetic-visible-tree"
-            peer.send({k:job[k] for k in ("id","device_id","session_generation","access_grant")} | {"result":{"content":[{"type":"text","text":sentinel}]}})
+            # A generated single blue pixel is not a real screenshot; it
+            # exercises the MCP image envelope and deferred in-memory result.
+            def chunk(kind, body):
+                return struct.pack("!I", len(body)) + kind + body + struct.pack("!I", zlib.crc32(kind+body))
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB",1,1,8,2,0,0,0)) + chunk(b"IDAT",zlib.compress(b"\x00\x00\x00\xff")) + chunk(b"IEND",b"")
+            image_data = base64.b64encode(png).decode()
+            time.sleep(.65)  # Force real deferred retrieval (>500ms).
+            peer.send({k:job[k] for k in ("id","device_id","session_generation","access_grant")} | {"result":{"content":[{"type":"text","text":sentinel},{"type":"image","mimeType":"image/png","data":image_data}]}})
             thread.join(10)
             assert not thread.is_alive() and "error" not in output
-            check("Actual MCP Android snapshot round-trip through typed WSS", sentinel in json.dumps(output["result"]))
+            check("Actual deferred MCP Android snapshot and image round-trip through typed WSS", sentinel in json.dumps(output["result"]) and image_data in json.dumps(output["result"]))
             private_input = "SYNTHETIC-ANDROID-INPUT-" + secrets.token_hex(8)
             output.clear()
             def invoke_action():
@@ -195,7 +203,7 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
             with sqlite3.connect(relaydb) as db:
                 rows = [json.loads(raw) for (raw,) in db.execute("SELECT record_json FROM remote_calls WHERE id IN (?,?)", (job["id"], call["id"]))]
                 audit = "\n".join(raw for (raw,) in db.execute("SELECT event_json FROM audit"))
-            check("Android input and snapshot payload are absent from durable call records and audit", len(rows)==2 and all(row.get("result") is None and row.get("ephemeral_result") is True for row in rows) and all(secret not in json.dumps(rows)+audit for secret in (private_input, sentinel)))
+            check("Android input and snapshot payload are absent from durable call records and audit", len(rows)==2 and all(row.get("result") is None and row.get("ephemeral_result") is True for row in rows) and all(secret not in json.dumps(rows)+audit for secret in (private_input, sentinel, image_data)))
             check("Owner revokes Android binding", req("/device/revoke", obj={"device_id":device}, headers=owner_headers)[0] == 200)
             check("Native Android socket observes revocation", peer.recv()[0] == "close")
         with Peer(issuer, ca_cert, token, "android") as peer:
