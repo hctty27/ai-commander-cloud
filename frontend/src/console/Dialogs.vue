@@ -3,7 +3,7 @@ import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
 import DeviceMemory from './DeviceMemory.vue'
 import { UiError, StaleSession } from './session'
-import { FULL_ROOT, FULL_ACCOUNT, type Verified } from '../pairing-contract'
+import { FULL_ROOT, FULL_ACCOUNT, ANDROID_ACCESS, type Verified } from '../pairing-contract'
 import type { ConsoleState } from './state'
 import { ref, watch, nextTick, computed, onUnmounted } from 'vue'
 const props = defineProps<{ s: ConsoleState }>()
@@ -673,6 +673,12 @@ function groupGo(id: string) {
                   'ROOT 账户（UID 0）：文件和终端操作以 root 身份运行，具有整机权限。'
                 )
               }}</span
+              ><span v-else-if="verified.requested_access === ANDROID_ACCESS">{{
+                t(
+                  'Android screen and app actions use the accessibility service, only while local remote control is enabled.',
+                  'Android 屏幕和应用操作使用无障碍服务，仅在设备端开启远程控制时有效。'
+                )
+              }}</span
               ><span v-else-if="verified.requested_access === FULL_ACCOUNT">{{
                 t(
                   'File and terminal actions use the current installed system account’s permissions.',
@@ -820,7 +826,10 @@ function groupGo(id: string) {
                 },
                 ...(d.kind === 'move'
                   ? s.data.groups
-                  : s.data.devices.filter((x) => !d.space.devices.some((y: any) => y.id === x.id))
+                  : s.data.devices.filter(
+                      (x) =>
+                        x.platform !== 'android' && !d.space.devices.some((y: any) => y.id === x.id)
+                    )
                 ).map((v: any) => ({ value: v.id, label: v.name }))
               ]"
             />

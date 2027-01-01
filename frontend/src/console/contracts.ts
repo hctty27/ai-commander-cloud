@@ -8,7 +8,7 @@ export const validId = (x: unknown): x is string =>
 export const versionOffer = (x: unknown): x is string =>
   typeof x === 'string' && /^v\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(x)
 export const platform = (x: unknown): Device['platform'] =>
-  x === 'linux' || x === 'windows' ? x : 'unknown'
+  x === 'linux' || x === 'windows' || x === 'android' ? x : 'unknown'
 export const emptySnapshot = (): Snapshot => ({
   devices: [],
   groups: [],

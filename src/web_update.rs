@@ -168,6 +168,7 @@ pub(super) fn legacy_windows_manual_version(
     let platform = match platform? {
         DevicePlatform::Linux => ReleasePlatform::Linux,
         DevicePlatform::Windows => ReleasePlatform::Windows,
+        DevicePlatform::Android => return None,
     };
     let version = StableVersion::parse(current?).ok()?;
     if version <= StableVersion::parse(release_channel::LEGACY_UNIFIED).ok()? {
@@ -218,6 +219,7 @@ pub(super) fn offer(
     let platform = match platform? {
         DevicePlatform::Linux => ReleasePlatform::Linux,
         DevicePlatform::Windows => ReleasePlatform::Windows,
+        DevicePlatform::Android => return None,
     };
     let version = StableVersion::parse(current?).ok()?;
     // Preserve the old Windows one-time local upgrade prerequisite.

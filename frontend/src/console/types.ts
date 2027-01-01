@@ -2,7 +2,7 @@ export type Page = 'devices' | 'spaces' | 'clients' | 'usage' | 'account'
 export type Device = {
   id: string
   name: string
-  platform: 'windows' | 'linux' | 'unknown'
+  platform: 'windows' | 'linux' | 'android' | 'unknown'
   group: string | null
   status: 'online' | 'offline'
   reconnecting?: boolean
@@ -26,7 +26,7 @@ export type Space = {
   devices: {
     id: string
     name: string
-    platform: 'windows' | 'linux' | 'unknown'
+    platform: 'windows' | 'linux' | 'android' | 'unknown'
     state: 'pending' | 'approved'
     epoch?: string
     connection?: 'confirmed' | 'unknown'

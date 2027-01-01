@@ -190,7 +190,7 @@ async fn request(
             return unavailable();
         }
         i.tenant_db()
-            .and_then(|db| db.tenant_owns_live_device(account, p.device_id))
+            .and_then(|db| db.tenant_shareable_device(account, p.device_id))
     };
     match owned {
         Ok(true) => {}

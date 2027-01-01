@@ -1,6 +1,7 @@
 export const FULL_ACCOUNT = 'full_current_account_v1' as const
 export const FULL_ROOT = 'full_linux_root_v1' as const
-export type FullAccess = typeof FULL_ACCOUNT | typeof FULL_ROOT
+export const ANDROID_ACCESS = 'android_accessibility_v1' as const
+export type FullAccess = typeof FULL_ACCOUNT | typeof FULL_ROOT | typeof ANDROID_ACCESS
 export type LegacyVerification = {
   device_name: string
   user_code: string
@@ -24,7 +25,9 @@ export function readVerification(value: unknown): Verified {
     return base
   }
   if (
-    (data.requested_access !== FULL_ACCOUNT && data.requested_access !== FULL_ROOT) ||
+    (data.requested_access !== FULL_ACCOUNT &&
+      data.requested_access !== FULL_ROOT &&
+      data.requested_access !== ANDROID_ACCESS) ||
     'eligible_clients' in data ||
     'selected_client_id' in data
   )

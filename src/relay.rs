@@ -428,6 +428,17 @@ fn drain_continuation_tool(tool: &str, args: &Value) -> bool {
 // Only the independently tested native file, owned terminal and guarded
 // search kernel contract is routable. URL/document worker/config/history/system process
 // APIs remain unavailable; the native kernel rechecks operation semantics.
+#[path = "android_tools.rs"]
+mod android_tools;
+
+fn runtime_tool_for(mode: crate::wire::AccessMode, tool: &str, args: &Value) -> bool {
+    if mode == crate::wire::AccessMode::AndroidAccessibilityV1 {
+        android_tools::valid(tool, args)
+    } else {
+        full_runtime_tool(tool, args)
+    }
+}
+
 fn full_runtime_tool(tool: &str, args: &Value) -> bool {
     args.is_object()
         && FULL_RUNTIME_CAPABILITIES_V1.contains(&tool)
@@ -3117,7 +3128,8 @@ impl Relay {
         } else {
             tool.as_str()
         };
-        if !ALL_LOCAL.contains(&native_tool)
+        if !android_tools::is_tool(native_tool)
+            && !ALL_LOCAL.contains(&native_tool)
             && !PROCESS_TOOLS.contains(&native_tool)
             && !SEARCH_TOOLS.contains(&native_tool)
             && !HISTORY_TOOLS.contains(&native_tool)
@@ -3195,11 +3207,14 @@ impl Relay {
             if c.scope != access.scope {
                 return Err(fail("device not paired, revoked or offline"));
             }
-            if c.runtime.is_some()
-                && (!full_runtime_tool(native_tool, &job.args)
+            if android_tools::is_tool(native_tool) && c.runtime.is_none() {
+                return Err(fail("Android requires authenticated Android runtime"));
+            }
+            if c.runtime.as_ref().is_some_and(|stamp| {
+                !runtime_tool_for(stamp.access_grant().mode(), native_tool, &job.args)
                     || approval.is_some()
-                    || owner_shutdown)
-            {
+                    || owner_shutdown
+            }) {
                 return Err(fail("tool unavailable in current full-account runtime"));
             }
             if c.runtime != snapshot {
@@ -3605,7 +3620,13 @@ impl Relay {
         // completion transaction both succeed. Its absence does not fail
         // an already-executed task or change its immediate result.
         let mut prepared = if self.tenant && access.grant.is_some() {
-            encoded.and_then(PreparedResult::stage)
+            if android_tools::is_tool(&tool) {
+                // Android snapshots and inputs may reveal personal UI. Never
+                // use the desktop scratch-file fallback for their payloads.
+                encoded.and_then(PreparedResult::stage_memory_only)
+            } else {
+                encoded.and_then(PreparedResult::stage)
+            }
         } else {
             None
         };
@@ -4668,6 +4689,13 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
     }
     let (dc, uc) = {
         let mut i = s.inner.lock().unwrap();
+        if p.requested_access == Some(crate::wire::AccessMode::AndroidAccessibilityV1) && !s.tenant
+        {
+            return status(
+                StatusCode::FORBIDDEN,
+                "Android requires tenant account pairing",
+            );
+        }
         if p.requested_access.is_some() {
             if !p.extra.is_empty() {
                 return status(
@@ -4777,7 +4805,8 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
         }
         let scope_confirmed = match mode {
             crate::wire::AccessMode::FullCurrentAccountV1 => p.extra.is_empty(),
-            crate::wire::AccessMode::FullLinuxRootV1 => {
+            crate::wire::AccessMode::FullLinuxRootV1
+            | crate::wire::AccessMode::AndroidAccessibilityV1 => {
                 p.extra.len() == 1
                     && p.extra.get("requested_access").and_then(Value::as_str)
                         == Some(mode.as_str())
@@ -6058,6 +6087,12 @@ async fn agent(
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
     let platform = authenticated_platform_claim(&h);
+    if platform == Some(DevicePlatform::Android) && wire != AgentWire::Runtime {
+        return status(
+            StatusCode::BAD_REQUEST,
+            "Android requires typed native runtime",
+        );
+    }
     if s.cluster.is_some() && wire != AgentWire::Runtime {
         return status(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6065,13 +6100,18 @@ async fn agent(
         );
     }
     if wire == AgentWire::Runtime {
-        let Some((bound_scope, account_wide)) =
+        let Some((bound_scope, account_wide, android)) =
             s.with_current_bound_full(id, &sha, false, |i, _| {
                 let device = i.devices.get(&id)?;
                 if i.full_handshake_slots.contains_key(&id) || device.scope != scope {
                     return None;
                 }
-                Some((device.scope, device.binding.as_ref()?.is_account_wide()))
+                Some((
+                    device.scope,
+                    device.binding.as_ref()?.is_account_wide(),
+                    device.binding.as_ref()?.access_mode()
+                        == crate::wire::AccessMode::AndroidAccessibilityV1,
+                ))
             })
         else {
             return status(
@@ -6079,7 +6119,13 @@ async fn agent(
                 "full runtime authorization unavailable",
             );
         };
-        let transfers = s.tenant && file_transfer::negotiated(&h);
+        if android != (platform == Some(DevicePlatform::Android)) {
+            return status(
+                StatusCode::BAD_REQUEST,
+                "device platform does not match authenticated runtime grant",
+            );
+        }
+        let transfers = !android && s.tenant && file_transfer::negotiated(&h);
         let direct = transfers && file_transfer::direct_negotiated(&h);
         // Never infer socket evidence from forwarded/client-IP headers. Only
         // the TLS acceptor supplies this extension, and the ReadyAck installs
@@ -6088,10 +6134,10 @@ async fn agent(
             .then(|| file_transfer::observed_public_direct_ip(&h, peer.map(|p| p.0.0.ip())))
             .flatten();
         let extended = transfers && file_transfer::capacity_negotiated(&h);
-        let updates = web_update::negotiated(&h);
-        let update_busy = web_update::busy_negotiated(&h);
-        let resource_streaming = s.tenant && exact_resource_streaming(&h);
-        let family_runtime = s.tenant && runtime_family::negotiated(&h);
+        let updates = !android && web_update::negotiated(&h);
+        let update_busy = !android && web_update::busy_negotiated(&h);
+        let resource_streaming = !android && s.tenant && exact_resource_streaming(&h);
+        let family_runtime = !android && s.tenant && runtime_family::negotiated(&h);
         let memory_metadata = family_runtime && device_memory_http::metadata_negotiated(&h);
         let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
         let share_runtime =
@@ -6568,7 +6614,7 @@ async fn full_runtime_conn(
                 let expected = dispatch.job.id;
                 // A runtime job is freshly constructed from the authenticated
                 // connection stamp, never parsed from caller authority fields.
-                if dispatch.access.scope!=scope || dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
+                if dispatch.access.scope!=scope || dispatch.job.review_once || !runtime_tool_for(stamp.access_grant().mode(), &dispatch.job.tool, &dispatch.job.args) {
                     let _ = dispatch.reply.send(DispatchReply::Refused(fail("tool unavailable in current full-account runtime")));
                     continue;
                 }
@@ -6760,6 +6806,9 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
         | "get_tool_result"
         | "file_transfer_status"
         | "download_device_file"
+        | "android_list_apps"
+        | "android_snapshot"
+        | "android_status"
         | "ping" => (true, false, false),
         "start_process" | "interact_with_process" => (false, true, true),
         "create_directory"
@@ -6780,6 +6829,7 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
         | "kill_process"
         | "report_remote_support_outcome"
         | "delete_device_memory"
+        | "android_cancel"
         | "shutdown" => (false, true, false),
         _ => (false, true, true),
     };
@@ -7568,6 +7618,7 @@ impl ServerHandler for Mcp {
         {
             r.tools.push(tool("get_monthly_usage","Read this authenticated account's monthly remote tool call allowance, remaining calls and reset time. This tool is free.",json!({}),vec![]));
             r.tools.extend(device_memory_http::tools());
+            r.tools.extend(android_tools::tools());
         }
         if ctx
             .extensions
@@ -7668,6 +7719,42 @@ impl ServerHandler for Mcp {
                 }
                 None => fail("invalid call_id"),
             },
+            name if android_tools::is_tool(name) => {
+                // Android v1 is owner-only. Explicit UUID avoids ambiguous
+                // name matches and never invokes delegated/shared fallback.
+                let id = a
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok());
+                if a.get("space_id").is_some() || a.get("space_name").is_some() {
+                    fail("Android shared-space access is not supported")
+                } else if let Some(id) = id {
+                    a.as_object_mut().unwrap().remove("deviceId");
+                    if !android_tools::valid(name, &a) {
+                        fail("Invalid Android tool arguments; nothing ran")
+                    } else {
+                        let parent =
+                            self.0.cluster.as_ref().and_then(|cluster| {
+                                cluster.admit(crate::storage::ClusterWork::Call)
+                            });
+                        if self.0.cluster.is_some() && parent.is_none() {
+                            fail("cluster draining; Android call not admitted")
+                        } else {
+                            self.0
+                                .dispatch_mcp_scoped_with_parent(
+                                    id,
+                                    tool.to_owned(),
+                                    a,
+                                    &access,
+                                    parent.as_ref(),
+                                )
+                                .await
+                        }
+                    }
+                } else {
+                    fail("Android tool requires the exact deviceId UUID")
+                }
+            }
             name if ALL_LOCAL.contains(&name)
                 || PROCESS_TOOLS.contains(&name)
                 || SEARCH_TOOLS.contains(&name)

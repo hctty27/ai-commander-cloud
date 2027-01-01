@@ -11,7 +11,13 @@ import {
 } from '../device-groups'
 import { readAuthorizedClientPage, type AuthorizedClient } from '../authorized-clients-contract'
 import { installerCommands } from '../installer-commands'
-import { readVerification, FULL_ROOT, FULL_ACCOUNT, type Verified } from '../pairing-contract'
+import {
+  readVerification,
+  FULL_ROOT,
+  FULL_ACCOUNT,
+  ANDROID_ACCESS,
+  type Verified
+} from '../pairing-contract'
 import { canonicalOpaque } from '../account-http'
 import { parseReleaseTag, compareReleaseTags } from './releases'
 import {
@@ -821,10 +827,15 @@ export function useConsole() {
   async function approvePair(value: Verified) {
     const e = session.epoch.value,
       access = value.requested_access
-    if (access !== undefined && access !== FULL_ROOT && access !== FULL_ACCOUNT)
+    if (
+      access !== undefined &&
+      access !== FULL_ROOT &&
+      access !== FULL_ACCOUNT &&
+      access !== ANDROID_ACCESS
+    )
       throw new UiError('Unexpected response')
     const body: Record<string, unknown> = { user_code: value.user_code }
-    if (access === FULL_ROOT) body.requested_access = FULL_ROOT
+    if (access === FULL_ROOT || access === ANDROID_ACCESS) body.requested_access = access
     const result = await session.request('/device/approve', 'POST', body, undefined, e)
     if (result?.approved !== true || result.requested_access !== access)
       throw new UiError('Unexpected response')

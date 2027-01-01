@@ -21,6 +21,7 @@ pub(crate) fn metered_tool(tool: &str) -> bool {
             | "shutdown"
             | "ping"
             | "device_memory_check"
+            | "android_cancel"
     )
 }
 #[derive(Debug)]

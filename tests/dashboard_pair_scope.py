@@ -7,10 +7,12 @@ ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
 FULL='full_current_account_v1'
 ROOT_ACCESS='full_linux_root_v1'
+ANDROID_ACCESS='android_accessibility_v1'
 CSS=(ROOT/'web/dashboard.css').read_text();JS=(ROOT/'web/dashboard.js').read_text();HTML=(ROOT/'web/index.html').read_text()
 THEME=(ROOT/'web/theme-init.js').read_text();ICON=(ROOT/'assets/ai-commander.svg').read_text()
 FULL_CODES={'000000000002','000000000008','000000000009'}
 ROOT_CODES={'00000000000B','00000000000C','00000000000D'}
+ANDROID_CODE='000000000012'
 def fixture(page):
     calls=[];errors=[]
     def route(r):
@@ -32,6 +34,8 @@ def fixture(page):
                     data['requested_access']=FULL
                 elif code in ROOT_CODES:
                     data['requested_access']=ROOT_ACCESS
+                elif code==ANDROID_CODE:
+                    data['requested_access']=ANDROID_ACCESS
                 elif code=='00000000000A':
                     data['requested_access']='unknown_access'
                 elif code=='00000000000E':
@@ -46,6 +50,7 @@ def fixture(page):
                 data={'approved':True}
                 if code in FULL_CODES:data['requested_access']=FULL
                 elif code in ROOT_CODES:data['requested_access']=ROOT_ACCESS
+                elif code==ANDROID_CODE:data['requested_access']=ANDROID_ACCESS
                 if code=='00000000000D':data['requested_access']=FULL
         else:
             errors.append(('unexpected request',p,m));return r.abort()
@@ -132,6 +137,12 @@ def check(page,locale,w,engine):
     expect(page.locator('#message')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
     expect(code).to_have_value('00000000000d')
     last_approve({'user_code':'00000000000D','requested_access':ROOT_ACCESS})
+    verify(ANDROID_CODE)
+    expect(full).to_be_visible()
+    assert ('Android 屏幕和应用操作' if zh else 'Android screen and app actions') in full.inner_text()
+    layout();accept()
+    last_approve({'user_code':ANDROID_CODE,'requested_access':ANDROID_ACCESS})
+    ensure_open()
     for malformed in ['00000000000E','00000000000F','000000000011']:
         code.fill(malformed);activate(page.locator('#pair-form button'))
         expect(page.locator('#message')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
@@ -141,7 +152,8 @@ def check(page,locale,w,engine):
       {'user_code':'000000000001'},{'user_code':'000000000002'},
       {'user_code':'000000000008'},{'user_code':'000000000009'},
       {'user_code':'00000000000C','requested_access':ROOT_ACCESS},
-      {'user_code':'00000000000D','requested_access':ROOT_ACCESS}]
+      {'user_code':'00000000000D','requested_access':ROOT_ACCESS},
+      {'user_code':ANDROID_CODE,'requested_access':ANDROID_ACCESS}]
     assert all(m=='POST' and csrf=='synthetic-csrf' and not auth for _,m,_,csrf,auth in calls)
     assert not errors,errors
     print('PASS exact synthetic decoupled full and legacy pairing owner flow',engine,locale,w,flush=True)

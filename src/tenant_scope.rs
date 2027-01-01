@@ -290,6 +290,7 @@ pub(crate) fn mcp_call(
             let mode = match mode.as_str() {
                 "full_current_account_v1" => AccessMode::FullCurrentAccountV1,
                 "full_linux_root_v1" => AccessMode::FullLinuxRootV1,
+                "android_accessibility_v1" => AccessMode::AndroidAccessibilityV1,
                 _ => anyhow::bail!("invalid binding mode"),
             };
             let binding = DeviceBinding::restored_mode(

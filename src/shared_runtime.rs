@@ -287,7 +287,7 @@ pub(super) fn exact_device<'a>(
         || !i
             .tenant_db()
             .ok()?
-            .tenant_owns_live_device(owner, stamp.device_id())
+            .tenant_shareable_device(owner, stamp.device_id())
             .ok()?
     {
         return None;

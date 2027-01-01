@@ -25,12 +25,14 @@ pub(crate) use cluster_calls::{ClusterAdmission, ForwardObservation};
 pub(crate) enum DevicePlatform {
     Linux,
     Windows,
+    Android,
 }
 impl DevicePlatform {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "linux" => Some(Self::Linux),
             "windows" => Some(Self::Windows),
+            "android" => Some(Self::Android),
             _ => None,
         }
     }
@@ -38,8 +40,45 @@ impl DevicePlatform {
         match self {
             Self::Linux => "linux",
             Self::Windows => "windows",
+            Self::Android => "android",
         }
     }
+}
+
+// Extend only the two closed enumerations. Existing rows and primary keys
+// are preserved; each SQLite table replacement is transactional. PostgreSQL
+// locks both tables before checking constraints to serialize cluster starts.
+fn migrate_android_constraints(conn: &Connection) -> Result<()> {
+    if conn.is_postgres() {
+        return conn.execute_batch(include_str!("storage/sql/android_constraints.sql"));
+    }
+    let bindings: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='device_bindings'",
+        [],
+        |row| row.get(0),
+    )?;
+    let platforms: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='device_platforms'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !bindings.contains("android_accessibility_v1") || !platforms.contains("'android'") {
+        let tx = conn.unchecked_transaction()?;
+        if !bindings.contains("android_accessibility_v1") {
+            conn.execute_batch("CREATE TABLE device_bindings_android_migration(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1','android_accessibility_v1')));
+              INSERT INTO device_bindings_android_migration(device_id,client_id,grant_id,epoch,wire_pending,runtime_contract,access_mode) SELECT device_id,client_id,grant_id,epoch,wire_pending,runtime_contract,access_mode FROM device_bindings;
+              DROP TABLE device_bindings;
+              ALTER TABLE device_bindings_android_migration RENAME TO device_bindings;")?;
+        }
+        if !platforms.contains("'android'") {
+            conn.execute_batch("CREATE TABLE device_platforms_android_migration(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows','android')));
+              INSERT INTO device_platforms_android_migration(device_id,platform) SELECT device_id,platform FROM device_platforms;
+              DROP TABLE device_platforms;
+              ALTER TABLE device_platforms_android_migration RENAME TO device_platforms;")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub struct SavedDevice {
@@ -115,7 +154,7 @@ impl Db {
         conn.execute_schema("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))", include_str!("storage/sql/relay_identity.sql"))?;
         // A bound row is explicit and separate from legacy device records.
         // No public route creates or changes this row in this phase.
-        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1')));", include_str!("storage/sql/relay_bindings.sql"))?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1','android_accessibility_v1')));", include_str!("storage/sql/relay_bindings.sql"))?;
         // Existing dormant rows default to pending, never authenticated by a
         // legacy WSS handshake after migration.
         let names = conn.columns("device_bindings")?;
@@ -129,11 +168,12 @@ impl Db {
             )?;
         }
         if !names.iter().any(|name| name == "access_mode") {
-            conn.execute_schema("ALTER TABLE device_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1'));", include_str!("storage/sql/binding_access.sql"))?;
+            conn.execute_schema("ALTER TABLE device_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1','android_accessibility_v1'));", include_str!("storage/sql/binding_access.sql"))?;
         }
         // Optional display metadata does not change the existing device or
         // binding row schema and is never an authorization input.
-        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows')));", include_str!("storage/sql/device_platforms.sql"))?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows','android')));", include_str!("storage/sql/device_platforms.sql"))?;
+        migrate_android_constraints(&conn)?;
         // User-facing aliases are independent of the authenticated device identity.
         conn.execute_schema("CREATE TABLE IF NOT EXISTS device_aliases(device_id TEXT PRIMARY KEY REFERENCES devices(id),alias TEXT);", include_str!("storage/sql/device_aliases.sql"))?;
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
@@ -409,6 +449,15 @@ impl Db {
         )
     }
 
+    pub(crate) fn tenant_shareable_device(&self, account: AccountId, id: Uuid) -> Result<bool> {
+        self.checked_tenant()?;
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices d LEFT JOIN device_bindings b ON d.id=b.device_id WHERE d.id=?1 AND d.account_id=?2 AND d.revoked=0 AND (b.access_mode IS NULL OR b.access_mode <> 'android_accessibility_v1'))",
+            params![id.to_string(), account.db()],
+            |r| r.get(0),
+        )
+    }
+
     /// Browser member projection, called only after the exact space membership
     /// and durable consent have been checked. Return public display metadata,
     /// never pairing credentials, original hostname behind an alias or groups.
@@ -443,6 +492,7 @@ impl Db {
         let mode = match mode.as_str() {
             "full_current_account_v1" => crate::wire::AccessMode::FullCurrentAccountV1,
             "full_linux_root_v1" => crate::wire::AccessMode::FullLinuxRootV1,
+            "android_accessibility_v1" => crate::wire::AccessMode::AndroidAccessibilityV1,
             _ => anyhow::bail!("invalid durable share device mode"),
         };
         let grant_id = Uuid::parse_str(&grant)?;
@@ -933,6 +983,9 @@ impl Db {
                     let mode = match mode.as_str() {
                         "full_current_account_v1" => crate::wire::AccessMode::FullCurrentAccountV1,
                         "full_linux_root_v1" => crate::wire::AccessMode::FullLinuxRootV1,
+                        "android_accessibility_v1" => {
+                            crate::wire::AccessMode::AndroidAccessibilityV1
+                        }
                         _ => anyhow::bail!("invalid durable access mode"),
                     };
                     let grant_id: Uuid = grant.parse()?;
@@ -1313,6 +1366,35 @@ impl Db {
 #[cfg(all(test, unix))]
 mod full_pending_transaction_tests {
     use super::*;
+    #[test]
+    fn android_constraints_migrate_closed_old_schema_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE devices(id TEXT PRIMARY KEY); CREATE TABLE device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1'))); CREATE TABLE device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows'))); INSERT INTO devices VALUES('linux'),('windows'),('android'); INSERT INTO device_bindings VALUES('linux','client','grant-l',1,0,'linux_root_native_v1','full_linux_root_v1'); INSERT INTO device_bindings VALUES('windows','client','grant-w',2,0,'os_user_native_v1','full_current_account_v1'); INSERT INTO device_platforms VALUES('linux','linux'),('windows','windows');").unwrap();
+        for _ in 0..2 {
+            migrate_android_constraints(&conn).unwrap();
+        }
+        let old: i64 = conn.query_row("SELECT count(*) FROM device_bindings WHERE (device_id='linux' AND access_mode='full_linux_root_v1' AND runtime_contract='linux_root_native_v1') OR (device_id='windows' AND access_mode='full_current_account_v1' AND epoch=2)", [], |row| row.get(0)).unwrap();
+        assert_eq!(old, 2);
+        conn.execute_batch("INSERT INTO device_bindings VALUES('android','client','grant-a',1,1,'android_accessibility_pending_v1','android_accessibility_v1'); INSERT INTO device_platforms VALUES('android','android');").unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM device_platforms", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert!(
+            conn.execute_batch(
+                "UPDATE device_bindings SET access_mode='invalid' WHERE device_id='android'"
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute_batch(
+                "UPDATE device_platforms SET platform='invalid' WHERE device_id='android'"
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn full_pending_device_binding_audit_commit_atomically() {
         use std::os::unix::fs::DirBuilderExt;

@@ -28,6 +28,11 @@ pub(crate) struct BindingStamp {
     #[serde(default = "ordinary_mode", skip_serializing_if = "is_ordinary_mode")]
     access_mode: AccessMode,
 }
+impl BindingStamp {
+    pub(crate) fn is_android(&self) -> bool {
+        self.access_mode == AccessMode::AndroidAccessibilityV1
+    }
+}
 fn ordinary_mode() -> AccessMode {
     AccessMode::FullCurrentAccountV1
 }
@@ -110,6 +115,11 @@ impl DeviceBinding {
         binding.runtime_activated = match (mode, wire_pending, contract) {
             (AccessMode::FullCurrentAccountV1, _, None) => false,
             (AccessMode::FullLinuxRootV1, true, Some("linux_root_pending_v1")) => false,
+            (
+                AccessMode::AndroidAccessibilityV1,
+                true,
+                Some("android_accessibility_pending_v1"),
+            ) => false,
             (_, false, Some(value)) if value == binding.runtime_contract() => true,
             _ => anyhow::bail!("invalid durable full runtime marker"),
         };
@@ -124,6 +134,7 @@ impl DeviceBinding {
         match self.access_mode {
             AccessMode::FullCurrentAccountV1 => None,
             AccessMode::FullLinuxRootV1 => Some("linux_root_pending_v1"),
+            AccessMode::AndroidAccessibilityV1 => Some("android_accessibility_pending_v1"),
         }
     }
     pub(crate) fn runtime_contract(&self) -> &'static str {

@@ -272,7 +272,12 @@ async fn receive(
     if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
         return denied();
     }
-    let Some(data) = PreparedResult::stage(bytes.to_vec()) else {
+    let data = if authority.binding.as_ref().is_some_and(|b| b.is_android()) {
+        PreparedResult::stage_memory_only(bytes.to_vec())
+    } else {
+        PreparedResult::stage(bytes.to_vec())
+    };
+    let Some(data) = data else {
         return denied();
     };
     let Some(staged) = relay

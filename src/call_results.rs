@@ -108,6 +108,21 @@ pub(crate) struct PreparedResult {
 impl PreparedResult {
     // Called outside the relay/issuer lock. Failure to retain a payload is
     // not failure of the completed operation or of its immediate reply.
+    pub(crate) fn stage_memory_only(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() > MAX_RESULT_BYTES {
+            return None;
+        }
+        let budget = resources::global_memory_budget();
+        let metadata = budget.reserve(resources::METADATA_BYTES).ok()?;
+        let reservation = budget.reserve(bytes.capacity() as u64).ok()?;
+        Some(Self {
+            payload: Payload::Memory {
+                bytes,
+                _reservation: reservation,
+            },
+            _metadata: metadata,
+        })
+    }
     pub(crate) fn stage(bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() > MAX_RESULT_BYTES {
             return None;

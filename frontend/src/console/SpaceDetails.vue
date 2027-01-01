@@ -55,12 +55,21 @@ defineProps<{ s: ConsoleState }>()
           <div v-for="d in s.space.devices" :key="d.id" class="device-row space-device-grid">
             <div class="space-resource-identity">
               <span class="os-icon space-resource-icon" :class="d.platform">
-                <Icon :name="d.platform === 'unknown' ? 'devices' : d.platform" :size="24" />
+                <Icon
+                  :name="
+                    d.platform === 'unknown' || d.platform === 'android' ? 'devices' : d.platform
+                  "
+                  :size="24"
+                />
               </span>
               <div class="space-resource-name">
                 <strong>{{ d.name }}</strong>
                 <small v-if="d.platform !== 'unknown'">{{
-                  d.platform === 'linux' ? 'Linux' : 'Windows'
+                  d.platform === 'linux'
+                    ? 'Linux'
+                    : d.platform === 'android'
+                      ? 'Android'
+                      : 'Windows'
                 }}</small>
               </div>
             </div>
