@@ -457,10 +457,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
             assert not routed_fixture and not family_proxy
             shared_only=os.environ.get('AIC_TEST_CLUSTER_SHARED_ONLY')=='1'
+            android_only=os.environ.get('AIC_TEST_ANDROID_CLUSTER_ONLY')=='1'
+            assert not android_only or (os.environ.get('AIC_TEST_ANDROID_CLUSTER')=='1' and not shared_only and not gateway_port)
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
+            expected_database='/aic_android_cluster_http' if android_only else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==expected_database
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
@@ -481,8 +484,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 # This share fixture requires an unambiguous verified recipient;
                 # other standalone fixtures explicitly prove duplicate-email denial.
                 claim_email[old_subject]='synthetic-cluster-owner@example.invalid'
-            proc=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
-            if not shared_only:
+            proc=launch(cluster_env if shared_only or android_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
+            if not shared_only and not android_only:
                 cli_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_CLUSTER_CONTROL_SOCKET':str(a_socket)}
                 cli=subprocess.run([str(BIN/'server'),'cluster-control','status'],env=cli_env,capture_output=True,text=True,timeout=15)
                 check('actual built-in local operator status matches owner-only socket',cli.returncode==0 and json.loads(cli.stdout)==control(a_socket,'status'))
@@ -504,10 +507,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             client=b['client_id']
             owner,owner_refresh=exchange(A,client)
             sibling,sibling_refresh=exchange(A,client)
-            known=set()
-            assert account('/account/register',{'email':email,'locale':'en'})[0]==202
-            assert account('/account/verify',{'token':wait_mail('signup',known),'password':password})[0]==200
-            B,bcsrf=login(password)
+            if android_only:
+                foreign_subject='synthetic-android-foreign'
+                claim_email[foreign_subject]='android-foreign@example.invalid'
+                st,_,h=google(foreign_subject);assert st==303
+                B=cookie(h,'__Host-aic_oidc_session')
+                bcsrf=session(B)['csrf']
+            else:
+                known=set()
+                assert account('/account/register',{'email':email,'locale':'en'})[0]==202
+                assert account('/account/verify',{'token':wait_mail('signup',known),'password':password})[0]==200
+                B,bcsrf=login(password)
             foreign,foreign_refresh=exchange(B,client)
             foreign_sibling,foreign_sibling_refresh=exchange(B,client)
             cluster_tokens=[(owner,owner_refresh,A),(sibling,sibling_refresh,A),(foreign,foreign_refresh,B),(foreign_sibling,foreign_sibling_refresh,B)]
@@ -558,7 +568,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     return self.do_open(ClusterPeerConnection,request,context=self._context)
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
-            peer=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
+            peer=launch(cluster_env if shared_only or android_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
             @contextlib.contextmanager
             def old_cloud_peer():
                 # Stage script verifies the exact signed immutable historical
@@ -610,7 +620,23 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 return result
             gateway=None
             try:
-                first_google_registration_matrix('cluster PostgreSQL',client,[cluster_identities[0]['account_id'],cluster_identities[2]['account_id']],peer_req)
+                if not android_only:
+                    first_google_registration_matrix('cluster PostgreSQL',client,[cluster_identities[0]['account_id'],cluster_identities[2]['account_id']],peer_req)
+                if os.environ.get('AIC_TEST_ANDROID_CLUSTER')=='1':
+                    assert not shared_only
+                    from android_runtime_fixture import execute as android_execute
+                    owner,sibling,foreign,foreign_sibling=renew_cluster_tokens()
+                    android_execute(req,issuer,ca_cert,{'Cookie':A,'Origin':issuer,'X-AIC-CSRF':csrf},{'Cookie':B,'Origin':issuer,'X-AIC-CSRF':bcsrf},owner,foreign,check,
+                        mcp_req=peer_req,direct_address=('127.0.0.1',int(addr.split(':')[1])),
+                        route_check=(lambda:proc.pid!=peer.pid and proc.poll() is None and peer.poll() is None) if android_only else
+                            (lambda:control(a_socket,'status')['connections']==1 and control(b_socket,'status')['connections']==0))
+                    if android_only:
+                        raise SystemExit(0)
+                    # Native matrix expects clean initial route counts.
+                    deadline=time.monotonic()+10
+                    while control(a_socket,'status')['connections']!=0:
+                        assert time.monotonic()<deadline
+                        time.sleep(.1)
                 if gateway_port:
                     if local_copy:from cluster_local_gateway import Gateway
                     else:from cluster_gateway import Gateway

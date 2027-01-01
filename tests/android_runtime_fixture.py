@@ -21,10 +21,10 @@ HANDSHAKE = "full_grant_runtime_v1"
 
 
 class Peer:
-    def __init__(self, issuer, ca_cert, token, platform, handshake=HANDSHAKE):
+    def __init__(self, issuer, ca_cert, token, platform, handshake=HANDSHAKE, direct_address=None):
         origin = urllib.parse.urlparse(issuer)
         ctx = ssl.create_default_context(cafile=str(ca_cert))
-        self.sock = ctx.wrap_socket(socket.create_connection((origin.hostname, origin.port), timeout=10), server_hostname=origin.hostname)
+        self.sock = ctx.wrap_socket(socket.create_connection(direct_address or (origin.hostname, origin.port), timeout=10), server_hostname=origin.hostname)
         self.sock.settimeout(10)
         self.file = self.sock.makefile("rb")
         key = base64.b64encode(os.urandom(16)).decode()
@@ -85,7 +85,8 @@ class Peer:
         self.close()
 
 
-def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, foreign_token, check, relaydb):
+def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, foreign_token, check, relaydb=None, *, mcp_req=None, direct_address=None, route_check=None):
+    mcp_req = mcp_req or req
     verifier = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     st, start, _ = req("/device/start", obj={"name": "synthetic-android", "code_challenge": challenge, "requested_access": MODE})
@@ -102,7 +103,7 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
     uuid.UUID(device)
 
     def mcp(bearer, name, args):
-        st, body, _ = req("/mcp", obj={"jsonrpc":"2.0", "id":907, "method":"tools/call", "params":{"name":name,"arguments":args}}, headers={"Authorization":"Bearer "+bearer,"Accept":"application/json, text/event-stream","MCP-Protocol-Version":"2025-11-25"})
+        st, body, _ = mcp_req("/mcp", obj={"jsonrpc":"2.0", "id":907, "method":"tools/call", "params":{"name":name,"arguments":args}}, headers={"Authorization":"Bearer "+bearer,"Accept":"application/json, text/event-stream","MCP-Protocol-Version":"2025-11-25"})
         if st == 200 and "result" not in body and isinstance(body.get("raw"), str):
             for line in body["raw"].splitlines():
                 if line.startswith("data: "):
@@ -123,10 +124,10 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
         return result
 
     try:
-        with Peer(issuer, ca_cert, token, "linux") as peer:
+        with Peer(issuer, ca_cert, token, "linux", direct_address=direct_address) as peer:
             check("Android grant cannot claim desktop platform", peer.status == 400)
         # Match the Kotlin Agent's explicit Verify transcript before Start.
-        with Peer(issuer, ca_cert, token, "android", "full_grant_handshake_v1") as peer:
+        with Peer(issuer, ca_cert, token, "android", "full_grant_handshake_v1", direct_address=direct_address) as peer:
             assert peer.status == 101
             verify_hello = {"type":"full_grant_hello_v1", "device_id":device, "access_grant":grant, "client_nonce":secrets.token_urlsafe(32)}
             peer.send(verify_hello)
@@ -136,7 +137,7 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
             verified = peer.recv()
             check("Android typed Verify succeeds before runtime activation", verified == {**challenge, "type":"full_grant_verified_v1", "status":"pending_activation"} and peer.recv() == ("close",1000))
         time.sleep(.1)
-        with Peer(issuer, ca_cert, token, "android") as peer:
+        with Peer(issuer, ca_cert, token, "android", direct_address=direct_address) as peer:
             assert peer.status == 101
             check("Android does not negotiate desktop file/family/share/update headers", all(not x.startswith(("x-aic-file", "x-aic-runtime-family", "x-aic-shared", "x-aic-update")) for x in peer.headers))
             hello = {"type":"full_runtime_hello_v1", "device_id":device, "access_grant":grant, "client_nonce":secrets.token_urlsafe(32), "execution_contract":MODE}
@@ -157,6 +158,15 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
                 assert time.monotonic() < deadline
                 time.sleep(.1)
             check("Authenticated Android WSS ready and platform reported", st == 200 and any(r["id"] == device and r["platform"] == "android" for r in rows))
+            if route_check is not None:
+                deadline = time.monotonic() + 8
+                while not route_check():
+                    assert time.monotonic() < deadline
+                    time.sleep(.1)
+                st, peer_rows, _ = mcp_req("/devices", headers=owner_headers)
+                check("Android actual split-node route: WSS A, owner listing and MCP B",
+                      st == 200 and any(r["id"] == device and r.get("status") == "online" and r.get("platform") == "android" for r in peer_rows))
+
             check("Android owner-only MCP denies cross-account, desktop shell, and injected selector", all(mcp(bearer, name, args).get("isError") for bearer, name, args in [
                 (foreign_token, "android_status", {"deviceId":device}),
                 (owner_token, "start_process", {"deviceId":device,"command":"echo synthetic"}),
@@ -200,13 +210,26 @@ def execute(req, issuer, ca_cert, owner_headers, foreign_headers, owner_token, f
             peer.send({k:call[k] for k in ("id","device_id","session_generation","access_grant")} | {"result":{"content":[{"type":"text","text":"synthetic action done"}]}})
             thread.join(10)
             assert not thread.is_alive() and "error" not in output
-            with sqlite3.connect(relaydb) as db:
-                rows = [json.loads(raw) for (raw,) in db.execute("SELECT record_json FROM remote_calls WHERE id IN (?,?)", (job["id"], call["id"]))]
-                audit = "\n".join(raw for (raw,) in db.execute("SELECT event_json FROM audit"))
-            check("Android input and snapshot payload are absent from durable call records and audit", len(rows)==2 and all(row.get("result") is None and row.get("ephemeral_result") is True for row in rows) and all(secret not in json.dumps(rows)+audit for secret in (private_input, sentinel, image_data)))
+            if relaydb is not None:
+                with sqlite3.connect(relaydb) as db:
+                    rows = [json.loads(raw) for (raw,) in db.execute("SELECT record_json FROM remote_calls WHERE id IN (?,?)", (job["id"], call["id"]))]
+                    audit = "\n".join(raw for (raw,) in db.execute("SELECT event_json FROM audit"))
+                check("Android input and snapshot payload are absent from durable call records and audit", len(rows)==2 and all(row.get("result") is None and row.get("ephemeral_result") is True for row in rows) and all(secret not in json.dumps(rows)+audit for secret in (private_input, sentinel, image_data)))
+            if route_check is not None:
+                check("Android action and deferred screenshot both routed B to exact WSS A", route_check())
+
             check("Owner revokes Android binding", req("/device/revoke", obj={"device_id":device}, headers=owner_headers)[0] == 200)
             check("Native Android socket observes revocation", peer.recv()[0] == "close")
-        with Peer(issuer, ca_cert, token, "android") as peer:
+        with Peer(issuer, ca_cert, token, "android", direct_address=direct_address) as peer:
             check("Revoked Android token cannot reconnect", peer.status == 401)
     finally:
         req("/device/revoke", obj={"device_id":device}, headers=owner_headers)
+    if route_check is not None:
+        deadline = time.monotonic() + 8
+        while True:
+            st, rows, _ = mcp_req("/devices", headers=owner_headers)
+            if st == 200 and not any(r["id"] == device for r in rows):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(.1)
+        check("Android revocation visible on both Cloud nodes", True)

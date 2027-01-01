@@ -5,8 +5,13 @@ set -euo pipefail
 # broker unit fixtures. Its actual HTTPS/HAProxy/native checks still run below.
 release_native=false
 signed_web_update=false
+android_only=false
 case "${1:-}" in
   "") test "$#" -eq 0 ;;
+  --android-only)
+    test "$#" -eq 1
+    android_only=true
+    ;;
   --signed-web-update)
     test "$#" -eq 1
     signed_web_update=true
@@ -71,13 +76,22 @@ export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
 export AIC_TEST_NATS_USER="aicfixture"
 export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
 export AIC_TEST_NATS_CA="$fixture/ca.crt"
-if ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
+if ! "$android_only" && ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
 fi
-if ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
+if ! "$android_only" && ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
+fi
+
+# Android's temporary result cache must not affect the later native rolling
+# matrix. Run this focused proof against its own explicitly isolated DB.
+if "$android_only"; then
+  test "${AIC_TEST_CLUSTER_PG_URL##*/}" = aic_android_cluster_http
+  export AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_ANDROID_CLUSTER=1 AIC_TEST_ANDROID_CLUSTER_ONLY=1
+  python3 tests/tenant_account_http.py
+  exit 0
 fi
 
 # Exercise the complete named HTTPS ingress on two disposable Cloud
