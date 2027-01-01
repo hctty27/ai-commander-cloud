@@ -77,7 +77,7 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
     check('successful writes have separate atomic audit records',{'membership','bonus','plan_config','suspend','account_disabled'}<=actions)
     assert all('reason' in r and 'before' in r and 'after' in r for r in audit['entries'])
     if exercise_browser:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import sync_playwright, expect
         with sync_playwright() as playwright:
             for engine in (playwright.chromium,playwright.webkit):
                 browser=engine.launch()
@@ -97,7 +97,7 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                     page.get_by_role('button',name='用户与会员').click()
                     page.locator('#search').fill(account_id)
                     page.get_by_role('button',name='搜索').click()
-                    page.wait_for_function("document.querySelectorAll('.table .row').length === 1")
+                    expect(page.locator(".table .row")).to_have_count(1)
                     page.get_by_role('button',name='管理',exact=True).click()
                     page.get_by_text('本周期调用').wait_for()
                     if os.environ.get('RUNNER_TEMP'):
