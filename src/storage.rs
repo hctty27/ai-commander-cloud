@@ -449,6 +449,12 @@ mod postgres_tests {
         assert!(relay.tenant_active_calls()?.is_empty());
         drop(relay);
         drop(auth);
+        // Simulate the old closed enums in the exact disposable PostgreSQL
+        // database, then reopen with the Android migration.
+        {
+            let old = Connection::postgres(&cfg, Schema::Relay)?;
+            old.execute_batch("ALTER TABLE device_bindings DROP CONSTRAINT device_bindings_access_mode_check; ALTER TABLE device_bindings ADD CONSTRAINT device_bindings_access_mode_check CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1')); ALTER TABLE device_platforms DROP CONSTRAINT device_platforms_platform_check; ALTER TABLE device_platforms ADD CONSTRAINT device_platforms_platform_check CHECK(platform IN ('linux','windows'))")?;
+        }
         let (mut auth, prepared) =
             AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1010, Some(&cfg))?;
         let (mut relay, marker) =
@@ -685,6 +691,42 @@ mod postgres_tests {
                 .revoked
         );
         assert!(a_relay.tenant_device_for_token(&[4; 32])?.is_none());
+        // Actual upgraded PG schema accepts only the new typed Android grant
+        // and persists its state across the two independent relay processes.
+        let android = Uuid::new_v4();
+        let binding = crate::device_binding::DeviceBinding::new_account_mode(
+            Uuid::new_v4(),
+            1,
+            crate::wire::AccessMode::AndroidAccessibilityV1,
+        )?;
+        a_relay.tenant_insert_full_pending(
+            owner,
+            android,
+            "android-fixture",
+            &[52; 32],
+            &binding,
+            "{}",
+        )?;
+        assert!(b_relay.tenant_device_snapshot(other, android)?.is_none());
+        assert!(!b_relay.tenant_shareable_device(owner, android)?);
+        assert!(
+            b_relay
+                .tenant_device_snapshot(owner, android)?
+                .unwrap()
+                .binding
+                .unwrap()
+                .wire_pending()
+        );
+        a_relay.tenant_activate_full_runtime(owner, android, &[52; 32], &binding, "{}")?;
+        a_relay.tenant_save_device_platform(
+            owner,
+            android,
+            &[52; 32],
+            crate::db::DevicePlatform::Android,
+        )?;
+        let saved = b_relay.tenant_device_snapshot(owner, android)?.unwrap();
+        assert_eq!(saved.platform, Some(crate::db::DevicePlatform::Android));
+        assert!(saved.binding.unwrap().runtime_activated());
         drop((a_auth, a_relay, b_auth, b_relay));
         assert!(Connection::postgres(&cfg, Schema::Relay).is_ok());
         Ok(())

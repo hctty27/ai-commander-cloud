@@ -168,7 +168,7 @@ jobs:
       - name: Published current Agent with actual SQLite, WSS and MCP
         run: |
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
-          AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+          AIC_TEST_ANDROID_RUNTIME=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
           AIC_TEST_AGENT_VERSION=v0.3.10 python3 tests/device_release_notice.py
           python3 tests/oidc_login.py
           python3 tests/identity_help.py

@@ -1348,6 +1348,12 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
             from tenant_account_browser import execute as browser_execute
             browser_execute(req,issuer,resource,ca_cert,maildir,check)
+        if os.environ.get('AIC_TEST_ANDROID_RUNTIME')=='1':
+            assert not family_proxy and not gateway_port
+            from android_runtime_fixture import execute as android_execute
+            android_owner_token,_=exchange(A,shared)
+            android_foreign_token,_=exchange(Bnew,shared)
+            android_execute(req,issuer,ca_cert,{'Cookie':A,'Origin':issuer,'X-AIC-CSRF':session(A)['csrf']},{'Cookie':Bnew,'Origin':issuer,'X-AIC-CSRF':session(Bnew)['csrf']},android_owner_token,android_foreign_token,check)
         stop(proc);proc=None
         bad=subprocess.run([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|base,capture_output=True,timeout=12)
         check('migrated stores cannot silently reopen in legacy mode',bad.returncode!=0)
