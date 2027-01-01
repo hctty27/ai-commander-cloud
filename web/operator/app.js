@@ -50,13 +50,14 @@ function loadState(error){
   const state=el("div",undefined,"view-state");
   if(error){
     state.append(el("p",error),button("重试",()=>guarded(load)));
-    state.setAttribute("role","status");
+    state.setAttribute("role","alert");
     content.removeAttribute("aria-busy");
   }else{
     const spinner=el("span",undefined,"view-spinner");
     spinner.setAttribute("aria-hidden","true");
     state.append(spinner,el("span","加载中…"));
-    state.setAttribute("role","status");
+    state.setAttribute("role","progressbar");
+    state.setAttribute("aria-label","加载中…");
     content.setAttribute("aria-busy","true");
   }
   content.replaceChildren(state);

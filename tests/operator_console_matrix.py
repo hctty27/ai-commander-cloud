@@ -108,12 +108,30 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                     def save(reason):
                         old_content=page.locator('#content').locator(':scope > *').first.element_handle()
                         page.locator('#reason').fill(reason)
-                        with page.expect_response(lambda r:'/operator-api/' in r.url and r.request.method=='POST') as response:
-                            page.get_by_role('button',name='确认变更').click()
-                        assert response.value.status==200
-                        expect(page.locator('#editor')).not_to_be_visible()
-                        expect(page.get_by_role('status')).to_have_text('变更已保存')
-                        page.wait_for_function('(node) => !node.isConnected',arg=old_content)
+                        held=[]
+                        pattern="**/operator-api/**"
+                        # Migrate from the previous view while saving: hold the
+                        # real reload so the success toast and indeterminate
+                        # progressbar must coexist without ambiguous live roles.
+                        page.route(pattern, lambda route: held.append(route) if route.request.method=='GET' else route.continue_())
+                        try:
+                            with page.expect_response(lambda r:'/operator-api/' in r.url and r.request.method=='POST') as response:
+                                page.get_by_role('button',name='确认变更').click()
+                            assert response.value.status==200
+                            expect(page.locator('#editor')).not_to_be_visible()
+                            expect(page.get_by_role('progressbar',name='加载中…')).to_be_visible()
+                            expect(page.locator('#content')).to_have_attribute('aria-busy','true')
+                            expect(page.get_by_role('status')).to_have_text('变更已保存')
+                            expect(page.locator('#notice')).to_be_visible()
+                            page.wait_for_function('(node) => !node.isConnected',arg=old_content)
+                            assert len(held)==1
+                        finally:
+                            for route in held:
+                                route.continue_()
+                            page.unroute(pattern)
+                        expect(page.locator('#content .view-spinner')).not_to_be_visible()
+                        expect(page.locator('#notice')).to_have_text('变更已保存')
+                        expect(page.locator('#notice')).to_be_visible()
                     if width==390:
                         expect(page.locator('#login')).to_be_visible()
                         fit()
