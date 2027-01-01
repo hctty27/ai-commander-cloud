@@ -202,13 +202,14 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                         until=time.monotonic()+30
                         while time.monotonic()<until:
                             src=status_source('status');dst=status_dest('status')
-                            if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0:break
+                            if src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and src['routable_connections']==0 and dst['routable_connections']==1:break
                             time.sleep(.15)
-                        check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
+                        check(f'{label}: same paired Agent reconnects',src['connections']==0 and dst['connections']==1 and src['pending_handoffs']==0 and src['routable_connections']==0 and dst['routable_connections']==1 and agent.pid==pid and agent.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before)
                         if persistent_ingress:
                             # New TLS reaches the survivor, including exact marker
                             # output from the original accepted write. No replay.
                             result=completed(gateway_req,sibling,rpc(gateway_req,sibling,'read_file',{'deviceId':device,'path':str(roll_path)}))
+                            assert not result.get('isError',False),('post-handoff read failed', result,src,dst)
                             check(f'{label}: new ingress read sees exact prior marker with no duplicate write',not result.get('isError',False) and all(x in json.dumps(result) for x in rolled_markers) and roll_path.read_text().splitlines()==rolled_markers)
                         until=time.monotonic()+20
                         while time.monotonic()<until:

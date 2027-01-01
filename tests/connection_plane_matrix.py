@@ -101,7 +101,7 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             return device,prefix,before,native,exact_route(device)
         def both_stable():
             rows=connection_status()
-            return all(x['service_role']=='connection' and x['connections']==1 and x['ready'] for x in rows) and len(rows)==len(paired) and all(exact_route(device)==route and proc.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before for device,prefix,before,proc,route in paired)
+            return all(x['service_role']=='connection' and x['connections']==1 and x['ready'] and x['routable_connections']==1 for x in rows) and len(rows)==len(paired) and all(exact_route(device)==route and proc.poll() is None and (prefix/'os-user-pair.json').read_bytes()==before for device,prefix,before,proc,route in paired)
         try:
             # Both workers are normally ready; pin only this initial fixture
             # traffic to blue so we can prove the exact old OAuth/request owner.

@@ -264,6 +264,24 @@ impl Registry {
         Ok(changed == 1)
     }
 
+    // This is the same routability predicate as lookup, scoped to this
+    // incarnation. A claimed but unpublished WebSocket is not yet usable.
+    pub(crate) fn routable_connections(&mut self) -> Result<i64> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT count(*) FROM aic_cluster.device_routes r
+             JOIN aic_cluster.nodes n ON n.id=r.node_id
+             JOIN aic_relay.devices d ON d.id=r.device_id AND d.account_id=r.account_id
+             WHERE r.node_id=$1 AND d.revoked=0 AND r.ready
+               AND r.expires_at>clock_timestamp() AND n.expires_at>clock_timestamp()
+               AND n.phase IN ('ready','draining')",
+                &[&self.node.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        Ok(row.get(0))
+    }
+
     pub(crate) fn pending_handoffs(&mut self) -> Result<i64> {
         pending_handoffs(&mut self.client, &self.node.to_string())
     }
@@ -638,6 +656,8 @@ pub(super) fn exercise_registry(
     assert_eq!(a.existing_ready_peers()?, vec![b.node()]);
     let first = a.claim_pending(owner, device, Uuid::new_v4())?.unwrap();
     assert!(a.account_routes(owner)?.is_empty());
+    assert_eq!(a.routable_connections()?, 0);
+    assert_eq!(b.routable_connections()?, 0);
     assert!(a.publish_with_sharing(owner, device, first, None, Some("v0.5.2".into()))?);
     let first_metadata = vec![(
         device,
@@ -647,6 +667,8 @@ pub(super) fn exercise_registry(
         },
     )];
     assert_eq!(a.account_routes(owner)?, first_metadata);
+    assert_eq!(a.routable_connections()?, 1);
+    assert_eq!(b.routable_connections()?, 0);
     assert_eq!(b.account_routes(owner)?, first_metadata);
     assert!(b.account_routes(other)?.is_empty());
     assert!(!a.publish_with_sharing(owner, device, first, None, Some("v9.9.9".into()))?);

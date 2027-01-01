@@ -185,6 +185,14 @@ promote only when target healthy, drain old accepted calls and verify
 result identities before retiring old. Legacy clients keep old safe drain
 behavior. Design/test that separately; do not ship Agent changes here.
 
+`cluster-control status.connections` remains the conservative count of active
+connection guards, including handshakes, and is used when deciding whether the
+old node can stop. `routable_connections` is the separate PostgreSQL count
+of published ready, current routes on this live node; it is `null` if the
+registry cannot be queried. Require the expected routable count on the target
+before treating a reconnect as usable. It is not a substitute for the local
+and durable drain gates or an actual end-to-end call.
+
 ## Failure semantics / release gate
 
 * Unexpected owner crash, network failure, failed storage/NATS, and a

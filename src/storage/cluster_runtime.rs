@@ -329,6 +329,13 @@ impl Runtime {
         self.controller.cancel_drain().await
     }
 
+    pub(crate) async fn routable_connections(&self) -> Result<i64> {
+        self.controller
+            .actor()
+            .call(|r| r.routable_connections())
+            .await
+    }
+
     pub(crate) async fn pending_handoffs(&self) -> Result<i64> {
         self.controller.actor().call(|r| r.pending_handoffs()).await
     }
@@ -1256,8 +1263,11 @@ mod tests {
             .unwrap();
         assert!(next.route().fence > old.fence);
         assert_eq!(a.lookup(account, device).await?, None);
+        assert_eq!(a.routable_connections().await?, 0);
+        assert_eq!(b.routable_connections().await?, 0);
         assert!(!a.finish_drain(b.node()).await?);
         assert!(next.publish().await?);
+        assert_eq!(b.routable_connections().await?, 1);
         assert_eq!(a.pending_handoffs().await?, 0);
         assert!(a.finish_drain(b.node()).await?);
         assert_eq!(a.lookup(account, device).await?, Some(next.route()));

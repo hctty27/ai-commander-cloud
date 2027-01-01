@@ -95,9 +95,11 @@ async fn status(
     };
     let (results, transfer_statuses) = relay.cluster_retained_payloads();
     let pending_handoffs = runtime.pending_handoffs().await.ok();
+    // Distinguish active guards (including handshake) from published routes.
+    let routable_connections = runtime.routable_connections().await.ok();
     let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
     json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,"service_role":role.as_str(),
-        "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"calls":state.active[1],"sessions":state.active[2],
+        "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"routable_connections":routable_connections,"calls":state.active[1],"sessions":state.active[2],
         "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
 }
 
