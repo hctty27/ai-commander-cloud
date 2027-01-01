@@ -171,6 +171,14 @@ transfers with existing idle handoff mechanism, but cannot guarantee a
 continuous socket on owner replacement. Choose same-role target, stop
 selection of old connection worker, wait for idle ownership transfer, require
 exact fence and check readiness; never direct handoff to a business worker.
+The legacy native idle proof treats a completed child as inactive even if its
+buffered terminal output was not yet read. Cloud therefore waits for a five
+second terminal-activity quiet period before offering planned idle handoff;
+active polling postpones that offer, but unused handles cannot indefinitely
+block an otherwise idle migration. This is a bounded race mitigation, not a
+promise that all delayed readers will see old-generation output. It never
+replays a native command, manufactures a successful result, or changes Agent
+protocol. Ordinary business replacement does not offer native handoff at all.
 A future independently versioned Agent enhancement could register an
 authenticated standby connection, establish an epoch/fencing handshake,
 promote only when target healthy, drain old accepted calls and verify

@@ -427,6 +427,37 @@ fn drain_continuation_tool(tool: &str, args: &Value) -> bool {
     }
 }
 
+// The legacy Agent considers a just-exited native child idle even while its
+// output is still retained. Do not initiate planned socket migration while a
+// terminal caller is actively collecting that output. This is a bounded quiet
+// period, not proof that all output was consumed and not a result replay.
+const TERMINAL_HANDOFF_QUIET: Duration = Duration::from_secs(5);
+fn terminal_handoff_activity(tool: &str) -> bool {
+    matches!(
+        tool,
+        "start_process" | "read_process_output" | "interact_with_process" | "force_terminate"
+    )
+}
+fn terminal_handoff_is_quiet(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= TERMINAL_HANDOFF_QUIET)
+}
+#[test]
+fn terminal_handoff_waits_for_recent_native_output_collection() {
+    let now = Instant::now();
+    assert!(terminal_handoff_activity("read_process_output"));
+    assert!(terminal_handoff_activity("start_process"));
+    assert!(!terminal_handoff_activity("read_file"));
+    assert!(terminal_handoff_is_quiet(None, now));
+    assert!(!terminal_handoff_is_quiet(
+        Some(now),
+        now + Duration::from_secs(4)
+    ));
+    assert!(terminal_handoff_is_quiet(
+        Some(now),
+        now + TERMINAL_HANDOFF_QUIET
+    ));
+}
+
 // Only the independently tested native file, owned terminal and guarded
 // search kernel contract is routable. URL/document worker/config/history/system process
 // APIs remain unavailable; the native kernel rechecks operation semantics.
@@ -6846,6 +6877,7 @@ async fn full_runtime_conn(
     };
     let mut pending_handoff: Option<HandoffBinding> = None;
     let mut handoff_sequence = 0u64;
+    let mut terminal_activity = None;
     let mut cluster_loss = cluster_lease.as_ref().map(|lease| lease.loss_receiver());
     let _update_observer = web_update::observe_cluster(&s, &stamp);
     let id = stamp.device_id();
@@ -6914,7 +6946,7 @@ async fn full_runtime_conn(
                     if shared_session.maintain(&s,&mut socket,&stamp).await.is_err(){break;}
                     if shared_runtime::synchronize(&s,&mut socket,&stamp,owner,&mut share_cursor,&mut share_pending).await.is_err(){break;}
                 }
-                if idle_handoff && pending_handoff.is_none() && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() && shared_rx.is_empty() && share_pending.is_none() && !s.shared_results.has_generation(id,generation) {
+                if idle_handoff && pending_handoff.is_none() && terminal_handoff_is_quiet(terminal_activity, Instant::now()) && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() && shared_rx.is_empty() && share_pending.is_none() && !s.shared_results.has_generation(id,generation) {
                     if let Some(cluster) = &s.cluster {
                         if let Some(handoff_permit) = cluster.idle_handoff_permit().await && rx.is_empty() && update_rx.is_empty() && transfer_rx.is_empty() && shared_rx.is_empty() && share_pending.is_none() && !s.shared_results.has_generation(id,generation) {
                             let Some(next) = handoff_sequence.checked_add(1) else { continue; };
@@ -6972,7 +7004,9 @@ async fn full_runtime_conn(
                 let Some(session)=families.as_mut() else{shared_runtime::reject_queued(&s,call);break;};
                 if shared_runtime::quiesce_mixed(session,&mut shared_session,&mut socket).await.is_err(){shared_runtime::reject_queued(&s,call);break;}
                 let Ok(sequence)=session.allocate_open_sequence() else{shared_runtime::reject_queued(&s,call);break;};
+                let terminal = terminal_handoff_activity(&call.tool);
                 if shared_runtime::execute(&s,&mut socket,&stamp,&mut shared_session,call,sequence).await.is_err(){break;}
+                if terminal { terminal_activity = Some(Instant::now()); }
                 last_heard=Instant::now();
             },
             msg = rx.recv(), if !prefer_transfer || transfer_rx.is_empty() => {
@@ -6980,6 +7014,7 @@ async fn full_runtime_conn(
                 let Some(dispatch) = msg else { break; };
                 if dispatch.reply.is_closed() { continue; }
                 let expected = dispatch.job.id;
+                let terminal = terminal_handoff_activity(&dispatch.job.tool);
                 // A runtime job is freshly constructed from the authenticated
                 // connection stamp, never parsed from caller authority fields.
                 if dispatch.access.scope!=scope || dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
@@ -7051,6 +7086,7 @@ async fn full_runtime_conn(
                             let _ = dispatch.reply.send(if family_lease.is_some(){DispatchReply::Interrupted}else{DispatchReply::Refused(fail("device runtime authorization changed; execution outcome uncertain; not retried"))});
                             break;
                         }
+                        if terminal { terminal_activity = Some(Instant::now()); }
                         let _ = dispatch.reply.send(r.result.into());
                     }
                     _ => {
