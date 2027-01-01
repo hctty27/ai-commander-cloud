@@ -186,4 +186,31 @@ mod tests {
         assert!(session(&c, &raw, "generation", 181)?.is_none());
         Ok(())
     }
+    #[test]
+    fn disable_and_audit_are_atomic_and_reason_required() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY);")?;
+        c.execute_batch(AUTH_SCHEMA)?;
+        c.execute_batch(RELAY_SCHEMA)?;
+        let account = crate::account_auth::AccountId::new();
+        c.execute("INSERT INTO local_accounts(id) VALUES(?1)", [account.db()])?;
+        assert!(!account_disabled(&c, account)?);
+        assert!(set_account_disabled(&c, account, true, 120, "").is_err());
+        assert!(!account_disabled(&c, account)?);
+        set_account_disabled(&c, account, true, 120, "test suspend account")?;
+        assert!(account_disabled(&c, account)?);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM operator_audit", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        set_account_disabled(&c, account, false, 121, "test restore account")?;
+        assert!(!account_disabled(&c, account)?);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM operator_audit", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    }
 }

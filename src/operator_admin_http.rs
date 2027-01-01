@@ -1,11 +1,7 @@
 //! Separate browser-only operator surface. Existing account routes and MCP
 //! authorizations cannot authorize this namespace.
 use super::{AccountId, Relay};
-use crate::{
-    operator_admin_store as store,
-    storage::{OptionalExtension, params},
-    usage,
-};
+use crate::{operator_admin_store as store, storage::params, usage};
 use anyhow::{Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
@@ -566,4 +562,56 @@ async fn audit_list(State(s): State<Relay>, h: HeaderMap, Query(q): Query<Search
             .collect::<Vec<_>>();
         Ok(json!({"entries":entries,"more":more,"offset":offset}))
     })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    #[tokio::test]
+    async fn operator_namespace_isolated_from_ordinary_account_credentials() -> anyhow::Result<()> {
+        let relay = Relay::new(&store::random_secret())?;
+        let app = routes().with_state(relay);
+        let page = app
+            .clone()
+            .oneshot(Request::builder().uri("/operator").body(Body::empty())?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(page.headers()["x-frame-options"], "DENY");
+        // Account session and ordinary MCP Bearer are never operator credentials.
+        let status = app
+            .oneshot(
+                Request::builder()
+                    .uri("/operator-api/overview")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", store::random_secret()),
+                    )
+                    .header(
+                        header::COOKIE,
+                        format!("__Host-aic_account_session={}", store::random_secret()),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert!(
+            [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE].contains(&status.status())
+        );
+        Ok(())
+    }
+    #[test]
+    fn operator_cookie_rejects_duplicate_or_unrelated_cookie() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            "__Host-aic_account_session=token".parse().unwrap(),
+        );
+        assert!(token(&h).is_none());
+        h.append(header::COOKIE, "__Host-aic_operator=one".parse().unwrap());
+        assert_eq!(token(&h), Some("one"));
+        h.append(header::COOKIE, "__Host-aic_operator=two".parse().unwrap());
+        assert!(token(&h).is_none());
+    }
 }
