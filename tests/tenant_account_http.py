@@ -456,14 +456,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             raise SystemExit(0)
         if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
             assert not routed_fixture and not family_proxy
+            split_plane=os.environ.get('AIC_TEST_CONNECTION_PLANE')=='1'
             shared_only=os.environ.get('AIC_TEST_CLUSTER_SHARED_ONLY')=='1'
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
+            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_plane' if split_plane else '/aic_cluster_http')
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
+            if split_plane:
+                assert gateway_port and not shared_only
+                cluster_env['AIC_SERVICE_ROLE']='business'
             if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
                 fault_dir=td/'forward-faults';fault_dir.mkdir(mode=0o700)
                 cluster_env['AIC_TEST_FORWARD_FAULT_DIR']=str(fault_dir)
@@ -559,6 +563,47 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
             peer=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
+            if split_plane:
+                from connection_plane_matrix import exercise
+                from cluster_gateway import Gateway
+                connection_port=port()
+                connection=launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{connection_port}')
+                gateway=None
+                new_business=[]
+                try:
+                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert,connection_port,cert,tls_key)
+                    external=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+                    def public_req(path,**kwargs):return req(path,requester=external,**kwargs)
+                    def replace(expected):
+                        assert control(a_socket,'status')['node']==expected and control(a_socket,'status')['phase']=='sealed'
+                        stop(proc)
+                        socket_path=td/'new-business.sock'
+                        new=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(socket_path)},addr)
+                        new_business.append(new)
+                        gateway.admin_state('a','ready')
+                        return control(socket_path,'status')
+                    class ConnectionHTTPS(http.client.HTTPSConnection):
+                        def __init__(self,*args,**kwargs):
+                            super().__init__(*args,**kwargs)
+                            def connect_stable(address,*args,**kwargs):
+                                assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                                return socket.create_connection(('127.0.0.1',connection_port),*args,**kwargs)
+                            self._create_connection=connect_stable
+                    class ConnectionHandler(urllib.request.HTTPSHandler):
+                        def https_open(self,request):return self.do_open(ConnectionHTTPS,request,context=self._context)
+                    connection_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ConnectionHandler(context=context),NoRedirect())
+                    def connection_req(path,**kwargs):return req(path,requester=connection_opener,**kwargs)
+                    exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,owner,sibling,
+                             lambda op,target=None:control(a_socket,op,target),
+                             lambda op,target=None:control(b_socket,op,target),
+                             lambda:control(c_socket,'status'),gateway,replace,check)
+                finally:
+                    if gateway:gateway.close()
+                    for new in new_business:
+                        if new.poll() is None:stop(new)
+                    if connection.poll() is None:stop(connection)
+                    if peer.poll() is None:stop(peer)
+                raise SystemExit(0)
             @contextlib.contextmanager
             def old_cloud_peer():
                 # Stage script verifies the exact signed immutable historical

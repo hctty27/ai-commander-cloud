@@ -100,4 +100,14 @@ elif "$release_native"; then
     bash .github/scripts/test_shared_attachment_routed.sh python3 tests/tenant_account_http.py
 else
   AIC_TEST_FORWARD_FAULTS=1 python3 tests/tenant_account_http.py
+  # A new database is mandatory: a different synthetic issuer and fixture
+  # secrets must never reuse a previous tenant/cluster store.
+  if [[ -n "${AIC_TEST_PG_CONTAINER:-}" ]]; then
+    docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane
+    AIC_TEST_CLUSTER_PG_URL="${AIC_TEST_CLUSTER_PG_URL%/*}/aic_cluster_plane" \
+      AIC_TEST_CONNECTION_PLANE=1 python3 tests/tenant_account_http.py
+  else
+    echo "split-plane matrix requires AIC_TEST_PG_CONTAINER" >&2
+    exit 1
+  fi
 fi

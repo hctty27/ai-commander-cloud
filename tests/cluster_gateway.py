@@ -2,7 +2,7 @@
 import csv,io,os,pathlib,re,signal,socket,stat,subprocess,time
 
 class Gateway:
-    def __init__(self,root,port,a,b,ca):
+    def __init__(self,root,port,a,b,ca,connection=None,cert=None,key=None):
         self.root=pathlib.Path(root).resolve(strict=True);self.socket=self.root/'gateway.sock';self.cid=None;self.proc=None
         assert self.root.is_dir() and len({port,a,b})==3 and int(port)>1024 and int(a)>1024 and int(b)>1024
         assert pathlib.Path(ca).parent.resolve(strict=True)==self.root
@@ -48,6 +48,41 @@ backend cloud
     server a 127.0.0.1:{a} check check-ssl check-sni localhost verify required verifyhost localhost ca-file {mount}/{pathlib.Path(ca).name} inter 250ms fall 1 rise 1
     server b 127.0.0.1:{b} backup check check-ssl check-sni localhost verify required verifyhost localhost ca-file {mount}/{pathlib.Path(ca).name} inter 250ms fall 1 rise 1
 """)
+        if connection is not None:
+            assert connection not in (port,a,b) and connection>1024
+            assert cert and key and pathlib.Path(cert).parent==self.root and pathlib.Path(key).parent==self.root
+            pem=self.root/'gateway.pem'
+            pem.write_bytes(pathlib.Path(cert).read_bytes()+pathlib.Path(key).read_bytes())
+            pem.chmod(0o600)
+            tls=f"ssl sni str(localhost) verify required verifyhost localhost ca-file {mount}/{pathlib.Path(ca).name} check check-sni localhost inter 250ms fall 1 rise 1"
+            cfg.write_text(f"""global
+    stats socket {mount}/gateway.sock mode 600 level admin
+defaults
+    mode http
+    timeout connect 2s
+    timeout client 120s
+    timeout server 120s
+    timeout tunnel 120s
+frontend entrance
+    bind 127.0.0.1:{port} ssl crt {mount}/gateway.pem
+    acl device_wss path -m str /agent
+    acl public_file path_beg /file-transfer/upload/ /file-transfer/download/
+    acl private_peer path_beg /file-transfer/internal-copy/ /internal/retained-result/
+    http-request deny if private_peer
+    use_backend connection if device_wss or public_file
+    default_backend cloud
+backend cloud
+    option httpchk
+    http-check send meth GET uri /health/ready ver HTTP/1.1 hdr Host localhost:{port}
+    http-check expect status 200
+    server a 127.0.0.1:{a} {tls}
+    server b 127.0.0.1:{b} {tls} backup
+backend connection
+    option httpchk
+    http-check send meth GET uri /health/ready ver HTTP/1.1 hdr Host localhost:{port}
+    http-check expect status 200
+    server stable 127.0.0.1:{connection} {tls}
+""")
         if native_root:
             # Use the exact staged official image's musl loader and private
             # dependency directory, without a container or a host exposure.
@@ -61,6 +96,7 @@ backend cloud
             self.cid=r.stdout.strip()
         try:
             self.wait('a','UP');self.wait('b','UP')
+            if connection is not None:self.wait('stable','UP')
             info=self.socket.lstat()
             assert stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode)==0o600 and info.st_uid==os.getuid() and info.st_gid==os.getgid()
         except BaseException:
@@ -83,7 +119,7 @@ backend cloud
             with s.makefile('rb') as f:
                 raw=f.read(256*1024).decode()
         rows=csv.DictReader(io.StringIO(raw.lstrip('# ')))
-        return {r['svname']:r['status'] for r in rows if r.get('pxname')=='cloud'}
+        return {r['svname']:r['status'] for r in rows if r.get('pxname') in ('cloud','connection')}
     def wait(self,server,status,timeout=12):
         end=time.monotonic()+timeout
         while time.monotonic()<end:
