@@ -1,6 +1,6 @@
 """Actual named HTTPS multi-account migration, email/Google and shared DCR proof.
 All mail, OIDC signing credentials and files are synthetic and private."""
-import contextlib,base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+import contextlib,base64,hashlib,http.server,http.client,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request,uuid
 from tls_fixture import ca,leaf
 
 BIN=pathlib.Path(os.environ.get('AIC_TEST_CLOUD_BIN_DIR',pathlib.Path(__file__).resolve().parents[1]/'target/debug')).resolve()
@@ -459,14 +459,22 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             raise SystemExit(0)
         if os.environ.get('AIC_TEST_CLUSTER_ROUTE')=='1':
             assert not routed_fixture and not family_proxy
+            split_plane=os.environ.get('AIC_TEST_CONNECTION_PLANE')=='1'
             shared_only=os.environ.get('AIC_TEST_CLUSTER_SHARED_ONLY')=='1'
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
+            assert parsed.hostname in ('localhost','127.0.0.1')
+            if split_plane:
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff')
+            else:
+                assert parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
+            if split_plane:
+                assert gateway_port and not shared_only
+                cluster_env['AIC_SERVICE_ROLE']='business'
             if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1':
                 cluster_env.update(AIC_ABUSE_CALLS_PER_SECOND='1', AIC_ABUSE_CALL_BURST='4')
             if os.environ.get('AIC_TEST_FORWARD_FAULTS')=='1':
@@ -564,6 +572,114 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             peer_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ClusterPeerHTTPS(context=context),NoRedirect())
             def peer_req(path,**kwargs):return req(path,requester=peer_opener,**kwargs)
             peer=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(b_socket)},f'127.0.0.1:{peer_port}')
+            if split_plane:
+                from connection_plane_matrix import exercise
+                from cluster_gateway import Gateway
+                connection_count=int(os.environ.get('AIC_TEST_CONNECTION_PLANE_NODES','1'))
+                assert connection_count in (1,2)
+                connection_ports=[port() for _ in range(connection_count)]
+                control_paths=[c_socket]+([td/'d.sock'] if connection_count==2 else [])
+                connections=[]
+                gateway=None
+                new_business=[]
+                try:
+                    for connection_port,control_path in zip(connection_ports,control_paths):
+                        connections.append(launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(control_path)},f'127.0.0.1:{connection_port}'))
+                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert,connection_ports,cert,tls_key)
+                    external=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+                    def public_req(path,**kwargs):return req(path,requester=external,**kwargs)
+                    def replace(expected):
+                        assert control(a_socket,'status')['node']==expected and control(a_socket,'status')['phase']=='sealed'
+                        stop(proc)
+                        socket_path=td/'new-business.sock'
+                        new=launch({**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(socket_path)},addr)
+                        new_business.append(new)
+                        gateway.admin_state('a','ready')
+                        return control(socket_path,'status')
+                    class ConnectionHTTPS(http.client.HTTPSConnection):
+                        def __init__(self,*args,**kwargs):
+                            super().__init__(*args,**kwargs)
+                            def connect_stable(address,*args,**kwargs):
+                                assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                                return socket.create_connection(('127.0.0.1',connection_ports[0]),*args,**kwargs)
+                            self._create_connection=connect_stable
+                    class ConnectionHandler(urllib.request.HTTPSHandler):
+                        def https_open(self,request):return self.do_open(ConnectionHTTPS,request,context=self._context)
+                    connection_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ConnectionHandler(context=context),NoRedirect())
+                    def connection_req(path,**kwargs):return req(path,requester=connection_opener,**kwargs)
+                    def mixed_unified_probe(device,token,path,marker):
+                        # Transitional role compatibility, not a claim that an
+                        # obsolete binary can decode the new internal messages.
+                        port_unified=port();sock_unified=td/'mixed-unified.sock'
+                        unified=launch({**cluster_env,'AIC_SERVICE_ROLE':'unified','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(sock_unified)},f'127.0.0.1:{port_unified}')
+                        class UnifiedHTTPS(http.client.HTTPSConnection):
+                            def __init__(self,*args,**kwargs):
+                                super().__init__(*args,**kwargs)
+                                def connect_unified(address,*args,**kwargs):
+                                    assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                                    return socket.create_connection(('127.0.0.1',port_unified),*args,**kwargs)
+                                self._create_connection=connect_unified
+                        class UnifiedHandler(urllib.request.HTTPSHandler):
+                            def https_open(self,request):return self.do_open(UnifiedHTTPS,request,context=self._context)
+                        op=urllib.request.build_opener(urllib.request.ProxyHandler({}),UnifiedHandler(context=context),NoRedirect())
+                        def unified_req(path,**kwargs):return req(path,requester=op,**kwargs)
+                        def call(name,args):
+                            st,body,_=unified_req('/mcp',obj={'jsonrpc':'2.0','id':78,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+                            assert st==200
+                            if 'raw' in body:body=next(json.loads(line[6:]) for line in body['raw'].splitlines() if line.startswith('data: ') and json.loads(line[6:]).get('id')==78)
+                            return body['result']
+                        try:
+                            role=control(sock_unified,'status')
+                            assert role['service_role']=='unified' and role['ready'] and role['connections']==0
+                            result=call('read_file',{'deviceId':device,'path':str(path)})
+                            until=time.monotonic()+20
+                            while result.get('structuredContent',{}).get('status') in ('pending','executing') and time.monotonic()<until:
+                                result=call('get_tool_result',{'call_id':result['structuredContent']['call_id']})
+                                time.sleep(.05)
+                            assert not result.get('isError',False) and marker in json.dumps(result)
+                            target=control(a_socket,'status')['node']
+                            assert control(sock_unified,'begin',target)['ok']
+                            until=time.monotonic()+25
+                            while time.monotonic()<until:
+                                done=control(sock_unified,'finish',target)
+                                if done['ok']:break
+                                time.sleep(.1)
+                            assert done['ok'] and done['phase']=='sealed'
+                            return True
+                        finally:
+                            if unified.poll() is None:stop(unified)
+                    def pending_login():
+                        status,_,head=public_req('/signin/dashboard')
+                        assert status==303
+                        url=head['Location'];flow=cookie(head,'__Secure-aic_oidc_flow')
+                        def finish():
+                            status,_,head=flow_finish(url,flow,old_subject,callback=public_req)
+                            assert status==303 and head['Location']=='/'
+                            session_cookie=cookie(head,'__Host-aic_oidc_session')
+                            session_status,session_body,_=public_req('/admin/session',headers={'Cookie':session_cookie})
+                            return session_status==200 and session_body['authenticated']
+                        return finish
+                    def connection_control(index,op,target=None):return control(control_paths[index],op,target)
+                    def replace_connection(index,expected):
+                        assert control(control_paths[index],'status')['node']==expected and control(control_paths[index],'status')['phase']=='sealed'
+                        stop(connections[index])
+                        next_socket=td/f'new-connection-{index}-{uuid.uuid4().hex[:8]}.sock'
+                        new=launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(next_socket)},f'127.0.0.1:{connection_ports[index]}')
+                        connections[index]=new;control_paths[index]=next_socket
+                        gateway.admin_state(f'stable{index+1}','ready')
+                        return control(next_socket,'status')
+                    exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,email,
+                             lambda op,target=None:control(a_socket,op,target),
+                             lambda op,target=None:control(b_socket,op,target),
+                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login,mixed_unified_probe,connection_control,replace_connection,renew_cluster_tokens)
+                finally:
+                    if gateway:gateway.close()
+                    for new in new_business:
+                        if new.poll() is None:stop(new)
+                    for connection in connections:
+                        if connection.poll() is None:stop(connection)
+                    if peer.poll() is None:stop(peer)
+                raise SystemExit(0)
             @contextlib.contextmanager
             def old_cloud_peer():
                 # Stage script verifies the exact signed immutable historical

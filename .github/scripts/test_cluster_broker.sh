@@ -5,8 +5,18 @@ set -euo pipefail
 # broker unit fixtures. Its actual HTTPS/HAProxy/native checks still run below.
 release_native=false
 signed_web_update=false
+connection_plane=false
 case "${1:-}" in
   "") test "$#" -eq 0 ;;
+  --connection-plane)
+    test "$#" -eq 1
+    connection_plane=true
+    test -n "${AIC_TEST_PG_CONTAINER:-}"
+    case "${AIC_TEST_CLUSTER_PG_URL##*/}" in
+      aic_cluster_plane|aic_cluster_plane_single|aic_cluster_handoff) ;;
+      *) echo "split fixture requires a disposable plane database" >&2; exit 2 ;;
+    esac
+    ;;
   --signed-web-update)
     test "$#" -eq 1
     signed_web_update=true
@@ -71,11 +81,11 @@ export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
 export AIC_TEST_NATS_USER="aicfixture"
 export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
 export AIC_TEST_NATS_CA="$fixture/ca.crt"
-if ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
+if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
 fi
-if ! "$release_native" && ! "$signed_web_update" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
+if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
   docker logs "$cid" 2>&1
   exit 1
 fi
@@ -84,7 +94,11 @@ fi
 # processes, shared PostgreSQL, authenticated TLS NATS and a real native Agent.
 export AIC_TEST_CLUSTER_ROUTE=1 AIC_TEST_CLUSTER_GATEWAY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_CLUSTER=1 AIC_TEST_SHARED_HTTP=1
 export AIC_SHARED_AGENT_BIN="${AIC_SHARED_AGENT_BIN:-$PWD/target/debug/shared-space-agent}" AIC_FILE_TRANSFER_AGENT="${AIC_FILE_TRANSFER_AGENT:-$PWD/target/debug/file-transfer-agent}"
-if "$signed_web_update"; then
+if "$connection_plane"; then
+  # Separate named test proof; keep legacy rolling fixture failures from
+  # masking the split-plane result. Both paths still use actual TLS/NATS.
+  AIC_TEST_CONNECTION_PLANE=1 AIC_TEST_CONNECTION_PLANE_NODES="${AIC_TEST_CONNECTION_PLANE_NODES:-2}" python3 tests/tenant_account_http.py
+elif "$signed_web_update"; then
   python3 tests/tenant_account_http.py
 elif "$release_native"; then
   python3 .github/scripts/stage_test_old_cloud.py "$fixture/old-cloud"

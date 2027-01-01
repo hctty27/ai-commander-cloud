@@ -7,6 +7,7 @@ mod call_retention;
 pub mod calls;
 mod cimd;
 pub mod cluster_operator;
+mod connection_plane;
 pub mod db;
 mod device_binding;
 mod device_groups;

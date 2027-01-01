@@ -14,6 +14,15 @@ pub(crate) enum ClusterAdmission {
     QuotaExhausted,
 }
 
+// This mode is selected only by the authenticated local relay under its
+// exact connection guard. It is never a tool argument or Agent-supplied grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClusterCallAdmissionMode {
+    ReadyOnly,
+    ExistingHandle,
+    NegotiatedStandbyConnection,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ForwardObservation {
     Recorded,
@@ -34,6 +43,27 @@ impl Db {
         period: Option<Period>,
         drain_continuation: bool,
     ) -> Result<ClusterAdmission> {
+        self.tenant_insert_cluster_call_mode(
+            grant,
+            call,
+            route,
+            period,
+            if drain_continuation {
+                ClusterCallAdmissionMode::ExistingHandle
+            } else {
+                ClusterCallAdmissionMode::ReadyOnly
+            },
+        )
+    }
+
+    pub(crate) fn tenant_insert_cluster_call_mode(
+        &self,
+        grant: &TransferGrant,
+        call: &RecordedCall,
+        route: ClusterRoute,
+        period: Option<Period>,
+        mode: ClusterCallAdmissionMode,
+    ) -> Result<ClusterAdmission> {
         self.checked_tenant()?;
         ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
         ensure!(
@@ -43,7 +73,7 @@ impl Db {
             "cluster call must use exact authorized metadata"
         );
         let tx = self.conn.unchecked_immediate_transaction()?;
-        if drain_continuation
+        if mode == ClusterCallAdmissionMode::ExistingHandle
             && !matches!(
                 call.tool.as_str(),
                 "read_process_output"
@@ -60,9 +90,28 @@ impl Db {
             return Ok(ClusterAdmission::Unavailable);
         }
         if !family_live(&tx, grant)?
-            || !route_live(&tx, grant.account, call.device, route, !drain_continuation)?
+            || !route_live(
+                &tx,
+                grant.account,
+                call.device,
+                route,
+                mode == ClusterCallAdmissionMode::ReadyOnly,
+            )?
         {
             return Ok(ClusterAdmission::Unavailable);
+        }
+        if mode == ClusterCallAdmissionMode::NegotiatedStandbyConnection {
+            // A draining route must be the exact captured source generation
+            // of the planned drain; no arbitrary new offline/revoked route.
+            let eligible=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes n WHERE n.id=?1 AND n.phase='ready')
+                 OR EXISTS(SELECT 1 FROM aic_cluster.drain_devices p WHERE p.source_node=?1 AND p.account_id=?2 AND p.device_id=?3 AND p.generation=?4 AND p.fence=?5)",
+                params![route.node.to_string(),grant.account.db(),call.device.to_string(),route.generation.to_string(),route.fence],
+                |row|row.get::<_,bool>(0),
+            )?;
+            if !eligible {
+                return Ok(ClusterAdmission::Unavailable);
+            }
         }
         let inserted = tx.execute(
             "INSERT INTO aic_cluster.dispatches(id,account_id,device_id,node_id,generation,fence,phase,metered)

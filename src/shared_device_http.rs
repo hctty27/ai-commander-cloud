@@ -88,74 +88,135 @@ async fn list(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> 
     }
 }
 
-/// Only exact members of this space see its approved durable public device
-/// labels. Neither pending requests nor other spaces' data are projected.
+/// Exact local native observation. A persisted request, a remote registry
+/// route, or a device's owner name alone never establishes a live shared grant.
+pub(super) fn local_member_connected(
+    s: &Relay,
+    store: &crate::shared_spaces::SharedSpaces<'_>,
+    row: &crate::shared_spaces::MemberDeviceAccess,
+    expected_route: Option<crate::storage::ClusterRoute>,
+) -> Result<bool> {
+    let consent = &row.consent;
+    let i = s
+        .inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+    ensure!(i.healthy, "relay unavailable");
+    let connected = i.devices.get(&consent.device_id).is_some_and(|d| {
+        d.scope == Scope::Tenant(row.owner)
+            && !d.revoked
+            && d.wire_ready()
+            && d.binding.as_ref().is_some_and(|binding| {
+                binding.is_account_wide()
+                    && binding.runtime_activated()
+                    && binding.access_grant().as_ref() == Some(&consent.access_grant)
+            })
+            && d.conn.as_ref().is_some_and(|c| {
+                c.scope == d.scope
+                    && c.family_runtime
+                    && *c.stop.borrow() == ConnectionStop::Running
+                    && c.runtime.as_ref().is_some_and(|stamp| {
+                        stamp.session_generation() == c.generation
+                            && consent.matches_device(
+                                &ai_commander_protocol::runtime_family::FamilyStamp::from_stamp(
+                                    stamp,
+                                ),
+                            )
+                    })
+                    && c.shared
+                        .as_ref()
+                        .is_some_and(|shared| shared.current(consent))
+                    && expected_route.is_none_or(|route| c.cluster_route == Some(route))
+            })
+    });
+    if !connected {
+        return Ok(false);
+    }
+    match (s.cluster.is_some(), expected_route) {
+        (false, None) => Ok(true),
+        (true, Some(route)) => store.cluster_authority_current(row, route),
+        _ => Ok(false),
+    }
+}
+
+/// Only exact members of this space see approved durable public device labels.
+/// In cluster mode the original browser credential is revalidated at the
+/// exact physical connection owner before a status can be "confirmed".
 async fn member_devices(State(s): State<Relay>, h: HeaderMap, Path(space): Path<Uuid>) -> Response {
     let Some(issuer) = &s.pairing_issuer else {
         return unauthorized();
     };
     let available = shared_runtime::relay_enabled(&s);
-    match issuer.shared_spaces_action(&h, false, |store, actor| {
+    let projection = issuer.shared_spaces_action(&h, false, |store, actor| {
         if store.role(space, actor)? != Some(Role::Member) {
             return Ok(None);
         }
         let mut devices = Vec::new();
         if available {
-            let access = store.member_device_access(actor, None, Some(space))?;
-            let i = s.inner.lock().map_err(|_| anyhow::anyhow!("relay unavailable"))?;
-            ensure!(i.healthy, "relay unavailable");
-            let db = i.tenant_db()?;
-            for row in access {
+            for row in store.member_device_access(actor, None, Some(space))? {
                 let consent = &row.consent;
-                let Some((name, platform)) = db.tenant_shared_public_device(
-                    row.owner,
-                    consent.device_id,
-                    &consent.access_grant,
-                )? else {
+                let public = {
+                    let i = s
+                        .inner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+                    ensure!(i.healthy, "relay unavailable");
+                    i.tenant_db()?.tenant_shared_public_device(
+                        row.owner,
+                        consent.device_id,
+                        &consent.access_grant,
+                    )?
+                };
+                let Some((name, platform)) = public else {
                     continue;
                 };
-                // This is a local observation only. Never infer a live
-                // receipt from a durable approval or a remote node's cache.
-                let connected = i.devices.get(&consent.device_id).is_some_and(|d| {
-                    d.scope == Scope::Tenant(row.owner)
-                        && !d.revoked
-                        && d.wire_ready()
-                        && d.binding.as_ref().is_some_and(|binding| {
-                            binding.is_account_wide()
-                                && binding.runtime_activated()
-                                && binding.access_grant().as_ref() == Some(&consent.access_grant)
-                        })
-                        && d.conn.as_ref().is_some_and(|c| {
-                            c.scope == d.scope
-                                && c.family_runtime
-                                && *c.stop.borrow() == ConnectionStop::Running
-                                && c.runtime.as_ref().is_some_and(|stamp| {
-                                    stamp.session_generation() == c.generation
-                                        && consent.matches_device(
-                                            &ai_commander_protocol::runtime_family::FamilyStamp::from_stamp(stamp),
-                                        )
-                                })
-                                && c.shared.as_ref().is_some_and(|shared| shared.current(consent))
-                        })
-                });
-                let connected = connected && (s.cluster.is_none() || i.devices.get(&consent.device_id)
-                    .and_then(|d|d.conn.as_ref()).and_then(|c|c.cluster_route)
-                    .is_some_and(|route|store.cluster_authority_current(&row,route).unwrap_or(false)));
-                devices.push(json!({
-                    "device_id":consent.device_id,
-                    "device_name":name,
-                    "platform":platform.map(DevicePlatform::as_str),
-                    "state":"approved",
-                    "connection":if connected {"confirmed"} else {"unknown"}
-                }));
+                let connected =
+                    s.cluster.is_none() && local_member_connected(&s, store, &row, None)?;
+                let value = json!({"device_id":consent.device_id,"device_name":name,
+                    "platform":platform.map(DevicePlatform::as_str),"state":"approved",
+                    "connection":if connected {"confirmed"}else{"unknown"}});
+                devices.push((row, value));
             }
         }
-        Ok(Some(devices))
-    }) {
-        Ok(Some(Some(devices))) => private_json(json!({
-            "devices":devices,
-            "device_sharing_available":available
-        })),
+        Ok(Some((actor, devices)))
+    });
+    match projection {
+        Ok(Some(Some((actor, devices)))) => {
+            let devices = if s.cluster.is_some() {
+                // No issuer/relay lock or SQL transaction survives an await.
+                // Bound concurrency AND total time; slow or unavailable
+                // owners remain unknown rather than stalling a large list.
+                let (access, mut values): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
+                let mut probes = futures_util::stream::iter(access.into_iter().enumerate())
+                    .map(|(index, row)| {
+                        let relay = s.clone();
+                        let headers = h.clone();
+                        async move {
+                            (
+                                index,
+                                cluster_device_control::shared_probe(&relay, actor, &row, &headers)
+                                    .await,
+                            )
+                        }
+                    })
+                    .buffer_unordered(8);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                while let Ok(Some((index, confirmed))) =
+                    tokio::time::timeout_at(deadline, probes.next()).await
+                {
+                    if confirmed {
+                        values[index]["connection"] = json!("confirmed");
+                    }
+                }
+                values
+            } else {
+                devices
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>()
+            };
+            private_json(json!({"devices":devices,"device_sharing_available":available}))
+        }
         Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),

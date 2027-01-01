@@ -658,20 +658,18 @@ async fn submit_selection(
         let guard = cluster
             .admit(crate::storage::ClusterWork::Call)
             .or_else(|| {
-                if !drain_continuation_tool(tool, &args) {
+                let inner = s.inner.lock().ok()?;
+                let conn = inner.devices.get(&row.stamp.device_id())?.conn.as_ref()?;
+                if conn.handoff_pending
+                    || conn.runtime.as_ref() != Some(&row.stamp)
+                    || (!conn.standby_handoff && !drain_continuation_tool(tool, &args))
+                {
                     return None;
                 }
-                let parent = s
-                    .inner
-                    .lock()
-                    .ok()?
-                    .devices
-                    .get(&row.stamp.device_id())?
-                    .conn
-                    .as_ref()?
-                    .cluster_parent
-                    .clone()?;
-                cluster.continue_connected(&parent, crate::storage::ClusterWork::Call)
+                cluster.continue_connected(
+                    conn.cluster_parent.as_ref()?,
+                    crate::storage::ClusterWork::Call,
+                )
             });
         let Some(guard) = guard else {
             return Some(fail("cluster draining; shared call not admitted"));

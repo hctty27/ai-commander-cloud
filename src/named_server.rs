@@ -27,6 +27,7 @@ pub struct NamedServer {
     cluster: Option<crate::storage::cluster_runtime::BrokerConfig>,
     cluster_control: Option<PathBuf>,
     cluster_peer_ca: Option<PathBuf>,
+    service_role: crate::connection_plane::ServiceRole,
 }
 
 fn required(key: &str) -> Result<String> {
@@ -460,6 +461,7 @@ impl NamedServer {
         if !tenant_mode {
             absent(&["AIC_ACCOUNT_REGISTRATION", "AIC_ACCOUNT_TEST_MAIL_DIR"])?;
         }
+        let service_role = crate::connection_plane::ServiceRole::from_env(cluster.is_some())?;
         let binding = crate::wire::digest(&serde_json::to_string(&[
             mode,
             &origin,
@@ -485,6 +487,7 @@ impl NamedServer {
             cluster,
             cluster_control,
             cluster_peer_ca,
+            service_role,
         })
     }
 
@@ -605,7 +608,11 @@ impl NamedServer {
             (issuer, oauth, relay)
         };
         let (router, mut forwarders, control_relay) = issuer
-            .combined_named_router(relay, oauth, self.fixture)
+            .combined_named_router(
+                relay.with_service_role(self.service_role),
+                oauth,
+                self.fixture,
+            )
             .await?;
         let router = router.layer(axum::middleware::from_fn(crate::abuse::guard_ingress));
         let ingress = self
@@ -621,6 +628,7 @@ impl NamedServer {
                 control_relay,
                 runtime,
                 ingress.clone().expect("cluster control ingress"),
+                self.service_role,
             ) {
                 Ok(task) => forwarders.push(task),
                 Err(error) => {
@@ -632,7 +640,14 @@ impl NamedServer {
             }
         }
         drop(cluster_startup);
-        let _web_watch = crate::relay::web_channel::start_from_env()?;
+        // Keep the original authenticated router for NATS owner forwarding;
+        // the public/private TLS ingress imposes the configured service role.
+        let router = self.service_role.restrict_ingress(router);
+        let _web_watch = if self.service_role.serves_business() {
+            crate::relay::web_channel::start_from_env()?
+        } else {
+            None
+        };
         let served = if let Some(ingress) = ingress {
             crate::tls::serve_cluster(
                 router,

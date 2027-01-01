@@ -1,0 +1,46 @@
+# STAGING TEMPLATE ONLY: preserve existing canonical account/OIDC/DB/NATS
+# configuration and the existing HAProxy/Tunnel; do not start a new gateway.
+# Copy privately, replace local paths/artifacts, never commit shared.env or
+# deployment.env. Use one dedicated, operator-controlled Docker network.
+x-cloud: &cloud
+  restart: unless-stopped
+  env_file:
+    - ./shared.env
+  command: ["0.0.0.0:8765", "/data/relay.sqlite"]
+  volumes:
+    - ./certs:/certs:ro
+  tmpfs:
+    - /run/aic-cluster:mode=0700,uid=65532,gid=65532
+  networks:
+    - private-cloud
+
+services:
+  business-blue:
+    <<: *cloud
+    image: ${AIC_BUSINESS_BLUE_IMAGE:?pin verified blue image}
+    environment:
+      AIC_SERVICE_ROLE: business
+  business-green:
+    <<: *cloud
+    image: ${AIC_BUSINESS_GREEN_IMAGE:?pin verified green image}
+    environment:
+      AIC_SERVICE_ROLE: business
+  connection-01:
+    <<: *cloud
+    image: ${AIC_CONNECTION_IMAGE:?pin verified connection image}
+    environment:
+      AIC_SERVICE_ROLE: connection
+  connection-02:
+    <<: *cloud
+    image: ${AIC_CONNECTION_IMAGE:?pin verified connection image}
+    environment:
+      AIC_SERVICE_ROLE: connection
+networks:
+  private-cloud:
+    external: true
+    name: ${AIC_PRIVATE_NETWORK:?existing private Docker network}
+# Default topology is two business + two connection nodes. For a small
+# single-connection variant, explicitly select only business-blue,
+# business-green and connection-01, and omit connection-02 at HAProxy.
+# No ports are published. Existing HAProxy resolves these stable service DNS
+# names on private-cloud. Only the local control socket is used for drains.

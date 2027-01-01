@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[allow(dead_code)]
 mod cluster_calls;
 #[allow(unused_imports)]
-pub(crate) use cluster_calls::{ClusterAdmission, ForwardObservation};
+pub(crate) use cluster_calls::{ClusterAdmission, ClusterCallAdmissionMode, ForwardObservation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DevicePlatform {
@@ -485,6 +485,30 @@ impl Db {
         )))
     }
 
+    // Exact bearer + device lookup for status/self-logout on any cluster
+    // worker. Revoked credentials remain eligible for their own idempotent
+    // revocation receipt; they never authorize runtime or account operations.
+    pub(crate) fn tenant_device_credential_status(
+        &self,
+        id: Uuid,
+        hash: &[u8; 32],
+    ) -> Result<Option<(AccountId, bool)>> {
+        self.checked_tenant()?;
+        let row = self.conn.query_row(
+            "SELECT d.account_id,d.revoked FROM devices d JOIN tenant_owners o ON o.account_id=d.account_id WHERE d.id=?1 AND d.token_hash=?2",
+            params![id.to_string(), hash.as_slice()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ).optional()?;
+        row.map(|(owner, revoked)| {
+            ensure!(
+                matches!(revoked, 0 | 1),
+                "invalid durable revocation marker"
+            );
+            Ok((AccountId::from_db(&owner)?, revoked == 1))
+        })
+        .transpose()
+    }
+
     pub(crate) fn tenant_device_revoked(
         &self,
         account: AccountId,
@@ -799,8 +823,30 @@ impl Db {
         before: Option<(u64, Uuid)>,
         deferred_only: bool,
     ) -> Result<Vec<RecordedCall>> {
+        self.tenant_results_page_mode(account, before, deferred_only, false)
+    }
+    pub(crate) fn tenant_cluster_results_page(
+        &self,
+        account: AccountId,
+        before: Option<(u64, Uuid)>,
+        deferred_only: bool,
+    ) -> Result<Vec<RecordedCall>> {
+        self.tenant_results_page_mode(account, before, deferred_only, true)
+    }
+    fn tenant_results_page_mode(
+        &self,
+        account: AccountId,
+        before: Option<(u64, Uuid)>,
+        deferred_only: bool,
+        include_active: bool,
+    ) -> Result<Vec<RecordedCall>> {
         self.checked_tenant()?;
         // All fragments are static application SQL, not caller inputs.
+        let statuses = if include_active {
+            "('pending','executing','completed','failed','interrupted')"
+        } else {
+            "('completed','failed','interrupted')"
+        };
         let deferred = if deferred_only {
             " AND json_extract(c.record_json,'$.deferred')=1"
         } else {
@@ -815,7 +861,7 @@ impl Db {
         let sql = format!(
             "SELECT json_remove(c.record_json,'$.result'),c.id,c.device_id,c.created,c.status
              FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
-             WHERE c.account_id=?1 AND c.status IN ('completed','failed','interrupted')
+             WHERE c.account_id=?1 AND c.status IN {statuses}
              {deferred}{cursor} ORDER BY c.created DESC,c.id DESC LIMIT {limit}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -847,12 +893,36 @@ impl Db {
         stamp: Option<&BindingStamp>,
         origin: Option<&CallOrigin>,
     ) -> Result<Vec<(String, usize)>> {
+        self.tenant_result_counts_for_mode(account, device, stamp, origin, false)
+    }
+    pub(crate) fn tenant_cluster_result_counts_for(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        stamp: Option<&BindingStamp>,
+        origin: Option<&CallOrigin>,
+    ) -> Result<Vec<(String, usize)>> {
+        self.tenant_result_counts_for_mode(account, device, stamp, origin, true)
+    }
+    fn tenant_result_counts_for_mode(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        stamp: Option<&BindingStamp>,
+        origin: Option<&CallOrigin>,
+        include_active: bool,
+    ) -> Result<Vec<(String, usize)>> {
+        let statuses = if include_active {
+            "('pending','executing','completed','failed','interrupted')"
+        } else {
+            "('completed','failed','interrupted')"
+        };
         self.checked_tenant()?;
         let stamp = stamp.map(serde_json::to_string).transpose()?;
         let origin = origin.map(serde_json::to_string).transpose()?;
-        // Three terminal status groups maximum per eligible physical device.
+        // At most five known status groups per eligible physical device.
         // Always validate durable identity, even rows with a stale binding.
-        self.conn.prepare(
+        self.conn.prepare(&format!(
             "SELECT c.status,
              SUM(CASE WHEN json_extract(c.record_json,'$.binding_stamp') IS ?3
                 AND (json_extract(c.record_json,'$.ephemeral_result') IS NULL OR json_extract(c.record_json,'$.origin') IS ?4)
@@ -864,9 +934,9 @@ impl Db {
                OR COALESCE(CAST(json_extract(c.record_json,'$.created') AS TEXT),'')<>CAST(c.created AS TEXT)
                THEN 1 ELSE 0 END)
              FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id
-             WHERE c.account_id=?1 AND c.device_id=?2 AND c.status IN ('completed','failed','interrupted')
+             WHERE c.account_id=?1 AND c.device_id=?2 AND c.status IN {statuses}
              GROUP BY c.status",
-        )?.query_map(params![account.db(), device.to_string(), stamp, origin], |r| {
+        ))?.query_map(params![account.db(), device.to_string(), stamp, origin], |r| {
             ensure!(r.get::<_, i64>(2)? == 0, "stored call identity mismatch");
             Ok((r.get(0)?, usize::try_from(r.get::<_, i64>(1)?)?))
         })?.collect()
@@ -904,6 +974,29 @@ impl Db {
             }
         }
         Ok(out)
+    }
+    pub(crate) fn tenant_account_support_cases(&self, account: AccountId) -> Result<Vec<Case>> {
+        self.checked_tenant()?;
+        let rows = self
+            .conn
+            .prepare("SELECT id,record_json FROM support_cases WHERE account_id=?1 LIMIT 513")?
+            .query_map([account.db()], |r| {
+                let id: String = r.get(0)?;
+                let case: Case = serde_json::from_str(&r.get::<_, String>(1)?)?;
+                ensure!(
+                    case.id.to_string() == id,
+                    "stored support identity mismatch"
+                );
+                Ok(case)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(rows.len() <= 512, "support case capacity exceeded");
+        Ok(rows)
+    }
+    pub(crate) fn tenant_support_case_count(&self) -> Result<i64> {
+        self.checked_tenant()?;
+        self.conn
+            .query_row("SELECT count(*) FROM support_cases", [], |r| r.get(0))
     }
     pub(crate) fn tenant_save_support_case(&self, account: AccountId, c: &Case) -> Result<()> {
         self.checked_tenant()?;
@@ -1628,7 +1721,21 @@ mod shared_browser_metadata_tests {
             db.tenant_shared_public_device(owner, id, &changed)?
                 .is_none()
         );
+        assert_eq!(
+            db.tenant_device_credential_status(id, &hash)?,
+            Some((owner, false))
+        );
+        assert!(db.tenant_device_credential_status(id, &[99; 32])?.is_none());
+        assert!(
+            db.tenant_device_credential_status(Uuid::new_v4(), &hash)?
+                .is_none()
+        );
         assert!(db.tenant_revoke_self(owner, id, &hash, "{}")?);
+        assert_eq!(
+            db.tenant_device_credential_status(id, &hash)?,
+            Some((owner, true))
+        );
+        assert!(!db.tenant_revoke_self(owner, id, &hash, "{}")?);
         assert!(db.tenant_shared_public_device(owner, id, &grant)?.is_none());
         Ok(())
     }

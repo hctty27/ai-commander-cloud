@@ -209,6 +209,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                             # New TLS reaches the survivor, including exact marker
                             # output from the original accepted write. No replay.
                             result=completed(gateway_req,sibling,rpc(gateway_req,sibling,'read_file',{'deviceId':device,'path':str(roll_path)}))
+                            assert not result.get('isError',False),('post-handoff read failed', result,src,dst)
                             check(f'{label}: new ingress read sees exact prior marker with no duplicate write',not result.get('isError',False) and all(x in json.dumps(result) for x in rolled_markers) and roll_path.read_text().splitlines()==rolled_markers)
                         until=time.monotonic()+20
                         while time.monotonic()<until:

@@ -47,6 +47,10 @@ async fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => {}
         Err(e) => return Err(e.into()),
     }
+    ensure!(
+        std::env::var_os("AIC_SERVICE_ROLE").is_none(),
+        "AIC_SERVICE_ROLE requires named HTTPS mode"
+    );
     let token = std::env::var("AIC_TEST_OWNER_TOKEN")
         .context("AIC_TEST_OWNER_TOKEN must be a high-entropy test-only secret")?;
     ensure!(
