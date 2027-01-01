@@ -6749,7 +6749,9 @@ async fn agent(
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
     let platform = authenticated_platform_claim(&h);
-    if s.cluster.is_some() && wire != AgentWire::Runtime {
+    // Verify only proves a pending grant. Only Runtime can publish a
+    // cluster route, so keep the legacy connection path standalone-only.
+    if s.cluster.is_some() && wire == AgentWire::Legacy {
         return status(
             StatusCode::SERVICE_UNAVAILABLE,
             "cluster native runtime required",
