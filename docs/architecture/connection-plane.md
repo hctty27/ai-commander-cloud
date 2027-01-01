@@ -193,6 +193,67 @@ registry cannot be queried. Require the expected routable count on the target
 before treating a reconnect as usable. It is not a substitute for the local
 and durable drain gates or an actual end-to-end call.
 
+## Stage 2 candidate: authenticated make-before-break for drained owners
+
+This is a separate draft after the role split. Do not deploy it as an Agent
+or Cloud release until the integrated candidate and real native matrix pass.
+No new public endpoint, listener, infrastructure, or database schema is
+introduced. The existing `/agent` endpoint and TLS origin are unchanged.
+
+* New Windows/Linux Agent and a split **connection** worker negotiate an
+  additive `x-aic-standby-handoff: 1` capability. Unified/old Cloud and old
+  Agents use their existing v1 behavior; there is no unnegotiated frame.
+* When the operator drains the source connection node and authorizes a peer,
+  the old native idle request remains generation-bound. The upgraded Agent
+  refuses it while any active terminal, retained process output, pageable
+  search/cursor, active transfer, update, or pending shared work remains.
+  A completed terminal is not necessarily safe to destroy. The existing
+  native retention expiry is used (not shortened); a continuously used
+  retained resource may intentionally postpone a planned connection update.
+* Once safe, open a second authenticated WSS through the same HAProxy;
+  the target checks the current owner account and exact draining source
+  generation in PostgreSQL, requires distinct live nodes, reserves its local
+  handshake slot, and returns `standby_ready_v1`. A standby socket has no
+  runnable native grant, published route, or stored payload. Maximum one
+  pending local handshake per device; preparation is bounded to three seconds
+  client-side, five seconds server-side, and ordinary TLS validation remains.
+* If target preparation fails, the old Agent replies Busy and keeps its
+  original WSS; it does not fall back to disconnecting a negotiated standby
+  session. On success old sends its exact IdleClosed proof and old lease is
+  released. Reuse the already open target socket without reconnect backoff for
+  the existing full-runtime handshake. Target may claim only the same
+  source-generation/fence recorded in the planned drain, only after its lease
+  has expired/released, using the original increasing-fence CAS. A stale,
+  foreign, cancelled, current-live or already-replaced source cannot be
+  overwritten. Target publishes only after ReadyAck and family readiness.
+* While an upgraded connection is draining, already-authorized requests may
+  continue against its exact live connection guard; no unrelated connection
+  admission is opened. The handoff gate serializes new call/transfer admission
+  with the final idle proof. Personal ingress may briefly wait for a durable
+  planned route transition before dispatch; the exact existing forwarding
+  recovery can retarget only an unadmitted logical request, never replay work
+  with an uncertain or admitted outcome. File/shared requests retain normal
+  exact authorization and data-plane fencing; do not infer every possible
+  concurrent request is yet invisible through the short promotion gap.
+* Local operator `standby_prepared` and `standby_promoted` counters distinguish
+  actual second-socket proof from successful publication. The operator still
+  seals only after all active guards, pending handoffs, retained results and
+  transfers are resolved. If a resource is still retained, abort the drain
+  and preserve the old WSS rather than forcing an upgrade.
+
+This is **safe deferred handoff**, not migration of a running native family.
+A process may still be running during the drain, and its output/transfer is
+kept on the old connection rather than moved. This candidate cannot guarantee
+zero delay, completion of a connection update while a long-lived session is
+in use, or no loss after an unplanned crash. A future capability can transfer
+an authoritative source lease snapshot to the new owner (same device/OAuth
+family, exact sequence/nonce, bounded existing expiry and fresh authorization)
+then use native `RuntimeFamilies::resume_batch` to rebind its existing local
+kernel. Do not accept target authority from an Agent-provided offer alone;
+shared family and live file transfer ownership have separate constraints.
+Do not weaken the current safety gate until those independent continuation
+proofs are implemented and fault-tested.
+
 ## Failure semantics / release gate
 
 * Unexpected owner crash, network failure, failed storage/NATS, and a

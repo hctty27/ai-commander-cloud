@@ -4,7 +4,7 @@ All IDs, commands and files are disposable. Production hosts are forbidden.
 import hashlib,http.client,json,os,pathlib,re,secrets,select,shlex,ssl,subprocess,tempfile,time,urllib.parse,uuid
 
 def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,foreign_cookie,foreign_csrf,owner,sibling,member,share_email,
-             control_a,control_b,connection_status,gateway,replace,check,pending_login,mixed_unified_probe):
+             control_a,control_b,connection_status,gateway,replace,check,pending_login,mixed_unified_probe,connection_control,replace_connection,renew_tokens):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:')
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     pg=os.environ['AIC_TEST_PG_CONTAINER']
@@ -371,6 +371,91 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                       st==200 and all(r['id']!=second for r in rows) and connection_status()[1]['connections']==0
                       and device_credential_request(request,'/device/status',second,second_before,True))
             gateway.admin_state('b','ready')
+            if stable_count==2 and os.environ.get('AIC_TEST_STANDBY_HANDOFF')=='1':
+                # Fresh pairings prevent old test contexts from accidentally
+                # proving quiescence. One is idle; the second owns a live
+                # terminal and an incrementally uploaded file.
+                owner,sibling,_,_=renew_tokens()
+                idle_root=root/'standby-idle';idle_root.mkdir(mode=0o700)
+                busy_root=root/'standby-busy';busy_root.mkdir(mode=0o700)
+                gateway.admin_state('stable2','drain')
+                try:
+                    idle_id,idle_prefix,idle_before,idle_proc,idle_route=pair_native(idle_root,'standby-idle')
+                    busy_id,busy_prefix,busy_before,busy_proc,busy_route=pair_native(busy_root,'standby-busy')
+                finally:gateway.admin_state('stable2','ready')
+                old_node,new_node=connection_status()
+                assert idle_route.split('|')[0]==busy_route.split('|')[0]==old_node['node']
+                assert old_node['routable_connections']==2 and new_node['routable_connections']==0
+                fresh_marker=secrets.token_hex(16);finished_file=busy_root/'terminal-marker'
+                cmd='sleep 16; printf %s '+shlex.quote(fresh_marker)+' >> '+shlex.quote(str(finished_file))+'; printf %s '+shlex.quote(fresh_marker)
+                started=complete(sibling,rpc(sibling,'start_process',{'deviceId':busy_id,'command':cmd,'timeout_ms':6000}))
+                terminal_pid=started.get('structuredContent',{}).get('pid')
+                assert terminal_pid and started['structuredContent']['status']=='running',started
+                active=info('prepare_file_upload',{'deviceId':busy_id,'path':str(busy_root/'handoff-file.bin')})
+                body=os.urandom(256*1024);split=len(body)//2
+                upload_path='/file-transfer/upload/'+active['transfer_id'];transfer_auth={'Authorization':active['authorization_header']}
+                status,partial,_=request(upload_path,headers={**transfer_auth,'Content-Range':f'bytes 0-{split-1}/{len(body)}'},binary=body[:split]);assert status==202 and partial['offset']==split
+                assert connection_control(0,'begin',new_node['node'])['ok']
+                gateway.wait('stable1','DOWN')
+                assert connection_control(0,'handoff',new_node['node'])['ok']
+                # Existing and *new* normal operations on the authenticated
+                # old connection continue while the old worker drains.
+                check('old connection cannot seal while native terminal/file active',not connection_control(0,'finish',new_node['node'])['ok'] and exact_route(busy_id)==busy_route)
+                status,rest,_=request(upload_path,headers={**transfer_auth,'Content-Range':f'bytes {split}-{len(body)-1}/{len(body)}'},binary=body[split:]);assert status in (200,202),rest
+                row=wait_transfer(active['transfer_id'],'completed')
+                check('active file transfer survives connection drain byte-exact',row['sha256']==hashlib.sha256(body).hexdigest() and (busy_root/'handoff-file.bin').read_bytes()==body and exact_route(busy_id)==busy_route)
+                read=complete(owner,rpc(owner,'get_file_info',{'deviceId':busy_id,'path':str(busy_root/'handoff-file.bin')}))
+                check('new call still accepted on exact draining old connection',not read.get('isError',False) and exact_route(busy_id)==busy_route)
+                # Let a completed child become idle according to old v1, then
+                # prove retained output is still accessible and v2 refuses
+                # clearing it. No fixture retention timeout is shortened.
+                deadline=time.monotonic()+35
+                while not finished_file.exists() and time.monotonic()<deadline:time.sleep(.1)
+                assert finished_file.read_text()==fresh_marker
+                deadline=time.monotonic()+40
+                while time.monotonic()<deadline:
+                    rows=connection_status()
+                    if rows[1]['standby_promoted']>new_node['standby_promoted'] and rows[0]['handoff_busy']>old_node['handoff_busy']:break
+                    time.sleep(.15)
+                idle_new=exact_route(idle_id);rows=connection_status()
+                check('idle Agent preconnected and promoted same WSS on live distinct worker with higher fence',
+                      rows[1]['standby_prepared']>new_node['standby_prepared'] and rows[1]['standby_promoted']>new_node['standby_promoted']
+                      and idle_new.split('|')[0]==new_node['node'] and int(idle_new.split('|')[2])>int(idle_route.split('|')[2])
+                      and idle_proc.poll() is None and (idle_prefix/'os-user-pair.json').read_bytes()==idle_before)
+                check('old completed-but-unread terminal blocks migration without destroying output',rows[0]['handoff_busy']>old_node['handoff_busy'] and exact_route(busy_id)==busy_route and busy_proc.poll() is None)
+                output=complete(sibling,rpc(sibling,'read_process_output',{'deviceId':busy_id,'pid':terminal_pid,'timeout_ms':1000}))
+                check('retained terminal output and exact native side effect survive connection drain',fresh_marker in json.dumps(output) and finished_file.read_text()==fresh_marker and exact_route(busy_id)==busy_route)
+                # Gracefully abort rather than force a live/retained resource
+                # cleanup. The migrated idle Agent stays on the new owner.
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline:
+                    cancelled=connection_control(0,'cancel',new_node['node'])
+                    if cancelled['ok']:break
+                    time.sleep(.1)
+                check('operator safely aborts blocked connection replacement',cancelled['ok'] and cancelled['ready'] and exact_route(busy_id)==busy_route and exact_route(idle_id)==idle_new)
+                gateway.wait('stable1','UP')
+                # Revoke only this disposable test device, explicitly after
+                # checking its retained output. Now the original worker can
+                # be independently replaced without touching the other WSS.
+                st,_,_=request('/device/revoke',obj={'device_id':busy_id},headers=headers);assert st==200
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline and connection_status()[0]['connections']!=0:time.sleep(.1)
+                assert connection_status()[0]['connections']==0
+                assert connection_control(0,'begin',new_node['node'])['ok']
+                gateway.wait('stable1','DOWN')
+                deadline=time.monotonic()+150
+                while time.monotonic()<deadline:
+                    sealed=connection_control(0,'finish',new_node['node'])
+                    if sealed['ok']:break
+                    assert exact_route(idle_id)==idle_new and idle_proc.poll() is None
+                    time.sleep(.5)
+                assert sealed['ok'] and sealed['phase']=='sealed' and sealed['ingress_quiescent'],sealed
+                fresh=replace_connection(0,old_node['node'])
+                check('fresh connection worker starts after safe seal while migrated Agent stays unchanged',fresh['node']!=old_node['node'] and fresh['ready'] and exact_route(idle_id)==idle_new and idle_proc.poll() is None)
+                final=idle_root/'native-final';final.write_text(fresh_marker)
+                read=complete(owner,rpc(owner,'read_file',{'deviceId':idle_id,'path':str(final)}))
+                check('surviving peer still executes exact native operation after connection-node replacement',fresh_marker in json.dumps(read) and exact_route(idle_id)==idle_new)
+                st,_,_=request('/device/revoke',obj={'device_id':idle_id},headers=headers);assert st==200
         finally:
             for conn in call_connections:conn.close()
             for p in reversed(processes):

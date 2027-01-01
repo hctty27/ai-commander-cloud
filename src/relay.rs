@@ -147,6 +147,9 @@ pub struct Relay {
     result_cache: Arc<ResultCache>,
     runtime_families: Arc<runtime_family::Registry>,
     cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
+    service_role: crate::connection_plane::ServiceRole,
+    standby_prepared: Arc<std::sync::atomic::AtomicU64>,
+    standby_promoted: Arc<std::sync::atomic::AtomicU64>,
     shared_results: Arc<shared_runtime::results::Registry>,
 }
 struct CallResources {
@@ -368,6 +371,7 @@ struct Connection {
     cluster_route: Option<crate::storage::ClusterRoute>,
     cluster_parent: Option<Arc<crate::storage::ClusterGuard>>,
     handoff_pending: bool,
+    standby_handoff: bool,
     handoff_busy: u64,
     runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
@@ -623,6 +627,9 @@ impl Relay {
             result_cache: Arc::new(ResultCache::default()),
             runtime_families: Arc::new(runtime_family::Registry::default()),
             cluster: None,
+            service_role: crate::connection_plane::ServiceRole::Unified,
+            standby_prepared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            standby_promoted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             shared_results: Arc::new(shared_runtime::results::Registry::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
@@ -675,6 +682,15 @@ impl Relay {
         self.runtime_families.retained_live()
     }
 
+    pub(crate) fn standby_handoff_activity(&self) -> (u64, u64) {
+        (
+            self.standby_prepared
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.standby_promoted
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn cluster_handoff_activity(&self) -> (usize, u64) {
         let i = self.inner.lock().unwrap();
         let connections = i.devices.values().filter_map(|d| d.conn.as_ref());
@@ -702,6 +718,10 @@ impl Relay {
     // Runtime injection is kept internal until shared startup, authenticated
     // cross-node routing, and all rolling-update release gates are complete.
     #[allow(dead_code)]
+    pub(crate) fn with_service_role(mut self, role: crate::connection_plane::ServiceRole) -> Self {
+        self.service_role = role;
+        self
+    }
     pub(crate) fn with_cluster(
         mut self,
         runtime: Arc<crate::storage::cluster_runtime::Runtime>,
@@ -2716,8 +2736,35 @@ impl Relay {
             let Some(grant) = access.grant.as_ref() else {
                 return fail("cluster call requires authenticated OAuth family");
             };
-            let Ok(Some(route)) = cluster.lookup(account, device).await else {
-                return fail("device not paired, revoked or offline");
+            let route = match cluster.lookup(account, device).await {
+                Ok(Some(route)) => route,
+                Ok(None)
+                    if parent.is_some()
+                        && matches!(
+                            cluster.planned_transition(account, device).await,
+                            Ok(true)
+                        ) =>
+                {
+                    // No work has been sent. Only the durable planned drain
+                    // permits a bounded wait; ordinary offline fails promptly.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                    loop {
+                        if tokio::time::Instant::now() >= deadline {
+                            return fail("planned device handoff not ready; nothing ran");
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        match cluster.lookup(account, device).await {
+                            Ok(Some(route)) => break route,
+                            Ok(None)
+                                if matches!(
+                                    cluster.planned_transition(account, device).await,
+                                    Ok(true)
+                                ) => {}
+                            _ => return fail("device not paired, revoked or offline"),
+                        }
+                    }
+                }
+                _ => return fail("device not paired, revoked or offline"),
             };
             if route.node == cluster.node() {
                 return self
@@ -3492,7 +3539,9 @@ impl Relay {
                     {
                         (guard, false)
                     } else {
-                        if !c.family_runtime || !drain_continuation_tool(&tool, &job.args) {
+                        if !c.family_runtime
+                            || (!c.standby_handoff && !drain_continuation_tool(&tool, &job.args))
+                        {
                             return Err(fail("cluster node draining or unavailable; nothing ran"));
                         }
                         let Some(guard) = c.cluster_parent.as_ref().and_then(|parent| {
@@ -3500,7 +3549,7 @@ impl Relay {
                         }) else {
                             return Err(fail("existing device session unavailable; nothing ran"));
                         };
-                        (guard, true)
+                        (guard, !c.standby_handoff)
                     };
                     (Some(guard), Some((route, grant.clone())), continuation)
                 } else {
@@ -6092,6 +6141,8 @@ async fn full_runtime_handshake(
     memory_metadata: bool,
     family_runtime: bool,
     idle_handoff: bool,
+    standby_handoff: bool,
+    standby_source: Option<Uuid>,
     share_runtime: bool,
     owner_managed: Option<AccountId>,
     mut socket: WebSocket,
@@ -6123,6 +6174,34 @@ async fn full_runtime_handshake(
         device: id,
         generation,
     };
+    if let Some(source_generation) = standby_source {
+        use ai_commander_protocol::idle_handoff::StandbyFrame;
+        let (Some(cluster), Scope::Tenant(account)) = (&s.cluster, scope) else {
+            return;
+        };
+        if !matches!(
+            cluster
+                .standby_eligible(account, id, source_generation)
+                .await,
+            Ok(true)
+        ) {
+            send_agent_close(&mut socket, 1013, "standby source no longer eligible").await;
+            return;
+        }
+        let frame = StandbyFrame::Ready {
+            source_generation,
+            target_node: cluster.node(),
+        };
+        let encoded = serde_json::to_string(&frame).expect("typed standby frame");
+        if !matches!(
+            tokio::time::timeout_at(deadline, socket.send(Message::Text(encoded.into()))).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        s.standby_prepared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(hello @ FullRuntimeFrame::Hello { .. }) =
         runtime_frame_recv(&mut socket, deadline).await
     else {
@@ -6292,7 +6371,26 @@ async fn full_runtime_handshake(
             send_agent_close(&mut socket, 1013, "cluster requires a tenant device").await;
             return;
         };
-        match cluster.claim_device(account, id, generation).await {
+        let claimed = if standby_source.is_some() {
+            // Old owner releases the exact fenced route after its IdleClosed
+            // proof. The standby may wait briefly but never overwrite it.
+            loop {
+                match cluster
+                    .claim_device_from_standby(account, id, generation, standby_source)
+                    .await
+                {
+                    Ok(None)
+                        if tokio::time::Instant::now() + Duration::from_millis(100) < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    result => break result,
+                }
+            }
+        } else {
+            cluster.claim_device(account, id, generation).await
+        };
+        match claimed {
             Ok(Some(lease)) => Some(lease),
             _ => {
                 // This is a transient route/drain refusal, not revoked pairing.
@@ -6354,6 +6452,7 @@ async fn full_runtime_handshake(
                 .as_ref()
                 .and_then(|lease| lease.continuation_parent()),
             handoff_pending: false,
+            standby_handoff,
             handoff_busy: 0,
             runtime: Some(stamp.clone()),
             release_version,
@@ -6396,6 +6495,10 @@ async fn full_runtime_handshake(
         disconnect(&s, id, scope, generation);
         send_agent_close(&mut socket, 1013, "device route publication unavailable").await;
         return;
+    }
+    if standby_source.is_some() {
+        s.standby_promoted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     drop(slot);
     web_update::publish_cluster(&s, &stamp).await;
@@ -6539,6 +6642,41 @@ async fn agent(
         let family_runtime = s.tenant && runtime_family::negotiated(&h);
         let memory_metadata = family_runtime && device_memory_http::metadata_negotiated(&h);
         let idle_handoff = s.cluster.is_some() && family_runtime && exact_idle_handoff(&h);
+        use ai_commander_protocol::idle_handoff::{
+            STANDBY_HANDOFF_HEADER, STANDBY_HANDOFF_VERSION, STANDBY_SOURCE_HEADER,
+        };
+        let mut requested = h.get_all(STANDBY_HANDOFF_HEADER).iter();
+        let standby_capability = idle_handoff
+            && s.service_role == crate::connection_plane::ServiceRole::Connection
+            && requested.next().and_then(|v| v.to_str().ok()) == Some(STANDBY_HANDOFF_VERSION)
+            && requested.next().is_none();
+        let mut sources = h.get_all(STANDBY_SOURCE_HEADER).iter();
+        let standby_source = match sources.next() {
+            None => None,
+            Some(value) => {
+                let Some(source) = value
+                    .to_str()
+                    .ok()
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                    .filter(|id| !id.is_nil())
+                else {
+                    return status(StatusCode::BAD_REQUEST, "invalid standby generation");
+                };
+                let (Some(cluster), Scope::Tenant(account)) = (&s.cluster, bound_scope) else {
+                    return status(StatusCode::SERVICE_UNAVAILABLE, "standby requires cluster");
+                };
+                if sources.next().is_some()
+                    || !standby_capability
+                    || !matches!(
+                        cluster.standby_eligible(account, id, source).await,
+                        Ok(true)
+                    )
+                {
+                    return status(StatusCode::CONFLICT, "standby source unavailable");
+                }
+                Some(source)
+            }
+        };
         let share_runtime =
             shared_runtime::relay_enabled(&s) && family_runtime && shared_runtime::negotiated(&h);
         let owner_managed = match bound_scope {
@@ -6583,6 +6721,8 @@ async fn agent(
                     memory_metadata,
                     family_runtime,
                     idle_handoff,
+                    standby_capability,
+                    standby_source,
                     share_runtime,
                     owner_managed,
                     socket,
@@ -6604,6 +6744,12 @@ async fn agent(
                 axum::http::HeaderValue::from_static(
                     ai_commander_protocol::idle_handoff::IDLE_HANDOFF_VERSION,
                 ),
+            );
+        }
+        if standby_capability {
+            response.headers_mut().insert(
+                STANDBY_HANDOFF_HEADER,
+                axum::http::HeaderValue::from_static(STANDBY_HANDOFF_VERSION),
             );
         }
         if share_runtime {
@@ -6754,6 +6900,7 @@ async fn agent_conn(
                         cluster_route: None,
                         cluster_parent: None,
                         handoff_pending: false,
+                        standby_handoff: false,
                         handoff_busy: 0,
                         runtime: None,
                         release_version,
@@ -6956,7 +7103,7 @@ async fn full_runtime_conn(
                             if s.with_current_runtime(&stamp, |i| {
                                 if i.calls.values().any(|call| call.device == id && call.scope == scope && !call.terminal()) { return None; }
                                 let conn = i.devices.get_mut(&id)?.conn.as_mut()?;
-                                if conn.handoff_pending || !shared_rx.is_empty() || s.shared_results.has_generation(id,generation) { return None; }
+                                if conn.handoff_pending || !shared_rx.is_empty() || s.shared_results.has_generation(id,generation) || cluster.snapshot().active[1..4].iter().any(|n| *n != 0) { return None; }
                                 conn.handoff_pending = true;
                                 Some(())
                             }).is_none() { continue; }
@@ -9616,6 +9763,7 @@ mod dormant_client_binding_tests {
                         cluster_route: None,
                         cluster_parent: None,
                         handoff_pending: false,
+                        standby_handoff: false,
                         handoff_busy: 0,
                         runtime: Some(runtime.clone()),
                         release_version: None,
@@ -9833,6 +9981,7 @@ mod stale_wire_pending_tests {
                             cluster_route: None,
                             cluster_parent: None,
                             handoff_pending: false,
+                            standby_handoff: false,
                             handoff_busy: 0,
                             runtime: None,
                             release_version: None,

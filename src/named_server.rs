@@ -608,7 +608,11 @@ impl NamedServer {
             (issuer, oauth, relay)
         };
         let (router, mut forwarders, control_relay) = issuer
-            .combined_named_router(relay, oauth, self.fixture)
+            .combined_named_router(
+                relay.with_service_role(self.service_role),
+                oauth,
+                self.fixture,
+            )
             .await?;
         let ingress = self
             .cluster_control

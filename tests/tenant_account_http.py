@@ -654,10 +654,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                             session_status,session_body,_=public_req('/admin/session',headers={'Cookie':session_cookie})
                             return session_status==200 and session_body['authenticated']
                         return finish
+                    def connection_control(index,op,target=None):return control(control_paths[index],op,target)
+                    def replace_connection(index,expected):
+                        assert control(control_paths[index],'status')['node']==expected and control(control_paths[index],'status')['phase']=='sealed'
+                        stop(connections[index])
+                        next_socket=td/f'new-connection-{index}.sock'
+                        new=launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(next_socket)},f'127.0.0.1:{connection_ports[index]}')
+                        connections[index]=new;control_paths[index]=next_socket
+                        gateway.admin_state(f'stable{index+1}','ready')
+                        return control(next_socket,'status')
                     exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,email,
                              lambda op,target=None:control(a_socket,op,target),
                              lambda op,target=None:control(b_socket,op,target),
-                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login,mixed_unified_probe)
+                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login,mixed_unified_probe,connection_control,replace_connection,renew_cluster_tokens)
                 finally:
                     if gateway:gateway.close()
                     for new in new_business:

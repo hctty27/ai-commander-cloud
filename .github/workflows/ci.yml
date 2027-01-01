@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # One exact native source pin for the debug and release profiles.
-  NATIVE_FIXTURE_REV: 85f6bb411f1bbf0ec5d25889b29b08257b10bdca
+  NATIVE_FIXTURE_REV: e3384348651522326256d72a2939c40ee41e205f
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -150,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane
-          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+          AIC_TEST_STANDBY_HANDOFF=1 AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable

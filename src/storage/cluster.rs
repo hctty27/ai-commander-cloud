@@ -351,6 +351,61 @@ impl Registry {
         device: Uuid,
         generation: Uuid,
     ) -> Result<Option<Route>> {
+        self.claim_pending_from_standby(account, device, generation, None)
+    }
+
+    // Preflight is read-only: no route claim, generation change or execution
+    // permission. The target must be distinct and both nodes still live.
+    pub(crate) fn standby_eligible(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        source_generation: Uuid,
+    ) -> Result<bool> {
+        let target = self.node.to_string();
+        let row=self.client.query_one(
+            "SELECT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+             JOIN aic_cluster.nodes n ON n.id=p.source_node
+             JOIN aic_cluster.nodes t ON t.id=$4
+             JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+             JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                 AND r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+             WHERE p.account_id=$1 AND p.device_id=$2 AND p.generation=$3 AND p.source_node<>$4
+               AND d.revoked=0 AND r.ready AND r.expires_at>clock_timestamp()
+               AND n.phase='draining' AND n.expires_at>clock_timestamp()
+               AND t.phase='ready' AND t.expires_at>clock_timestamp())",
+            &[&account.db(),&device.to_string(),&source_generation.to_string(),&target],
+        ).map_err(|e|redact_error(e.into()))?;
+        Ok(row.get(0))
+    }
+
+    // Distinguish a known planned transition from an ordinary offline or
+    // revoked device; bounded ingress waiting never dispatches/replays work.
+    pub(crate) fn planned_transition(&mut self, account: AccountId, device: Uuid) -> Result<bool> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+             JOIN aic_cluster.nodes n ON n.id=p.source_node
+             JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+             WHERE p.account_id=$1 AND p.device_id=$2 AND d.revoked=0
+               AND n.phase='draining' AND n.expires_at>clock_timestamp())",
+                &[&account.db(), &device.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        Ok(row.get(0))
+    }
+
+    // Promotion remains fenced by the normal expiry-only route CAS. An old
+    // generation is never overwritten while live. A cancelled/foreign or
+    // superseded preflight may not claim even an otherwise vacant route.
+    pub(crate) fn claim_pending_from_standby(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        generation: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<Option<Route>> {
         ensure!(
             !device.is_nil() && !generation.is_nil(),
             "invalid route identity"
@@ -365,6 +420,21 @@ impl Registry {
             .map_err(|e| redact_error(e.into()))?;
         if !node_current(&mut tx, &node, true)? || !device_current(&mut tx, &account, &device)? {
             return Ok(None);
+        }
+        if let Some(source) = source {
+            let eligible=tx.query_opt(
+                "SELECT r.fence FROM aic_cluster.drain_devices p
+                 JOIN aic_cluster.nodes n ON n.id=p.source_node
+                 JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                    AND r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+                 WHERE p.account_id=$1 AND p.device_id=$2 AND p.generation=$3 AND p.source_node<>$4
+                   AND n.phase='draining' AND n.expires_at>clock_timestamp()
+                   AND r.expires_at<=clock_timestamp() FOR UPDATE OF r,n",
+                &[&account,&device,&source.to_string(),&node],
+            ).map_err(|e|redact_error(e.into()))?;
+            if eligible.is_none() {
+                return Ok(None);
+            }
         }
         let row = tx.query_opt(
             "INSERT INTO aic_cluster.device_routes AS r(device_id,account_id,node_id,generation,fence,expires_at)
