@@ -9,6 +9,7 @@ defineProps<{ d: Device }>()
       class="os-icon"
       :class="d.platform"
       :role="d.platform === 'unknown' ? undefined : 'img'"
+      :title="d.platform === 'linux' ? 'Linux' : d.platform === 'windows' ? 'Windows' : undefined"
       :aria-label="
         d.platform === 'linux' ? 'Linux' : d.platform === 'windows' ? 'Windows' : undefined
       "
@@ -16,9 +17,10 @@ defineProps<{ d: Device }>()
       <Icon :name="d.platform === 'unknown' ? 'devices' : d.platform" :size="23" />
     </div>
     <div class="identity-text">
-      <strong class="row-name">{{ d.name }}</strong><small v-if="d.platform !== 'unknown'">{{
-        d.platform === 'linux' ? 'Linux' : d.platform === 'windows' ? 'Windows' : ''
-      }}</small>
+      <strong class="row-name" :title="d.name">{{ d.name }}</strong><small
+        v-if="d.platform !== 'unknown'"
+        >{{ d.platform === 'linux' ? 'Linux' : d.platform === 'windows' ? 'Windows' : '' }}</small
+      >
     </div>
   </div>
 </template>

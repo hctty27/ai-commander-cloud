@@ -5,8 +5,7 @@ import {
   DropdownMenuPortal,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuItemIndicator
+  DropdownMenuRadioItem
 } from 'reka-ui'
 import Icon from './Icon.vue'
 import { computed } from 'vue'
@@ -94,11 +93,6 @@ function choose(value: string) {
             <Icon v-if="icon" :name="icon" :size="15" class="select-option-icon" />
             <span class="locale-option-label">{{ o.label }}</span>
             <span v-if="o.meta" class="badge select-option-meta">{{ o.meta }}</span>
-            <span class="locale-check-slot" aria-hidden="true">
-              <DropdownMenuItemIndicator class="locale-check"
-                ><Icon name="check" :size="14"
-              /></DropdownMenuItemIndicator>
-            </span>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>

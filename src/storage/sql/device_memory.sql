@@ -34,3 +34,27 @@ CREATE TABLE IF NOT EXISTS device_memory_entries(
 );
 CREATE INDEX IF NOT EXISTS device_memory_entries_recent ON device_memory_entries(account_id,device_id,updated DESC,id);
 CREATE INDEX IF NOT EXISTS device_memory_probe_due ON device_memory_entries(device_id,probe_due) WHERE probe_path IS NOT NULL;
+
+-- Stateless MCP delivery receipts: no note content or raw paths.
+CREATE TABLE IF NOT EXISTS device_memory_context_windows(
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    family_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    expires BIGINT NOT NULL,
+    PRIMARY KEY(account_id,family_id,device_id)
+);
+CREATE INDEX IF NOT EXISTS device_memory_context_expiry ON device_memory_context_windows(expires);
+CREATE TABLE IF NOT EXISTS device_memory_auto_windows(
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    device_id TEXT NOT NULL,
+    expires BIGINT NOT NULL,
+    PRIMARY KEY(account_id,device_id)
+);
+CREATE INDEX IF NOT EXISTS device_memory_auto_expiry ON device_memory_auto_windows(expires);
+-- Bounded digest receipts prevent deleted automatic facts from resurrecting.
+CREATE TABLE IF NOT EXISTS device_memory_auto_facts(
+    account_id TEXT NOT NULL REFERENCES local_accounts(id),
+    device_id TEXT NOT NULL,
+    path_digest TEXT NOT NULL,
+    PRIMARY KEY(account_id,device_id,path_digest)
+);

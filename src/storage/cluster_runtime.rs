@@ -801,12 +801,46 @@ impl Runtime {
         device: Uuid,
         generation: Uuid,
     ) -> Result<Option<DeviceLease>> {
+        self.claim_device_from_standby(account, device, generation, None)
+            .await
+    }
+
+    pub(crate) async fn standby_eligible(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        source: Uuid,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.standby_eligible(account, device, source))
+            .await
+    }
+
+    pub(crate) async fn planned_transition(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+    ) -> Result<bool> {
+        self.controller
+            .actor()
+            .call(move |r| r.planned_transition(account, device))
+            .await
+    }
+
+    pub(crate) async fn claim_device_from_standby(
+        &self,
+        account: crate::account_auth::AccountId,
+        device: Uuid,
+        generation: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<Option<DeviceLease>> {
         let Some(guard) = self.admit(Work::Connection) else {
             return Ok(None);
         };
         let registry = self.controller.actor();
         let Some(route) = registry
-            .call(move |r| r.claim_pending(account, device, generation))
+            .call(move |r| r.claim_pending_from_standby(account, device, generation, source))
             .await?
         else {
             return Ok(None);
@@ -1234,6 +1268,17 @@ mod tests {
         assert!(a.admit(Work::Call).is_none());
         assert!(!a.finish_drain(b.node()).await?);
         let old = lease.route();
+        assert!(b.standby_eligible(account, device, old.generation).await?);
+        assert!(!a.standby_eligible(account, device, old.generation).await?);
+        assert!(!b.standby_eligible(account, device, Uuid::new_v4()).await?);
+        assert!(b.planned_transition(account, device).await?);
+        assert!(
+            b.claim_device_from_standby(account, device, Uuid::new_v4(), Some(old.generation))
+                .await?
+                .is_none(),
+            "standby cannot replace a still-live route"
+        );
+        assert_eq!(b.lookup(account, device).await?, Some(old));
         lease.release().await?;
         // A terminal status remains on the exact transfer coordinator even
         // after the actual device route is retired.
@@ -1257,8 +1302,15 @@ mod tests {
         // Releasing the old route is not a proof of peer readiness.
         assert_eq!(a.pending_handoffs().await?, 1);
         assert!(!a.finish_drain(b.node()).await?);
+        assert!(!b.standby_eligible(account, device, old.generation).await?);
+        assert!(
+            b.claim_device_from_standby(account, device, Uuid::new_v4(), Some(Uuid::new_v4()))
+                .await?
+                .is_none(),
+            "stale standby cannot claim released route"
+        );
         let next = b
-            .claim_device(account, device, Uuid::new_v4())
+            .claim_device_from_standby(account, device, Uuid::new_v4(), Some(old.generation))
             .await?
             .unwrap();
         assert!(next.route().fence > old.fence);
@@ -1529,5 +1581,59 @@ impl Runtime {
             return Ok(super::web_update_wire::Outcome::Busy);
         };
         self.broker.forward_web_update(r).await
+    }
+}
+
+impl Runtime {
+    pub(crate) fn decode_disconnect(
+        &self,
+        m: async_nats::Message,
+    ) -> Option<super::broker::InboundDisconnect> {
+        self.broker.decode_disconnect(m)
+    }
+    pub(crate) async fn answer_disconnect(
+        &self,
+        r: super::broker::InboundDisconnect,
+        o: super::device_control_wire::DisconnectOutcome,
+    ) -> Result<()> {
+        self.broker.answer_disconnect(r, o).await
+    }
+    pub(crate) async fn forward_disconnect(
+        &self,
+        r: &super::device_control_wire::DisconnectRequest,
+        parent: &Guard,
+    ) -> Result<super::device_control_wire::DisconnectOutcome> {
+        let Some(_guard) = self
+            .admit(Work::Session)
+            .or_else(|| self.continue_connected(parent, Work::Session))
+        else {
+            return Ok(super::device_control_wire::DisconnectOutcome::Busy);
+        };
+        self.broker.forward_disconnect(r).await
+    }
+}
+
+impl Runtime {
+    pub(crate) fn decode_shared_probe(
+        &self,
+        m: async_nats::Message,
+    ) -> Option<super::broker::InboundSharedProbe> {
+        self.broker.decode_shared_probe(m)
+    }
+    pub(crate) async fn answer_shared_probe(
+        &self,
+        r: super::broker::InboundSharedProbe,
+        confirmed: bool,
+    ) -> Result<()> {
+        self.broker.answer_shared_probe(r, confirmed).await
+    }
+    pub(crate) async fn forward_shared_probe(
+        &self,
+        r: &super::device_control_wire::SharedProbeRequest,
+    ) -> Result<bool> {
+        let Some(_guard) = self.admit(Work::Session) else {
+            return Ok(false);
+        };
+        self.broker.forward_shared_probe(r).await
     }
 }

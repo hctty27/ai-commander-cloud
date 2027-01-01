@@ -521,7 +521,8 @@ fn scoped_endpoint(
     }
     let c = device.conn.as_ref()?;
     let stamp = c.runtime.as_ref()?.clone();
-    if c.scope != access.scope
+    if c.handoff_pending
+        || c.scope != access.scope
         || c.generation != stamp.session_generation()
         || device.binding.as_ref()?.access_grant().as_ref() != Some(stamp.access_grant())
     {
@@ -551,7 +552,8 @@ fn shared_endpoint(
     let c = d.conn.as_ref()?;
     let stamp = c.runtime.as_ref()?.clone();
     let (_, shared) = shared_runtime::exact_device(i, access.owner, &stamp)?;
-    if !c.transfer_shared
+    if c.handoff_pending
+        || !c.transfer_shared
         || !c.transfer_extended
         || !access
             .consent
@@ -1250,6 +1252,22 @@ impl Relay {
         let cluster_work = if let Some(cluster) = self.cluster.as_ref() {
             let guard = cluster
                 .admit(crate::storage::ClusterWork::Transfer)
+                .or_else(|| {
+                    let inner = self.inner.lock().ok()?;
+                    let mut parent = None;
+                    for ep in &endpoints {
+                        let conn = inner.devices.get(&ep.stamp.device_id())?.conn.as_ref()?;
+                        if !conn.standby_handoff
+                            || conn.handoff_pending
+                            || conn.runtime.as_ref() != Some(&ep.stamp)
+                            || conn.cluster_route != ep.cluster_route
+                        {
+                            return None;
+                        }
+                        parent = Some(conn.cluster_parent.as_ref()?);
+                    }
+                    cluster.continue_connected(parent?, crate::storage::ClusterWork::Transfer)
+                })
                 .context("cluster draining; new transfer not admitted")?;
             let primary = endpoints.first().context("missing transfer endpoint")?;
             let route = primary

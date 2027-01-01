@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # One exact native source pin for the debug and release profiles.
-  NATIVE_FIXTURE_REV: 85f6bb411f1bbf0ec5d25889b29b08257b10bdca
+  NATIVE_FIXTURE_REV: 6689469fec429c49f831b8c6f570875397849722
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -131,6 +131,39 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
           cargo test --locked --lib abuse::tests::postgres_two_connections_exact_account_burst -- --ignored --exact --nocapture
+      - name: Split connection plane — one connection worker across business replacement
+        id: split_single
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_plane_single
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_CONNECTION_PLANE_NODES: "1"
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane_single
+          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+      - name: Split connection plane — two native devices across business replacement
+        id: split_two
+        if: success() || (failure() && steps.split_single.outcome == 'failure')
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_plane
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane
+          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+      - name: Independent two-worker standby — native continuation, real expiry and replacements
+        if: success() || (failure() && steps.split_two.outcome == 'failure')
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_handoff
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_CONNECTION_PLANE_NODES: "2"
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_handoff
+          AIC_TEST_STANDBY_ONLY=1 AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable
@@ -280,6 +313,15 @@ jobs:
         env:
           AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
         run: AIC_FILE_TRANSFER_AGENT="$PWD/target/release/agent" bash .github/scripts/test_cluster_broker.sh --release-native-fixture
+      - name: Published signed Linux v0.6.0 — unified-to-split then split-to-split native compatibility
+        env:
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_legacy_plane
+          AIC_TEST_CONNECTION_PLANE_NODES: "2"
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_legacy_plane
+          python3 .github/scripts/stage_test_agent.py v0.6.0 target/debug/signed-legacy-split-agent
+          AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/signed-legacy-split-agent" AIC_TEST_LEGACY_SPLIT_ONLY=1 AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Release-profile actual isolated Linux UID0 shared native WSS
         run: AIC_TEST_SHARED_SPACE=1 AIC_TEST_ROOT_SHARED=1 python3 tests/tenant_account_http.py
       - name: Release-profile old Agent without shared capability (actual denial)

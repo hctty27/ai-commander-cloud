@@ -553,3 +553,146 @@ impl Broker {
         Ok(())
     }
 }
+
+pub(crate) struct InboundDisconnect {
+    reply: async_nats::Subject,
+    pub(crate) request: super::device_control_wire::DisconnectRequest,
+}
+impl Broker {
+    pub(crate) async fn forward_disconnect(
+        &self,
+        r: &super::device_control_wire::DisconnectRequest,
+    ) -> Result<super::device_control_wire::DisconnectOutcome> {
+        use super::device_control_wire::{DisconnectReply, MAX_WIRE};
+        ensure!(
+            self.connected() && r.from == self.node,
+            "disconnect forwarding unavailable"
+        );
+        r.validate(r.route.node)?;
+        let body =
+            serde_json::to_vec(r).map_err(|_| anyhow::anyhow!("invalid disconnect envelope"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid disconnect envelope");
+        let reply = self
+            .client
+            .send_request(
+                forward_subject(r.route.node),
+                async_nats::Request::new()
+                    .payload(body.into())
+                    .timeout(Some(Duration::from_secs(12))),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("disconnect outcome uncertain"))?;
+        ensure!(reply.payload.len() <= MAX_WIRE, "invalid disconnect reply");
+        let reply: DisconnectReply = serde_json::from_slice(&reply.payload)
+            .map_err(|_| anyhow::anyhow!("invalid disconnect reply"))?;
+        reply.validate(r)?;
+        Ok(reply.outcome)
+    }
+    pub(crate) fn decode_disconnect(&self, m: async_nats::Message) -> Option<InboundDisconnect> {
+        use super::device_control_wire::{DisconnectRequest, MAX_WIRE};
+        if m.subject.as_str() != forward_subject(self.node) || m.payload.len() > MAX_WIRE {
+            return None;
+        }
+        let reply = m.reply?;
+        if !reply.as_str().starts_with("_INBOX.") {
+            return None;
+        }
+        let request: DisconnectRequest = serde_json::from_slice(&m.payload).ok()?;
+        request.validate(self.node).ok()?;
+        Some(InboundDisconnect { reply, request })
+    }
+    pub(crate) async fn answer_disconnect(
+        &self,
+        inbound: InboundDisconnect,
+        outcome: super::device_control_wire::DisconnectOutcome,
+    ) -> Result<()> {
+        use super::device_control_wire::{DisconnectReply, MAX_WIRE};
+        let reply = DisconnectReply::new(&inbound.request, outcome);
+        reply.validate(&inbound.request)?;
+        let body =
+            serde_json::to_vec(&reply).map_err(|_| anyhow::anyhow!("invalid disconnect reply"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid disconnect reply");
+        self.client
+            .publish(inbound.reply, body.into())
+            .await
+            .map_err(|_| anyhow::anyhow!("disconnect reply unavailable"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("disconnect reply unavailable"))?;
+        Ok(())
+    }
+}
+
+pub(crate) struct InboundSharedProbe {
+    reply: async_nats::Subject,
+    pub(crate) request: super::device_control_wire::SharedProbeRequest,
+}
+impl Broker {
+    pub(crate) async fn forward_shared_probe(
+        &self,
+        r: &super::device_control_wire::SharedProbeRequest,
+    ) -> Result<bool> {
+        use super::device_control_wire::{MAX_WIRE, SharedProbeReply};
+        ensure!(
+            self.connected() && r.from == self.node,
+            "shared presence forwarding unavailable"
+        );
+        r.validate(r.route.node)?;
+        let body = serde_json::to_vec(r)
+            .map_err(|_| anyhow::anyhow!("invalid shared presence envelope"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid shared presence envelope");
+        let reply = self
+            .client
+            .send_request(
+                forward_subject(r.route.node),
+                async_nats::Request::new()
+                    .payload(body.into())
+                    .timeout(Some(Duration::from_secs(5))),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("shared presence unavailable"))?;
+        ensure!(
+            reply.payload.len() <= MAX_WIRE,
+            "invalid shared presence reply"
+        );
+        let reply: SharedProbeReply = serde_json::from_slice(&reply.payload)
+            .map_err(|_| anyhow::anyhow!("invalid shared presence reply"))?;
+        reply.validate(r)?;
+        Ok(reply.confirmed)
+    }
+    pub(crate) fn decode_shared_probe(&self, m: async_nats::Message) -> Option<InboundSharedProbe> {
+        use super::device_control_wire::{MAX_WIRE, SharedProbeRequest};
+        if m.subject.as_str() != forward_subject(self.node) || m.payload.len() > MAX_WIRE {
+            return None;
+        }
+        let reply = m.reply?;
+        if !reply.as_str().starts_with("_INBOX.") {
+            return None;
+        }
+        let request: SharedProbeRequest = serde_json::from_slice(&m.payload).ok()?;
+        request.validate(self.node).ok()?;
+        Some(InboundSharedProbe { reply, request })
+    }
+    pub(crate) async fn answer_shared_probe(
+        &self,
+        inbound: InboundSharedProbe,
+        confirmed: bool,
+    ) -> Result<()> {
+        use super::device_control_wire::{MAX_WIRE, SharedProbeReply};
+        let reply = SharedProbeReply::new(&inbound.request, confirmed);
+        reply.validate(&inbound.request)?;
+        let body = serde_json::to_vec(&reply)
+            .map_err(|_| anyhow::anyhow!("invalid shared presence reply"))?;
+        ensure!(body.len() <= MAX_WIRE, "invalid shared presence reply");
+        self.client
+            .publish(inbound.reply, body.into())
+            .await
+            .map_err(|_| anyhow::anyhow!("shared presence reply unavailable"))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|_| anyhow::anyhow!("shared presence reply unavailable"))?;
+        Ok(())
+    }
+}

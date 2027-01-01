@@ -16,6 +16,88 @@ const SUMMARY_CHARS: usize = 1600;
 const PREVIEW_CHARS: usize = 160;
 const SEARCH_BUDGET_BYTES: usize = 16 * 1024;
 const PROBE_INTERVAL: i64 = 1800;
+pub(crate) const CONTEXT_WINDOW: i64 = 15 * 60;
+pub(crate) const AUTO_WINDOW: i64 = 60 * 60;
+const AUTO_FACT_LIMIT: i64 = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutoClaim {
+    settings_revision: i64,
+    membership_revision: i64,
+    collection_revision: i64,
+}
+
+fn path_digest(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(path.as_bytes()))
+}
+
+/// Only explicit native directory operations are candidates. Independently
+/// typed metadata must confirm this directory. Omit temp, hidden, system
+/// and credential-like paths; never infer application/project semantics.
+pub(crate) fn auto_directory_path(path: &str) -> bool {
+    if !valid_probe_path(path) || path.len() > 512 || path.contains("//") {
+        return false;
+    }
+    let unix = path.starts_with('/');
+    let parts: Vec<_> = if unix {
+        path.split('/').filter(|p| !p.is_empty()).collect()
+    } else {
+        path[3..]
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    if parts.len() < 2
+        || parts.iter().any(|p| {
+            let lower = p.to_ascii_lowercase();
+            p.starts_with('.')
+                || p.len() > 64
+                || !p
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+                || matches!(
+                    lower.as_str(),
+                    "tmp"
+                        | "temp"
+                        | "run"
+                        | "proc"
+                        | "sys"
+                        | "dev"
+                        | "windows"
+                        | "appdata"
+                        | "downloads"
+                        | "cache"
+                        | "etc"
+                        | "root"
+                        | "system32"
+                        | "programdata"
+                )
+                || [
+                    "secret",
+                    "password",
+                    "credential",
+                    "token",
+                    "private_key",
+                    "private-key",
+                    "ssh",
+                    "keyring",
+                ]
+                .iter()
+                .any(|v| lower.contains(v))
+        })
+    {
+        return false;
+    }
+    if unix && parts[0] == "home" && parts.len() < 3 {
+        return false;
+    }
+    !unix
+        || matches!(
+            parts[0],
+            "home" | "opt" | "srv" | "data" | "workspace" | "var"
+        ) && (parts[0] != "var" || parts[1] == "www")
+}
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct Settings {
@@ -157,6 +239,137 @@ pub(crate) struct Store<'a> {
 impl<'a> Store<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Self {
         Self { conn }
+    }
+
+    /// Claim one short context receipt cluster-wide. None means inactive,
+    /// Some(false) means already delivered. A family is NOT a conversation ID.
+    pub(crate) fn claim_context(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        family: Uuid,
+        now: i64,
+    ) -> Result<Option<bool>> {
+        if !self.settings(account)?.active() {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "DELETE FROM device_memory_context_windows WHERE expires<=?1",
+            [now],
+        )?;
+        Ok(Some(
+            self.conn.execute(
+                "INSERT INTO device_memory_context_windows(account_id,family_id,device_id,expires)
+             VALUES(?1,?2,?3,?4) ON CONFLICT(account_id,family_id,device_id) DO NOTHING",
+                params![
+                    account.db(),
+                    family.to_string(),
+                    device.to_string(),
+                    now + CONTEXT_WINDOW
+                ],
+            )? == 1,
+        ))
+    }
+
+    pub(crate) fn claim_auto(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        path: &str,
+        now: i64,
+    ) -> Result<Option<AutoClaim>> {
+        if !auto_directory_path(path) {
+            return Ok(None);
+        }
+        let settings = self.settings(account)?;
+        if !settings.active() {
+            return Ok(None);
+        }
+        let (active, membership_revision) =
+            crate::membership::memory_state(self.conn, account, now)?;
+        if active == Some(false) {
+            return Ok(None);
+        }
+        let revision = self.revision(account, device)?;
+        if self.auto_seen(account, device, path)? {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "DELETE FROM device_memory_auto_windows WHERE expires<=?1",
+            [now],
+        )?;
+        let claimed=self.conn.execute(
+            "INSERT INTO device_memory_auto_windows(account_id,device_id,expires) VALUES(?1,?2,?3) ON CONFLICT(account_id,device_id) DO NOTHING",
+            params![account.db(),device.to_string(),now+AUTO_WINDOW],
+        )?==1;
+        Ok(claimed.then_some(AutoClaim {
+            settings_revision: settings.revision,
+            membership_revision,
+            collection_revision: revision,
+        }))
+    }
+    fn auto_seen(&self, account: AccountId, device: Uuid, path: &str) -> Result<bool> {
+        let digest = path_digest(path);
+        let seen=self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_memory_entries WHERE account_id=?1 AND device_id=?2 AND probe_path=?3) OR EXISTS(SELECT 1 FROM device_memory_auto_facts WHERE account_id=?1 AND device_id=?2 AND path_digest=?4)",
+            params![account.db(),device.to_string(),path,digest],|r|r.get::<_,bool>(0))?;
+        let count = self.conn.query_row(
+            "SELECT count(*) FROM device_memory_auto_facts WHERE account_id=?1 AND device_id=?2",
+            params![account.db(), device.to_string()],
+            |r| r.get::<_, i64>(0),
+        )?;
+        Ok(seen || count >= AUTO_FACT_LIMIT)
+    }
+    pub(crate) fn auto_current(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        claim: AutoClaim,
+        now: i64,
+    ) -> Result<bool> {
+        let settings = self.settings(account)?;
+        let (active, epoch) = crate::membership::memory_state(self.conn, account, now)?;
+        Ok(settings.active()
+            && settings.revision == claim.settings_revision
+            && active != Some(false)
+            && epoch == claim.membership_revision
+            && self.revision(account, device)? == claim.collection_revision)
+    }
+    /// Create an objectively verified directory fact only. No updating or
+    /// overwriting user-authored entries; revision changes invalidate claims.
+    pub(crate) fn finish_auto(
+        &self,
+        account: AccountId,
+        device: Uuid,
+        path: &str,
+        grant: &crate::oauth_issuer::TransferGrant,
+        space: Option<Uuid>,
+        claim: AutoClaim,
+        metadata: Metadata,
+        now: i64,
+    ) -> Result<bool> {
+        if grant.account != account
+            || !auto_directory_path(path)
+            || metadata.state != "present"
+            || metadata.kind.as_deref() != Some("directory")
+            || !self.auto_current(account, device, claim, now)?
+            || self.auto_seen(account, device, path)?
+        {
+            return Ok(false);
+        }
+        if !self.advance(account, device, claim.collection_revision, now)? {
+            return Ok(false);
+        }
+        let id = Uuid::new_v4();
+        let baseline = serde_json::to_string(&metadata)?;
+        let digest = path_digest(path);
+        ensure!(self.conn.execute("INSERT INTO device_memory_auto_facts(account_id,device_id,path_digest) VALUES(?1,?2,?3)",
+            params![account.db(),device.to_string(),digest])?==1,"automatic memory receipt lost");
+        ensure!(self.conn.execute(
+            "INSERT INTO device_memory_entries(account_id,device_id,id,title,content,probe_json,probe_path,probe_client,probe_family,probe_space,probe_due,check_state,checked,updated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'verified',?12,?12)",
+            params![account.db(),device.to_string(),id.to_string(),"Verified directory (automatic)",format!("Directory exists: {path}. Metadata-only verification; purpose not inferred."),baseline,path,grant.client_id,grant.family.to_string(),space.map(|id|id.to_string()),now+PROBE_INTERVAL,now])?==1,"automatic memory insert lost");
+        Ok(true)
     }
 
     pub(crate) fn settings(&self, account: AccountId) -> Result<Settings> {
@@ -787,6 +1000,142 @@ fn project_staleness(entry: &mut Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_receipts_and_verified_auto_facts_keep_exact_scope() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.enable_foreign_keys()?;
+        db.execute_batch("CREATE TABLE local_accounts(id TEXT PRIMARY KEY)")?;
+        db.execute_batch(SCHEMA)?;
+        db.execute("ATTACH DATABASE ':memory:' AS aic_relay", [])?;
+        db.execute_batch("CREATE TABLE aic_relay.account_membership(account_id TEXT PRIMARY KEY,plan TEXT,expires_at BIGINT,revision BIGINT); CREATE TABLE aic_relay.membership_config(id BIGINT PRIMARY KEY,active BIGINT); INSERT INTO aic_relay.membership_config VALUES(1,1)")?;
+        let a = AccountId::new();
+        let b = AccountId::new();
+        let d = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let family = Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp();
+        for account in [a, b] {
+            db.execute("INSERT INTO local_accounts VALUES(?1)", [account.db()])?;
+            db.execute(
+                "INSERT INTO aic_relay.account_membership VALUES(?1,'pro',9223372036854775807,1)",
+                [account.db()],
+            )?;
+        }
+        let store = Store::new(&db);
+        assert_eq!(store.claim_context(a, d, family, now)?, None);
+        assert!(store.claim_auto(a, d, "/srv/game-a/app", now)?.is_none());
+        store.set_enabled(a, 0, true)?;
+        store.set_enabled(b, 0, true)?;
+        assert_eq!(store.claim_context(a, d, family, now)?, Some(true));
+        assert_eq!(store.claim_context(a, d, family, now)?, Some(false));
+        assert_eq!(store.claim_context(a, other, family, now)?, Some(true));
+        assert_eq!(store.claim_context(a, d, Uuid::new_v4(), now)?, Some(true));
+        assert_eq!(store.claim_context(b, d, family, now)?, Some(true));
+        assert_eq!(
+            store.claim_context(a, d, family, now + CONTEXT_WINDOW)?,
+            Some(true)
+        );
+        let grant = crate::oauth_issuer::TransferGrant {
+            account: a,
+            client_id: "fixture".into(),
+            family,
+        };
+        let path = "/srv/game-a/app";
+        let metadata=Metadata::parse(serde_json::json!({"schema":"memory_metadata_v1","state":"present","kind":"directory","modified":"2026-01-01T00:00:00Z"})).unwrap();
+        let claim = store.claim_auto(a, d, path, now)?.unwrap();
+        assert!(store.claim_auto(a, d, "/srv/game-b/app", now)?.is_none());
+        assert!(store.finish_auto(a, d, path, &grant, None, claim, metadata.clone(), now)?);
+        let view = store.view(a, d, Some(""), 0, false)?.unwrap();
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].check_state, "verified");
+        assert!(view.entries[0].content.contains(path));
+        assert!(
+            store
+                .view(b, d, Some(""), 0, false)?
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(store.claim_auto(a, d, path, now + AUTO_WINDOW)?.is_none());
+        let id = view.entries[0].id;
+        assert_eq!(
+            store.delete(
+                a,
+                d,
+                view.settings.revision,
+                view.revision,
+                Some(id),
+                false,
+                now
+            )?,
+            Change::Updated { revision: 2 }
+        );
+        assert!(store.claim_auto(a, d, path, now + AUTO_WINDOW)?.is_none());
+        let stale = store
+            .claim_auto(a, d, "/srv/game-b/app", now + AUTO_WINDOW)?
+            .unwrap();
+        assert_eq!(
+            store.set_enabled(a, 1, false)?,
+            Change::Updated { revision: 2 }
+        );
+        assert!(!store.finish_auto(
+            a,
+            d,
+            "/srv/game-b/app",
+            &grant,
+            None,
+            stale,
+            metadata.clone(),
+            now
+        )?);
+        assert_eq!(store.claim_context(a, d, Uuid::new_v4(), now)?, None);
+        assert_eq!(
+            store.set_enabled(a, 2, true)?,
+            Change::Updated { revision: 3 }
+        );
+        db.execute(
+            "UPDATE aic_relay.account_membership SET revision=2 WHERE account_id=?1",
+            [a.db()],
+        )?;
+        assert!(!store.finish_auto(a, d, "/srv/game-b/app", &grant, None, stale, metadata, now)?);
+        assert!(
+            store
+                .view(a, d, Some(""), 0, false)?
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let epoch_claim = store
+            .claim_auto(a, d, "/srv/game-c/app", now + 2 * AUTO_WINDOW)?
+            .unwrap();
+        db.execute(
+            "UPDATE aic_relay.account_membership SET revision=3 WHERE account_id=?1",
+            [a.db()],
+        )?;
+        let metadata=Metadata::parse(serde_json::json!({"schema":"memory_metadata_v1","state":"present","kind":"directory","modified":"2026-01-01T00:00:00Z"})).unwrap();
+        assert!(!store.finish_auto(
+            a,
+            d,
+            "/srv/game-c/app",
+            &grant,
+            None,
+            epoch_claim,
+            metadata,
+            now
+        )?);
+        db.execute(
+            "UPDATE aic_relay.account_membership SET expires_at=1,revision=3 WHERE account_id=?1",
+            [a.db()],
+        )?;
+        assert_eq!(store.claim_context(a, d, Uuid::new_v4(), now)?, None);
+        assert!(
+            store
+                .claim_auto(a, d, "/srv/game-d/app", now + 3 * AUTO_WINDOW)?
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn compact_mcp_search_and_exact_read_preserve_private_content() -> Result<()> {
         let db = Connection::open_in_memory()?;

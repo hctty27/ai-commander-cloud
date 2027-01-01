@@ -6,8 +6,7 @@ import {
   DropdownMenuPortal,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuItemIndicator
+  DropdownMenuRadioItem
 } from 'reka-ui'
 type Locale = 'en' | 'zh-CN'
 const props = defineProps<{ locale: Locale }>()
@@ -33,15 +32,9 @@ function choose(value: string) {
         <DropdownMenuRadioGroup :model-value="props.locale" @update:model-value="choose">
           <DropdownMenuRadioItem id="lang-en" class="locale-option" value="en" lang="en">
             English
-            <DropdownMenuItemIndicator class="locale-check" aria-hidden="true"
-              ><Icon name="check" :size="14"
-            /></DropdownMenuItemIndicator>
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem id="lang-zh" class="locale-option" value="zh-CN" lang="zh-CN">
             简体中文
-            <DropdownMenuItemIndicator class="locale-check" aria-hidden="true"
-              ><Icon name="check" :size="14"
-            /></DropdownMenuItemIndicator>
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>

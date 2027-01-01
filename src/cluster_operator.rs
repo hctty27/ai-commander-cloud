@@ -83,6 +83,7 @@ async fn status(
     ingress: &IngressDrain,
     peer: Option<Uuid>,
     ok: bool,
+    role: crate::connection_plane::ServiceRole,
 ) -> Value {
     let state = runtime.snapshot();
     let phase = match state.phase {
@@ -94,13 +95,14 @@ async fn status(
     };
     let (results, transfer_statuses) = relay.cluster_retained_payloads();
     let pending_handoffs = runtime.pending_handoffs().await.ok();
-    // A connection guard may represent a handshake, not a published route.
+    // Distinguish active guards (including handshake) from published routes.
     let routable_connections = runtime.routable_connections().await.ok();
     let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
+    let (standby_prepared, standby_promoted) = relay.standby_handoff_activity();
     let (relay_bytes_in, relay_bytes_out) = crate::abuse::relay_flow();
-    json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,
+    json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,"service_role":role.as_str(),
         "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"routable_connections":routable_connections,"calls":state.active[1],"sessions":state.active[2],
-        "transfers":state.active[3],"flows":state.active[4],"relay_payload_bytes_in":relay_bytes_in,"relay_payload_bytes_out":relay_bytes_out,"ingress_throttled":crate::abuse::ingress_denied(),"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
+        "transfers":state.active[3],"flows":state.active[4],"relay_payload_bytes_in":relay_bytes_in,"relay_payload_bytes_out":relay_bytes_out,"ingress_throttled":crate::abuse::ingress_denied(),"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy,"standby_prepared":standby_prepared,"standby_promoted":standby_promoted})
 }
 
 async fn request(
@@ -110,6 +112,7 @@ async fn request(
     ingress: &IngressDrain,
     peer: &mut Option<Uuid>,
     finished: &mut bool,
+    role: crate::connection_plane::ServiceRole,
 ) -> Result<()> {
     ensure!(
         socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
@@ -132,16 +135,22 @@ async fn request(
                 runtime.snapshot().phase == ClusterPhase::Draining
             } else if peer.is_some() || target.is_nil() || target == runtime.node() {
                 false
-            } else if runtime.begin_drain(target).await.unwrap_or(false) {
-                ingress.begin();
-                *peer = Some(target);
-                true
+            } else if let Some(_gate) = relay.standby_drain_gate() {
+                if runtime.begin_drain(target).await.unwrap_or(false) {
+                    ingress.begin();
+                    *peer = Some(target);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         }
         Command::Handoff { peer: target } => {
-            *peer == Some(target) && runtime.enable_idle_handoff(target).await.unwrap_or(false)
+            role != crate::connection_plane::ServiceRole::Business
+                && *peer == Some(target)
+                && runtime.enable_idle_handoff(target).await.unwrap_or(false)
         }
         Command::Cancel { peer: target } => {
             if *peer != Some(target)
@@ -195,7 +204,7 @@ async fn request(
     } else {
         ok
     };
-    let mut reply = serde_json::to_vec(&status(runtime, relay, ingress, *peer, ok).await)?;
+    let mut reply = serde_json::to_vec(&status(runtime, relay, ingress, *peer, ok, role).await)?;
     reply.push(b'\n');
     tokio::time::timeout(Duration::from_secs(2), socket.write_all(&reply)).await??;
     Ok(())
@@ -206,6 +215,7 @@ pub(crate) fn start(
     relay: Relay,
     runtime: Arc<Runtime>,
     ingress: Arc<IngressDrain>,
+    role: crate::connection_plane::ServiceRole,
 ) -> Result<JoinHandle<()>> {
     ensure!(
         relay.cluster_operator_authority_ready(),
@@ -226,6 +236,7 @@ pub(crate) fn start(
                 &ingress,
                 &mut peer,
                 &mut finished,
+                role,
             )
             .await;
         }

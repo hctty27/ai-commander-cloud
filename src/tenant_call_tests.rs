@@ -88,6 +88,7 @@ fn connect(relay: &Relay, device: Uuid) -> (Uuid, mpsc::Receiver<Dispatch>) {
         cluster_route: None,
         cluster_parent: None,
         handoff_pending: false,
+        standby_handoff: false,
         handoff_busy: 0,
         runtime: None,
         release_version: None,

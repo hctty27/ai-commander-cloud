@@ -43,6 +43,9 @@ mod transfer;
 #[path = "cluster_web_update.rs"]
 pub(crate) mod web_update;
 
+#[path = "cluster_device_control_wire.rs"]
+pub(crate) mod device_control_wire;
+
 #[path = "cluster_web_update_wire.rs"]
 pub(crate) mod web_update_wire;
 
@@ -247,7 +250,14 @@ impl Registry {
             .transaction()
             .map_err(|e| redact_error(e.into()))?;
         let changed = tx.execute(
-            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()",
+            "UPDATE aic_cluster.nodes SET phase='ready' WHERE id=$1 AND phase='draining' AND expires_at>clock_timestamp()
+             AND NOT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+                JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+                WHERE p.source_node=$1 AND d.revoked=0 AND NOT r.ready AND (
+                    (r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+                     AND r.expires_at>clock_timestamp()-INTERVAL '8 seconds')
+                    OR (r.node_id<>p.source_node AND r.fence>p.fence AND r.expires_at>clock_timestamp())))",
             &[&node],
         ).map_err(|e| redact_error(e.into()))?;
         if changed == 1 {
@@ -348,6 +358,61 @@ impl Registry {
         device: Uuid,
         generation: Uuid,
     ) -> Result<Option<Route>> {
+        self.claim_pending_from_standby(account, device, generation, None)
+    }
+
+    // Preflight is read-only: no route claim, generation change or execution
+    // permission. The target must be distinct and both nodes still live.
+    pub(crate) fn standby_eligible(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        source_generation: Uuid,
+    ) -> Result<bool> {
+        let target = self.node.to_string();
+        let row=self.client.query_one(
+            "SELECT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+             JOIN aic_cluster.nodes n ON n.id=p.source_node
+             JOIN aic_cluster.nodes t ON t.id=$4
+             JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+             JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                 AND r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+             WHERE p.account_id=$1 AND p.device_id=$2 AND p.generation=$3 AND p.source_node<>$4
+               AND d.revoked=0 AND r.ready AND r.expires_at>clock_timestamp()
+               AND n.phase='draining' AND n.expires_at>clock_timestamp()
+               AND t.phase='ready' AND t.expires_at>clock_timestamp())",
+            &[&account.db(),&device.to_string(),&source_generation.to_string(),&target],
+        ).map_err(|e|redact_error(e.into()))?;
+        Ok(row.get(0))
+    }
+
+    // Distinguish a known planned transition from an ordinary offline or
+    // revoked device; bounded ingress waiting never dispatches/replays work.
+    pub(crate) fn planned_transition(&mut self, account: AccountId, device: Uuid) -> Result<bool> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM aic_cluster.drain_devices p
+             JOIN aic_cluster.nodes n ON n.id=p.source_node
+             JOIN aic_relay.devices d ON d.id=p.device_id AND d.account_id=p.account_id
+             WHERE p.account_id=$1 AND p.device_id=$2 AND d.revoked=0
+               AND n.phase='draining' AND n.expires_at>clock_timestamp())",
+                &[&account.db(), &device.to_string()],
+            )
+            .map_err(|e| redact_error(e.into()))?;
+        Ok(row.get(0))
+    }
+
+    // Promotion remains fenced by the normal expiry-only route CAS. An old
+    // generation is never overwritten while live. A cancelled/foreign or
+    // superseded preflight may not claim even an otherwise vacant route.
+    pub(crate) fn claim_pending_from_standby(
+        &mut self,
+        account: AccountId,
+        device: Uuid,
+        generation: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<Option<Route>> {
         ensure!(
             !device.is_nil() && !generation.is_nil(),
             "invalid route identity"
@@ -362,6 +427,21 @@ impl Registry {
             .map_err(|e| redact_error(e.into()))?;
         if !node_current(&mut tx, &node, true)? || !device_current(&mut tx, &account, &device)? {
             return Ok(None);
+        }
+        if let Some(source) = source {
+            let eligible=tx.query_opt(
+                "SELECT r.fence FROM aic_cluster.drain_devices p
+                 JOIN aic_cluster.nodes n ON n.id=p.source_node
+                 JOIN aic_cluster.device_routes r ON r.device_id=p.device_id AND r.account_id=p.account_id
+                    AND r.node_id=p.source_node AND r.generation=p.generation AND r.fence=p.fence
+                 WHERE p.account_id=$1 AND p.device_id=$2 AND p.generation=$3 AND p.source_node<>$4
+                   AND n.phase='draining' AND n.expires_at>clock_timestamp()
+                   AND r.expires_at<=clock_timestamp() FOR UPDATE OF r,n",
+                &[&account,&device,&source.to_string(),&node],
+            ).map_err(|e|redact_error(e.into()))?;
+            if eligible.is_none() {
+                return Ok(None);
+            }
         }
         let row = tx.query_opt(
             "INSERT INTO aic_cluster.device_routes AS r(device_id,account_id,node_id,generation,fence,expires_at)
@@ -861,7 +941,7 @@ pub(super) fn exercise_actual_db_calls(
 ) -> Result<()> {
     use crate::{
         calls::{CallOrigin, RecordedCall},
-        db::{ClusterAdmission, ForwardObservation},
+        db::{ClusterAdmission, ClusterCallAdmissionMode, ForwardObservation},
         oauth_db::{SavedToken, TenantSavedToken},
         oauth_issuer::TransferGrant,
         usage::Period,
@@ -915,10 +995,54 @@ pub(super) fn exercise_actual_db_calls(
         observe(call.id, route, "read_file", &refresh.token.hash)?,
         ForwardObservation::Denied
     );
-    assert_eq!(
-        relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false)?,
-        ClusterAdmission::Admitted
+    // Force the real admission route SELECT FOR UPDATE to wait behind a
+    // concurrent heartbeat-style row-version writer. The writer preserves
+    // every route field. A serializable rollback must recheck the complete
+    // admission metadata before the single durable reservation is committed.
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let (admitted, observed_conflict) = std::thread::scope(|scope| {
+        let device_id = device.to_string();
+        let writer = scope.spawn(move || -> Result<bool> {
+            let mut lock = cfg.connect()?;
+            let pid = lock
+                .query_one("SELECT pg_backend_pid()", &[])?
+                .get::<_, i32>(0);
+            let mut observe = cfg.connect()?;
+            let mut tx = lock.transaction()?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE aic_cluster.device_routes SET expires_at=expires_at WHERE device_id=$1",
+                    &[&device_id],
+                )?,
+                1
+            );
+            ready_tx.send(())?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut blocked = false;
+            while std::time::Instant::now() < deadline {
+                blocked = observe.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                       AND query LIKE 'SELECT device_id FROM aic_cluster.device_routes%'
+                       AND $1=ANY(pg_blocking_pids(pid)))",
+                    &[&pid],
+                )?.get(0);
+                if blocked {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            tx.commit()?;
+            Ok(blocked)
+        });
+        ready_rx.recv().expect("concurrent route writer ready");
+        let admitted = relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false);
+        (admitted, writer.join().unwrap())
+    });
+    assert!(
+        observed_conflict?,
+        "actual serializable admission waited on concurrent route writer"
     );
+    assert_eq!(admitted?, ClusterAdmission::Admitted);
     assert_eq!(
         relay.tenant_insert_cluster_call(&grant, &call, route, Some(period), false)?,
         ClusterAdmission::Duplicate
@@ -1014,6 +1138,65 @@ pub(super) fn exercise_actual_db_calls(
         "completed"
     );
     assert!(relay.tenant_call(other, call.id)?.is_none());
+    // Only the negotiated exact live connection can accept a new normal
+    // request while draining. Legacy existing-handle mode stays restricted.
+    assert!(node.begin_drain_with_peer(peer.node())?);
+    let mut standby_call = make_call();
+    standby_call.tool = "get_file_info".into();
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::ReadyOnly
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::ExistingHandle
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            wrong,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Unavailable
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Admitted
+    );
+    assert_eq!(
+        relay.tenant_insert_cluster_call_mode(
+            &grant,
+            &standby_call,
+            route,
+            None,
+            ClusterCallAdmissionMode::NegotiatedStandbyConnection
+        )?,
+        ClusterAdmission::Duplicate
+    );
+    standby_call.status = "completed".into();
+    standby_call.finish_metadata(Some(1));
+    assert!(relay.tenant_save_cluster_call(&grant, &standby_call, route, None)?);
+    assert!(node.cancel_drain()?);
     let mut lost = make_call();
     assert_eq!(
         relay.tenant_insert_cluster_call(&grant, &lost, route, Some(period), false)?,

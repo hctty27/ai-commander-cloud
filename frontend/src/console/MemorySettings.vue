@@ -109,8 +109,8 @@ onMounted(refresh)
           busy
             ? s.t('Saving…', '保存中…')
             : state.enabled && state.entitled
-              ? s.t('On', '开启')
-              : s.t('Off', '关闭')
+              ? s.t('On', '已开启')
+              : s.t('Off', '已关闭')
         }}
       </button>
       <button v-else-if="missing" class="secondary" @click="refresh">

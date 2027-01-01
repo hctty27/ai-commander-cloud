@@ -54,7 +54,25 @@ defineProps<{ s: ConsoleState }>()
           </div>
           <div v-for="d in s.space.devices" :key="d.id" class="device-row space-device-grid">
             <div class="space-resource-identity">
-              <span class="os-icon space-resource-icon" :class="d.platform">
+              <span
+                class="os-icon space-resource-icon"
+                :class="d.platform"
+                :role="d.platform === 'unknown' ? undefined : 'img'"
+                :aria-label="
+                  d.platform === 'linux'
+                    ? 'Linux'
+                    : d.platform === 'windows'
+                      ? 'Windows'
+                      : undefined
+                "
+                :title="
+                  d.platform === 'linux'
+                    ? 'Linux'
+                    : d.platform === 'windows'
+                      ? 'Windows'
+                      : undefined
+                "
+              >
                 <Icon :name="d.platform === 'unknown' ? 'devices' : d.platform" :size="24" />
               </span>
               <div class="space-resource-name">

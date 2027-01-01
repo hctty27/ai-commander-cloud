@@ -1,0 +1,6 @@
+# Local deployment copies must never be checked into source control.
+/shared.env
+/deployment.env
+/certs/
+/compose-split.yml
+/haproxy-split.cfg

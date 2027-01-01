@@ -218,6 +218,14 @@ onUnmounted(() => generation++)
           )
         }}
       </p>
+      <p v-else class="inline-note">
+        {{
+          s.t(
+            'AI memory is on. Automatic observations use verified directory metadata only.',
+            'AI 记忆已开启，自动记录仅限经过验证的目录信息。'
+          )
+        }}
+      </p>
       <h3>{{ s.t('Brief', '简述') }}</h3>
       <pre v-if="view.summary" class="memory-summary">{{ view.summary }}</pre>
       <p v-else class="muted">{{ s.t('No memory yet', '暂无记忆') }}</p>

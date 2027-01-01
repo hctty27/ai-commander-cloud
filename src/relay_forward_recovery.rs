@@ -235,8 +235,28 @@ impl Relay {
             // Explicit local no-send or the exact receiver's negative reply
             // also proves this attempt was not admitted (no admission row).
             if !retried && parent.is_some() && (fenced_absent || not_sent || negative.is_some()) {
-                if let Ok(Some(route)) = cluster.lookup(grant.account, request.device).await
-                    && route != request.route
+                let explicit_handoff = negative.as_ref().is_some_and(|value| {
+                    value == &fail("device idle handoff checking; nothing ran")
+                });
+                let mut candidate = cluster.lookup(grant.account, request.device).await;
+                let planned_handoff = explicit_handoff
+                    && matches!(
+                        cluster
+                            .planned_transition(grant.account, request.device)
+                            .await,
+                        Ok(true)
+                    );
+                if planned_handoff {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                    while !matches!(&candidate,Ok(Some(route)) if *route!=request.route)
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        candidate = cluster.lookup(grant.account, request.device).await;
+                    }
+                }
+                if let Ok(Some(route)) = candidate
+                    && (route != request.route || planned_handoff)
                     && self.exact_forward_principal(access, &request)
                     && self.forward_device(access, request.device).as_ref() == Some(&binding)
                 {

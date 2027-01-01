@@ -117,6 +117,83 @@ def scenario(browser, language, width):
     print('PASS update UI', browser.browser_type.name, language, width, flush=True)
 
 
+def compact_mobile_row(browser, language, width):
+    """Keep the same card and following row at identical positions across
+    every remote update phase, even with long device/group names."""
+    from pathlib import Path
+    import os
+    context=browser.new_context(locale=language, viewport={'width':width,'height':844},has_touch=True,is_mobile=True,reduced_motion='reduce')
+    page=context.new_page()
+    device={'device_name':'Development workstation with a very long name '+('设备' if language=='zh-CN' else 'alias')*12,
+            'id':'abcdef01-2345-4678-9012-345678901234','platform':'linux','status':'online','release_version':'v0.3.0'}
+    other={'device_name':'Second workstation','id':'abcdef02-2345-4678-9012-345678901234','platform':'windows','status':'online','release_version':'v0.3.0'}
+    offer={'id':'abcdabcd-1234-4123-8123-123456789abc','version':'v0.3.1'}
+    group='44444444-0000-4444-8888-000000000001'
+    requests=[]
+    def route(handler):
+        request=handler.request;path=request.url.removeprefix(CANON).split('?')[0]
+        if path=='/':return handler.fulfill(content_type='text/html',body=HTML,headers={'Content-Security-Policy':CSP})
+        if path in ASSETS:
+            mime,asset=ASSETS[path];return handler.fulfill(content_type=mime,body=asset.read_text())
+        assert request.method=='GET'
+        if path=='/admin/session':body={'mode':'oidc','authenticated':True,'csrf':'synthetic','mock':False,'device_groups':True}
+        elif path=='/devices':body=[device,other];requests.append(path)
+        elif path=='/device-groups':body={'groups':[{'id':group,'name':'Long-group-name-'+('研发分组' if language=='zh-CN' else 'verylong')*6}],'memberships':[{'device_id':device['id'],'group_id':group}]}
+        else:return handler.abort()
+        return handler.fulfill(content_type='application/json',body=json.dumps(body))
+    page.route('**/*',route)
+    page.goto(CANON+'/')
+    row=page.locator(f'[data-device="{device["id"]}"]');following=page.locator(f'[data-device="{other["id"]}"]')
+    expect(row).to_be_visible();expect(row.locator('.mobile-row-group')).to_be_visible()
+    expect(row.locator('.os-icon')).to_have_attribute('aria-label','Linux')
+    expect(row.locator('.device-identity small')).not_to_be_visible()
+    def measure(label):
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+        # The name and facts are the two visual lines; the two touch targets
+        # have distinct columns and cannot overlap.
+        name=row.locator('.row-name').bounding_box()
+        facts=row.locator('.mobile-device-facts').bounding_box()
+        menu=row.locator('[data-action=device-menu]').bounding_box()
+        slot=row.locator('.mobile-update-slot').bounding_box()
+        assert name['height']<=22 and facts['height']==22
+        assert facts['y']>=name['y']+name['height']-1
+        assert slot['x']+slot['width']<=menu['x']
+        assert menu['height']>=44 and menu['width']>=44
+        box=row.bounding_box();second=following.bounding_box()
+        size=(round(box['height'],2),round(second['y']-box['y'],2))
+        if os.environ.get('AIC_UPDATE_OUT'):
+            out=Path(os.environ['AIC_UPDATE_OUT']);out.mkdir(parents=True,exist_ok=True)
+            page.screenshot(path=out/f'{width}-{language}-{label}.png',animations='disabled')
+        return size
+    baseline=measure('normal')
+    assert baseline == (72,72.0), (language,width,baseline)
+    for phase in ('available','updating','success','busy','unknown','rejected','unavailable','offline','reconnecting','normal'):
+        device.pop('update',None);device.pop('update_progress',None);device.pop('update_status_available',None);device.pop('reconnecting',None)
+        device['status']='offline' if phase in ('offline','reconnecting') else 'online'
+        if phase=='reconnecting':device['reconnecting']=True
+        if phase in ('available','busy','unknown','rejected'):device['update']=offer
+        if phase in ('updating','success','busy','unknown','rejected'):device['update_progress']={**offer,'phase':phase}
+        if phase=='unavailable':device['update_status_available']=False
+        before=len(requests)
+        page.locator('#reload').click()
+        page.wait_for_function("()=>document.querySelector('#reload').getAttribute('aria-busy')==='false'")
+        assert len(requests)>before
+        if phase=='available':
+            expect(row.locator('.device-update')).to_be_visible()
+            assert row.locator('.device-update').bounding_box()['height']>=44
+            row.locator('.device-update').click();expect(page.locator('dialog[open]')).to_be_visible()
+            page.locator('#device-action-cancel').click()
+        elif phase=='unavailable':expect(row.locator('.update-status-unknown')).to_be_visible()
+        elif phase in ('offline','reconnecting'):
+            expect(row.locator('.badge-status')).to_have_attribute('class', 'status badge-status offline')
+            expect(row.locator('.version-label')).to_have_text('版本未上报' if language=='zh-CN' else 'Version not reported')
+        elif phase=='normal':expect(row.locator('.update-indicator,.device-update,.update-status-unknown')).to_have_count(0)
+        else:expect(row.locator(f'.update-indicator[data-phase={"waiting" if phase=="updating" else phase}]')).to_be_visible()
+        assert measure(phase)==baseline,(language,width,phase,baseline,measure(phase))
+    print('PASS stable mobile update row',browser.browser_type.name,width,language,baseline,flush=True)
+    context.close()
+
+
 if __name__ == '__main__':
     with sync_playwright() as pw:
         for engine in [getattr(pw,name) for name in test_engines(['chromium','webkit'])]:
@@ -126,5 +203,8 @@ if __name__ == '__main__':
                 scenario(browser, 'zh-CN', 390)
                 scenario(browser, 'en-US', 320)
                 scenario(browser, 'en-US', 1280)
+                for width in (320,390):
+                    for language in ('zh-CN','en-US'):
+                        compact_mobile_row(browser, language, width)
             finally:
                 browser.close()
