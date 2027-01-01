@@ -25,9 +25,15 @@ fn password_hash() -> Option<&'static str> {
         let phc = PasswordHash::new(&hash).ok()?;
         if phc.algorithm.as_str() != "argon2id"
             || phc.version != Some(19)
-            || phc.salt.is_none()
-            || phc.hash.is_none()
+            || phc
+                .hash
+                .as_ref()
+                .is_none_or(|h| !(32..=64).contains(&h.len()))
         {
+            return None;
+        }
+        let mut salt_bytes = [0u8; 64];
+        if phc.salt?.decode_b64(&mut salt_bytes).ok()?.len() < 16 {
             return None;
         }
         let m = phc.params.get_decimal("m")?;
@@ -274,24 +280,36 @@ async fn overview(State(s): State<Relay>, h: HeaderMap) -> Response {
                 )?,
             ))
         })?;
-        let (devices, active, requests, trend, pro, abuse) = with_relay(&s, |c| {
-            let devices = c.query_row("SELECT count(*) FROM devices WHERE revoked=0", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-            let (active, requests) = c.query_row(
+        let (devices, active, requests, trend, pro, abuse, commercial_active) = with_relay(
+            &s,
+            |c| {
+                let devices =
+                    c.query_row("SELECT count(*) FROM devices WHERE revoked=0", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                let (active, requests) = c.query_row(
                 "SELECT count(DISTINCT account_id),count(*) FROM remote_calls WHERE created>=?1",
                 [stamp - 86400],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )?;
-            let trend=c.prepare("SELECT created/86400,count(*) FROM remote_calls WHERE created>=?1 GROUP BY created/86400 ORDER BY created/86400")?.query_map([stamp-7*86400],|r|Ok(json!({"day":r.get::<_,i64>(0)?,"calls":r.get::<_,i64>(1)?})))?.collect::<Result<Vec<_>>>()?;
-            let pro = c.query_row(
-                "SELECT count(*) FROM account_membership WHERE plan='pro' AND expires_at>?1",
-                [stamp],
-                |r| r.get::<_, i64>(0),
-            )?;
-            let abuse=c.query_row("SELECT CAST(COALESCE(sum(admitted),0) AS BIGINT),CAST(COALESCE(sum(throttled),0) AS BIGINT),count(*) FROM abuse_accounts",[],|r|Ok(json!({"admitted":r.get::<_,i64>(0)?,"throttled":r.get::<_,i64>(1)?,"tracked_accounts":r.get::<_,i64>(2)?})))?;
-            Ok((devices, active, requests, trend, pro, abuse))
-        })?;
+                let trend=c.prepare("SELECT created/86400,count(*) FROM remote_calls WHERE created>=?1 GROUP BY created/86400 ORDER BY created/86400")?.query_map([stamp-7*86400],|r|Ok(json!({"day":r.get::<_,i64>(0)?,"calls":r.get::<_,i64>(1)?})))?.collect::<Result<Vec<_>>>()?;
+                let pro = c.query_row(
+                    "SELECT count(*) FROM account_membership WHERE plan='pro' AND expires_at>?1",
+                    [crate::membership::authority_now(c, stamp)?],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                let abuse=c.query_row("SELECT CAST(COALESCE(sum(admitted),0) AS BIGINT),CAST(COALESCE(sum(throttled),0) AS BIGINT),count(*) FROM abuse_accounts",[],|r|Ok(json!({"admitted":r.get::<_,i64>(0)?,"throttled":r.get::<_,i64>(1)?,"tracked_accounts":r.get::<_,i64>(2)?})))?;
+                Ok((
+                    devices,
+                    active,
+                    requests,
+                    trend,
+                    pro,
+                    abuse,
+                    crate::membership::config(c)?.active,
+                ))
+            },
+        )?;
         let online = if s.cluster.is_some() {
             with_relay(&s, |c| {
                 c.query_row("SELECT count(*) FROM aic_cluster.device_routes d JOIN aic_cluster.nodes n ON n.id=d.node_id WHERE d.ready AND d.expires_at>CURRENT_TIMESTAMP AND n.expires_at>CURRENT_TIMESTAMP AND n.phase IN ('ready','draining')",[],|r|r.get::<_,i64>(0))
@@ -312,8 +330,35 @@ async fn overview(State(s): State<Relay>, h: HeaderMap) -> Response {
             .map_err(|_| anyhow::anyhow!("operator unavailable"))?
             .healthy
             && s.cluster.as_ref().is_none_or(|c| c.ready());
+        // Shared account counters are durable fleet totals. Ingress and
+        // relay-byte counters are in-memory, process-relative telemetry: do
+        // not silently sum or extrapolate a peer's counters.
+        let (relay_in, relay_out) = crate::abuse::relay_flow();
+        let (local_node, cluster_nodes) = if let Some(runtime) = &s.cluster {
+            let nodes = with_relay(&s, |c| {
+                c.prepare("SELECT id,phase FROM aic_cluster.nodes WHERE expires_at>CURRENT_TIMESTAMP AND phase IN ('starting','ready','draining') ORDER BY id")?
+                    .query_map([], |r| Ok(json!({"node":r.get::<_,String>(0)?,"phase":r.get::<_,String>(1)?})))?
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let phase = match runtime.snapshot().phase {
+                crate::storage::ClusterPhase::Starting => "starting",
+                crate::storage::ClusterPhase::Ready => "ready",
+                crate::storage::ClusterPhase::Draining => "draining",
+                crate::storage::ClusterPhase::Sealed => "sealed",
+                crate::storage::ClusterPhase::Faulted => "faulted",
+            };
+            (
+                json!({"id":runtime.node(),"phase":phase,"ingress_throttled":crate::abuse::ingress_denied(),"relay_payload_bytes_in":relay_in,"relay_payload_bytes_out":relay_out}),
+                nodes,
+            )
+        } else {
+            (
+                json!({"id":"standalone","phase":if healthy {"ready"} else {"faulted"},"ingress_throttled":crate::abuse::ingress_denied(),"relay_payload_bytes_in":relay_in,"relay_payload_bytes_out":relay_out}),
+                Vec::new(),
+            )
+        };
         Ok(
-            json!({"users":accounts,"new_users_7d":new,"active_users_24h":active,"pro_users":pro,"devices":devices,"online_devices":online,"calls_24h":requests,"trend":trend,"healthy":healthy,"abuse":abuse}),
+            json!({"users":accounts,"new_users_7d":new,"active_users_24h":active,"pro_users":pro,"devices":devices,"online_devices":online,"calls_24h":requests,"trend":trend,"healthy":healthy,"abuse":abuse,"commercial_active":commercial_active,"local_node":local_node,"cluster_nodes":cluster_nodes}),
         )
     })())
 }
@@ -355,7 +400,7 @@ async fn users(State(s): State<Relay>, h: HeaderMap, Query(q): Query<Search>) ->
                     |r| r.get::<_, i64>(0),
                 )?;
                 Ok(
-                    json!({"id":raw,"created":created,"email":email,"effective_plan":m.effective_plan,"expires_at":m.expires_at,"devices":count,"suspended":abuse.suspended,"disabled":disabled}),
+                    json!({"id":raw,"created":created,"email":email,"effective_plan":m.effective_plan,"plan":m.plan,"commercial_active":m.active,"expires_at":m.expires_at,"devices":count,"suspended":abuse.suspended,"disabled":disabled}),
                 )
             })?;
             out.push(detail);
@@ -456,7 +501,6 @@ async fn user_action(
                 reason,
             } => {
                 let before = json!(crate::membership::state(&tx, account, stamp)?);
-                ensure!(expires_at.is_none_or(|e| e > stamp), "invalid expiry");
                 if !crate::membership::set_pro(&tx, account, revision, expires_at, stamp)? {
                     return Ok(false);
                 }

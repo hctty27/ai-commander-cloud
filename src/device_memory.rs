@@ -605,11 +605,16 @@ impl<'a> Store<'a> {
     // accounts or note contents. An actual probe must separately validate
     // exact actor and device authority, and claim its current settings epoch.
     pub(crate) fn due(&self, device: Uuid, now: i64) -> Result<Vec<DueProbe>> {
-        let mut q=self.conn.prepare(
+        let expiry_clock = if self.conn.is_postgres() {
+            "floor(extract(epoch from clock_timestamp()))"
+        } else {
+            "?2"
+        };
+        let mut q=self.conn.prepare(&format!(
             "SELECT e.account_id,e.id,e.probe_path,e.probe_client,e.probe_family,e.probe_space,s.revision,e.probe_due,CASE WHEN c.active=1 THEN m.revision ELSE 0 END
                FROM device_memory_entries e JOIN device_memory_settings s ON s.account_id=e.account_id CROSS JOIN aic_relay.membership_config c LEFT JOIN aic_relay.account_membership m ON m.account_id=e.account_id
                WHERE e.device_id=?1 AND e.probe_path IS NOT NULL AND e.probe_client IS NOT NULL AND e.probe_family IS NOT NULL AND e.probe_due<=?2
-                 AND s.enabled=1 AND ((c.active=0 AND s.entitled=1) OR (c.active=1 AND m.plan='pro' AND m.expires_at>?2)) ORDER BY e.probe_due,e.account_id,e.id LIMIT 8")?;
+                 AND s.enabled=1 AND ((c.active=0 AND s.entitled=1) OR (c.active=1 AND m.plan='pro' AND m.expires_at>{expiry_clock})) ORDER BY e.probe_due,e.account_id,e.id LIMIT 8"))?;
         q.query_map(params![device.to_string(), now], |r| {
             let path: String = r.get(2)?;
             ensure!(valid_probe_path(&path), "invalid registered path");

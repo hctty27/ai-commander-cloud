@@ -8,7 +8,7 @@ registration, reset link, payment, or role system.
 
 Set `AIC_OPERATOR_PASSWORD_HASH` on every Cloud node to the same Argon2id PHC
 string generated offline, using Argon2 v19, m=65536 KiB, t=3, p=1 (and random
-salt). Do not put a plaintext password or PHC into source control. An absent
+salt of at least 16 bytes, digest at least 32 bytes). Do not put a plaintext password or PHC into source control. An absent
 or invalid PHC disables the operator API; no default password. Restart all
 nodes to rotate it; the old password hash generation invalidates its sessions.
 Enable operator access only after all cluster nodes have the same release
@@ -32,3 +32,12 @@ Current-month bonus does not rewrite historical consumption.
 
 The membership staging state is visible but is not activated by this console.
 Activation requires coordinated deployment of the compatible Cloud cluster.
+
+
+The overview explicitly distinguishes durable account admission/throttling totals
+(shared database, all Cloud nodes; denied bursts are coalesced and can lag) from process-relative ingress-overload and
+relay payload bytes (the current serving Cloud node only). Registered live
+peer node IDs and phases are read from the existing cluster registry, without
+requesting internal endpoints or exposing peer addresses/secrets. No invented
+fleet-wide byte/overload totals are shown. Offline peers' counters are not
+guessed; refresh may select a different current node behind the gateway.

@@ -169,8 +169,7 @@ fn reserve_quota(
         &[&account],
     )
     .map_err(|e| redact_error(e.into()))?;
-    let now = chrono::Utc::now().timestamp();
-    let row=tx.query_one("SELECT CASE WHEN c.active=0 THEN COALESCE(l.monthly_limit,10000) WHEN m.plan='pro' AND m.expires_at>$3 THEN 0 WHEN m.revision IS NOT NULL THEN c.free_monthly_limit ELSE COALESCE(l.monthly_limit,c.free_monthly_limit) END, CASE WHEN c.active=1 THEN COALESCE(b.bonus_calls,0) ELSE 0 END FROM aic_relay.membership_config c LEFT JOIN aic_relay.account_membership m ON m.account_id=$1 LEFT JOIN aic_relay.account_usage_limits l ON l.account_id=$1 LEFT JOIN aic_relay.account_usage_bonuses b ON b.account_id=$1 AND b.period_start=$2 WHERE c.id=1", &[&account,&period.start,&now]).map_err(|e|redact_error(e.into()))?;
+    let row=tx.query_one("SELECT CASE WHEN c.active=0 THEN COALESCE(l.monthly_limit,10000) WHEN m.plan='pro' AND m.expires_at>floor(extract(epoch from clock_timestamp())) THEN 0 WHEN m.revision IS NOT NULL THEN c.free_monthly_limit ELSE COALESCE(l.monthly_limit,c.free_monthly_limit) END, CASE WHEN c.active=1 THEN COALESCE(b.bonus_calls,0) ELSE 0 END FROM aic_relay.membership_config c LEFT JOIN aic_relay.account_membership m ON m.account_id=$1 LEFT JOIN aic_relay.account_usage_limits l ON l.account_id=$1 LEFT JOIN aic_relay.account_usage_bonuses b ON b.account_id=$1 AND b.period_start=$2 WHERE c.id=1", &[&account,&period.start]).map_err(|e|redact_error(e.into()))?;
     let base: i64 = row.get(0);
     let bonus: i64 = row.get(1);
     ensure!(base >= 0 && bonus >= 0, "invalid monthly allowance");

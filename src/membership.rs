@@ -29,6 +29,18 @@ pub(crate) struct State {
 pub(crate) fn config(conn: &Connection) -> Result<Config> {
     conn.query_row("SELECT free_monthly_limit,pro_price_display,revision,active FROM membership_config WHERE id=1", [], |r| Ok(Config {free_monthly_limit:r.get(0)?,pro_price_display:r.get(1)?,revision:r.get(2)?,active:r.get::<_,i64>(3)?==1}))
 }
+/// The shared PostgreSQL clock is authoritative for membership expiration.
+pub(crate) fn authority_now(conn: &Connection, fallback: i64) -> Result<i64> {
+    if conn.is_postgres() {
+        conn.query_row(
+            "SELECT floor(extract(epoch from clock_timestamp()))::bigint",
+            [],
+            |r| r.get(0),
+        )
+    } else {
+        Ok(fallback)
+    }
+}
 pub(crate) fn state(conn: &Connection, account: AccountId, now: i64) -> Result<State> {
     let cfg = config(conn)?;
     let (plan, expires_at, revision): (String, Option<i64>, i64) = conn
@@ -39,7 +51,12 @@ pub(crate) fn state(conn: &Connection, account: AccountId, now: i64) -> Result<S
         )
         .optional()?
         .unwrap_or(("free".into(), None, 0));
-    let active = cfg.active && plan == "pro" && expires_at.is_some_and(|t| t > now);
+    let active = if cfg.active && plan == "pro" {
+        let now = authority_now(conn, now)?;
+        expires_at.is_some_and(|t| t > now)
+    } else {
+        false
+    };
     Ok(State {
         active: cfg.active,
         plan,
@@ -93,13 +110,14 @@ pub(crate) fn set_pro(
     expires_at: Option<i64>,
     now: i64,
 ) -> Result<bool> {
+    lock_account(conn, account, true)?;
+    let now = authority_now(conn, now)?;
     ensure!(
         expected_revision >= 0
             && expected_revision < i64::MAX
             && expires_at.is_none_or(|t| t > now),
         "invalid membership expiry or revision"
     );
-    lock_account(conn, account, true)?;
     let plan = if expires_at.is_some() { "pro" } else { "free" };
     let changed = if expected_revision == 0 {
         conn.execute("INSERT INTO account_membership(account_id,plan,expires_at,revision) VALUES(?1,?2,?3,1) ON CONFLICT(account_id) DO NOTHING",params![account.db(),plan,expires_at])?
@@ -155,9 +173,11 @@ pub(crate) fn memory_state(
         return Ok((None, 0));
     }
     let row:Option<(Option<i64>,i64)>=conn.query_row("SELECT expires_at,revision FROM aic_relay.account_membership WHERE account_id=?1 AND plan='pro'",[account.db()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    Ok(row
-        .map(|(expiry, revision)| (Some(expiry.is_some_and(|t| t > now)), revision))
-        .unwrap_or((Some(false), 0)))
+    let Some((expiry, revision)) = row else {
+        return Ok((Some(false), 0));
+    };
+    let now = authority_now(conn, now)?;
+    Ok((Some(expiry.is_some_and(|t| t > now)), revision))
 }
 
 #[cfg(test)]

@@ -19,20 +19,33 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
     check('operator sets independent HTTPS-only eight-hour cookie',all(x in cookie_line for x in ('Path=/','Secure','HttpOnly','SameSite=Strict','Max-Age=28800')))
     auth={'Cookie':cookie};write={**auth,'Origin':issuer,'X-Aic-Operator-Csrf':session['csrf']}
     check('ordinary console does not accept operator session',req('/admin/session',headers=auth)[1]['authenticated'] is False)
-    check('operator session usable on actual peer HTTPS process',second(path+'/session',headers=auth)[:2]==(200,session))
+    check('operator session usable on actual peer HTTPS process' if peer else 'operator session usable through actual HTTPS',second(path+'/session',headers=auth)[:2]==(200,session))
+    if peer:
+        for bad in range(3):
+            assert (req if bad%2 else second)(path+'/session',obj={'password':'wrong'},headers={'Origin':issuer})[0]==401
+        check('operator password attempts share one durable cluster budget',second(path+'/session',obj={'password':'wrong'},headers={'Origin':issuer})[0]==429)
+
     st,overview,_=second(path+'/overview',headers=auth);assert st==200
     check('overview returns metadata-only aggregate metrics',overview['users']>=2 and 'abuse' in overview and 'online_devices' in overview)
+    node=overview['local_node']
+    assert {'id','phase','ingress_throttled','relay_payload_bytes_in','relay_payload_bytes_out'}==set(node)
+    if peer:
+        first=req(path+'/overview',headers=auth)[1]
+        check('shared counters agree while local node identity is distinct',
+              first['abuse']==overview['abuse'] and first['local_node']['id']!=node['id'] and {first['local_node']['id'],node['id']}<={n['node'] for n in overview['cluster_nodes']})
     st,rows,_=second(path+'/users?q='+account_id,headers=auth);assert st==200
     assert len(rows['users'])==1 and rows['users'][0]['id']==account_id
-    check('user search has only bounded minimal identity metadata',set(rows['users'][0])=={'id','created','email','effective_plan','expires_at','devices','suspended','disabled'})
+    check('user search has only bounded minimal identity metadata',set(rows['users'][0])=={'id','created','email','effective_plan','plan','commercial_active','expires_at','devices','suspended','disabled'})
     user_path=path+'/users/'+account_id
     st,detail,_=req(user_path,headers=auth);assert st==200
     mutation={'action':'bonus','calls':17,'reason':'synthetic admin test'}
     check('operator writes require CSRF and exact canonical Origin',
           req(user_path,obj=mutation,headers={**auth,'Origin':issuer})[0]==403 and second(user_path,obj=mutation,headers={**write,'Origin':'https://foreign.invalid'})[0]==403)
+    check('invalid quota adjustment and empty reason are rejected',
+          req(user_path,obj={**mutation,'calls':-1},headers=write)[0]==400 and second(user_path,obj={**mutation,'reason':''},headers=write)[0]==400)
     original=detail['bonus']
     assert second(user_path,obj=mutation,headers=write)[0]==200
-    check('bonus persists to other node without resetting usage',
+    check('bonus persists to other node without resetting usage' if peer else 'bonus persists without resetting usage',
           req(user_path,headers=auth)[1]['bonus']==17 and req(user_path,headers=auth)[1]['usage']['used']==detail['usage']['used'])
     assert req(user_path,obj={**mutation,'calls':original},headers=write)[0]==200
     revision=detail['membership']['revision']
@@ -55,6 +68,8 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
     disable={'action':'disabled','disabled':True,'reason':'test account disable'}
     assert second(user_path,obj=disable,headers=write)[0]==200
     check('account disable denies existing ordinary browser session',req('/admin/session',headers={'Cookie':user_cookie})[1]['authenticated'] is False)
+    check('account disable denies previously issued MCP credential',
+          second('/mcp',obj={'jsonrpc':'2.0','id':1,'method':'tools/list','params':{}},headers={'Authorization':'Bearer '+mcp_token,'Accept':'application/json, text/event-stream'})[0]==401)
     assert req(user_path,obj={**disable,'disabled':False},headers=write)[0]==200
     check('restoring account retains data and ordinary browser session',second('/admin/session',headers={'Cookie':user_cookie})[1]['authenticated'])
     st,audit,_=second(path+'/audit',headers=auth);assert st==200
@@ -82,6 +97,7 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                     page.get_by_role('button',name='用户与会员').click()
                     page.locator('#search').fill(account_id)
                     page.get_by_role('button',name='搜索').click()
+                    page.wait_for_function("document.querySelectorAll('.table .row').length === 1")
                     page.get_by_role('button',name='管理',exact=True).click()
                     page.get_by_text('本周期调用').wait_for()
                     if os.environ.get('RUNNER_TEMP'):
@@ -90,4 +106,4 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
                     page.close()
                 browser.close()
         check('operator browser desktop/mobile viewports pass Chromium and WebKit',True)
-    check('operator logout on peer revokes session everywhere',second(path+'/logout',obj={},headers=write)[0]==204 and req(path+'/overview',headers=auth)[0]==401)
+    check('operator logout on peer revokes session everywhere' if peer else 'operator logout revokes session',second(path+'/logout',obj={},headers=write)[0]==204 and req(path+'/overview',headers=auth)[0]==401)
