@@ -3,7 +3,7 @@ No real account, local device or production resource is used.
 """
 import json,os,pathlib,pty,select,subprocess,time,uuid
 
-def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,device,prefix,path,marker,env,email,handoff=None,agent_pid=None):
+def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,device,prefix,path,marker,env,email,handoff=None,agent_pid=None,inspect_access=None):
     assert email and other_family
     def wait(predicate):
         until=time.monotonic()+35
@@ -50,6 +50,12 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         and "group_id" not in listing(r,member)[device] for r in (req,peer_req)))
     memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
     if memory_fixture:
+        from membership_fixture import grant
+        assert inspect_access
+        identity=[inspect_access(t)['account_id'] for t in (owner,member)]
+        pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
+        for account in identity:
+            grant(account,int(time.time())+86400,pg_url=pg)
         def mread(request,token,scope=None,entry_id=None):
             args={'deviceId':device}
             if entry_id is None:args['query']=''
@@ -70,6 +76,10 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check('cross-node stale memory revision cannot overwrite the other node',msave(req,member,first[0],'stale edit','must not persist',old).get('isError'))
         assert not msave(req,owner,None,'Cluster owner note','owner-private-context').get('isError')
         check('real PG cluster shares storage for same account only',all('member-private-context' in mread(r,member,first[0])['summary'] and 'owner-private-context' not in str(mread(r,member,first[0])) and 'member-private-context' not in str(mread(r,owner)) for r in (req,peer_req)))
+        grant(identity[1],int(time.time())-1,pg_url=pg)
+        check('both cluster nodes immediately observe Pro expiry on shared private memory',
+              all(mread(r,member,first[0]) is None and r('/account/usage',headers=bh)[1]['limit']==20000 for r in (req,peer_req)))
+        grant(identity[1],int(time.time())+86400,pg_url=pg)
         search=mread(req,member,first[0]);entry_id=search['entries'][0]['id']
         check('search returns previews and exact cross-node detail stays private',search['mode']=='search' and 'content' not in search['entries'][0] and mread(peer_req,member,first[0],entry_id)['entries'][0]['content']=='member-private-context' and mread(req,owner,None,entry_id) is None)
     if handoff is not None:

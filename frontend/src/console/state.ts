@@ -748,7 +748,7 @@ export function useConsole() {
       currentSpaceDetails.value = null
       syncSpaces()
       if (page.value === 'clients' && capability.value.authorizedClients) void refreshClients()
-      if (page.value === 'usage') void refreshUsage()
+      if (page.value === 'usage' || page.value === 'account') void refreshUsage()
     }
   }
   function hash() {
@@ -785,7 +785,7 @@ export function useConsole() {
       void session.checkSession()
       refreshDevices(undefined, e).catch(showError)
       if (page.value === 'devices') void refreshGroups(undefined, e)
-      if (page.value === 'usage') void refreshUsage()
+      if (page.value === 'usage' || page.value === 'account') void refreshUsage()
     }, 5000)
   }
   async function copy(value: string, kind: 'url' | 'prompt' | 'command' = 'url') {

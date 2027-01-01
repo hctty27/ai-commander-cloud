@@ -130,14 +130,17 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+          cargo test --locked --lib abuse::tests::postgres_two_connections_exact_account_burst -- --ignored --exact --nocapture
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable
           AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
           AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
+          AIC_TEST_ABUSE_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_abuse
         run: |
           set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_http
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_abuse
           AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh
       - name: Actual independent signed Web activation and rollback
         run: AIC_TEST_WEB_ACTIVATION=1 python3 tests/tenant_account_http.py
@@ -163,6 +166,13 @@ jobs:
             export AIC_TENANT_BROWSER_MATRIX=1 AIC_TENANT_CLIENT_BROWSER_MATRIX=1
           fi
           AIC_TEST_DEVICE_MEMORY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/shared-space-agent" AIC_TEST_PG_CONTAINER="${{ job.services.postgres.id }}" AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/file-transfer-agent" AIC_FILE_TRANSFER_V1_AGENT="$PWD/target/debug/file-transfer-v1-agent" AIC_FILE_TRANSFER_V2_LARGE=1 AIC_TEST_RUNTIME_FAMILY=1 AIC_TEST_RUNTIME_FAMILY_SLOW_HASH=1 AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
+      - name: Preserve synthetic operator desktop and mobile screenshots
+        if: always() && needs.plan.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: operator-browser-synthetic-previews
+          path: ${{ runner.temp }}/aic-operator-screens
+          if-no-files-found: ignore
       - name: Actual isolated public direct and relay fallback on routed native peers
         run: bash .github/scripts/test_public_direct_routed.sh "$PWD/target/debug/file-transfer-agent"
       - name: Published current Agent with actual SQLite, WSS and MCP
