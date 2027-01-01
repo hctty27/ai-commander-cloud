@@ -40,6 +40,14 @@ impl ServiceRole {
         }
     }
 
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::Business => "business",
+            Self::Connection => "connection",
+        }
+    }
+
     pub(crate) fn serves_business(self) -> bool {
         self != Self::Connection
     }

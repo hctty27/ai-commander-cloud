@@ -82,7 +82,7 @@ existing socket.
    work; do not use maintenance mode or force-close sockets). Keep blue's
    peer TLS/NATS endpoints reachable. Validate green readiness continuously;
    rollback routing before stopping blue if green fails.
-3. Invoke existing local cluster `begin` against a ready green **business**
+3. Confirm the owner-only `cluster-control status` reports `service_role=business` on both source and target; business role refuses native handoff. Invoke existing local cluster `begin` against a ready green **business**
    node. Old accepted HTTP responses drain; Hyper retires keep-alive.
    Existing native calls continue on connection owner; no Agent handoff on
    a business rollout. Keep old OAuth/consent flows reachable until consumed

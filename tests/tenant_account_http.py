@@ -593,10 +593,21 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                         def https_open(self,request):return self.do_open(ConnectionHTTPS,request,context=self._context)
                     connection_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ConnectionHandler(context=context),NoRedirect())
                     def connection_req(path,**kwargs):return req(path,requester=connection_opener,**kwargs)
+                    def pending_login():
+                        status,_,head=public_req('/signin/dashboard')
+                        assert status==303
+                        url=head['Location'];flow=cookie(head,'__Secure-aic_oidc_flow')
+                        def finish():
+                            status,_,head=flow_finish(url,flow,old_subject,callback=public_req)
+                            assert status==303 and head['Location']=='/'
+                            session_cookie=cookie(head,'__Host-aic_oidc_session')
+                            session_status,session_body,_=public_req('/admin/session',headers={'Cookie':session_cookie})
+                            return session_status==200 and session_body['authenticated']
+                        return finish
                     exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,owner,sibling,
                              lambda op,target=None:control(a_socket,op,target),
                              lambda op,target=None:control(b_socket,op,target),
-                             lambda:control(c_socket,'status'),gateway,replace,check)
+                             lambda:control(c_socket,'status'),gateway,replace,check,pending_login)
                 finally:
                     if gateway:gateway.close()
                     for new in new_business:

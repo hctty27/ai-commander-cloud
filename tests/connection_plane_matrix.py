@@ -4,7 +4,7 @@ All IDs, commands and files are disposable. Production hosts are forbidden.
 import hashlib,http.client,json,os,pathlib,re,secrets,select,shlex,ssl,subprocess,tempfile,time,urllib.parse,uuid
 
 def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,owner,sibling,
-             control_a,control_b,connection_status,gateway,replace,check):
+             control_a,control_b,connection_status,gateway,replace,check,pending_login):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:')
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     pg=os.environ['AIC_TEST_PG_CONTAINER']
@@ -79,7 +79,7 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 time.sleep(.1)
             assert status==200 and any(r['id']==device and r['status']=='online' for r in rows)
             connection=connection_status();route=exact_route(device)
-            check('real Agent binds exactly to independent connection service',connection['connections']==1 and route.split('|')[0]==connection['node'] and control_a('status')['connections']==0 and control_b('status')['connections']==0)
+            check('real Agent binds exactly to independent connection service',connection['service_role']=='connection' and connection['connections']==1 and route.split('|')[0]==connection['node'] and control_a('status')['connections']==0 and control_a('status')['service_role']=='business' and control_b('status')['connections']==0 and control_b('status')['service_role']=='business')
             path=root/'file.bin';payload=os.urandom(512*1024);path.write_bytes(payload)
             preflight=root/'preflight.txt';preflight.write_text('split-plane preflight')
             read=complete(owner,rpc(owner,'read_file',{'deviceId':device,'path':str(preflight)}))
@@ -102,9 +102,12 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             deadline=time.monotonic()+6
             while time.monotonic()<deadline and not started.exists():time.sleep(.05)
             assert started.exists() and not written.exists()
+            finish_login=pending_login()
             old=control_a('status');green=control_b('status')
             gateway.admin_state('a','drain')
             assert control_a('begin',green['node'])['ok']
+            assert not control_a('handoff',green['node'])['ok']
+            check('OAuth state created on blue finishes through green with canonical redirect',finish_login())
             accepted=conn.getresponse();raw=accepted.read().decode();conn.close()
             assert accepted.status==200,raw
             if raw.startswith('data: '):reply=next(json.loads(x[6:]) for x in raw.splitlines() if x.startswith('data: ') and json.loads(x[6:]).get('id')==94)

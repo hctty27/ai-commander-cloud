@@ -623,6 +623,7 @@ impl NamedServer {
                 control_relay,
                 runtime,
                 ingress.clone().expect("cluster control ingress"),
+                self.service_role,
             ) {
                 Ok(task) => forwarders.push(task),
                 Err(error) => {
