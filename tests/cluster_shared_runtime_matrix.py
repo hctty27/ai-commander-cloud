@@ -66,6 +66,8 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         for request,headers in ((req,ah),(peer_req,bh)):
             st,settings,_=request('/account/device-memory',headers=headers);assert st==200
             if not settings['enabled']:assert request('/account/device-memory',obj={'revision':settings['revision'],'enabled':True},headers=headers)[0]==200
+        # Allow a short negative local cache from pre-enable calls to expire.
+        time.sleep(2.1)
         def msave(request,token,scope,title,content,expected=None):
             old=mread(request,token,scope) if expected is None else expected
             args={'deviceId':device,'settings_revision':old['settings']['revision'],'revision':old['revision'],'entries':[{'title':title,'content':content}]}
@@ -76,6 +78,64 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check('cross-node stale memory revision cannot overwrite the other node',msave(req,member,first[0],'stale edit','must not persist',old).get('isError'))
         assert not msave(req,owner,None,'Cluster owner note','owner-private-context').get('isError')
         check('real PG cluster shares storage for same account only',all('member-private-context' in mread(r,member,first[0])['summary'] and 'owner-private-context' not in str(mread(r,member,first[0])) and 'member-private-context' not in str(mread(r,owner)) for r in (req,peer_req)))
+        # A new authenticated family gets one compact context on the first
+        # eligible normal response, across both actual HTTPS ingress nodes.
+        # Raw file output must remain byte/format compatible.
+        raw_file=call(req,other_family,'read_file',args)
+        assert not raw_file.get('isError') and marker in json.dumps(raw_file)
+        assert 'Device memory context' not in json.dumps(raw_file)
+        before_hint=req('/account/usage',headers=bh)[1]['used']
+        hint_start=time.monotonic()
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses=list(pool.map(lambda ingress: call(ingress,other_family,'get_file_info',args),(req,peer_req)))
+        assert all(not response.get('isError') for response in responses)
+        # Only immediate plain-text MCP responses are enriched (deferred
+        # envelopes are untouched). A subsequent normal response can claim.
+        hints=[b['text'] for r in responses for b in r.get('content',[]) if b.get('type')=='text' and b['text'].startswith('Device memory context')]
+        if not hints:
+            for _ in range(4):
+                extra=call(peer_req,other_family,'get_file_info',args)
+                responses.append(extra)
+                hints.extend(b['text'] for b in extra.get('content',[]) if b.get('type')=='text' and b['text'].startswith('Device memory context'))
+                if hints:break
+        assert len(hints)==1 and 'member-private-context' in hints[0] and 'owner-private-context' not in hints[0],hints
+        hinted_ms=1000*(time.monotonic()-hint_start)
+        repeat_start=time.monotonic()
+        repeated=call(req,other_family,'get_file_info',args)
+        repeat_ms=1000*(time.monotonic()-repeat_start)
+        print('memory-context actual two-node batch %.2f ms; repeat %.2f ms; context UTF-8 bytes %d' % (hinted_ms,repeat_ms,len(hints[0].encode())),flush=True)
+        assert 'Device memory context' not in json.dumps(repeated)
+        owner_info=call(peer_req,owner,'get_file_info',{'deviceId':device,'path':str(path)})
+        assert 'Device memory context' in json.dumps(owner_info) and 'owner-private-context' in json.dumps(owner_info) and 'member-private-context' not in json.dumps(owner_info)
+        check('private memory context on actual shared-device MCP appears once across nodes and never in raw file result',True)
+        assert req('/account/usage',headers=bh)[1]['used']==before_hint+len(responses)+1
+        # The other family still has no receipt. A disabled account's valid
+        # ordinary response must not disclose even its own retained notes.
+        settings=req('/account/device-memory',headers=bh)[1]
+        assert req('/account/device-memory',obj={'revision':settings['revision'],'enabled':False},headers=bh)[0]==200
+        off=call(req,member,'get_file_info',args)
+        assert not off.get('isError') and 'Device memory context' not in json.dumps(off) and 'member-private-context' not in json.dumps(off)
+        settings=peer_req('/account/device-memory',headers=bh)[1]
+        assert peer_req('/account/device-memory',obj={'revision':settings['revision'],'enabled':True},headers=bh)[0]==200
+        # Explicit brief always succeeds and claims the shared delivery window.
+        brief=rpc(peer_req,member,'get_device_memory',{'deviceId':device,'spaceId':first[0]})
+        assert not brief.get('isError') and 'member-private-context' in json.dumps(brief)
+        again=call(req,member,'get_file_info',args)
+        assert not again.get('isError') and 'Device memory context' not in json.dumps(again)
+        check('disabled setting blocks unsolicited context; explicit current brief suppresses a redundant cross-node hint',True)
+
+        # A synthetic directory outside temporary/sensitive roots receives
+        # only native typed metadata; the original list consumes one call.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='aic-memory-verified-',dir=pathlib.Path.home()) as synthetic:
+            directory=pathlib.Path(synthetic)/'project-dir';directory.mkdir()
+            before_auto=req('/account/usage',headers=ah)[1]['used']
+            listed=call(req,owner,'list_directory',{'deviceId':device,'path':str(directory)})
+            assert not listed.get('isError'),listed
+            wait(lambda:any(e.get('title')=='Verified directory (automatic)' and str(directory) in e['preview'] for e in mread(peer_req,owner,None)['entries']))
+            assert req('/account/usage',headers=ah)[1]['used']==before_auto+1
+            check('automatic typed directory fact appears in exact owner collection without an extra metered call',True)
         before=req('/account/usage',headers=bh)[1]
         assert before['limit'] is None
         for ingress in (req,peer_req):
