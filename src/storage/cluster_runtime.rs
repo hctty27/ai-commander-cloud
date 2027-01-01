@@ -1521,3 +1521,57 @@ impl Runtime {
         self.broker.forward_web_update(r).await
     }
 }
+
+impl Runtime {
+    pub(crate) fn decode_disconnect(
+        &self,
+        m: async_nats::Message,
+    ) -> Option<super::broker::InboundDisconnect> {
+        self.broker.decode_disconnect(m)
+    }
+    pub(crate) async fn answer_disconnect(
+        &self,
+        r: super::broker::InboundDisconnect,
+        o: super::device_control_wire::DisconnectOutcome,
+    ) -> Result<()> {
+        self.broker.answer_disconnect(r, o).await
+    }
+    pub(crate) async fn forward_disconnect(
+        &self,
+        r: &super::device_control_wire::DisconnectRequest,
+        parent: &Guard,
+    ) -> Result<super::device_control_wire::DisconnectOutcome> {
+        let Some(_guard) = self
+            .admit(Work::Session)
+            .or_else(|| self.continue_connected(parent, Work::Session))
+        else {
+            return Ok(super::device_control_wire::DisconnectOutcome::Busy);
+        };
+        self.broker.forward_disconnect(r).await
+    }
+}
+
+impl Runtime {
+    pub(crate) fn decode_shared_probe(
+        &self,
+        m: async_nats::Message,
+    ) -> Option<super::broker::InboundSharedProbe> {
+        self.broker.decode_shared_probe(m)
+    }
+    pub(crate) async fn answer_shared_probe(
+        &self,
+        r: super::broker::InboundSharedProbe,
+        confirmed: bool,
+    ) -> Result<()> {
+        self.broker.answer_shared_probe(r, confirmed).await
+    }
+    pub(crate) async fn forward_shared_probe(
+        &self,
+        r: &super::device_control_wire::SharedProbeRequest,
+    ) -> Result<bool> {
+        let Some(_guard) = self.admit(Work::Session) else {
+            return Ok(false);
+        };
+        self.broker.forward_shared_probe(r).await
+    }
+}

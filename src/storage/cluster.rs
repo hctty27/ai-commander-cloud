@@ -43,6 +43,9 @@ mod transfer;
 #[path = "cluster_web_update.rs"]
 pub(crate) mod web_update;
 
+#[path = "cluster_device_control_wire.rs"]
+pub(crate) mod device_control_wire;
+
 #[path = "cluster_web_update_wire.rs"]
 pub(crate) mod web_update_wire;
 

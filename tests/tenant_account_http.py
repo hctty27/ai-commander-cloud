@@ -602,6 +602,47 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                         def https_open(self,request):return self.do_open(ConnectionHTTPS,request,context=self._context)
                     connection_opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),ConnectionHandler(context=context),NoRedirect())
                     def connection_req(path,**kwargs):return req(path,requester=connection_opener,**kwargs)
+                    def mixed_unified_probe(device,token,path,marker):
+                        # Transitional role compatibility, not a claim that an
+                        # obsolete binary can decode the new internal messages.
+                        port_unified=port();sock_unified=td/'mixed-unified.sock'
+                        unified=launch({**cluster_env,'AIC_SERVICE_ROLE':'unified','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(sock_unified)},f'127.0.0.1:{port_unified}')
+                        class UnifiedHTTPS(http.client.HTTPSConnection):
+                            def __init__(self,*args,**kwargs):
+                                super().__init__(*args,**kwargs)
+                                def connect_unified(address,*args,**kwargs):
+                                    assert address==('localhost',urllib.parse.urlparse(issuer).port)
+                                    return socket.create_connection(('127.0.0.1',port_unified),*args,**kwargs)
+                                self._create_connection=connect_unified
+                        class UnifiedHandler(urllib.request.HTTPSHandler):
+                            def https_open(self,request):return self.do_open(UnifiedHTTPS,request,context=self._context)
+                        op=urllib.request.build_opener(urllib.request.ProxyHandler({}),UnifiedHandler(context=context),NoRedirect())
+                        def unified_req(path,**kwargs):return req(path,requester=op,**kwargs)
+                        def call(name,args):
+                            st,body,_=unified_req('/mcp',obj={'jsonrpc':'2.0','id':78,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+                            assert st==200
+                            if 'raw' in body:body=next(json.loads(line[6:]) for line in body['raw'].splitlines() if line.startswith('data: ') and json.loads(line[6:]).get('id')==78)
+                            return body['result']
+                        try:
+                            role=control(sock_unified,'status')
+                            assert role['service_role']=='unified' and role['ready'] and role['connections']==0
+                            result=call('read_file',{'deviceId':device,'path':str(path)})
+                            until=time.monotonic()+20
+                            while result.get('structuredContent',{}).get('status') in ('pending','executing') and time.monotonic()<until:
+                                result=call('get_tool_result',{'call_id':result['structuredContent']['call_id']})
+                                time.sleep(.05)
+                            assert not result.get('isError',False) and marker in json.dumps(result)
+                            target=control(a_socket,'status')['node']
+                            assert control(sock_unified,'begin',target)['ok']
+                            until=time.monotonic()+25
+                            while time.monotonic()<until:
+                                done=control(sock_unified,'finish',target)
+                                if done['ok']:break
+                                time.sleep(.1)
+                            assert done['ok'] and done['phase']=='sealed'
+                            return True
+                        finally:
+                            if unified.poll() is None:stop(unified)
                     def pending_login():
                         status,_,head=public_req('/signin/dashboard')
                         assert status==303
@@ -613,10 +654,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                             session_status,session_body,_=public_req('/admin/session',headers={'Cookie':session_cookie})
                             return session_status==200 and session_body['authenticated']
                         return finish
-                    exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,owner,sibling,
+                    exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,B,bcsrf,owner,sibling,foreign,email,
                              lambda op,target=None:control(a_socket,op,target),
                              lambda op,target=None:control(b_socket,op,target),
-                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login)
+                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login,mixed_unified_probe)
                 finally:
                     if gateway:gateway.close()
                     for new in new_business:

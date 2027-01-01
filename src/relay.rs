@@ -23,6 +23,8 @@ pub(crate) fn shared_device_sharing_available() -> bool {
     shared_runtime::enabled()
         && (!shared_runtime::configured_cluster() || shared_runtime::cluster_enabled(true))
 }
+#[path = "cluster_device_control.rs"]
+mod cluster_device_control;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
@@ -1606,6 +1608,29 @@ impl Relay {
         self.select_device_scoped(arg, &Access::fixture(client_id))
     }
     fn who_am_i(&self, access: &Access) -> Value {
+        self.who_am_i_with_routes(access, None)
+    }
+    async fn who_am_i_cluster(&self, access: &Access) -> Value {
+        if self.cluster.is_none() {
+            return self.who_am_i(access);
+        }
+        let cluster_routes = match (self.cluster.as_ref(), access.scope) {
+            (Some(cluster), Scope::Tenant(account)) => {
+                cluster.account_routes(account).await.ok().map(|rows| {
+                    rows.into_iter()
+                        .map(|(id, metadata)| (id, metadata.route))
+                        .collect::<HashMap<_, _>>()
+                })
+            }
+            _ => None,
+        };
+        self.who_am_i_with_routes(access, cluster_routes)
+    }
+    fn who_am_i_with_routes(
+        &self,
+        access: &Access,
+        cluster_routes: Option<HashMap<Uuid, crate::storage::ClusterRoute>>,
+    ) -> Value {
         // Only the existing owner_gate can reach this authenticated MCP handler.
         // Report the validated account role/mode, never the opaque OIDC subject,
         // bearer, browser session, client ID, or unverified personal claims.
@@ -1666,13 +1691,15 @@ impl Relay {
         let i = self.inner.lock().unwrap();
         let mut devices = 0usize;
         let mut online = 0usize;
-        for d in i
-            .devices
-            .values()
-            .filter(|d| !d.revoked && d.allows(access))
-        {
-            devices += 1;
-            online += (d.wire_ready() && d.conn.is_some()) as usize;
+        if !i.cluster_enabled {
+            for d in i
+                .devices
+                .values()
+                .filter(|d| !d.revoked && d.allows(access))
+            {
+                devices += 1;
+                online += (d.wire_ready() && d.conn.is_some()) as usize;
+            }
         }
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
@@ -1686,39 +1713,113 @@ impl Relay {
             "interrupted" => 4,
             _ => 5,
         };
-        for call in i.calls.values().filter(|call| {
-            call.tool != "device_memory_check"
-                && Self::origin_matches(call, access)
-                && i.devices.get(&call.device).is_some_and(|d| {
-                    !d.revoked && d.wire_ready() && d.allows(access) && d.call_binding_matches(call)
-                })
-        }) {
-            counts[slot(&call.status)] += 1;
-        }
-        if let Scope::Tenant(account) = access.scope {
-            for (id, d) in i
-                .devices
-                .iter()
-                .filter(|(_, d)| !d.revoked && d.wire_ready() && d.allows(access))
-            {
-                match i.tenant_db().and_then(|db| {
-                    db.tenant_result_counts_for(
-                        account,
-                        *id,
-                        d.binding_stamp().as_ref(),
-                        access.grant.as_ref().map(CallOrigin::from_grant).as_ref(),
-                    )
-                }) {
-                    Ok(rows) => {
-                        for (status, count) in rows {
-                            counts[slot(&status)] = counts[slot(&status)].saturating_add(count);
+        if !i.cluster_enabled {
+            for call in i.calls.values().filter(|call| {
+                call.tool != "device_memory_check"
+                    && Self::origin_matches(call, access)
+                    && i.devices.get(&call.device).is_some_and(|d| {
+                        !d.revoked
+                            && d.wire_ready()
+                            && d.allows(access)
+                            && d.call_binding_matches(call)
+                    })
+            }) {
+                counts[slot(&call.status)] += 1;
+            }
+            if let Scope::Tenant(account) = access.scope {
+                for (id, d) in i
+                    .devices
+                    .iter()
+                    .filter(|(_, d)| !d.revoked && d.wire_ready() && d.allows(access))
+                {
+                    match i.tenant_db().and_then(|db| {
+                        db.tenant_result_counts_for(
+                            account,
+                            *id,
+                            d.binding_stamp().as_ref(),
+                            access.grant.as_ref().map(CallOrigin::from_grant).as_ref(),
+                        )
+                    }) {
+                        Ok(rows) => {
+                            for (status, count) in rows {
+                                counts[slot(&status)] = counts[slot(&status)].saturating_add(count);
+                            }
+                        }
+                        Err(_) => {
+                            available = false;
+                            break;
                         }
                     }
-                    Err(_) => {
-                        available = false;
-                        break;
-                    }
                 }
+            }
+        }
+        if i.cluster_enabled {
+            devices = 0;
+            online = 0;
+            counts = [0usize; 6];
+            available = i.healthy && cluster_routes.is_some();
+            if let (Scope::Tenant(account), Some(routes)) = (access.scope, cluster_routes.as_ref())
+            {
+                match i
+                    .tenant_db()
+                    .and_then(|db| db.tenant_account_devices(account))
+                {
+                    Ok(snapshots) => {
+                        for d in snapshots.iter().filter(|d| {
+                            !d.revoked
+                                && d.binding
+                                    .as_ref()
+                                    .is_none_or(|b| b.allows(access.client_id()))
+                        }) {
+                            devices += 1;
+                            let wire_ready =
+                                d.binding.as_ref().is_none_or(|b| b.runtime_activated());
+                            if wire_ready
+                                && routes.get(&d.id).is_some_and(|route| {
+                                    self.cluster.as_ref().is_some_and(|c| {
+                                        route.node != c.node()
+                                            || i.devices
+                                                .get(&d.id)
+                                                .and_then(|local| local.conn.as_ref())
+                                                .is_some_and(|conn| {
+                                                    conn.cluster_route.as_ref() == Some(route)
+                                                        && *conn.stop.borrow()
+                                                            == ConnectionStop::Running
+                                                })
+                                    })
+                                })
+                            {
+                                online += 1;
+                            }
+                            if !wire_ready {
+                                continue;
+                            }
+                            let stamp = d.binding.as_ref().map(|b| b.stamp());
+                            match i.tenant_db().and_then(|db| {
+                                db.tenant_cluster_result_counts_for(
+                                    account,
+                                    d.id,
+                                    stamp.as_ref(),
+                                    access.grant.as_ref().map(CallOrigin::from_grant).as_ref(),
+                                )
+                            }) {
+                                Ok(rows) => {
+                                    for (state, count) in rows {
+                                        counts[slot(&state)] =
+                                            counts[slot(&state)].saturating_add(count);
+                                    }
+                                }
+                                Err(_) => {
+                                    available = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => available = false,
+                }
+            } else {
+                available = false;
             }
         }
         let total: usize = counts.iter().sum();
@@ -1769,6 +1870,37 @@ impl Relay {
         let mut i = self.inner.lock().unwrap();
         if !i.healthy {
             return fail("persistent state unavailable");
+        }
+        if i.cluster_enabled
+            && let Scope::Tenant(account) = access.scope
+        {
+            let creating = name == "search_remote_support"
+                && args
+                    .get("support_case_id")
+                    .and_then(Value::as_str)
+                    .is_none();
+            if creating
+                && !matches!(i.tenant_db().and_then(|db|db.tenant_support_case_count()),Ok(count) if count<8192)
+            {
+                return fail("support case capacity reached");
+            }
+            let Ok(cases) = i
+                .tenant_db()
+                .and_then(|db| db.tenant_account_support_cases(account))
+            else {
+                return fail("persistent state unavailable");
+            };
+            let mut support = Support::from_cases(cases);
+            let (result, id) = support.call(name, args);
+            if let Some(case) = id.and_then(|id| support.case(id)) {
+                if i.tenant_db()
+                    .and_then(|db| db.tenant_save_support_case(account, case))
+                    .is_err()
+                {
+                    return fail("could not persist support case");
+                }
+            }
+            return result;
         }
         if self.tenant
             && name == "search_remote_support"
@@ -2235,35 +2367,69 @@ impl Relay {
         bound_authorized: bool,
     ) -> Value {
         let limit = limit.clamp(1, 50);
+        let cluster_devices = if i.cluster_enabled {
+            let Scope::Tenant(account) = access.scope else {
+                return fail("call authorization unavailable");
+            };
+            match i
+                .tenant_db()
+                .and_then(|db| db.tenant_account_devices(account))
+            {
+                Ok(rows) => Some(
+                    rows.into_iter()
+                        .map(|d| (d.id, d))
+                        .collect::<HashMap<_, _>>(),
+                ),
+                Err(_) => return fail("call storage unavailable"),
+            }
+        } else {
+            None
+        };
         let allowed = |r: &OwnedCall| {
             r.scope == access.scope
                 && Self::origin_matches(r, access)
                 && r.deferred
                 && r.tool != "device_memory_check"
-                && i.devices.get(&r.device).is_some_and(|d| {
-                    !d.revoked
-                        && (d.binding.is_none() || (bound_authorized && i.healthy))
-                        && d.wire_ready()
-                        && d.allows(access)
-                        && d.call_binding_matches(r)
-                })
+                && if let Some(devices) = cluster_devices.as_ref() {
+                    devices.get(&r.device).is_some_and(|d| {
+                        !d.revoked
+                            && (d.binding.is_none() || (bound_authorized && i.healthy))
+                            && d.binding.as_ref().is_none_or(|b| {
+                                b.runtime_activated() && b.allows(access.client_id())
+                            })
+                            && d.binding.as_ref().map(|b| b.stamp()) == r.binding_stamp
+                    })
+                } else {
+                    i.devices.get(&r.device).is_some_and(|d| {
+                        !d.revoked
+                            && (d.binding.is_none() || (bound_authorized && i.healthy))
+                            && d.wire_ready()
+                            && d.allows(access)
+                            && d.call_binding_matches(r)
+                    })
+                }
         };
         // Keep only the requested technical page in memory even during a
         // large live queue. Historical pages are ordered in the database.
         let mut rows = Vec::with_capacity(limit + 1);
-        for r in i.calls.values().filter(|r| allowed(r)) {
-            rows.push(r.clone());
-            rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
-            rows.truncate(limit);
+        if !i.cluster_enabled {
+            for r in i.calls.values().filter(|r| allowed(r)) {
+                rows.push(r.clone());
+                rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+                rows.truncate(limit);
+            }
         }
         if let Scope::Tenant(account) = access.scope {
             let mut before = None;
             let mut found = 0;
             while found < limit {
-                let Ok(page) = i
-                    .tenant_db()
-                    .and_then(|db| db.tenant_results_page(account, before, true))
-                else {
+                let Ok(page) = i.tenant_db().and_then(|db| {
+                    if i.cluster_enabled {
+                        db.tenant_cluster_results_page(account, before, true)
+                    } else {
+                        db.tenant_results_page(account, before, true)
+                    }
+                }) else {
                     return fail("call storage unavailable");
                 };
                 if page.is_empty() {
@@ -3016,7 +3182,7 @@ impl Relay {
                     }
                 };
                 let Some(inbound) = cluster.decode_forward(message.clone()) else {
-                    if let Some(inbound) = cluster.decode_web_update(message) {
+                    if let Some(inbound) = cluster.decode_web_update(message.clone()) {
                         let Ok(permit) = update_permits.clone().try_acquire_owned() else {
                             let _ = cluster
                                 .answer_web_update(
@@ -3033,6 +3199,35 @@ impl Relay {
                             let outcome =
                                 web_update::receive_cluster(&relay, &inbound.request).await;
                             let _ = cluster.answer_web_update(inbound, outcome).await;
+                        });
+                    } else if let Some(inbound) = cluster.decode_disconnect(message.clone()) {
+                        let Ok(permit) = update_permits.clone().try_acquire_owned() else {
+                            let _=cluster.answer_disconnect(inbound,crate::storage::cluster_device_control_wire::DisconnectOutcome::Busy).await;
+                            continue;
+                        };
+                        let relay = relay.clone();
+                        let cluster = cluster.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let outcome =
+                                cluster_device_control::receive(&relay, &inbound.request).await;
+                            let _ = cluster.answer_disconnect(inbound, outcome).await;
+                        });
+                    } else if let Some(inbound) = cluster.decode_shared_probe(message) {
+                        let Ok(permit) = update_permits.clone().try_acquire_owned() else {
+                            let _ = cluster.answer_shared_probe(inbound, false).await;
+                            continue;
+                        };
+                        let relay = relay.clone();
+                        let cluster = cluster.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let confirmed = cluster_device_control::receive_shared_probe(
+                                &relay,
+                                &inbound.request,
+                            )
+                            .await;
+                            let _ = cluster.answer_shared_probe(inbound, confirmed).await;
                         });
                     }
                     continue;
@@ -4463,6 +4658,53 @@ async fn rename_device(
         _ => return status(StatusCode::BAD_REQUEST, "invalid device alias"),
     };
     let mut i = s.inner.lock().unwrap();
+    if i.cluster_enabled
+        && let Scope::Tenant(account) = scope
+    {
+        if !i.healthy {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "state unavailable");
+        }
+        let Ok(snapshots) = i
+            .tenant_db()
+            .and_then(|db| db.tenant_account_devices(account))
+        else {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "state unavailable");
+        };
+        let Some(device) = snapshots.iter().find(|d| d.id == p.device_id && !d.revoked) else {
+            return status(StatusCode::NOT_FOUND, "unknown device");
+        };
+        if device.alias == alias {
+            return private_json(json!({"renamed": true, "device_id": p.device_id}));
+        }
+        if let Some(value) = alias.as_ref() {
+            let key = device_name_key(value);
+            if snapshots.iter().any(|d| {
+                d.id != p.device_id
+                    && !d.revoked
+                    && (device_name_key(&d.name) == key
+                        || d.alias.as_ref().is_some_and(|a| device_name_key(a) == key))
+            }) {
+                return status(StatusCode::CONFLICT, "device name already in use");
+            }
+        }
+        if !matches!(
+            i.tenant_db().and_then(|db| db.save_device_alias(
+                Some(account),
+                p.device_id,
+                alias.as_deref()
+            )),
+            Ok(true)
+        ) {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device alias",
+            );
+        }
+        if let Some(local) = i.devices.get_mut(&p.device_id).filter(|d| d.scope == scope) {
+            local.alias = alias;
+        }
+        return private_json(json!({"renamed": true, "device_id": p.device_id}));
+    }
     let Some(device) = i
         .devices
         .get(&p.device_id)
@@ -4518,6 +4760,12 @@ async fn disconnect_device(
     let Some(scope) = s.admin_post(&h) else {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     };
+    if let Some(cluster) = s.cluster_runtime() {
+        let Scope::Tenant(account) = scope else {
+            return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+        };
+        return cluster_device_control::disconnect(&s, &cluster, account, p.device_id, &h).await;
+    }
     {
         let mut i = s.inner.lock().unwrap();
         let Some(device) = i.devices.get(&p.device_id).filter(|d| d.scope == scope) else {
@@ -5001,6 +5249,72 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     };
     let mut i = s.inner.lock().unwrap();
+    if i.cluster_enabled
+        && let Scope::Tenant(account) = scope
+    {
+        if !i.healthy {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device revocation",
+            );
+        }
+        let prior = match i
+            .tenant_db()
+            .and_then(|db| db.tenant_device_snapshot(account, p.device_id))
+        {
+            Ok(Some(device)) => device,
+            Ok(None) => return status(StatusCode::NOT_FOUND, "unknown device"),
+            Err(_) => {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not persist device revocation",
+                );
+            }
+        };
+        let record = Audit {
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            device: Some(p.device_id),
+            event: "device_revoke".into(),
+            tool: None,
+            outcome: "completed".into(),
+        };
+        let changed = if prior.revoked {
+            false
+        } else {
+            match i.tenant_db().and_then(|db| {
+                db.tenant_revoke_owner(
+                    account,
+                    p.device_id,
+                    &serde_json::to_string(&record).unwrap(),
+                )
+            }) {
+                Ok(true) => true,
+                Ok(false) if matches!(i.tenant_db().and_then(|db| db.tenant_device_snapshot(account, p.device_id)), Ok(Some(d)) if d.revoked) => {
+                    false
+                }
+                _ => {
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "could not persist device revocation",
+                    );
+                }
+            }
+        };
+        if let Some(device) = i.devices.get_mut(&p.device_id).filter(|d| d.scope == scope) {
+            device.revoked = true;
+            if let Some(c) = device.conn.take() {
+                let _ = c.stop.send(ConnectionStop::Revoked);
+            }
+        }
+        if changed {
+            push_audit(&mut i, scope, record);
+        }
+        // Remote connections revalidate the same durable credential/fence.
+        return private_json(json!({"revoked":true}));
+    }
     let Some(prior) = i.devices.get(&p.device_id).filter(|d| d.scope == scope) else {
         return status(StatusCode::NOT_FOUND, "unknown device");
     };
@@ -5097,6 +5411,36 @@ async fn device_status(
     };
     let hash = digest(token);
     let i = s.inner.lock().unwrap();
+    if i.cluster_enabled {
+        if !i.healthy {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "device status storage unavailable",
+            );
+        }
+        let revoked = match i
+            .tenant_db()
+            .and_then(|db| db.tenant_device_credential_status(p.device_id, &hash))
+        {
+            Ok(Some((_, revoked))) => revoked,
+            Ok(None) => return error(StatusCode::UNAUTHORIZED, "device credential required"),
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "device status storage unavailable",
+                );
+            }
+        };
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(crate::wire::DeviceStatusReceipt {
+                device_id: p.device_id,
+                request_id: p.request_id,
+                revoked,
+            }),
+        )
+            .into_response();
+    }
     let Some(device) = i
         .devices
         .get(&p.device_id)
@@ -5160,6 +5504,76 @@ async fn self_revoke(
     };
     let hash = digest(token);
     let mut i = s.inner.lock().unwrap();
+    if i.cluster_enabled {
+        if !i.healthy {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "device revocation storage unavailable",
+            );
+        }
+        let account = match i
+            .tenant_db()
+            .and_then(|db| db.tenant_device_credential_status(p.device_id, &hash))
+        {
+            Ok(Some((account, _))) => account,
+            Ok(None) => return status(StatusCode::UNAUTHORIZED, "device credential required"),
+            Err(_) => {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "device revocation storage unavailable",
+                );
+            }
+        };
+        let scope = Scope::Tenant(account);
+        let record = Audit {
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            device: Some(p.device_id),
+            event: "device_self_revoke".into(),
+            tool: None,
+            outcome: "completed".into(),
+        };
+        let changed = match i.tenant_db().and_then(|db| {
+            db.tenant_revoke_self(
+                account,
+                p.device_id,
+                &hash,
+                &serde_json::to_string(&record).unwrap(),
+            )
+        }) {
+            Ok(changed) => changed,
+            Err(_) => {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not persist device revocation",
+                );
+            }
+        };
+        if let Some(device) = i
+            .devices
+            .get_mut(&p.device_id)
+            .filter(|d| d.scope == scope && bool::from(hash.ct_eq(&d.token_hash)))
+        {
+            device.revoked = true;
+            if let Some(c) = device.conn.take() {
+                let _ = c.stop.send(ConnectionStop::Revoked);
+            }
+        }
+        if changed {
+            push_audit(&mut i, scope, record);
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(crate::wire::SelfRevokeReceipt {
+                device_id: p.device_id,
+                request_id: p.request_id,
+                revoked: true,
+            }),
+        )
+            .into_response();
+    }
     let Some(scope) = i
         .devices
         .get(&p.device_id)
@@ -7645,7 +8059,7 @@ impl ServerHandler for Mcp {
                     fail("authenticated file transfer grant required")
                 }
             }
-            "who_am_i" => self.0.who_am_i(&access),
+            "who_am_i" => self.0.who_am_i_cluster(&access).await,
             "review_device_call" => self.0.review(&a, &access),
             name @ ("search_remote_support"
             | "read_remote_support_article"

@@ -6,6 +6,7 @@
 mod cluster;
 pub(crate) use cluster::Route as ClusterRoute;
 pub(crate) use cluster::data as cluster_data;
+pub(crate) use cluster::device_control_wire as cluster_device_control_wire;
 pub(crate) use cluster::forward as cluster_forward;
 pub(crate) use cluster::http as cluster_http;
 #[cfg(test)]
@@ -655,6 +656,20 @@ mod postgres_tests {
         );
         let (credential_owner, snapshot) = b_relay.tenant_device_for_token(&[4; 32])?.unwrap();
         assert_eq!((credential_owner, snapshot.id), (owner, shared));
+        assert_eq!(
+            b_relay.tenant_device_credential_status(shared, &[4; 32])?,
+            Some((owner, false))
+        );
+        assert!(
+            b_relay
+                .tenant_device_credential_status(shared, &[255; 32])?
+                .is_none()
+        );
+        assert!(
+            b_relay
+                .tenant_device_credential_status(Uuid::new_v4(), &[4; 32])?
+                .is_none()
+        );
         assert!(b_relay.tenant_device_snapshot(other, shared)?.is_none());
         assert!(b_relay.tenant_device_for_token(&[255; 32])?.is_none());
         assert!(
@@ -685,6 +700,11 @@ mod postgres_tests {
                 .revoked
         );
         assert!(a_relay.tenant_device_for_token(&[4; 32])?.is_none());
+        assert_eq!(
+            a_relay.tenant_device_credential_status(shared, &[4; 32])?,
+            Some((owner, true))
+        );
+        assert!(!a_relay.tenant_revoke_self(owner, shared, &[4; 32], "{}")?);
         drop((a_auth, a_relay, b_auth, b_relay));
         assert!(Connection::postgres(&cfg, Schema::Relay).is_ok());
         Ok(())

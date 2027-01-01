@@ -76,6 +76,31 @@ existing socket.
   coexistence. Existing direct file copy and cloud relay do not get a new
   transfer protocol, bucket or bearer. The capability, tenant, grant and
   generation checks still run at the owner.
+* Browser shared-member status confirms only against the live exact physical
+  owner/native consent and current member epoch; remote probe failure, old
+  worker, revoked membership or route mismatch stays unknown. Per-view
+  probes use bounded concurrency and a total deadline; unresolved rows stay
+  unknown. MCP shared
+  dispatch continues to use the existing exact OAuth family proof.
+* Account summary, deferred call journal and support case reads use durable
+  account/device state across business workers. Memory ownership remains per
+  account/device and automatic probes remain on actual connection owners;
+  monthly usage reservation/settlement remains shared in PostgreSQL. This
+  branch is based on v0.6.1, not the concurrent membership/admin/abuse
+  changes; retest their shared accounting and admission on the merged
+  compatible Cloud before a real launch.
+* Device lifecycle must not require a process-local startup cache. Browser
+  rename/revoke and Agent status/self-logout resolve exact account/device
+  identity in the durable store (including an exact revoked credential only
+  for its own status/idempotent revocation receipt). Explicit disconnect
+  forwards the original browser authorization to the exact live owner using
+  an additive strict node-control NATS message; the owner rechecks current
+  CSRF/session, route generation/fence and durable device authority before
+  issuing the existing intentional-close signal. No disconnect replay or
+  automatic retargeting; loss of a response is reported as uncertain.
+  This internal message is additive; all split-role workers must support it
+  before routing traffic to them. The external Agent and MCP protocols,
+  subject ACL and PostgreSQL schema are unchanged.
 * The exact NATS/PG owner route forwards execution and file transfer
   reservations to the existing device connection owner; old HTTP requests
   and retained-result forwarding use original authorization. No new
@@ -85,6 +110,25 @@ existing socket.
   unchanged. Every process retains cluster startup/peer CA checks and
   authenticates NATS as before. This first candidate uses deployment roles,
   not separately versioned protocol implementations.
+
+## First migration from unified deployment
+
+The role default is unchanged. Upgrade existing unified nodes to the same
+compatible verified binary first, without activating split routing, using the
+existing planned drain procedure (older single-WebSocket Agents may reconnect
+during that one-time owner migration). Add independent connection workers and
+verify their role/health; keep the old unified worker reachable until its
+existing native work and leases retire. Only once all participating nodes
+understand the additive owner-control envelopes should the gateway permanently
+split paths. Do not start a business role on an old device-owner process;
+create a distinct incarnation. Preserve all PG schemas, canonical origin,
+credentials and pairing receipts. No surprise production migration.
+
+The current-binary unified compatibility test is not an assertion of live
+interoperability with every obsolete signed release. The original signed-old
+unified matrix remains a separate compatibility gate. First gateway TLS-mode
+switch and connection ownership migration require a separately planned,
+staged release; ordinary later business-only replacements do not.
 
 ## Business publication (blue-green)
 
@@ -154,7 +198,7 @@ behavior. Design/test that separately; do not ship Agent changes here.
   unexpected offline appears, or retained response/transfer bytes differ.
   Phase 1 project gate: at least unified regression, split native HTTPS
   smoke (one and optional two connection-role nodes), active terminal across business drain/replacement, old and new
-  data transfers round trip, zero duplicate command marker, no existing
+  data transfers round trip, owner rename/disconnect/revoke and bearer status/self-logout across business workers, zero duplicate command marker, no existing
   WSS migration. Further stress/version-skew/gateway/TLS/host tests
   remain release prerequisites.
 

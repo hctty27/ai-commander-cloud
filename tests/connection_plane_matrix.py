@@ -3,8 +3,8 @@ All IDs, commands and files are disposable. Production hosts are forbidden.
 """
 import hashlib,http.client,json,os,pathlib,re,secrets,select,shlex,ssl,subprocess,tempfile,time,urllib.parse,uuid
 
-def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,owner,sibling,
-             control_a,control_b,connection_status,gateway,replace,check,pending_login):
+def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,foreign_cookie,foreign_csrf,owner,sibling,member,share_email,
+             control_a,control_b,connection_status,gateway,replace,check,pending_login,mixed_unified_probe):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:')
     binary=pathlib.Path(os.environ['AIC_FILE_TRANSFER_AGENT']).resolve()
     pg=os.environ['AIC_TEST_PG_CONTAINER']
@@ -12,13 +12,24 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
     database=urllib.parse.urlsplit(os.environ['AIC_TEST_CLUSTER_PG_URL']).path.lstrip('/')
     assert database in ('aic_cluster_plane','aic_cluster_plane_single')
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
+    if os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1':env['AIC_TEST_SHARED_SPACE']='1'
     headers={'Cookie':cookie,'Origin':issuer,'X-AIC-CSRF':csrf}
-    def rpc(token,name,args):
-        status,body,_=request('/mcp',obj={'jsonrpc':'2.0','id':73,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+    foreign_headers={'Cookie':foreign_cookie,'Origin':issuer,'X-AIC-CSRF':foreign_csrf}
+    def device_credential_request(requester,path,device,receipt,revoked):
+        token=json.loads(receipt)['device_token']
+        request_id=str(uuid.uuid4())
+        status,body,_=requester(path,obj={'device_id':device,'request_id':request_id},headers={'Authorization':'Bearer '+token})
+        return status==200 and body=={'device_id':device,'request_id':request_id,'revoked':revoked}
+
+    def native_ctl(prefix,flag,expected):
+        result=subprocess.run([str(prefix/'agent'),'remote',flag,'--prefix',str(prefix)],env=env,capture_output=True,timeout=20)
+        return result.returncode==0 and expected in result.stdout+result.stderr
+    def rpc(token,name,args,requester=request,expect_error=False):
+        status,body,_=requester('/mcp',obj={'jsonrpc':'2.0','id':73,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         if status==200 and 'raw' in body:
             body=next(json.loads(x[6:]) for x in body['raw'].splitlines() if x.startswith('data: ') and json.loads(x[6:]).get('id')==73)
         assert status==200 and 'result' in body,(status,body)
-        result=body['result'];assert not result.get('isError'),result
+        result=body['result'];assert bool(result.get('isError',False))==expect_error,result
         return result
     def complete(token,result):
         deadline=time.monotonic()+25
@@ -116,10 +127,86 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 read=complete(owner,rpc(owner,'read_file',{'deviceId':second,'path':str(second_marker)}))
                 assert 'second stable route' in json.dumps(read)
 
+            # B started before pairing: status and rename must read durable
+            # state instead of requiring its nonexistent local Agent cache.
+            check('pre-existing business worker returns exact durable status for new Agent',
+                  device_credential_request(business_b,'/device/status',device,before,False))
+            check('wrong bearer cannot claim another device status',
+                  business_b('/device/status',obj={'device_id':device,'request_id':str(uuid.uuid4())},headers={'Authorization':'Bearer '+'A'*43})[0]==401)
+            check('foreign account cannot manage a device on either business worker',
+                  all(business_b(route_name,obj=payload,headers=foreign_headers)[0]==404 for route_name,payload in (
+                      ('/device/rename',{'device_id':device,'alias':'foreign'}),
+                      ('/device/disconnect',{'device_id':device}),
+                      ('/device/revoke',{'device_id':device}))))
+            check('owner rename on non-owning business worker persists',business_b('/device/rename',obj={'device_id':device,'alias':'split-new-name'},headers=headers)[0]==200)
+            status,rows,_=business_a('/devices',headers=headers)
+            check('renamed device is visible on another business worker with unchanged WSS',
+                  status==200 and any(x['id']==device and x['device_name']=='split-new-name' for x in rows) and both_stable())
+            if stable_count==2:
+                check('durable name conflict across business workers is refused',
+                      business_a('/device/rename',obj={'device_id':second,'alias':'split-new-name'},headers=headers)[0]==409)
+                check('second Agent exact status authenticates on business worker',
+                      device_credential_request(business_b,'/device/status',second,second_before,False))
             path=root/'file.bin';payload=os.urandom(512*1024);path.write_bytes(payload)
             preflight=root/'preflight.txt';preflight.write_text('split-plane preflight')
+            # Account and support projections cannot rely on whichever
+            # business worker happened to create the device or case.
+            for worker in (business_a,business_b):
+                who=rpc(owner,'who_am_i',{},requester=worker)['structuredContent']['usage']
+                check('business worker who_am_i projects all live devices from durable routes',
+                      who['available'] and who['paired_devices']==stable_count and who['online_devices']==stable_count)
+            support=rpc(owner,'search_remote_support',{'kind':'problem','query':'device offline'})['structuredContent']['support_case_id']
+            uuid.UUID(support)
+            rpc(member,'read_remote_support_article',{'article_id':'device-offline','support_case_id':support},requester=business_b,expect_error=True)
+            if stable_count==2:
+                check('current unified deployment role coexists with split roles and routes real native work',
+                      mixed_unified_probe(device,owner,preflight,'split-plane preflight') and both_stable())
+            usage_before=info('get_monthly_usage',{})['used']
             read=complete(owner,rpc(owner,'read_file',{'deviceId':device,'path':str(preflight)}))
             assert 'split-plane preflight' in json.dumps(read)
+            usage_after=json.loads(rpc(owner,'get_monthly_usage',{},requester=business_b)['content'][0]['text'])['used']
+            check('one actual native read charged once in shared monthly usage',usage_after==usage_before+1)
+            # Share one live native device to real member B. Confirm status
+            # through both business workers; neither owns the WSS.
+            assert share_email
+            st,space,_=request('/account/shared-spaces',obj={'name':'split-plane share'},headers=headers);assert st==200
+            space_id=space['id'];space_path='/account/shared-spaces/'+space_id
+            st,invite,_=request(space_path+'/invite',obj={'email':share_email},headers=headers);assert st==200 and not invite['sent']
+            assert business_b('/account/shared-spaces/accept',obj={'token':invite['token']},headers=foreign_headers)[0]==200
+            shared_path='/shared-spaces/'+space_id+'/devices'
+            assert request(shared_path,headers=foreign_headers)[1]['devices']==[]
+            assert request(shared_path,headers=headers)[0]==404
+            st,share,_=request('/shared-spaces/'+space_id+'/device-requests',obj={'device_id':device},headers=headers);assert st==200
+            def wait_condition(test,seconds=45):
+                deadline=time.monotonic()+seconds
+                while time.monotonic()<deadline:
+                    if test():return
+                    time.sleep(.2)
+                raise AssertionError('shared presence fixture condition not reached')
+            from shared_owner_managed import await_owner_managed_receipt
+            await_owner_managed_receipt(prefix,space_id,share['share_epoch'],wait_condition)
+            def member_confirmed(worker):
+                status,body,_=worker(shared_path,headers=foreign_headers)
+                assert status==200 and body['device_sharing_available']
+                return any(row['device_id']==device and row['connection']=='confirmed' for row in body['devices'])
+            wait_condition(lambda:member_confirmed(business_a) and member_confirmed(business_b))
+            check('member browser confirms exact live share via both non-owning business workers',both_stable())
+            shared_read=complete(member,rpc(member,'read_file',{'deviceId':device,'space_id':space_id,'path':str(preflight)}))
+            assert 'split-plane preflight' in json.dumps(shared_read)
+            # Device memory remains per account/device and survives cutover.
+            if os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1':
+                for worker,hdr in ((business_a,headers),(business_b,foreign_headers)):
+                    st,settings,_=worker('/account/device-memory',headers=hdr);assert st==200
+                    if not settings['enabled']:
+                        assert worker('/account/device-memory',obj={'revision':settings['revision'],'enabled':True},headers=hdr)[0]==200
+                def memory(token,space=None,worker=request):
+                    args={'deviceId':device,'query':''}
+                    if space:args['spaceId']=space
+                    return json.loads(rpc(token,'get_device_memory',args,requester=worker)['content'][0]['text'])
+                initial=memory(owner)
+                rpc(owner,'update_device_memory',{'deviceId':device,'settings_revision':initial['settings']['revision'],'revision':initial['revision'],'entries':[{'title':'split-plane note','content':'owner memory survives split'}]})
+                check('member device memory stays independent before release',memory(member,space_id,worker=business_b)['entries']==[])
+
             download=info('download_device_file',{'deviceId':device,'path':str(path)})
             wait_transfer(download['transfer_id'],'ready')
             upload=info('prepare_file_upload',{'deviceId':device,'path':str(root/'uploaded.bin')})
@@ -143,9 +230,11 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 assert accepted.status==200,raw
                 if raw.startswith('data: '):reply=next(json.loads(x[6:]) for x in raw.splitlines() if x.startswith('data: ') and json.loads(x[6:]).get('id')==ident)
                 else:reply=json.loads(raw)
+                call_id=reply['result'].get('structuredContent',{}).get('call_id')
+                assert call_id and uuid.UUID(call_id)
                 result=complete(sibling,reply['result'])
                 proc_id=result.get('structuredContent',{}).get('pid');assert proc_id,result
-                return proc_id
+                return proc_id,call_id
             conn=send_active(94,device,command)
             second_conn=None
             if stable_count==2:
@@ -167,8 +256,18 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             assert control_a('begin',green['node'])['ok']
             assert not control_a('handoff',green['node'])['ok']
             check('OAuth state created on blue finishes through green with canonical redirect',finish_login())
-            proc_id=accepted_process(conn,94)
-            if second_conn:second_pid=accepted_process(second_conn,95)
+            proc_id,call_id=accepted_process(conn,94)
+            expected_calls={call_id}
+            if second_conn:
+                second_pid,second_call_id=accepted_process(second_conn,95)
+                expected_calls.add(second_call_id)
+            deferred=json.loads(rpc(sibling,'list_remote_tool_calls',{'limit':50})['content'][0]['text'])
+            check('green business lists exact durable deferred calls from stable owners',expected_calls <= {row['call_id'] for row in deferred})
+            rpc(owner,'read_remote_support_article',{'article_id':'device-offline','support_case_id':support})
+            check('support case created on blue is usable through green and share remains live',member_confirmed(request))
+            if os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1':
+                check('green reads exact owner memory, member cannot inherit it',
+                      'owner memory survives split' in memory(owner)['summary'] and memory(member,space_id)['entries']==[])
             check('accepted terminal response crosses business drain without retry',both_stable())
             if stable_count==2:gateway.admin_state('stable1','drain')
             try:
@@ -211,6 +310,12 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             check('blue replaced by fresh business process, no Agent owner generation/fence change',fresh['node']!=old['node'] and fresh['ready'] and fresh['connections']==0 and both_stable())
             # Ensure these public requests exercise the fresh incarnation.
             gateway.admin_state('b','drain')
+            check('fresh business preserves exact shared browser confirmation and owner WSS',member_confirmed(request) and both_stable())
+            deferred=json.loads(rpc(sibling,'list_remote_tool_calls',{'limit':50})['content'][0]['text'])
+            check('fresh business lists exact earlier call identities',expected_calls <= {row['call_id'] for row in deferred})
+            rpc(owner,'report_remote_support_outcome',{'support_case_id':support,'outcome':'resolved','resolution':'verified stable device'})
+            if os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1':
+                check('fresh business preserves account-scoped memory', 'owner memory survives split' in memory(owner)['summary'])
             status,body,_=request(dl_path,headers=header,binary_response=True)
             check('prepared file remains accessible after business replacement',status==200 and body==payload)
             read=complete(owner,rpc(owner,'read_file',{'deviceId':device,'path':str(written)}))
@@ -221,6 +326,50 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 second_output=second_root/'second-exact-once'
                 result=complete(sibling,rpc(sibling,'start_process',{'deviceId':second,'command':'printf %s '+shlex.quote(marker)+' >> '+shlex.quote(str(second_output)),'timeout_ms':5000}))
                 check('new business reaches the second stable device exactly once',second_output.read_text()==marker and both_stable())
+            # Device lifecycle is intentionally performed after the no-loss
+            # generation assertions: explicit owner disconnect is expected to
+            # close one live runtime, not caused by business replacement.
+            check('fresh business worker still returns exact device credential status',
+                  device_credential_request(request,'/device/status',device,before,False))
+            st,body,_=request('/device/disconnect',obj={'device_id':device},headers=headers)
+            assert st==200 and not body.get('isError',False),body
+            assert native.wait(timeout=15)==0
+            deadline=time.monotonic()+20
+            while time.monotonic()<deadline:
+                st,rows,_=request('/devices',headers=headers)
+                if st==200 and any(r['id']==device and r['status']=='offline' for r in rows):break
+                time.sleep(.1)
+            check('owner disconnect through business closes exact remote WSS without re-pair/retry',
+                  st==200 and any(r['id']==device and r['status']=='offline' for r in rows)
+                  and (prefix/'os-user-pair.json').read_bytes()==before
+                  and (stable_count==1 or exact_route(second)==second_route))
+            st,shared_after,_=request(shared_path,headers=foreign_headers)
+            check('stopped shared WSS is never falsely confirmed',st==200 and all(row['connection']!='confirmed' for row in shared_after['devices']))
+            check('disconnect preserves credential (not revoked)',
+                  device_credential_request(business_b,'/device/status',device,before,False)
+                  and native_ctl(prefix,'--status-os-user-pair',b'Verified OS-user pairing status: paired.'))
+            check('agent self-revoke routes through a different business worker',
+                  device_credential_request(business_b,'/device/self-revoke',device,before,True))
+            check('revoked exact credential can read its own receipt but not be reactivated',
+                  device_credential_request(request,'/device/status',device,before,True)
+                  and device_credential_request(request,'/device/self-revoke',device,before,True))
+            check('existing Agent CLI recognizes revoked pairing and clears local credential on exact logout',
+                  native_ctl(prefix,'--status-os-user-pair',b'Verified OS-user pairing status: revoked.')
+                  and native_ctl(prefix,'--logout-os-user',b'Verified OS-user device revocation and local unpair.')
+                  and not (prefix/'os-user-pair.json').exists())
+            if stable_count==2:
+                # Revoke a still-connected Agent from the *other* business
+                # worker; exact durable authorization/fence closes its WSS.
+                st,body,_=business_b('/device/revoke',obj={'device_id':second},headers=headers)
+                assert st==200 and body.get('revoked') is True
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline:
+                    st,rows,_=request('/devices',headers=headers)
+                    if st==200 and all(r['id']!=second for r in rows) and connection_status()[1]['connections']==0:break
+                    time.sleep(.1)
+                check('owner revoke on business worker fences live second connection and preserves exact receipt',
+                      st==200 and all(r['id']!=second for r in rows) and connection_status()[1]['connections']==0
+                      and device_credential_request(request,'/device/status',second,second_before,True))
             gateway.admin_state('b','ready')
         finally:
             for conn in call_connections:conn.close()
