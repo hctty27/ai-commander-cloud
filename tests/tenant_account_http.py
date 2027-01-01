@@ -962,6 +962,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         ai,bi=introspect(A2),introspect(Btoken)
         old_ai=introspect(oldA)
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        def membership_grant(label,expiry):
+            from membership_fixture import grant
+            # Synthetic verified account IDs, never production.
+            grant((ai if label=='A' else bi)['account_id'],expiry,os.environ.get('AIC_TEST_PG_URL'),relaydb)
         def inspect_privacy_result(cid,marker,backend):
             import uuid,sqlite3
             assert str(uuid.UUID(cid))==cid and re.fullmatch(r'[a-z0-9-]+',marker)
@@ -1086,7 +1090,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 primary,sibling=introspect(Btoken),introspect(same_member_family)
                 assert primary['active'] and sibling['active'] and same_member_family!=Btoken
                 assert all(primary[k]==sibling[k] for k in ('account_id','client_id','sub','aud'))
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,membership_grant=membership_grant)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -1311,7 +1315,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 return tuple(row[0] for row in relay_families)+(None,)*(4-len(relay_families))
             A2,Btoken,onlyToken,same_member_family=renew_relay_access()
             oldA,oldRefresh=renew_fixture_access(oldA,oldRefresh,shared,A,old_ai,240)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,renew_access=renew_relay_access)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,prior_audit_devices=prior_transfer_audit,share_email=email,other_member_token=onlyToken,same_member_family_token=same_member_family,http_connection=BackendConnection if family_proxy else None,renew_access=renew_relay_access,membership_grant=membership_grant)
             (A2,A2refresh),(Btoken,Brefresh),(onlyToken,onlyRefresh)=(tuple(row[:2]) for row in relay_families[:3])
             check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
 

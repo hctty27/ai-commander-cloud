@@ -4,6 +4,7 @@ import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
 import AccountPanel from '../AccountPanel.vue'
 import MemorySettings from './MemorySettings.vue'
+import MembershipCard from './MembershipCard.vue'
 import type { ConsoleState } from './state'
 const props = defineProps<{ s: ConsoleState }>()
 const themeOptions = computed(() => [
@@ -65,6 +66,7 @@ function setLocale(value: string) {
         />
       </div>
     </div>
+    <MembershipCard v-if="s.capability.monthlyUsage" :s="s" />
     <MemorySettings v-if="s.capability.deviceMemory" :s="s" />
     <button class="secondary signout" @click="s.open('signout')">
       <Icon name="logout" />{{ s.tr('Sign out') }}

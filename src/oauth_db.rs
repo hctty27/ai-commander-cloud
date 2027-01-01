@@ -193,6 +193,7 @@ impl AuthDb {
         AccountStore::open(&mut self.conn)?;
         crate::shared_spaces::SharedSpaces::new(&self.conn)?;
         self.conn.execute_batch(crate::device_memory::SCHEMA)?;
+        relay.attach_membership_authority(&self.conn)?;
         crate::call_retention::shared_indexes(&self.conn)?;
         self.conn.execute_schema(
             include_str!("storage/sql/oidc_registration_guard_sqlite.sql"),

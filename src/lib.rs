@@ -12,6 +12,7 @@ mod device_groups;
 #[allow(dead_code)]
 mod device_memory;
 mod ingress;
+mod membership;
 pub mod named_server;
 mod oauth_db;
 pub mod oauth_issuer;

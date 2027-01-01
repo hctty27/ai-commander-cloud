@@ -78,6 +78,7 @@ async function reload(start = 0) {
   }
 }
 function begin(entry?: Entry) {
+  if (!entry && !view.value?.settings.entitled) return
   editor.value = entry
     ? {
         id: entry.id,
@@ -230,7 +231,12 @@ onUnmounted(() => generation++)
         <button class="secondary" :disabled="loading || busy" @click="reload()">
           {{ s.t('Search', '搜索') }}
         </button>
-        <button class="secondary" :disabled="loading || busy" @click="begin()">
+        <button
+          v-if="view.settings.entitled"
+          class="secondary"
+          :disabled="loading || busy"
+          @click="begin()"
+        >
           {{ s.t('Add', '添加') }}
         </button>
       </div>

@@ -51,7 +51,12 @@ const chartLabel = computed(
       ><div id="usage-content" class="panel usage-panel">
         <div class="usage-top">
           <div>
-            <span class="muted">{{ s.t('Used this period', '本期已用') }}</span>
+            <span class="muted"
+              >{{ s.t('Used this period', '本期已用')
+              }}<span v-if="usage.membership" class="badge membership-badge">{{
+                usage.membership.effectivePlan === 'pro' ? 'Pro' : s.t('Free', '免费版')
+              }}</span></span
+            >
             <div class="big-number">
               <span id="usage-used">{{ fmt(usage.used) }}</span>
               <small id="usage-limit"
@@ -139,3 +144,8 @@ const chartLabel = computed(
     >
   </section>
 </template>
+<style scoped>
+.membership-badge {
+  margin-inline-start: 8px;
+}
+</style>

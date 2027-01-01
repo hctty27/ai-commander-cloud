@@ -14,7 +14,16 @@ export const emptySnapshot = (): Snapshot => ({
   groups: [],
   spaces: [],
   clients: [],
-  usage: { used: 0, limit: null, remaining: null, reserved: 0, reset: '', start: '', history: [] },
+  usage: {
+    used: 0,
+    limit: null,
+    remaining: null,
+    reserved: 0,
+    reset: '',
+    start: '',
+    history: [],
+    membership: null
+  },
   account: { email: '', provider: null, googleLink: 'unavailable', verified: false },
   signedIn: false
 })
@@ -71,7 +80,27 @@ export function readUsage(value: any) {
       history.push({ start: dateIso(h.period_start), used: h.used })
     }
   }
+  let membership: Snapshot['usage']['membership'] = null
+  const m = value.membership
+  if (m !== undefined && m?.active !== false) {
+    if (
+      !m ||
+      !['free', 'pro'].includes(m.effective_plan) ||
+      !Number.isSafeInteger(m.free_monthly_limit) ||
+      m.free_monthly_limit <= 0 ||
+      (m.expires_at !== null && (!Number.isSafeInteger(m.expires_at) || m.expires_at <= 0)) ||
+      (m.pro_price_display !== null && typeof m.pro_price_display !== 'string')
+    )
+      return null
+    membership = {
+      effectivePlan: m.effective_plan,
+      expires: m.expires_at !== null ? dateIso(m.expires_at) : null,
+      freeLimit: m.free_monthly_limit,
+      price: m.pro_price_display
+    }
+  }
   return {
+    membership,
     used: value.used,
     limit: value.limit,
     remaining: value.remaining,

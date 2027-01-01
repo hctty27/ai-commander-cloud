@@ -90,8 +90,8 @@ onMounted(refresh)
         }}</small>
         <small v-if="state && !state.entitled" class="muted">{{
           s.t(
-            'This account does not currently have access to device memory.',
-            '当前账号暂无设备记忆权益。'
+            'Device memory requires Pro. Your existing notes remain available to manage.',
+            '设备记忆为 Pro 权益，已有记忆仍可管理。'
           )
         }}</small>
       </div>
