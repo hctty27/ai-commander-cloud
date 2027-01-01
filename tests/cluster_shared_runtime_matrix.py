@@ -81,6 +81,31 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         # A new authenticated family gets one compact context on the first
         # eligible normal response, across both actual HTTPS ingress nodes.
         # Raw file output must remain byte/format compatible.
+        # Model-visible protocol affordances for a shell-led client that may
+        # never call get_file_info/list_directory. This is an actual synthetic
+        # MCP client, not a claim about third-party ChatGPT behavior.
+        status,init,headers=req('/mcp',obj={'jsonrpc':'2.0','id':975,'method':'initialize','params':{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'synthetic-shell-workflow','version':'1'}}},headers={'Authorization':'Bearer '+other_family,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        if status==200 and 'raw' in init:
+            init=next(json.loads(line[6:]) for line in init['raw'].splitlines() if line.startswith('data: ') and json.loads(line[6:]).get('id')==975)
+        assert status==200 and headers.get('Mcp-Session-Id') is None
+        assert 'get_device_memory' in init['result']['instructions'] and 'update_device_memory' in init['result']['instructions']
+        catalog=rpc(peer_req,other_family,'__catalog__',{})
+        terminal=next(t for t in catalog['tools'] if t['name']=='start_process')
+        assert 'get_device_memory' in terminal['description'] and 'update_device_memory' in terminal['description']
+        prior_browser=req('/device-memory/'+device,headers=bh)[1]
+        prior_usage=req('/account/usage',headers=bh)[1]['used']
+        import shlex
+        # Two actual harmless shell verification phases, with no get/update
+        # memory calls by this new family, and no simulated service changes.
+        for command,expected in (("test -f "+shlex.quote(str(path))+" && printf fixture-config-valid","fixture-config-valid"),
+                                 ("test -r "+shlex.quote(str(path))+" && printf fixture-stage-verified","fixture-stage-verified")):
+            shell=call(req,other_family,'start_process',{'deviceId':device,'space_id':first[0],'command':command,'timeout_ms':5000})
+            assert not shell.get('isError') and expected in json.dumps(shell),shell
+            assert 'Device memory context' not in json.dumps(shell) and 'member-private-context' not in json.dumps(shell)
+        after_browser=peer_req('/device-memory/'+device,headers=bh)[1]
+        assert prior_browser['revision']==after_browser['revision'] and prior_browser['entries']==after_browser['entries']
+        assert req('/account/usage',headers=bh)[1]['used']==prior_usage+2
+        check('terminal-led real MCP workflow preserves stdout and state; schema guides memory without harvesting shell output',True)
         raw_file=call(req,other_family,'read_file',args)
         assert not raw_file.get('isError') and marker in json.dumps(raw_file)
         assert 'Device memory context' not in json.dumps(raw_file)

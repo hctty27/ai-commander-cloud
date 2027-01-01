@@ -61,3 +61,18 @@ empty reminder 125 / 124 tokens; near-cap English 257 / 256, Chinese
 281 / 337, mixed 279 / 323, emoji-heavy 398 / 479. This is a tokenizer-specific
 sample, not a guaranteed provider token count; the hard UTF-8 byte bound is
 1,350. The real two-ingress fixture reports actual first-batch/repeat latency.
+
+Shell-led workflows are deliberately different: ordinary terminal commands and
+their stdout are preserved verbatim, so a workflow using only start_process
+or interact_with_process will not receive an appended brief. Tenant MCP
+initialize instructions and model-visible descriptions of list_devices and
+terminal tools encourage reading current device context before a substantive
+task and explicitly saving selected verified semantic knowledge afterwards.
+There is no generic server-side semantic extraction: deterministic code cannot
+safely learn an Nginx deployment or service migration procedure from raw shell
+commands/output. A synthetic two-node MCP fixture runs two harmless shell
+verification stages from a fresh OAuth family, checks initialize/schema
+guidance, unmodified terminal results, usage and no automatic shell-derived
+memory. A later eligible metadata result can supply context. This proves
+protocol behavior, not whether a particular ChatGPT conversation reads/saves
+memory. No model-visible behavior is assumed for protocol `_meta` fields.

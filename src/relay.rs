@@ -7642,6 +7642,31 @@ impl ServerHandler for Mcp {
         {
             r.tools.push(tool("get_monthly_usage","Read this authenticated account's monthly remote tool call allowance, remaining calls and reset time. This tool is free.",json!({}),vec![]));
             r.tools.extend(device_memory_http::tools());
+            // These schemas are model-visible even for shell-led stateless
+            // clients that never call an eligible plain-text metadata tool.
+            // Preserve exact native terminal stdout/results; do not infer
+            // persistent facts from commands or output.
+            for entry in &mut r.tools {
+                let reminder = match entry.name.as_ref() {
+                    "list_devices" => Some(
+                        " For a substantive selected-device task, consult get_device_memory when enabled and current context is unavailable.",
+                    ),
+                    "start_process" | "interact_with_process" => Some(
+                        " For a substantive device workflow, read get_device_memory if enabled and no fresh context is available. After verified reusable work, save concise semantic facts with update_device_memory and current revisions; never save raw commands, stdout, credentials or complete configs.",
+                    ),
+                    _ => None,
+                };
+                if let Some(reminder) = reminder {
+                    entry.description = Some(
+                        format!(
+                            "{}{}",
+                            entry.description.as_deref().unwrap_or_default(),
+                            reminder
+                        )
+                        .into(),
+                    );
+                }
+            }
         }
         if ctx
             .extensions
