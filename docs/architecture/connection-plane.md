@@ -39,6 +39,21 @@ the public gateway. Block their public paths at HAProxy in split mode.
 Never route `/agent` to business as a fallback. An unavailable connection
 plane returns unavailable, not a silently misrouted duplicate handshake.
 
+The intended Hong Kong topology is **two business nodes and two stable
+connection nodes**. No second public entry is needed. The same service
+role also supports one connection node for small installations or more
+than two as socket capacity grows; all use unique private endpoints and
+control sockets with shared PG/NATS.
+Normal business traffic balances across ready business instances; during
+a planned replacement only the verified survivor receives new work.
+Least-connections distributes new sessions among healthy connection nodes;
+each existing Agent remains bound to one node and one generation, not all
+nodes. File streaming looks up its exact owner, regardless of ingress.
+A failed single connection node cannot keep existing devices online; with
+multiple nodes a reconnect can land on a healthy survivor, but this is not
+lossless live handoff. Planned or unplanned connection-node replacement
+differs from a business-only release.
+
 The sample is deliberately a template, not a production deploy script:
 replace hostname/CA/cert/private backend addresses and validate in staging.
 Front and backend timeouts must permit existing longest operations and
@@ -138,7 +153,7 @@ behavior. Design/test that separately; do not ship Agent changes here.
   restarts, target readiness drops, pending calls/flows are destroyed,
   unexpected offline appears, or retained response/transfer bytes differ.
   Phase 1 project gate: at least unified regression, split native HTTPS
-  smoke, active terminal across business drain/replacement, old and new
+  smoke (one and optional two connection-role nodes), active terminal across business drain/replacement, old and new
   data transfers round trip, zero duplicate command marker, no existing
   WSS migration. Further stress/version-skew/gateway/TLS/host tests
   remain release prerequisites.
@@ -153,3 +168,57 @@ private backend ports. Connection workers still load the issuer and
 required authorities; independent startup is not a permission bypass.
 No new public DNS name, no MCP or Agent address changes, no second public
 proxy. Web bundle watching is business-only in split mode.
+
+## Minimal shared Compose configuration
+
+Use the existing deployment workflow, not a separate config center. The
+examples in this directory are **staging-only**, never live settings:
+
+* [compose-split.example.yml](compose-split.example.yml) describes two
+  business instances and two connection instances using the same anchor.
+  This is the intended HK topology; the one-connection variant is optional.
+  Service/DNS names and role are the only distinguishing runtime settings;
+  each container can keep private port 8765 because its address is unique.
+  The durable runtime node UUID is generated anew on each process start;
+  do not share an incarnation ID manually.
+* [shared.example.env](shared.example.env) shows the shared configuration
+  structure. Copy privately to local `shared.env` and keep actual existing
+  OIDC/account/DB/NATS/domain secrets and settings identical across roles.
+  Do not check this file, secret material or the cert/key directory into Git.
+  Mount the current verified certs read-only; private key ownership/mode
+  must remain compatible with the official non-root UID 65532.
+* [deployment.example.env](deployment.example.env) shows private operator
+  image references and the existing network. Pin verified digests; blue
+  and green may use differing compatible images during release, while
+  the connection image remains unchanged. These are deployment inputs,
+  not another runtime configuration service.
+* [haproxy-split.example.cfg](haproxy-split.example.cfg) is for the single
+  existing HAProxy on the same private network. It uses Docker DNS for
+  backend addresses (no fixed IP). Keep backend and broker ports unexposed.
+  Canonical Host and TLS verification stay unchanged. The tunnel's
+  existing HTTPS service should target this gateway with the new frontend
+  certificate chain verifiably trusted; never disable origin verification.
+
+The per-container Unix control socket lives on its own owner-private tmpfs,
+even though the shared file configures the same path. No separate database,
+NATS broker, public hostname, configuration center or credentials per node.
+
+The four-service HK template is the default. Example commands for a
+**disposable staging project**, after all local config/certs and external
+network have been prepared (do not run them against the current production
+Compose project):
+
+```sh
+docker compose --env-file deployment.env -f compose-split.example.yml config --quiet
+docker compose --env-file deployment.env -f compose-split.example.yml \
+  up -d business-blue business-green connection-01 connection-02
+```
+
+To use the small one-connection
+variant in a disposable staged environment, select
+`business-blue business-green connection-01` only in Compose, and leave
+conn02 out of HAProxy. This is a deployment choice, not a code fork.
+Adding a healthy second connection worker later means creating only that
+service with the same shared config and enabling its HAProxy backend entry.
+Validate readiness before allowing selection.
+Existing connections do not automatically rebalance and need not reconnect.

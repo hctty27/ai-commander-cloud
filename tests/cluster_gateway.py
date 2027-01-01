@@ -49,12 +49,17 @@ backend cloud
     server b 127.0.0.1:{b} backup check check-ssl check-sni localhost verify required verifyhost localhost ca-file {mount}/{pathlib.Path(ca).name} inter 250ms fall 1 rise 1
 """)
         if connection is not None:
-            assert connection not in (port,a,b) and connection>1024
+            # The optional second stable backend is a real independent node;
+            # ordinary unified fixtures keep their original TCP gateway.
+            if isinstance(connection,int):connection=(connection,)
+            assert len(connection) in (1,2) and len({port,a,b,*connection})==3+len(connection)
+            assert all(p>1024 for p in connection)
             assert cert and key and pathlib.Path(cert).parent==self.root and pathlib.Path(key).parent==self.root
             pem=self.root/'gateway.pem'
             pem.write_bytes(pathlib.Path(cert).read_bytes()+pathlib.Path(key).read_bytes())
             pem.chmod(0o600)
             tls=f"ssl sni str(localhost) verify required verifyhost localhost ca-file {mount}/{pathlib.Path(ca).name} check check-sni localhost inter 250ms fall 1 rise 1"
+            stable_servers='\n'.join(f'    server stable{i+1} 127.0.0.1:{backend} {tls}' for i,backend in enumerate(connection))
             cfg.write_text(f"""global
     stats socket {mount}/gateway.sock mode 600 level admin
 defaults
@@ -72,16 +77,18 @@ frontend entrance
     use_backend connection if device_wss or public_file
     default_backend cloud
 backend cloud
+    balance roundrobin
     option httpchk
     http-check send meth GET uri /health/ready ver HTTP/1.1 hdr Host localhost:{port}
     http-check expect status 200
     server a 127.0.0.1:{a} {tls}
-    server b 127.0.0.1:{b} {tls} backup
+    server b 127.0.0.1:{b} {tls}
 backend connection
+    balance leastconn
     option httpchk
     http-check send meth GET uri /health/ready ver HTTP/1.1 hdr Host localhost:{port}
     http-check expect status 200
-    server stable 127.0.0.1:{connection} {tls}
+{stable_servers}
 """)
         if native_root:
             # Use the exact staged official image's musl loader and private
@@ -96,7 +103,8 @@ backend connection
             self.cid=r.stdout.strip()
         try:
             self.wait('a','UP');self.wait('b','UP')
-            if connection is not None:self.wait('stable','UP')
+            if connection is not None:
+                for i in range(len(connection)):self.wait(f'stable{i+1}','UP')
             info=self.socket.lstat()
             assert stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode)==0o600 and info.st_uid==os.getuid() and info.st_gid==os.getgid()
         except BaseException:
@@ -107,9 +115,10 @@ backend connection
                 print('Disposable gateway diagnostics:',logs.stderr[-1500:],flush=True)
             self.close();raise
     def admin_state(self,server,state):
-        assert server in ('a','b') and state in ('drain','ready')
+        assert server in ('a','b','stable1','stable2') and state in ('drain','ready')
+        backend='cloud' if server in ('a','b') else 'connection'
         with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(2);s.connect(str(self.socket));s.sendall(f'set server cloud/{server} state {state}\n'.encode());s.shutdown(socket.SHUT_WR)
+            s.settimeout(2);s.connect(str(self.socket));s.sendall(f'set server {backend}/{server} state {state}\n'.encode());s.shutdown(socket.SHUT_WR)
             raw=s.makefile('rb').read(4096)
         assert not raw.strip(),raw[:400]
         self.wait(server,'DRAIN' if state=='drain' else 'UP')

@@ -130,12 +130,32 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+      - name: Split connection plane — one connection worker across business replacement
+        id: split_single
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_plane_single
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_CONNECTION_PLANE_NODES: "1"
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane_single
+          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
+      - name: Split connection plane — two native devices across business replacement
+        if: success() || (failure() && steps.split_single.outcome == 'failure')
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_plane
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane
+          AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh --connection-plane
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable
           AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
           AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
-          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_http

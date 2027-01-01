@@ -461,7 +461,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             assert not shared_only or (os.environ.get('AIC_TEST_SHARED_CLUSTER')=='1' and (not gateway_port or local_copy))
             cluster_pg=os.environ['AIC_TEST_CLUSTER_PG_URL']
             parsed=urllib.parse.urlsplit(cluster_pg)
-            assert parsed.hostname in ('localhost','127.0.0.1') and parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_plane' if split_plane else '/aic_cluster_http')
+            assert parsed.hostname in ('localhost','127.0.0.1')
+            if split_plane:
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single')
+            else:
+                assert parsed.path==('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http')
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
                          'AIC_TEST_CLUSTER_MODE':'1'}
@@ -566,12 +570,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             if split_plane:
                 from connection_plane_matrix import exercise
                 from cluster_gateway import Gateway
-                connection_port=port()
-                connection=launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(c_socket)},f'127.0.0.1:{connection_port}')
+                connection_count=int(os.environ.get('AIC_TEST_CONNECTION_PLANE_NODES','1'))
+                assert connection_count in (1,2)
+                connection_ports=[port() for _ in range(connection_count)]
+                control_paths=[c_socket]+([td/'d.sock'] if connection_count==2 else [])
+                connections=[]
                 gateway=None
                 new_business=[]
                 try:
-                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert,connection_port,cert,tls_key)
+                    for connection_port,control_path in zip(connection_ports,control_paths):
+                        connections.append(launch({**cluster_env,'AIC_SERVICE_ROLE':'connection','AIC_TEST_CLUSTER_CONTROL_SOCKET':str(control_path)},f'127.0.0.1:{connection_port}'))
+                    gateway=Gateway(td,gateway_port,int(addr.split(':')[1]),peer_port,ca_cert,connection_ports,cert,tls_key)
                     external=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
                     def public_req(path,**kwargs):return req(path,requester=external,**kwargs)
                     def replace(expected):
@@ -587,7 +596,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                             super().__init__(*args,**kwargs)
                             def connect_stable(address,*args,**kwargs):
                                 assert address==('localhost',urllib.parse.urlparse(issuer).port)
-                                return socket.create_connection(('127.0.0.1',connection_port),*args,**kwargs)
+                                return socket.create_connection(('127.0.0.1',connection_ports[0]),*args,**kwargs)
                             self._create_connection=connect_stable
                     class ConnectionHandler(urllib.request.HTTPSHandler):
                         def https_open(self,request):return self.do_open(ConnectionHTTPS,request,context=self._context)
@@ -607,12 +616,13 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                     exercise(public_req,req,peer_req,connection_req,issuer,ca_cert,A,csrf,owner,sibling,
                              lambda op,target=None:control(a_socket,op,target),
                              lambda op,target=None:control(b_socket,op,target),
-                             lambda:control(c_socket,'status'),gateway,replace,check,pending_login)
+                             lambda:[control(path,'status') for path in control_paths],gateway,replace,check,pending_login)
                 finally:
                     if gateway:gateway.close()
                     for new in new_business:
                         if new.poll() is None:stop(new)
-                    if connection.poll() is None:stop(connection)
+                    for connection in connections:
+                        if connection.poll() is None:stop(connection)
                     if peer.poll() is None:stop(peer)
                 raise SystemExit(0)
             @contextlib.contextmanager
