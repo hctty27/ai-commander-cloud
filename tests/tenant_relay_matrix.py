@@ -136,10 +136,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
             memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
             if memory_fixture:
-                def memory(token, device, query=None, space=None):
+                def memory(token, device, query=None, space=None, entry_id=None, include_content=False):
                     args={'deviceId':device}
                     if query is not None:args['query']=query
                     if space is not None:args['spaceId']=space
+                    if entry_id is not None:args['entryId']=entry_id
+                    if include_content:args['includeContent']=True
                     result=tool(token,'get_device_memory',args)
                     if result.get('isError',False):return None
                     return json.loads(message(result))
@@ -176,11 +178,15 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 probe.write_text('changed synthetic fixture length')
                 check('browser can schedule a current registered metadata probe',req('/device-memory/'+a+'/verify',obj={'settings_revision':verified['settings']['revision']},headers=Aheaders)[0]==200)
                 changed=wait_memory_state(A2,a,'Owner personal note','changed')
-                check('changed object suppresses old note body in brief', 'private-owner-fixture' not in changed['summary'] and 'private-owner-fixture' in changed['entries'][0]['content'])
+                entry_id=changed['entries'][0]['id']
+                check('changed object suppresses old note body in brief and search preview', 'private-owner-fixture' not in changed['summary'] and 'private-owner-fixture' not in changed['entries'][0]['preview'] and 'content' not in changed['entries'][0])
+                check('exact entry read preserves full historical note and status',memory(A2,a,entry_id=entry_id)['entries'][0]['content']=='private-owner-fixture' and memory(A2,a,entry_id=entry_id)['entries'][0]['check_state']=='changed')
+                check('exact entry cannot leak across devices or accounts',memory(Btoken,b,entry_id=entry_id) is None and memory(A2,b,entry_id=entry_id) is None)
+                check('explicit full-content legacy query preserves complete note', memory(A2,a,'Owner personal note',include_content=True)['entries'][0]['content']=='private-owner-fixture')
                 switch(Aheaders,False)
                 check('switch off denies MCP but retains browser-managed note', memory(A2,a) is None and req('/device-memory/'+a,headers=Aheaders)[1]['entries'][0]['title']=='Owner personal note')
                 switch(Aheaders,True)
-                check('switch on restores same personal note',memory(A2,a,'Owner personal note')['entries'][0]['content']=='private-owner-fixture')
+                check('switch on restores same personal note',memory(A2,a,entry_id=entry_id)['entries'][0]['content']=='private-owner-fixture')
             if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
                 from pathlib import Path
                 stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()

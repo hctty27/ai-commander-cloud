@@ -50,8 +50,10 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         and "group_id" not in listing(r,member)[device] for r in (req,peer_req)))
     memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
     if memory_fixture:
-        def mread(request,token,scope=None):
-            args={'deviceId':device,'query':''}
+        def mread(request,token,scope=None,entry_id=None):
+            args={'deviceId':device}
+            if entry_id is None:args['query']=''
+            else:args['entryId']=entry_id
             if scope:args['spaceId']=scope
             value=rpc(request,token,'get_device_memory',args)
             return None if value.get('isError') else json.loads(value['content'][0]['text'])
@@ -68,6 +70,8 @@ def execute(req,peer_req,rpc,completed,check,ah,bh,member,other_family,owner,dev
         check('cross-node stale memory revision cannot overwrite the other node',msave(req,member,first[0],'stale edit','must not persist',old).get('isError'))
         assert not msave(req,owner,None,'Cluster owner note','owner-private-context').get('isError')
         check('real PG cluster shares storage for same account only',all('member-private-context' in mread(r,member,first[0])['summary'] and 'owner-private-context' not in str(mread(r,member,first[0])) and 'member-private-context' not in str(mread(r,owner)) for r in (req,peer_req)))
+        search=mread(req,member,first[0]);entry_id=search['entries'][0]['id']
+        check('search returns previews and exact cross-node detail stays private',search['mode']=='search' and 'content' not in search['entries'][0] and mread(peer_req,member,first[0],entry_id)['entries'][0]['content']=='member-private-context' and mread(req,owner,None,entry_id) is None)
     if handoff is not None:
         handoff()
         wait(lambda:device in listing(req,member) and device in listing(peer_req,member))
