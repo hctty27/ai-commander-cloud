@@ -66,7 +66,7 @@ with sync_playwright() as p:
             assert page.locator("html").get_attribute("lang") == language
             assert page.locator('a.button-dark[href="/"]').count() == 3
             assert page.locator("#endpoint").text_content() == "https://ai-commander.hcsi.cc/mcp"
-            assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 3
+            assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 2
             assert "3.10" in page.locator(".kernel-number").text_content()
             assert page.locator('a[href*="52068519086/job/160998854537"]').count() == 1
             assert page.locator("[data-example=server]").get_attribute("aria-pressed") == "true"
@@ -76,8 +76,9 @@ with sync_playwright() as p:
                 assert page.locator("#example-result").text_content() == result
                 assert page.locator(".device-selector[aria-pressed=true]").count() == 1
                 check_layout(page)
-            assert page.evaluate("getComputedStyle(document.querySelector('.tool-call')).animationName") == "none"
+            assert page.evaluate("getComputedStyle(document.querySelector('.tool-output')).animationName") == "none"
             check_layout(page)
+            assert page.locator("main section").count() == 5
             name = f"{engine}-{width}-{language}"
             page.screenshot(path=OUT / f"{name}-full.png", full_page=True, animations="disabled")
             page.screenshot(path=OUT / f"{name}-hero.png", animations="disabled")

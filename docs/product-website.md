@@ -44,3 +44,12 @@ The product demo is local, interactive and explicitly illustrative; it does
 not execute any real command. Motion is optional, CSS transform/opacity only,
 and suppressed under reduced-motion preference. No additional runtime or network
 dependency is introduced.
+
+
+## Compact visual revision
+
+The third revision intentionally reduces visible product marketing to a centered
+headline, compact three-device interactive example, three short capabilities,
+one compatibility band, a three-step connection guide and a short factual
+selection comparison. It does not remove any existing console functionality.
+No extra animation framework or auto-playing content is added.
