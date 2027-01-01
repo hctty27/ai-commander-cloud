@@ -3852,10 +3852,16 @@ async fn product_site(headers: HeaderMap) -> Response {
     web_asset("text/html; charset=utf-8", body)
 }
 async fn product_css() -> Response {
-    web_asset("text/css; charset=utf-8", include_str!("../web/product/site.css"))
+    web_asset(
+        "text/css; charset=utf-8",
+        include_str!("../web/product/site.css"),
+    )
 }
 async fn product_js() -> Response {
-    web_asset("text/javascript; charset=utf-8", include_str!("../web/product/site.js"))
+    web_asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../web/product/site.js"),
+    )
 }
 async fn dashboard_css(headers: HeaderMap) -> Response {
     dashboard_assets::CSS.respond(&headers)
@@ -8125,17 +8131,20 @@ mod installer_routes_tests {
             ("/product/site.css", "text/css; charset=utf-8"),
             ("/product/site.js", "text/javascript; charset=utf-8"),
         ] {
-            let response = client
-                .get(format!("{origin}{path}"))
-                .send()
-                .await
-                .unwrap();
+            let response = client.get(format!("{origin}{path}")).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()["content-type"], mime);
             assert_eq!(response.headers()["content-security-policy"], CSP);
             assert!(!response.headers().contains_key("set-cookie"));
         }
-        let console = client.get(&origin).send().await.unwrap().text().await.unwrap();
+        let console = client
+            .get(&origin)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(console.contains("console-root"));
         task.abort();
     }
