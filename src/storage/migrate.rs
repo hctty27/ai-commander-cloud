@@ -260,6 +260,18 @@ const AUTH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "device_memory_context_windows",
+        &["account_id", "family_id", "device_id", "expires"],
+    ),
+    (
+        "device_memory_auto_windows",
+        &["account_id", "device_id", "expires"],
+    ),
+    (
+        "device_memory_auto_facts",
+        &["account_id", "device_id", "path_digest"],
+    ),
+    (
         "device_memory_settings",
         &["account_id", "enabled", "entitled", "revision"],
     ),
@@ -467,6 +479,17 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     expected.sort();
     if !actual.iter().any(|v| v.starts_with("operator_")) {
         expected.retain(|v| !v.starts_with("operator_"));
+    }
+    if !relay {
+        for table in [
+            "device_memory_context_windows",
+            "device_memory_auto_windows",
+            "device_memory_auto_facts",
+        ] {
+            if !actual.iter().any(|v| v == table) {
+                expected.retain(|v| v != table);
+            }
+        }
     }
     if !relay && !actual.iter().any(|v| v.starts_with("device_memory_")) {
         expected.retain(|v| !v.starts_with("device_memory_"));

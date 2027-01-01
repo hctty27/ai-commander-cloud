@@ -149,6 +149,7 @@ pub struct Relay {
     cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
     shared_results: Arc<shared_runtime::results::Registry>,
     abuse_limiter: Arc<crate::abuse::Limiter>,
+    memory_context: Arc<device_memory_context::ContextCache>,
 }
 struct CallResources {
     _memory: MemoryReservation,
@@ -626,6 +627,7 @@ impl Relay {
             cluster: None,
             shared_results: Arc::new(shared_runtime::results::Registry::default()),
             abuse_limiter: Arc::new(crate::abuse::Limiter::default()),
+            memory_context: Arc::new(device_memory_context::ContextCache::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -6799,6 +6801,9 @@ fn disconnect(s: &Relay, id: Uuid, scope: Scope, generation: Uuid) {
     }
 }
 
+#[path = "device_memory_context.rs"]
+mod device_memory_context;
+
 #[derive(Clone)]
 struct Mcp(Relay);
 fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
@@ -7597,6 +7602,9 @@ impl ServerHandler for Mcp {
             )
         );
         config.server_info.title = Some("AI Commander".into());
+        if self.0.tenant {
+            config.instructions = Some(device_memory_context::INSTRUCTIONS.into());
+        }
         config.server_info.icons = Some(vec![
             rmcp::model::Icon::new(icon)
                 .with_mime_type("image/svg+xml")
@@ -7634,6 +7642,31 @@ impl ServerHandler for Mcp {
         {
             r.tools.push(tool("get_monthly_usage","Read this authenticated account's monthly remote tool call allowance, remaining calls and reset time. This tool is free.",json!({}),vec![]));
             r.tools.extend(device_memory_http::tools());
+            // These schemas are model-visible even for shell-led stateless
+            // clients that never call an eligible plain-text metadata tool.
+            // Preserve exact native terminal stdout/results; do not infer
+            // persistent facts from commands or output.
+            for entry in &mut r.tools {
+                let reminder = match entry.name.as_ref() {
+                    "list_devices" => Some(
+                        " For a substantive selected-device task, consult get_device_memory when enabled and current context is unavailable.",
+                    ),
+                    "start_process" | "interact_with_process" => Some(
+                        " For a substantive device workflow, read get_device_memory if enabled and no fresh context is available. After verified reusable work, save concise semantic facts with update_device_memory and current revisions; never save raw commands, stdout, credentials or complete configs.",
+                    ),
+                    _ => None,
+                };
+                if let Some(reminder) = reminder {
+                    entry.description = Some(
+                        format!(
+                            "{}{}",
+                            entry.description.as_deref().unwrap_or_default(),
+                            reminder
+                        )
+                        .into(),
+                    );
+                }
+            }
         }
         if ctx
             .extensions
@@ -7715,7 +7748,13 @@ impl ServerHandler for Mcp {
                 }
             }
         }
-        let value = match tool.as_str() {
+        let directory_args = if tool == "list_directory" {
+            json!({"path":a.get("path"),"cursor":a.get("cursor")})
+        } else {
+            Value::Null
+        };
+        let mut memory_target = None;
+        let mut value = match tool.as_str() {
             name @ ("get_device_memory" | "update_device_memory" | "delete_device_memory") => {
                 device_memory_http::call(&self.0, &access, name, a).await
             }
@@ -7820,13 +7859,14 @@ impl ServerHandler for Mcp {
                     && (a.get("space_id").is_some_and(|v| !v.is_null())
                         || a.get("space_name").is_some_and(|v| !v.is_null()));
                 let delegated = if shared_by_id || shared_selector {
-                    shared_runtime::maybe_call(
+                    shared_runtime::maybe_call_with_target(
                         &self.0,
                         &access,
                         a.get("deviceId"),
                         name,
                         a.clone(),
                         parent.as_ref(),
+                        &mut memory_target,
                     )
                     .await
                 } else {
@@ -7857,6 +7897,10 @@ impl ServerHandler for Mcp {
                         )])
                         .into());
                     }
+                    memory_target = Some(device_memory_context::Target {
+                        device: id,
+                        space: None,
+                    });
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
                     let mut result = self
@@ -7873,13 +7917,14 @@ impl ServerHandler for Mcp {
                         present_read_advisory(name, &mut result, warning);
                     }
                     result
-                } else if let Some(value) = shared_runtime::maybe_call(
+                } else if let Some(value) = shared_runtime::maybe_call_with_target(
                     &self.0,
                     &access,
                     a.get("deviceId"),
                     name,
                     a.clone(),
                     parent.as_ref(),
+                    &mut memory_target,
                 )
                 .await
                 {
@@ -7892,6 +7937,12 @@ impl ServerHandler for Mcp {
             }
             _ => fail("tool not present in this isolated build"),
         };
+        if let Some(target) = memory_target {
+            let candidate =
+                device_memory_context::directory_candidate(&tool, &directory_args, &value);
+            device_memory_context::enrich(&self.0, &access, target, &tool, candidate, &mut value)
+                .await;
+        }
         let result: CallToolResult = serde_json::from_value(value).unwrap_or_else(|_| {
             CallToolResult::error(vec![ContentBlock::text("invalid tool result")])
         });

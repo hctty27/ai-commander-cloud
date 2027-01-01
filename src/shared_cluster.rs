@@ -228,6 +228,7 @@ pub(super) async fn maybe_call(
     tool: &str,
     args: Value,
     parent: Option<&ClusterGuard>,
+    target: &mut Option<device_memory_context::Target>,
 ) -> Option<Value> {
     if !enabled(s) {
         return None;
@@ -269,6 +270,10 @@ pub(super) async fn maybe_call(
         ));
     }
     let row = rows.remove(0);
+    *target = Some(device_memory_context::Target {
+        device: row.access.consent.device_id,
+        space: Some(row.access.space.id),
+    });
     let proof = SharedRouteProof::from_access(&row.access);
     if row.route.node == cluster.node() {
         let Some(selection) = local_selection(s, actor, &proof, row.route, true) else {

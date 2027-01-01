@@ -14,3 +14,65 @@ Scope: one private memory collection per authenticated account and stable device
 ## MCP retrieval modes
 
 The existing `get_device_memory` tool supports three ordinary modes: omit `query` and `entryId` for a brief; provide `query` (including an empty string) for matching entry IDs, titles, short `preview` (at most 160 Unicode characters), truncation flag and verification metadata; pass only `entryId` for the complete single record. Search remains case-insensitive over the full saved text, not just the preview. Page using `next_offset`; search pages contain at most 32 previews and a 16 KiB encoded preview budget. Search results are not complete notes. If a caller explicitly needs the original full-content query behavior, pass `includeContent: true` with `query`. Browser read/edit/export and stored content are unchanged. Exact entry reads remain scoped to the same authorized account and device, including shared-device access; changed metadata suppresses stale search previews.
+
+## Automatic context and verified observations (Cloud only)
+
+The MCP transport remains stateless. An OAuth authorization family is not a
+ChatGPT conversation or MCP session, so Cloud cannot guarantee one brief per
+new conversation. For successful ordinary plain-text `ping`, `get_file_info`
+or `list_directory` responses, Cloud can append a separate bounded context
+block (up to 1,350 UTF-8 bytes, approximately a few hundred tokens) once in a
+15-minute authorization-family / device window, after exact current shared-space checks. The
+original content blocks and structured result are preserved; raw file and
+binary results, command stdout, deferred results, search pages, resource links
+and errors are not enriched. The block includes current settings and collection revisions. Explicit `get_device_memory` always works within
+current permissions and a brief read also claims that delivery window. An
+empty collection receives a concise save-memory reminder, not fabricated facts.
+Receipts are temporary, cluster-atomic, and contain no memory text or path.
+A local bounded cache suppresses repeated database reads but cannot authorize
+or disclose information. Server initialization and memory tools explain how
+AI clients should read/maintain notes; no guarantee a third-party client obeys.
+
+When an explicit successful directory listing has a conservative absolute
+non-sensitive directory path, Cloud may schedule one existing metadata-only
+native stat per account/device/hour (at most one such task per Cloud node;
+no queue or retry). It saves a fact only when typed `memory_metadata_v1`
+proves the directory exists, and does not infer its purpose. No listing
+contents, shell command arguments/outputs or file content are stored or
+parsed. There are at most eight automatically created directory facts per
+collection lifetime; manual/AI-selected knowledge remains uncapped. Hash-only
+receipts prevent resurrecting an explicitly deleted automatic fact. A
+corresponding existing probe-path entry is not overwritten. The existing
+read-only change detector maintains verification state. New claims and results
+require the current exact account/family/device/space, enabled setting,
+Pro entitlement, and unchanged collection/settings/membership revisions.
+Previously admitted read-only probes may finish after a toggle, but stale
+results cannot commit. The original listing remains charged normally; server
+context and its metadata stat are not additional monthly MCP calls.
+
+Conservative first release: unknown/unsafe paths, failed/deferred operations,
+older Agents without metadata capability, ambiguous shared access, concurrent
+manual edits and storage/transport errors skip automatic observation. Semantic
+knowledge about deployments, services or operating procedures still requires
+AI or user-selected `update_device_memory`; no model service or raw log ingestion.
+
+Synthetic compact context sizing measured with o200k_base / cl100k_base:
+empty reminder 125 / 124 tokens; near-cap English 257 / 256, Chinese
+281 / 337, mixed 279 / 323, emoji-heavy 398 / 479. This is a tokenizer-specific
+sample, not a guaranteed provider token count; the hard UTF-8 byte bound is
+1,350. The real two-ingress fixture reports actual first-batch/repeat latency.
+
+Shell-led workflows are deliberately different: ordinary terminal commands and
+their stdout are preserved verbatim, so a workflow using only start_process
+or interact_with_process will not receive an appended brief. Tenant MCP
+initialize instructions and model-visible descriptions of list_devices and
+terminal tools encourage reading current device context before a substantive
+task and explicitly saving selected verified semantic knowledge afterwards.
+There is no generic server-side semantic extraction: deterministic code cannot
+safely learn an Nginx deployment or service migration procedure from raw shell
+commands/output. A synthetic two-node MCP fixture runs two harmless shell
+verification stages from a fresh OAuth family, checks initialize/schema
+guidance, unmodified terminal results, usage and no automatic shell-derived
+memory. A later eligible metadata result can supply context. This proves
+protocol behavior, not whether a particular ChatGPT conversation reads/saves
+memory. No model-visible behavior is assumed for protocol `_meta` fields.

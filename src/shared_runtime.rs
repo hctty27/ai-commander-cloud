@@ -528,14 +528,25 @@ pub(super) async fn maybe_call(
     access: &Access,
     device: Option<&Value>,
     tool: &str,
+    args: Value,
+    parent: Option<&crate::storage::ClusterGuard>,
+) -> Option<Value> {
+    maybe_call_with_target(s, access, device, tool, args, parent, &mut None).await
+}
+pub(super) async fn maybe_call_with_target(
+    s: &Relay,
+    access: &Access,
+    device: Option<&Value>,
+    tool: &str,
     mut args: Value,
     parent: Option<&crate::storage::ClusterGuard>,
+    target: &mut Option<device_memory_context::Target>,
 ) -> Option<Value> {
     if !relay_enabled(s) {
         return None;
     }
     if s.cluster.is_some() {
-        return cluster::maybe_call(s, access, device, tool, args, parent).await;
+        return cluster::maybe_call(s, access, device, tool, args, parent, target).await;
     }
     let actor = access.grant.as_ref()?;
     let raw = device?.as_str()?;
@@ -588,6 +599,10 @@ pub(super) async fn maybe_call(
         ));
     }
     let row = rows.remove(0);
+    *target = Some(device_memory_context::Target {
+        device: row.stamp.device_id(),
+        space: Some(row.access.space.id),
+    });
     submit_selection(s, actor, row, tool, args, Uuid::new_v4(), false).await
 }
 
