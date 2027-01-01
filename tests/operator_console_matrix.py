@@ -81,29 +81,97 @@ def execute(req,issuer,account_id,user_cookie,mcp_token,check,peer=None,exercise
         with sync_playwright() as playwright:
             for engine in (playwright.chromium,playwright.webkit):
                 browser=engine.launch()
-                context=browser.new_context(ignore_https_errors=True)
-                for width,height in ((1440,900),(390,844),(320,640)):
-                    page=context.new_page();page.set_viewport_size({'width':width,'height':height})
+                storage_state=None
+                for width,height in ((390,844),(320,640),(844,390),(1440,900)):
+                    is_mobile=width!=1440
+                    context=browser.new_context(ignore_https_errors=True,has_touch=is_mobile,is_mobile=is_mobile,viewport={'width':width,'height':height},storage_state=storage_state)
+                    page=context.new_page()
                     page.goto(issuer+'/operator')
-                    if width==1440:
+                    directory=pathlib.Path(os.environ['RUNNER_TEMP'])/'aic-operator-screens' if os.environ.get('RUNNER_TEMP') else None
+                    if directory:
+                        directory.mkdir(exist_ok=True)
+                    def shot(view,full=False):
+                        if directory:
+                            page.screenshot(path=str(directory/f'{engine.name}-{width}-{view}.png'),full_page=full)
+                    def fit():
+                        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    def nav(label):
+                        page.get_by_role('button',name=label,exact=True).click()
+                    def editor(label,heading):
+                        page.get_by_role('button',name=label,exact=True).click()
+                        expect(page.locator('#editor')).to_be_visible()
+                        expect(page.locator('#edit-title')).to_have_text(heading)
+                        fit()
+                    def cancel():
+                        page.get_by_role('button',name='取消',exact=True).click()
+                        expect(page.locator('#editor')).not_to_be_visible()
+                    def save(reason):
+                        old_content=page.locator('#content').locator(':scope > *').first.element_handle()
+                        page.locator('#reason').fill(reason)
+                        with page.expect_response(lambda r:'/operator-api/' in r.url and r.request.method=='POST') as response:
+                            page.get_by_role('button',name='确认变更').click()
+                        assert response.value.status==200
+                        expect(page.locator('#editor')).not_to_be_visible()
+                        expect(page.get_by_role('status')).to_have_text('变更已保存')
+                        page.wait_for_function('(node) => !node.isConnected',arg=old_content)
+                    if width==390:
+                        expect(page.locator('#login')).to_be_visible()
+                        fit()
+                        shot('login')
                         page.locator('#password').fill(PASSWORD)
                         page.get_by_role('button',name='进入管理后台').click()
                     page.get_by_text('全部用户').wait_for()
-                    if os.environ.get('RUNNER_TEMP'):
-                        directory=pathlib.Path(os.environ['RUNNER_TEMP'])/'aic-operator-screens'
-                        directory.mkdir(exist_ok=True)
-                        page.screenshot(path=str(directory/f'{engine.name}-{width}-overview.png'))
-                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
-                    page.get_by_role('button',name='用户与会员').click()
+                    fit()
+                    shot('overview')
+                    expect(page.locator('.mobile-nav' if is_mobile else '.desktop-sidebar')).to_be_visible()
+                    expect(page.locator('.desktop-sidebar' if is_mobile else '.mobile-nav')).not_to_be_visible()
+                    nav('用户与会员')
                     page.locator('#search').fill(account_id)
                     page.get_by_role('button',name='搜索').click()
-                    expect(page.locator(".table .row")).to_have_count(1)
+                    expect(page.locator(".mobile-users .user-card" if is_mobile else ".table .row")).to_have_count(1)
+                    fit()
+                    shot('users')
                     page.get_by_role('button',name='管理',exact=True).click()
                     page.get_by_text('本周期调用').wait_for()
-                    if os.environ.get('RUNNER_TEMP'):
-                        page.screenshot(path=str(directory/f'{engine.name}-{width}-account.png'),full_page=True)
-                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
-                    page.close()
+                    fit()
+                    shot('account',True)
+                    editor('开通 / 延长 Pro','设置 Pro 到期时间')
+                    expect(page.locator('#edit-expiry')).to_be_visible()
+                    shot('editor')
+                    cancel()
+                    editor('取消 Pro','立即降级为免费版')
+                    cancel()
+                    editor('调整额外额度','本周期额外调用额度')
+                    expect(page.locator('#edit-calls')).to_be_visible()
+                    save('synthetic mobile quota check') if width==390 else cancel()
+                    expect(page.get_by_text('本周期调用')).to_be_visible()
+                    editor('暂停新调用','暂停新调用')
+                    if width==390:
+                        save('synthetic mobile pause')
+                        expect(page.get_by_role('button',name='恢复新调用')).to_be_visible()
+                        editor('恢复新调用','恢复新调用')
+                        save('synthetic mobile resume')
+                        expect(page.get_by_role('button',name='暂停新调用')).to_be_visible()
+                    else:
+                        cancel()
+                    editor('禁用账号','禁用账号')
+                    cancel()
+                    nav('套餐设置')
+                    expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                    fit()
+                    shot('plans',True)
+                    editor('编辑配置','编辑套餐')
+                    expect(page.locator('#edit-limit')).to_be_visible()
+                    save('synthetic mobile plan check') if width==390 else cancel()
+                    expect(page.get_by_role('heading',name='套餐配置')).to_be_visible()
+                    nav('操作记录')
+                    expect(page.locator('.audit-item').first).to_be_visible()
+                    page.locator('.audit-item summary').first.click()
+                    expect(page.locator('.audit-item pre').first).to_be_visible()
+                    fit()
+                    shot('audit')
+                    storage_state=context.storage_state()
+                    context.close()
                 browser.close()
         check('operator browser desktop/mobile viewports pass Chromium and WebKit',True)
     check('operator logout on peer revokes session everywhere' if peer else 'operator logout revokes session',second(path+'/logout',obj={},headers=write)[0]==204 and req(path+'/overview',headers=auth)[0]==401)

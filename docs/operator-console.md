@@ -41,3 +41,7 @@ peer node IDs and phases are read from the existing cluster registry, without
 requesting internal endpoints or exposing peer addresses/secrets. No invented
 fleet-wide byte/overload totals are shown. Offline peers' counters are not
 guessed; refresh may select a different current node behind the gateway.
+
+### Operator layouts
+
+The operator console uses a separate desktop sidebar and user rows, and a touch-first mobile navigation and user-card layout (including landscape). Both share the same API, session, CSRF contract and editing forms. Compact dialogs become mobile bottom sheets; no horizontal page scrolling is required. Restrained Liquid Glass material has solid fallback, accessible focus, dark mode and reduced-motion/transparency support. Actual Chromium and WebKit browser fixtures exercise login, overview, search, account actions, plans, audit and 320/390/landscape/desktop viewports.
