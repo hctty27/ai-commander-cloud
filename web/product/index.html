@@ -3,65 +3,43 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="description" content="Connect your AI to your Windows and Linux devices. Run commands, work with files and collaborate across your machines with AI Commander.">
+  <meta name="description" content="Connect your AI to Windows and Linux devices. Run commands, work with files and collaborate with AI Commander.">
   <meta name="theme-color" content="#ffffff">
-  <title>AI Commander — Your AI, on your devices.</title>
+  <title>AI Commander — Let AI work on your devices.</title>
   <link rel="icon" type="image/svg+xml" href="/assets/commander-icon.svg">
   <link rel="stylesheet" href="/product/site.css">
   <script defer src="/product/site.js"></script>
 </head>
 <body>
-<a class="skip" href="#main" data-zh="跳至正文">Skip to content</a>
-<header class="topbar"><nav class="wrap nav" aria-label="Main navigation">
-  <a href="/product" class="brand"><img src="/assets/commander-icon.svg" alt="" width="30" height="30">AI Commander</a>
-  <div class="nav-links"><a href="#capabilities" data-zh="功能">Capabilities</a><a href="#compatibility" data-zh="兼容性">Compatibility</a><a href="#how" data-zh="接入">Connect</a></div>
-  <div class="nav-actions"><button class="language" id="language" type="button" aria-label="Switch to Chinese">中文</button><a href="/" class="button button-dark button-small"><span data-zh="控制台">Console</span>↗</a></div>
-</nav></header>
+<header class="topbar">
+  <nav class="wrap nav" aria-label="Main navigation">
+    <a href="/product" class="brand" aria-label="AI Commander"><img src="/assets/commander-icon.svg" alt="" width="30" height="30">AI Commander</a>
+    <div class="nav-actions">
+      <button class="language" id="language" type="button" aria-label="Switch to Chinese">中文</button>
+      <a href="/" class="console-link"><span data-zh="控制台">Console</span> <span aria-hidden="true">↗</span></a>
+    </div>
+  </nav>
+</header>
 <main id="main">
-<section class="hero wrap">
-  <div class="hero-copy">
-    <p class="eyebrow"><span class="status-dot"></span><span data-zh="Windows 与 Linux · 开源 Agent">WINDOWS &amp; LINUX · OPEN-SOURCE AGENT</span></p>
+  <section class="hero wrap">
+    <p class="kicker">WINDOWS · LINUX</p>
     <h1 data-zh="让 AI 操作你的设备。">Let AI work on your devices.</h1>
-    <p class="lead" data-zh="连接你已经在用的 AI，执行命令、处理文件、跨设备协作。">Connect the AI you already use to run commands, work with files, and collaborate across devices.</p>
-    <div class="hero-actions"><a href="/" class="button button-dark"><span data-zh="开始使用">Get started</span>↗</a><a href="#how" class="button button-outline"><span data-zh="查看接入方式">How to connect</span>↓</a></div>
-  </div>
-  <div class="showcase" aria-label="Interactive example, not real devices">
-    <div class="showcase-top"><span class="showcase-brand"><img src="/assets/commander-icon.svg" width="22" height="22" alt="">AI Commander</span><span class="demo-label" data-zh="交互示意">INTERACTIVE EXAMPLE</span></div>
-    <div class="device-tabs" aria-label="Select example device">
-      <button type="button" class="device-selector active" data-example="server" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></svg><span data-zh="生产服务器">Server</span><small>Linux</small></button>
-      <button type="button" class="device-selector" data-example="work" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span data-zh="工作电脑">Work PC</span><small>Windows</small></button>
-      <button type="button" class="device-selector" data-example="dev" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="m2 20 2-4h16l2 4z"/></svg><span data-zh="开发机">Dev machine</span><small>Linux</small></button>
+    <p class="lead"><span data-zh="连接你常用的 AI。">Connect the AI you already use.</span> <span data-zh="执行命令、处理文件、跨设备协作。">Run commands, manage files and collaborate.</span></p>
+    <a href="/" class="button button-primary"><span data-zh="进入控制台">Open console</span><span aria-hidden="true">↗</span></a>
+    <div class="connection" role="img" aria-label="AI client connects to Commander Cloud, then paired devices">
+      <div class="connection-node"><span class="connection-icon"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3l3.2 9.8L29 16l-9.8 3.2L16 29l-3.2-9.8L3 16l9.8-3.2Z"/></svg></span><span data-zh="你的 AI">Your AI</span></div>
+      <span class="connection-line" aria-hidden="true"></span>
+      <div class="connection-node"><span class="connection-icon brand-mark"><img src="/assets/commander-icon.svg" width="36" height="36" alt=""></span><span>AI Commander</span></div>
+      <span class="connection-line second-line" aria-hidden="true"></span>
+      <div class="connection-node"><span class="connection-icon"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="19" height="14" rx="2"/><path d="M7 24h9m-4-4v4"/><rect x="23" y="6" width="7" height="18" rx="1.5"/><path d="M26.5 10h.1m-.1 4h.1"/></svg></span><span data-zh="你的设备">Your devices</span></div>
     </div>
-    <div class="demo-body">
-      <div class="demo-prompt"><div class="demo-user"><span class="circle">✧</span><span data-zh="你常用的 AI">YOUR AI</span></div><p id="example-request" data-zh="查看服务器上的 nginx 是否正在运行。">Check whether nginx is running on the server.</p><div class="flow-route"><span>AI</span><i class="flow-track" aria-hidden="true"></i><span>Cloud</span><i class="flow-track second-track" aria-hidden="true"></i><span>Agent</span></div></div>
-      <div class="tool-call"><div class="tool-heading"><span class="terminal-symbol">›_</span><strong>start_process</strong><span id="example-target">prod-server</span></div><div class="tool-output"><code id="example-command">systemctl is-active nginx</code><div><span aria-hidden="true">↳</span> <strong id="example-result">active</strong></div></div><div class="result-message"><span class="status-dot"></span><p id="example-summary" data-zh="nginx 正在运行，未重启服务。">nginx is active. No service was restarted.</p></div></div>
-    </div>
-  </div>
-  <div class="client-row"><span data-zh="使用你熟悉的 AI">Works with your AI</span><strong>ChatGPT</strong><strong>Claude</strong><strong>Codex</strong><strong>OpenCode</strong><strong>Gemini*</strong></div>
-  <p class="client-note" data-zh="* 取决于 AI 客户端对自定义 MCP 与身份认证的支持。">* Subject to each client's custom MCP and authentication support.</p>
-</section>
-<section class="wrap capabilities" id="capabilities">
-  <h2 data-zh="一套连接，不止一台设备。">One connection. More than one device.</h2>
-  <div class="feature-line">
-    <article><span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/></svg></span><h3 data-zh="跨设备">Across devices</h3><p data-zh="按分组管理设备，运行命令，上传、下载与传输文件。符合条件时尝试直连。">Group devices, run commands and transfer files. Direct transfer when eligible.</p></article>
-    <article><span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm6 1a2.5 2.5 0 1 0 0-5M3 20v-2a6 6 0 0 1 12 0v2m3-8a5 5 0 0 1 3 5v2"/></svg></span><h3 data-zh="团队协作">Teamwork</h3><p data-zh="通过共享空间邀请成员访问选定设备，授权可撤销。">Invite teammates to selected devices with revocable access.</p></article>
-    <article><span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/></svg></span><h3 data-zh="设备记忆">Device memory</h3><p data-zh="保存工作环境与个人操作知识，下次按需读取，不必每次从零开始。">Save environment knowledge privately and retrieve it as needed.</p></article>
-  </div>
-  <div class="scene-row"><span data-zh="适用于">FOR</span><span data-zh="企业服务器运维">Enterprise operations</span><i></i><span data-zh="开发与测试">Development &amp; testing</span><i></i><span data-zh="个人设备与文件管理">Personal devices &amp; files</span></div>
-</section>
-<section class="compat-band" id="compatibility">
-  <div class="wrap compat-inner"><div class="compat-copy"><p class="eyebrow" data-zh="为你现有的设备而生">BUILT FOR YOUR EXISTING MACHINES</p><h2 data-zh="旧内核，也能接入。">Older kernels, too.</h2><p data-zh="开源 Rust Agent，Linux x86_64 静态 musl 构建。不需要 Node.js、npm、Python 或 Rust 工具链。">Open-source Rust Agent, static musl on Linux x86_64. No Node.js, npm, Python or Rust toolchain needed.</p><div class="compat-links"><a href="https://github.com/hctty27/ai-commander" data-zh="Agent 源码 ↗">Agent source ↗</a><a href="https://github.com/hctty27/ai-commander/blob/85f6bb411f1bbf0ec5d25889b29b08257b10bdca/docs/device-install.md" data-zh="安装说明 ↗">Installation notes ↗</a></div></div>
-  <div class="legacy-evidence"><p class="verified"><span class="status-dot"></span><span data-zh="真实内核验证">REAL KERNEL TEST</span></p><p class="kernel-number">3.10<span>.0</span></p><p class="kernel-os">CentOS 7.9 · x86_64</p><a href="https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537" data-zh="查看实际验证记录 ↗">See actual test evidence ↗</a></div></div>
-  <p class="wrap compat-note" data-zh="历史实测内核：3.10.0-1160.el7.x86_64。并非所有旧发行版或硬件的认证；系统安全更新仍需独立维护。">Historically tested kernel: 3.10.0-1160.el7.x86_64. Not certification of every older distribution or hardware configuration; maintain OS security separately.</p>
-</section>
-<section class="connect wrap" id="how">
-  <h2 data-zh="三步，即可开始。">Get connected in three steps.</h2>
-  <div class="steps"><article><span>01</span><h3 data-zh="安装 Agent">Install the Agent</h3><p data-zh="Windows 或 Linux 设备">Windows or Linux</p></article><article><span>02</span><h3 data-zh="配对设备">Pair your device</h3><p data-zh="登录 Cloud 控制台">Sign in to Cloud</p></article><article><span>03</span><h3 data-zh="授权 AI">Authorize your AI</h3><p data-zh="添加 ai-commander MCP">Add ai-commander MCP</p></article></div>
-  <div class="endpoint"><span data-zh="远程 MCP 地址">REMOTE MCP</span><code id="endpoint">https://ai-commander.hcsi.cc/mcp</code><button id="copy" class="button button-outline button-small" type="button" data-zh="复制地址">Copy URL</button><span class="copy-status" role="status" id="copy-status"></span></div>
-  <div class="connect-actions"><a href="/" class="button button-dark"><span data-zh="进入控制台">Open console</span>↗</a></div>
-</section>
-<section class="compare wrap" id="compare"><h2 data-zh="为什么选择 AI Commander？">Why AI Commander?</h2><p data-zh="与 Desktop Commander 一样支持 MCP 文件、终端与远程设备操作；AI Commander 更关注多设备协作、个人设备记忆和无 Node.js 依赖的原生 Agent。当前支持 Windows / Linux，Desktop Commander 也支持 macOS。">Both provide MCP files, terminal and remote-device access. AI Commander emphasizes device collaboration, private memory and a native Agent without Node.js. Current Agent platforms are Windows and Linux; Desktop Commander also supports macOS.</p><div><a href="https://desktopcommander.app/help/getting-started/what-is-desktop-commander" data-zh="Desktop Commander 官方说明 ↗">Desktop Commander documentation ↗</a><a href="https://github.com/wonderwhy-er/DesktopCommanderMCP/blob/main/scripts/remote/README.md" data-zh="官方远程安装说明 ↗">Remote installation reference ↗</a></div><p class="compare-note" data-zh="对比基于公开资料，未列出的功能不代表不存在。Agent 独立开源，Cloud 为独立连接服务；记忆不代表实时状态或执行权限。">Based on public sources; omissions are not claims of absence. Agent is open source; Cloud is a separate service. Memory is neither live state nor execution authority.</p></section>
+    <p class="supported" aria-label="AI clients with custom MCP support"><strong>ChatGPT</strong><span>·</span><strong>Claude</strong><span>·</span><strong>Codex</strong><span>·</span><strong>OpenCode</strong><span>·</span><strong>Gemini*</strong></p>
+    <p class="client-note" data-zh="* 客户端需支持自定义 MCP 和身份认证。">* Clients require custom MCP and authentication support.</p>
+  </section>
 </main>
-<footer class="wrap footer"><a href="/product" class="brand"><img src="/assets/commander-icon.svg" width="24" height="24" alt="">AI Commander</a><p data-zh="开源 Agent · 独立 Cloud 服务">Open-source Agent · Separate Cloud service</p><div><a href="https://github.com/hctty27/ai-commander" data-zh="源码">Source</a><a href="/" data-zh="控制台">Console</a></div></footer>
+<footer class="wrap footer">
+  <p><a href="https://github.com/hctty27/ai-commander" data-zh="开源 Rust Agent">Open-source Rust Agent</a><span class="dot">·</span><span data-zh="独立 Cloud 服务">Separate Cloud service</span></p>
+  <p><a href="https://github.com/hctty27/ai-commander/actions/runs/52068519086/job/160998854537" data-zh="CentOS 7.9 / Linux 3.10.0 历史实测 ↗">CentOS 7.9 / Linux 3.10.0 tested ↗</a></p>
+</footer>
 </body>
 </html>

@@ -47,7 +47,7 @@ def fixture(page, requests):
 def check_layout(page):
     result = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
-      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.showcase,.device-selector,.legacy-evidence,.comparison,.endpoint code')]
+      const bad = [...document.querySelectorAll('header a,button,main h1,main h2,main p,main article,.connection,.footer,.nav,.endpoint code')]
         .filter(e => e.getClientRects().length)
         .filter(e => { const r=e.getBoundingClientRect(); return r.left < -1 || r.right > viewport+1; })
         .map(e=>e.id||e.className||e.tagName);
@@ -60,7 +60,7 @@ engine = sys.argv[1]
 assert engine in ("chromium", "webkit")
 with sync_playwright() as p:
     browser = launch(getattr(p, engine))
-    for width, height in ((1440, 920), (390, 844), (320, 720)):
+    for width, height in ((1440, 920), (390, 844), (320, 667)):
         for language in ("zh-CN", "en"):
             options = {"locale": language, "viewport": {"width": width, "height": height},
                        "reduced_motion": "reduce", "device_scale_factor": 1}
@@ -74,36 +74,38 @@ with sync_playwright() as p:
             page.goto(ORIGIN + "/product")
             page.evaluate("document.fonts.ready")
             assert page.locator("html").get_attribute("lang") == language
-            assert page.locator('a.button-dark[href="/"]').count() == 3
-            assert page.locator("#endpoint").text_content() == "https://ai-commander.hcsi.cc/mcp"
-            assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 2
-            assert "3.10" in page.locator(".kernel-number").text_content()
+            assert page.locator('a.button-primary[href="/"]').count() == 1
+            assert page.locator('a.console-link[href="/"]').count() == 1
+            assert page.locator("a[href='https://github.com/hctty27/ai-commander']").count() == 1
             assert page.locator('a[href*="52068519086/job/160998854537"]').count() == 1
-            assert page.locator("[data-example=server]").get_attribute("aria-pressed") == "true"
-            for device, result in (("work", "weekly-report.pdf"), ("dev", "M src/main.rs"), ("server", "active")):
-                page.locator(f"[data-example={device}]").click()
-                assert page.locator(f"[data-example={device}]").get_attribute("aria-pressed") == "true"
-                assert page.locator("#example-result").text_content() == result
-                assert page.locator(".device-selector[aria-pressed=true]").count() == 1
-                check_layout(page)
-            assert page.evaluate("getComputedStyle(document.querySelector('.tool-output')).animationName") == "none"
+            assert page.locator(".connection-node").count() == 3
+            assert page.locator("main section").count() == 1
+            assert page.locator(".showcase,.tool-call,.device-selector,.nav-links,#how,#capabilities,#compatibility,#compare").count() == 0
+            assert page.evaluate("getComputedStyle(document.querySelector('.connection-line'),'::after').animationName") == "none"
             check_layout(page)
-            assert page.locator("main section").count() == 5
+            viewport = page.evaluate("({ viewport: innerHeight, scroll: document.documentElement.scrollHeight })")
+            assert viewport["scroll"] <= viewport["viewport"] + 1, (width, height, language, viewport)
+            footer = page.locator("footer").bounding_box()
+            assert footer["y"] + footer["height"] <= height + 1
+            assert page.evaluate("getComputedStyle(document.body).overflowY") != "hidden"
             name = f"{engine}-{width}-{language}"
             page.screenshot(path=OUT / f"{name}-full.png", full_page=True, animations="disabled")
             page.screenshot(path=OUT / f"{name}-hero.png", animations="disabled")
-            page.locator("#copy").click()
-            page.locator("#copy-status").wait_for(state="visible")
-            assert page.locator("#copy-status").text_content() in (
-                "已复制", "已选中地址，请手动复制", "Copied", "URL selected. Copy it manually.")
             page.locator("#language").click()
             alternate = "en" if language == "zh-CN" else "zh-CN"
             assert page.locator("html").get_attribute("lang") == alternate
             check_layout(page)
+            viewport = page.evaluate("({ viewport: innerHeight, scroll: document.documentElement.scrollHeight })")
+            assert viewport["scroll"] <= viewport["viewport"] + 1, (width, height, alternate, viewport)
             page.reload()
             assert page.locator("html").get_attribute("lang") == alternate
             assert not errors, errors
             assert set(requests).issubset(FILES), requests
+            # Very short viewport must naturally scroll rather than clipping content.
+            page.set_viewport_size({"width": width, "height": 240})
+            assert page.evaluate("document.documentElement.scrollHeight") > 240
+            page.locator("footer").scroll_into_view_if_needed()
+            assert page.locator("footer").is_visible()
             context.close()
             print(name, "PASS")
     browser.close()
