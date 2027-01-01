@@ -1,3 +1,5 @@
+#[path = "operator_admin_http.rs"]
+mod operator_admin_http;
 #[path = "relay_forward_fault_fixture.rs"]
 mod cluster_forward_fault_fixture;
 #[path = "relay_forward_recovery.rs"]
@@ -1087,6 +1089,7 @@ impl Relay {
             .route("/device/verify", post(verify_pair))
             .route("/device/disconnect", post(disconnect_device))
             .route("/device/rename", post(rename_device))
+            .merge(operator_admin_http::routes())
             .merge(device_group_http::routes())
             .merge(device_memory_http::routes())
             .merge(shared_device_http::routes())

@@ -198,6 +198,8 @@ impl AuthDb {
             include_str!("storage/sql/oidc_registration_guard_sqlite.sql"),
             include_str!("storage/sql/oidc_registration_guard_pg.sql"),
         )?;
+        self.conn
+            .execute_batch(crate::operator_admin_store::RELAY_SCHEMA)?;
         self.tenant = Some(ready.clone());
         Ok(ready)
     }
@@ -280,6 +282,10 @@ impl AuthDb {
         crate::device_memory::Store::new(&self.conn).defer_unavailable(p, now)
     }
 
+    pub(crate) fn operator_connection(&self) -> Result<&Connection> {
+        self.checked_tenant()?;
+        Ok(&self.conn)
+    }
     pub(crate) fn account_created(&self, account: AccountId) -> Result<i64> {
         self.checked_tenant()?;
         self.conn.query_row(
@@ -310,7 +316,14 @@ impl AuthDb {
         subject: &str,
     ) -> Result<Option<AccountId>> {
         self.checked_tenant()?;
-        self.conn.query_row("SELECT i.account_id FROM tenant_oidc_identities i JOIN local_accounts a ON a.id=i.account_id WHERE i.issuer=?1 AND i.subject=?2",params![issuer,subject],|r|r.get::<_,String>(0)).optional()?.map(|id|AccountId::from_db(&id)).transpose()
+        let id=self.conn.query_row("SELECT i.account_id FROM tenant_oidc_identities i JOIN local_accounts a ON a.id=i.account_id WHERE i.issuer=?1 AND i.subject=?2",params![issuer,subject],|r|r.get::<_,String>(0)).optional()?.map(|id|AccountId::from_db(&id)).transpose()?;
+        if let Some(account) = id {
+            ensure!(
+                !crate::operator_admin_store::account_disabled(&self.conn, account)?,
+                "account unavailable"
+            )
+        }
+        Ok(id)
     }
     /// Create a fresh independent account only after the caller verified
     /// a signed provider identity and its mailbox. Both identity and email
@@ -459,7 +472,13 @@ impl AuthDb {
             local.is_none() || google.is_none(),
             "ambiguous browser credential"
         );
-        Ok(local.or(google))
+        let principal = local.or(google);
+        if let Some(p) = &principal
+            && crate::operator_admin_store::account_disabled(&self.conn, p.account_id())?
+        {
+            return Ok(None);
+        }
+        Ok(principal)
     }
     pub(crate) fn account_browser_principal(
         &mut self,
@@ -475,7 +494,13 @@ impl AuthDb {
         subject: &str,
         client: &str,
     ) -> Result<Option<McpPrincipal>> {
-        verified_mcp(&self.conn, self.checked_tenant()?, subject, client)
+        let principal = verified_mcp(&self.conn, self.checked_tenant()?, subject, client)?;
+        if let Some(p) = &principal
+            && crate::operator_admin_store::account_disabled(&self.conn, p.account_id())?
+        {
+            return Ok(None);
+        }
+        Ok(principal)
     }
     pub(crate) fn load_tenant(&self, max: usize) -> Result<Vec<TenantSavedToken>> {
         self.checked_tenant()?;

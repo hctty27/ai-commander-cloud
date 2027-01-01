@@ -215,6 +215,8 @@ impl Db {
     pub(crate) fn set_tenant_ready(&mut self, ready: &TenantReady) -> Result<()> {
         ensure!(self.tenant_prepared, "missing prepared relay authority");
         ready.verify_relay(&self.conn)?;
+        self.conn
+            .execute_batch(crate::operator_admin_store::RELAY_SCHEMA)?;
         self.tenant = Some(ready.clone());
         Ok(())
     }
@@ -596,6 +598,10 @@ impl Db {
             .as_ref()
             .map(|file| crate::resources::reserve_disk(file, 256 * 1024))
             .transpose()
+    }
+    pub(crate) fn operator_connection(&self) -> Result<&Connection> {
+        self.checked_tenant()?;
+        Ok(&self.conn)
     }
     pub(crate) fn usage(
         &self,

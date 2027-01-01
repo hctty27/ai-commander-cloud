@@ -409,6 +409,7 @@ impl<'a> AccountStore<'a> {
             "CREATE INDEX IF NOT EXISTS local_session_expiry ON local_account_sessions(expires); CREATE INDEX IF NOT EXISTS local_challenge_expiry ON local_account_challenges(expires); CREATE INDEX IF NOT EXISTS local_limit_expiry ON local_account_limits(expires)",
             "CREATE INDEX IF NOT EXISTS local_session_expiry ON local_account_sessions(expires); CREATE INDEX IF NOT EXISTS local_challenge_expiry ON local_account_challenges(expires); CREATE INDEX IF NOT EXISTS local_limit_expiry ON local_account_limits(expires)",
         )?;
+        tx.execute_batch(crate::operator_admin_store::AUTH_SCHEMA)?;
         ensure!(
             tx.query_row(
                 "SELECT version FROM account_credential_schema WHERE id=1",
@@ -729,7 +730,7 @@ impl<'a> AccountStore<'a> {
         valid_time(now)?;
         let tx = self.tx()?;
         let valid = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_accounts WHERE id=?1 AND auth_version=?2)",
+            "SELECT EXISTS(SELECT 1 FROM local_accounts WHERE id=?1 AND auth_version=?2 AND NOT EXISTS(SELECT 1 FROM operator_disabled_accounts d WHERE d.account_id=local_accounts.id))",
             params![proof.account.db(), proof.version],
             |r| r.get::<_, bool>(0),
         )?;

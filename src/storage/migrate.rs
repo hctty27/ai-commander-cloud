@@ -19,6 +19,24 @@ const AUTH: &[(&str, &[&str])] = &[
     ("auth_identity", &["id", "identity"]),
     ("account_credential_schema", &["id", "version"]),
     ("local_accounts", &["id", "created", "auth_version"]),
+    ("operator_disabled_accounts", &["account_id", "disabled_at"]),
+    (
+        "operator_sessions",
+        &["digest", "csrf", "generation", "expires"],
+    ),
+    ("operator_login_budget", &["id", "window_start", "attempts"]),
+    (
+        "operator_audit",
+        &[
+            "id",
+            "created",
+            "action",
+            "account_id",
+            "reason",
+            "before_json",
+            "after_json",
+        ],
+    ),
     ("auth_clients", &["id", "record_json"]),
     (
         "oauth_client_aliases",
@@ -331,6 +349,18 @@ const RELAY: &[(&str, &[&str])] = &[
     ("audit", &["id", "event_json", "account_id"]),
     ("support_cases", &["id", "record_json", "account_id"]),
     ("tenant_system_audit", &["id", "event_json"]),
+    (
+        "operator_audit",
+        &[
+            "id",
+            "created",
+            "action",
+            "account_id",
+            "reason",
+            "before_json",
+            "after_json",
+        ],
+    ),
     ("account_usage_limits", &["account_id", "monthly_limit"]),
     (
         "account_usage_periods",
@@ -405,6 +435,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     actual.sort();
     let mut expected: Vec<_> = tables.iter().map(|t| t.0.to_owned()).collect();
     expected.sort();
+    if !actual.iter().any(|v| v.starts_with("operator_")) {
+        expected.retain(|v| !v.starts_with("operator_"));
+    }
     if !relay && !actual.iter().any(|v| v.starts_with("device_memory_")) {
         expected.retain(|v| !v.starts_with("device_memory_"));
     }
@@ -689,6 +722,8 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/shared_spaces.sql"),
                 include_str!("sql/oauth_client_aliases.sql"),
                 crate::device_memory::SCHEMA,
+                crate::operator_admin_store::AUTH_SCHEMA,
+                crate::operator_admin_store::RELAY_SCHEMA,
                 "DELETE FROM account_credential_schema;",
             ],
             include_str!("sql/tenant_auth_constraints.sql"),
@@ -704,6 +739,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_relay_tables.sql"),
                 include_str!("sql/device_groups.sql"),
                 include_str!("sql/account_usage.sql"),
+                crate::operator_admin_store::RELAY_SCHEMA,
             ],
             include_str!("sql/tenant_relay_constraints.sql"),
         ),
@@ -716,6 +752,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
             || table.starts_with("account_usage_")
             || table.starts_with("shared_space")
             || table.starts_with("device_memory_")
+            || table.starts_with("operator_")
             || *table == "oauth_client_aliases")
             && !source
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
@@ -734,6 +771,9 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
             validate_family_selectors(source)?;
             tx.batch_execute("ALTER TABLE auth_tokens ADD COLUMN family_selector TEXT")?;
             cols.push("family_selector");
+        }
+        if *table == "operator_login_budget" {
+            tx.batch_execute("DELETE FROM operator_login_budget")?;
         }
         let n = transfer(tx, source, table, &cols)?;
         println!("Verified {}.{}: {} rows", s.name(), table, n);
