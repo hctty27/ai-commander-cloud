@@ -347,6 +347,7 @@ pub(super) async fn fetch(
             return Ok(out);
         };
         out.append(&chunk)?;
+        crate::abuse::record_relay_in(chunk.len() as u64);
         if !chunk.is_empty() {
             progress(out.size);
         }

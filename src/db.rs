@@ -190,6 +190,7 @@ impl Db {
         db.conn
             .execute_batch(include_str!("storage/sql/device_groups.sql"))?;
         db.conn.execute_batch(crate::usage::SCHEMA)?;
+        db.conn.execute_batch(crate::abuse::SCHEMA)?;
         crate::call_retention::relay_indexes(&db.conn)?;
         // Existing expression index also supports deferred result keyset pages.
         db.conn.execute_schema(
@@ -636,6 +637,20 @@ impl Db {
         self.checked_tenant()?;
         crate::usage::recover(&self.conn)
     }
+    pub(crate) fn abuse_admit(
+        &self,
+        account: AccountId,
+        cached_denials: i64,
+    ) -> Result<crate::abuse::Decision> {
+        crate::abuse::admit(
+            &self.conn,
+            account,
+            chrono::Utc::now().timestamp_millis(),
+            crate::abuse::Policy::default(),
+            cached_denials,
+        )
+    }
+
     pub(crate) fn tenant_insert_call(&self, account: AccountId, c: &RecordedCall) -> Result<bool> {
         self.checked_tenant()?;
         Self::insert_call_sql(&self.conn, account, c)

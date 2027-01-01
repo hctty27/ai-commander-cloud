@@ -390,6 +390,7 @@ async fn receive_bytes(relay: &Relay, sink: &Arc<RemoteSink>, body: Body) -> Res
                 .is_some_and(|n| n <= sink.size),
             "copy body exceeds exact length"
         );
+        crate::abuse::record_relay_in(chunk.len() as u64);
         let mut remaining = chunk.as_ref();
         while !remaining.is_empty() {
             let count = (CHUNK - buffer.len()).min(remaining.len());
@@ -719,6 +720,7 @@ async fn copy_worker_remote_inner(
                 return Err(std::io::Error::other("copy source digest mismatch"));
             }
             entry.progress(next);
+            crate::abuse::record_relay_out(data.len() as u64);
             Ok(Some((
                 axum::body::Bytes::from(data),
                 (r, entry, ep, next, hash, expected),

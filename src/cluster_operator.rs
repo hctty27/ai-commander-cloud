@@ -95,9 +95,10 @@ async fn status(
     let (results, transfer_statuses) = relay.cluster_retained_payloads();
     let pending_handoffs = runtime.pending_handoffs().await.ok();
     let (handoff_pending, handoff_busy) = relay.cluster_handoff_activity();
+    let (relay_bytes_in, relay_bytes_out) = crate::abuse::relay_flow();
     json!({"ok":ok,"node":runtime.node(),"peer":peer,"ready":runtime.ready(),"phase":phase,
         "ingress_connections":ingress.active(),"ingress_retiring":ingress.retiring(),"ingress_quiescent":ingress.quiescent(),"connections":state.active[0],"calls":state.active[1],"sessions":state.active[2],
-        "transfers":state.active[3],"flows":state.active[4],"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
+        "transfers":state.active[3],"flows":state.active[4],"relay_payload_bytes_in":relay_bytes_in,"relay_payload_bytes_out":relay_bytes_out,"ingress_throttled":crate::abuse::ingress_denied(),"retained_families":relay.cluster_retained_families(),"retained_results":results,"retained_transfer_statuses":transfer_statuses,"pending_handoffs":pending_handoffs,"handoff_pending":handoff_pending,"handoff_busy":handoff_busy})
 }
 
 async fn request(

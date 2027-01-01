@@ -607,6 +607,7 @@ impl NamedServer {
         let (router, mut forwarders, control_relay) = issuer
             .combined_named_router(relay, oauth, self.fixture)
             .await?;
+        let router = router.layer(axum::middleware::from_fn(crate::abuse::guard_ingress));
         let ingress = self
             .cluster_control
             .as_ref()

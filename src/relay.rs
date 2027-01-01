@@ -146,6 +146,7 @@ pub struct Relay {
     runtime_families: Arc<runtime_family::Registry>,
     cluster: Option<Arc<crate::storage::cluster_runtime::Runtime>>,
     shared_results: Arc<shared_runtime::results::Registry>,
+    abuse_limiter: Arc<crate::abuse::Limiter>,
 }
 struct CallResources {
     _memory: MemoryReservation,
@@ -591,6 +592,7 @@ impl Relay {
             runtime_families: Arc::new(runtime_family::Registry::default()),
             cluster: None,
             shared_results: Arc::new(shared_runtime::results::Registry::default()),
+            abuse_limiter: Arc::new(crate::abuse::Limiter::default()),
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -947,6 +949,19 @@ impl Relay {
     ) -> Self {
         self.pairing_issuer = Some(issuer);
         self
+    }
+    fn admit_new_work(&self, account: AccountId) -> Result<crate::abuse::Decision> {
+        use crate::abuse::Decision;
+        let i = self.inner.lock().unwrap();
+        let cached = match self.abuse_limiter.check(account) {
+            Ok(count) => count,
+            Err(decision) => return Ok(decision),
+        };
+        let decision = i.tenant_db()?.abuse_admit(account, cached)?;
+        if decision != Decision::Admit {
+            self.abuse_limiter.cooldown(account, decision);
+        }
+        Ok(decision)
     }
     fn mcp_router(&self, named_origin: Option<&str>) -> Router {
         let mut config = StreamableHttpServerConfig::default()
@@ -4579,6 +4594,17 @@ struct AuthenticatedClient(Access);
 
 async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Response {
     if let Some(oauth) = &s.oauth {
+        let Some(auth_admission) = crate::abuse::try_mcp_auth() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (axum::http::header::RETRY_AFTER, "1"),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                Json(json!({"error":"authentication_overloaded","retry_after_seconds":1})),
+            )
+                .into_response();
+        };
         let browser_token = bearer(req.headers()).is_some_and(|token| {
             if s.tenant {
                 // The old OIDC browser lookup is legacy-schema-only. Tenant
@@ -4646,6 +4672,7 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                 .insert(file_transfer::TransferCaller(grant));
         }
         req.extensions_mut().insert(AuthenticatedClient(access));
+        drop(auth_admission);
         return next.run(req).await;
     }
     if s.tenant || !s.owner(req.headers()) {
@@ -7602,6 +7629,52 @@ impl ServerHandler for Mcp {
                 "metadata probe is an internal device-memory operation",
             )])
             .into());
+        }
+        // Exactly one authenticated ingress admission; cluster-forwarded
+        // private work reuses its existing authority and idempotency fences.
+        // Status, cancellation and active-session continuations stay usable.
+        if let Scope::Tenant(account) = access.scope {
+            let recovery = matches!(
+                tool.as_str(),
+                "get_monthly_usage"
+                    | "list_devices"
+                    | "who_am_i"
+                    | "list_remote_tool_calls"
+                    | "get_tool_result"
+                    | "file_transfer_status"
+                    | "cancel_file_transfer"
+                    | "get_usage_stats"
+                    | "kill_process"
+                    | "stop_search"
+                    | "force_terminate"
+            ) || drain_continuation_tool(&tool, &a);
+            if !recovery {
+                use crate::abuse::Decision;
+                let (code, message) = match self.0.admit_new_work(account) {
+                    Ok(Decision::Admit) => ("", ""),
+                    Ok(Decision::Throttled) => (
+                        "account_temporarily_throttled",
+                        "Too many new requests. Retry after 1 second; nothing ran. Existing status and cancellation remain available.",
+                    ),
+                    Ok(Decision::Suspended) => (
+                        "account_work_suspended",
+                        "New work is paused by the administrator; nothing ran. Existing status and cancellation remain available.",
+                    ),
+                    Err(_) => (
+                        "admission_unavailable",
+                        "Request admission unavailable. Retry later; nothing ran.",
+                    ),
+                };
+                if !code.is_empty() {
+                    let mut denied = fail(message);
+                    denied["structuredContent"] = json!({"code":code,"retry_after_seconds":if code=="account_work_suspended"{None}else{Some(1)}});
+                    let result: CallToolResult =
+                        serde_json::from_value(denied).unwrap_or_else(|_| {
+                            CallToolResult::error(vec![ContentBlock::text(message)])
+                        });
+                    return Ok(result.into());
+                }
+            }
         }
         let value = match tool.as_str() {
             name @ ("get_device_memory" | "update_device_memory" | "delete_device_memory") => {

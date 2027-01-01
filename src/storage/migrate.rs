@@ -331,6 +331,18 @@ const RELAY: &[(&str, &[&str])] = &[
     ("audit", &["id", "event_json", "account_id"]),
     ("support_cases", &["id", "record_json", "account_id"]),
     ("tenant_system_audit", &["id", "event_json"]),
+    (
+        "abuse_accounts",
+        &[
+            "account_id",
+            "suspended",
+            "next_ms",
+            "admitted",
+            "throttled",
+            "updated_at",
+            "last_admitted",
+        ],
+    ),
     ("account_usage_limits", &["account_id", "monthly_limit"]),
     (
         "account_usage_periods",
@@ -417,6 +429,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
             .any(|v| v == "device_groups" || v == "device_group_members")
     {
         expected.retain(|v| v != "device_groups" && v != "device_group_members");
+    }
+    if relay && !actual.iter().any(|v| v == "abuse_accounts") {
+        expected.retain(|v| v != "abuse_accounts");
     }
     if relay && !actual.iter().any(|v| v.starts_with("account_usage_")) {
         expected.retain(|v| !v.starts_with("account_usage_"));
@@ -704,6 +719,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_relay_tables.sql"),
                 include_str!("sql/device_groups.sql"),
                 include_str!("sql/account_usage.sql"),
+                crate::abuse::SCHEMA,
             ],
             include_str!("sql/tenant_relay_constraints.sql"),
         ),
@@ -714,6 +730,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
             || table.starts_with("account_usage_")
+            || *table == "abuse_accounts"
             || table.starts_with("shared_space")
             || table.starts_with("device_memory_")
             || *table == "oauth_client_aliases")
