@@ -4,6 +4,7 @@ Only checked-in public assets are served; no user information or outside
 services are requested. The Rust route test separately validates real HTTP.
 """
 from pathlib import Path
+import re
 import sys
 
 from dashboard_browser_runtime import launch
@@ -21,6 +22,15 @@ FILES = {
 }
 OUT = Path("product-website-preview")
 OUT.mkdir(exist_ok=True)
+# A monochrome interface plus a single authored violet accent; the original
+# brand SVG is intentionally preserved. No independent green/status or icon tint.
+palette_css = (ROOT / "web/product/site.css").read_text(encoding="utf-8")
+for literal in re.findall(r"#[0-9a-fA-F]{8}\b|#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{4}\b|#[0-9a-fA-F]{3}\b", palette_css):
+    token = literal[1:].lower()
+    if len(token) in (3, 4):
+        token = "".join(c * 2 for c in token)
+    assert token[:6] == "6957a4" or token[:2] == token[2:4] == token[4:6], literal
+
 
 
 def fixture(page, requests):

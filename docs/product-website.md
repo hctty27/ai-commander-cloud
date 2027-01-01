@@ -53,3 +53,10 @@ headline, compact three-device interactive example, three short capabilities,
 one compatibility band, a three-step connection guide and a short factual
 selection comparison. It does not remove any existing console functionality.
 No extra animation framework or auto-playing content is added.
+
+
+The fourth visual revision keeps V3's exact content structure and uses a
+monochrome palette: neutral structural surfaces, icons, labels and terminal
+status; one restrained violet token for primary calls to action and the
+short flow animation. The original brand SVG remains unchanged. The browser
+fixture also enforces that no additional chromatic CSS literal is introduced.
