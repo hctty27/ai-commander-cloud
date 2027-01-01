@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None,membership_grant=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -136,6 +136,18 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
             memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
             if memory_fixture:
+                assert membership_grant is not None
+                membership_grant('A',int(time.time())-1)
+                before=req('/account/usage',headers=Aheaders)[1]
+                check('Free account starts with 20,000 calls and no memory',
+                      before['limit']==20000 and before['membership']['effective_plan']=='free' and
+                      req('/account/device-memory',headers=Aheaders)[1]['entitled'] is False and
+                      req('/account/device-memory',obj={'revision':0,'enabled':True},headers=Aheaders)[0]==403)
+                membership_grant('A',int(time.time())+86400)
+                membership_grant('B',int(time.time())+86400)
+                check('Pro grant unlocks memory and unlimited calls immediately',
+                      req('/account/usage',headers=Aheaders)[1]['limit'] is None and
+                      req('/account/device-memory',headers=Aheaders)[1]['entitled'] is True)
                 def memory(token, device, query=None, space=None, entry_id=None, include_content=False):
                     args={'deviceId':device}
                     if query is not None:args['query']=query
@@ -187,6 +199,12 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('switch off denies MCP but retains browser-managed note', memory(A2,a) is None and req('/device-memory/'+a,headers=Aheaders)[1]['entries'][0]['title']=='Owner personal note')
                 switch(Aheaders,True)
                 check('switch on restores same personal note',memory(A2,a,entry_id=entry_id)['entries'][0]['content']=='private-owner-fixture')
+                membership_grant('A',int(time.time())-1)
+                check('Expired Pro immediately denies MCP memory but preserves browser access and existing usage',
+                      memory(A2,a) is None and req('/device-memory/'+a,headers=Aheaders)[1]['entries'][0]['content']=='private-owner-fixture' and
+                      req('/account/usage',headers=Aheaders)[1]['limit']==20000)
+                membership_grant('A',int(time.time())+86400)
+                check('Renewed Pro restores the same private note',memory(A2,a,entry_id=entry_id)['entries'][0]['content']=='private-owner-fixture')
             if os.environ.get('AIC_TEST_SIGNED_BUSY')=='1':
                 from pathlib import Path
                 stage=Path(os.environ['AIC_TEST_BUSY_STAGE_ROOT']).resolve()
@@ -379,7 +397,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 assert st==200
                 return body
             before_a=quota(Aheaders);before_b=quota(Bheaders)
-            assert before_a['limit']==10000 and before_b['limit']==10000
+            assert before_a['limit']==before_b['limit']==(None if memory_fixture else 10000)
             assert req('/account/usage')[0]==401
             check('MCP usage is free and shows the authenticated account',json.loads(message(tool(A2,'get_monthly_usage',{})))==before_a and quota(Aheaders)==before_a)
             check('successful native file read consumes exactly one account call',

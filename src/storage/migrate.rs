@@ -333,6 +333,24 @@ const RELAY: &[(&str, &[&str])] = &[
     ("tenant_system_audit", &["id", "event_json"]),
     ("account_usage_limits", &["account_id", "monthly_limit"]),
     (
+        "account_membership",
+        &["account_id", "plan", "expires_at", "revision"],
+    ),
+    (
+        "membership_config",
+        &[
+            "id",
+            "active",
+            "free_monthly_limit",
+            "pro_price_display",
+            "revision",
+        ],
+    ),
+    (
+        "account_usage_bonuses",
+        &["account_id", "period_start", "bonus_calls"],
+    ),
+    (
         "account_usage_periods",
         &[
             "account_id",
@@ -704,6 +722,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_relay_tables.sql"),
                 include_str!("sql/device_groups.sql"),
                 include_str!("sql/account_usage.sql"),
+                crate::membership::SCHEMA,
             ],
             include_str!("sql/tenant_relay_constraints.sql"),
         ),
@@ -714,6 +733,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
     for (table, cols) in tables {
         if (matches!(*table, "device_groups" | "device_group_members")
             || table.starts_with("account_usage_")
+            || matches!(*table, "account_membership" | "membership_config")
             || table.starts_with("shared_space")
             || table.starts_with("device_memory_")
             || *table == "oauth_client_aliases")
@@ -722,6 +742,9 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 .exists([*table])?
         {
             continue;
+        }
+        if *table == "membership_config" {
+            tx.batch_execute("DELETE FROM membership_config")?;
         }
         let mut cols = cols.to_vec();
         if *table == "auth_tokens"

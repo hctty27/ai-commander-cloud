@@ -202,6 +202,18 @@ impl Db {
         )?;
         Ok((db, marker))
     }
+    pub(crate) fn attach_membership_authority(&self, auth: &Connection) -> Result<()> {
+        if let Connection::Sqlite(relay) = &self.conn {
+            let path = relay.path().context("relay database has no path")?;
+            let uri = url::Url::from_file_path(path)
+                .map_err(|_| anyhow::anyhow!("invalid relay database path"))?;
+            auth.execute(
+                "ATTACH DATABASE ?1 AS aic_relay",
+                [format!("{}?mode=ro", uri)],
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn finish_tenant_auth(
         &self,
         auth: &mut Connection,

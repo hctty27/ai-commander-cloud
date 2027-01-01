@@ -255,7 +255,7 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
                     roll('shared receipt rolling A to B','a','b',control_a,control_b)
                     roll('shared receipt rolling B to A','b','a',control_b,control_a)
                 shared_runtime(req,peer_req,rpc,completed,check,ah,bh,foreign,member_sibling,owner,device,prefix,path,marker,env,share_email,
-                               handoff=shared_handoff if gateway else None,agent_pid=agent.pid)
+                               handoff=shared_handoff if gateway else None,agent_pid=agent.pid,inspect_access=inspect_access)
                 if os.environ.get("AIC_TEST_CLUSTER_SHARED_ONLY")=="1":return
                 if renew_tokens: owner,sibling,foreign,member_sibling=renew_tokens()
             # A separate disposable pairing issued by B is polled and
