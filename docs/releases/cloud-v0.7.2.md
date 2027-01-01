@@ -13,6 +13,8 @@ connection plane, and private device-memory context and maintenance.
 
 ## Independent connection plane
 
+- PostgreSQL serializable rollbacks during metadata admission now receive a bounded retry of the full transaction, with fresh grant, fence, duplicate and quota checks. Native execution is never replayed, and uncertain commits still fail closed.
+
 - The same Rust Cloud binary can run as unified, business or device connection
   service. Two business nodes and two connection nodes can share one public
   HAProxy/Tunnel, PostgreSQL and TLS NATS. Ordinary business replacement keeps

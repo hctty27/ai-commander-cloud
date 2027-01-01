@@ -64,6 +64,33 @@ impl Db {
         period: Option<Period>,
         mode: ClusterCallAdmissionMode,
     ) -> Result<ClusterAdmission> {
+        // SQLSTATE 40001 confirms the entire serializable transaction was
+        // rolled back. Retry only the metadata admission, before enqueueing
+        // any native work. Each attempt checks the exact grant and route,
+        // deduplication and quota afresh. Ambiguous commit or any other
+        // error retains the existing fail-closed behavior.
+        for attempt in 0..5 {
+            match self.tenant_insert_cluster_call_once(grant, call, route, period, mode) {
+                Err(error)
+                    if attempt < 4
+                        && error.to_string() == "PostgreSQL operation failed (40001)" =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
+                }
+                result => return result,
+            }
+        }
+        unreachable!("bounded serializable retry always returns")
+    }
+
+    fn tenant_insert_cluster_call_once(
+        &self,
+        grant: &TransferGrant,
+        call: &RecordedCall,
+        route: ClusterRoute,
+        period: Option<Period>,
+        mode: ClusterCallAdmissionMode,
+    ) -> Result<ClusterAdmission> {
         self.checked_tenant()?;
         ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
         ensure!(

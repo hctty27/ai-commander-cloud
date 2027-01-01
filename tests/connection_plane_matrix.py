@@ -404,6 +404,45 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             assert 'split-plane preflight' in json.dumps(read)
             usage_after=json.loads(rpc(owner,'get_monthly_usage',{},requester=business_b)['content'][0]['text'])['used']
             check('one actual native read charged once in shared monthly usage',usage_after==usage_before+1)
+            if stable_count==2:
+                # Reproduce PG serializable admission vs route-heartbeat row
+                # version conflict, on the real split business/connection
+                # transport. Preserve exact route fields; the independent
+                # transaction releases only once the actual admission SELECT
+                # is observably blocked. One native side effect, one charge.
+                from concurrent.futures import ThreadPoolExecutor
+                admission_marker=secrets.token_hex(16)
+                admission_file=root/'admission-exact-once'
+                admission_cmd='printf %s '+shlex.quote(admission_marker)+' >> '+shlex.quote(str(admission_file))+'; printf %s '+shlex.quote(admission_marker)
+                admission_usage_before=info('get_monthly_usage',{})['used']
+                psql=['docker','exec','-i',pg,'psql','-XAtq','-v','ON_ERROR_STOP=1','-U','aic_ci','-d',database]
+                writer=subprocess.Popen(psql,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1)
+                try:
+                    writer.stdin.write(f"BEGIN; UPDATE aic_cluster.device_routes SET expires_at=expires_at WHERE device_id='{device}'; SELECT pg_backend_pid();\n")
+                    writer.stdin.flush()
+                    assert select.select([writer.stdout],[],[],5)[0], 'disposable route writer did not start'
+                    writer_pid=int(writer.stdout.readline().strip());assert writer_pid>0
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        call=pool.submit(rpc,sibling,'start_process',{'deviceId':device,'command':admission_cmd,'timeout_ms':5000},business_b)
+                        blocked=False
+                        try:
+                            deadline=time.monotonic()+3
+                            while time.monotonic()<deadline:
+                                query=("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+                                       "AND query LIKE 'SELECT device_id FROM aic_cluster.device_routes%' "
+                                       f"AND {writer_pid}=ANY(pg_blocking_pids(pid)))")
+                                blocked=subprocess.check_output(psql+['-c',query],text=True,timeout=5).strip()=='t'
+                                if blocked:break
+                                time.sleep(.02)
+                        finally:
+                            writer.stdin.write("COMMIT;\n\\q\n");writer.stdin.flush()
+                            assert writer.wait(timeout=5)==0
+                        assert blocked, 'actual native admission did not wait on the route writer'
+                        result=complete(sibling,call.result(timeout=20))
+                    check('actual serializable route conflict preserves exact-once native side effect and single quota charge',
+                          admission_marker in json.dumps(result) and admission_file.read_text()==admission_marker and info('get_monthly_usage',{})['used']==admission_usage_before+1 and both_stable())
+                finally:
+                    if writer.poll() is None:writer.kill();writer.wait(timeout=5)
             # Share one live native device to real member B. Confirm status
             # through both business workers; neither owns the WSS.
             assert share_email
