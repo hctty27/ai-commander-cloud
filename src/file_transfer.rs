@@ -2190,6 +2190,7 @@ async fn read_data(
         offset == actual && data.len() == limit as usize,
         "source chunk mismatch"
     );
+    crate::abuse::record_relay_in(data.len() as u64);
     Ok(data)
 }
 async fn write_data(
@@ -2216,6 +2217,7 @@ async fn write_data(
         _ => anyhow::bail!("destination write refused"),
     };
     ensure!(next == offset + len, "destination offset mismatch");
+    crate::abuse::record_relay_out(len);
     Ok(())
 }
 async fn finish(
@@ -3954,6 +3956,7 @@ async fn http_upload(
             }
             ensure!(spool.size.checked_add(chunk.len() as u64).is_some_and(|n| n <= limit), "upload exceeds declared range");
             spool.append(&chunk)?;
+            crate::abuse::record_relay_in(chunk.len() as u64);
             e.progress(spool.size);
         }
         ensure!(range.is_none() && length.is_none() || spool.size == limit, "truncated upload");
@@ -4108,6 +4111,7 @@ async fn http_download(State(relay): State<Relay>, Path(id): Path<Uuid>, h: Head
             }
             match read {
                 Ok(Ok(bytes)) => {
+                    crate::abuse::record_relay_out(bytes.len() as u64);
                     e.advance();
                     Some((
                         Ok(bytes),

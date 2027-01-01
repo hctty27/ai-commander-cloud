@@ -130,14 +130,17 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+          cargo test --locked --lib abuse::tests::postgres_two_connections_exact_account_burst -- --ignored --exact --nocapture
       - name: Real TLS-authenticated NATS and two-node HTTPS native fixture
         env:
           AIC_POSTGRES_TLS: disable
           AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
           AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_http
+          AIC_TEST_ABUSE_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_cluster_abuse
         run: |
           set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_http
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_cluster_abuse
           AIC_TEST_DEVICE_MEMORY=1 bash .github/scripts/test_cluster_broker.sh
       - name: Actual independent signed Web activation and rollback
         run: AIC_TEST_WEB_ACTIVATION=1 python3 tests/tenant_account_http.py
