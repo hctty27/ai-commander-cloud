@@ -187,6 +187,32 @@ impl Db {
         route: ClusterRoute,
         consumed: Option<bool>,
     ) -> Result<bool> {
+        // PostgreSQL explicitly reports SQLSTATE 40001 only when the
+        // serializable transaction was aborted. Retry the *metadata*
+        // transaction, never the original remote operation. All grant,
+        // device, generation, fence and quota checks run again; connection
+        // loss, ambiguous commit and other errors still fail closed.
+        for attempt in 0..5 {
+            match self.tenant_save_cluster_call_once(grant, call, route, consumed) {
+                Err(error)
+                    if attempt < 4
+                        && error.to_string() == "PostgreSQL operation failed (40001)" =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
+                }
+                result => return result,
+            }
+        }
+        unreachable!("bounded serializable retry always returns")
+    }
+
+    fn tenant_save_cluster_call_once(
+        &self,
+        grant: &TransferGrant,
+        call: &RecordedCall,
+        route: ClusterRoute,
+        consumed: Option<bool>,
+    ) -> Result<bool> {
         self.checked_tenant()?;
         ensure!(self.conn.is_postgres(), "cluster requires PostgreSQL");
         ensure!(

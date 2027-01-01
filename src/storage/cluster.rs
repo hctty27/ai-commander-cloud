@@ -927,13 +927,66 @@ pub(super) fn exercise_actual_db_calls(
     assert!(relay.tenant_save_cluster_call(&grant, &call, route, None)?);
     call.status = "completed".into();
     call.finish_metadata(Some(5));
-    assert!(relay.tenant_save_cluster_call(&grant, &call, route, Some(true))?);
+    // Force a real PostgreSQL 40001 in the actual settlement transaction.
+    // The independent writer changes the same row version, locks it until
+    // the settlement's UPDATE is demonstrably waiting, then commits.
+    // No mock error, no native replay and no changed business value.
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let (settled, observed_conflict) = std::thread::scope(|scope| {
+        let id = call.id.to_string();
+        let writer = scope.spawn(move || -> Result<bool> {
+            let mut lock = cfg.connect()?;
+            let pid = lock.query_one("SELECT pg_backend_pid()", &[])?.get::<_, i32>(0);
+            let mut observe = cfg.connect()?;
+            let mut tx = lock.transaction()?;
+            assert_eq!(
+                tx.execute("UPDATE aic_relay.remote_calls SET status=status WHERE id=$1", &[&id])?,
+                1
+            );
+            ready_tx.send(())?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut blocked = false;
+            while std::time::Instant::now() < deadline {
+                blocked = observe.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                       AND query LIKE 'UPDATE remote_calls SET status=%' AND $1=ANY(pg_blocking_pids(pid)))",
+                    &[&pid],
+                )?.get(0);
+                if blocked { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            tx.commit()?;
+            Ok(blocked)
+        });
+        ready_rx.recv().expect("concurrent row writer ready");
+        let settled = relay.tenant_save_cluster_call(&grant, &call, route, Some(true));
+        (settled, writer.join().unwrap())
+    });
+    assert!(
+        observed_conflict?,
+        "actual serializable settlement waited on concurrent row writer"
+    );
+    assert!(
+        settled?,
+        "rolled-back metadata settles successfully after retry"
+    );
     assert!(!relay.tenant_save_cluster_call(&grant, &call, route, Some(true))?);
     assert_eq!(
         observe(call.id, route, "read_file", &access.token.hash)?,
         ForwardObservation::Recorded
     );
     assert_eq!(relay.usage(account, period)?.used, 1);
+    assert_eq!(relay.usage(account, period)?.reserved, 0);
+    let mut verify = cfg.connect()?;
+    assert_eq!(
+        verify
+            .query_one(
+                "SELECT phase FROM aic_cluster.dispatches WHERE id=$1",
+                &[&call.id.to_string()]
+            )?
+            .get::<_, String>(0),
+        "settled"
+    );
     assert_eq!(
         relay.tenant_call(account, call.id)?.unwrap().status,
         "completed"
