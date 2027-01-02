@@ -1,0 +1,32 @@
+name: Device directory browser matrix
+on:
+  pull_request:
+    paths:
+      - 'frontend/src/**'
+      - 'web/dashboard*'
+      - 'tests/dashboard_directory_tree.py'
+      - '.github/workflows/device-directory-tree.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.62.0-noble@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install playwright==1.62.0
+      - run: python3 -u tests/dashboard_directory_tree.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: device-directory-${{ matrix.engine }}-screenshots
+          path: directory-tree-screenshots/
+          if-no-files-found: ignore

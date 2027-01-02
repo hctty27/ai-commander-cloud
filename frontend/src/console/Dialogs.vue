@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Icon from './Icon.vue'
+import { groupLabel, groupPath } from '../device-groups'
 import SelectMenu from './SelectMenu.vue'
 import DeviceMemory from './DeviceMemory.vue'
 import { UiError, StaleSession } from './session'
@@ -48,6 +49,7 @@ const title = computed(
       disconnect: t('Disconnect device', '断开设备'),
       revoke: t('Unpair device', '取消配对'),
       move: t('Move to group', '移动到分组'),
+      'move-group': t('Move folder', '移动目录'),
       groups: t('Groups', '分组'),
       'new-group': t('New group', '新建分组'),
       'group-actions': d.value.group?.name,
@@ -85,7 +87,12 @@ watch(
         : v?.kind === 'rename-space'
           ? (v?.space?.name ?? '')
           : (v?.device?.alias ?? v?.device?.name ?? v?.group?.name ?? '')
-    choice.value = v?.device?.group || ''
+    choice.value =
+      v?.kind === 'new-group'
+        ? v?.parent || ''
+        : v?.kind === 'move-group'
+          ? v?.group?.parent_id || ''
+          : v?.device?.group || ''
     clearFieldError()
     step.value = 1
     verified.value = null
@@ -211,7 +218,12 @@ const reason = computed(
         'This removes the device pairing and its authorization.',
         '将取消设备配对并撤销授权。'
       ),
-      'delete-group': t('Devices stay paired and move to Ungrouped.', '设备保留配对并移至未分组。'),
+      'delete-group': s.treeEnabled
+        ? t(
+            'Only empty folder branches can be deleted. Devices remain paired and move to root.',
+            '仅可删除没有子目录的目录，设备保留配对并移至根目录。'
+          )
+        : t('Devices stay paired and move to Ungrouped.', '设备保留配对并移至未分组。'),
       'cancel-share': t('Cancel this pending share request?', '取消此共享申请？'),
       'revoke-share': t('Members will lose access to this device.', '成员将失去此设备的访问权限。'),
       'remove-member': t(
@@ -522,7 +534,7 @@ function groupGo(id: string) {
                 @click="groupGo(g.id)"
               >
                 <Icon name="folder" :size="16" class="sheet-group-icon" />
-                <span class="sheet-group-name">{{ g.name }}</span>
+                <span class="sheet-group-name">{{ groupLabel(s.data.groups, g.id) }}</span>
                 <small class="sheet-group-count">{{
                   s.data.devices.filter((x) => x.group === g.id).length
                 }}</small>
@@ -544,6 +556,20 @@ function groupGo(id: string) {
         >
         <template v-else-if="d.kind === 'group-actions'"
           ><div class="action-menu">
+            <button
+              v-if="s.treeEnabled"
+              data-action="create-child"
+              @click="s.open('new-group', { parent: d.group.id })"
+            >
+              {{ t('New subfolder', '新建子目录') }}
+            </button>
+            <button
+              v-if="s.treeEnabled"
+              data-action="move-group"
+              @click="s.open('move-group', { group: d.group })"
+            >
+              {{ t('Move folder', '移动目录') }}
+            </button>
             <button data-action="rename-group" @click="s.open('rename-group', { group: d.group })">
               {{ t('Rename group', '重命名分组') }}</button><button
               class="danger-text"
@@ -800,9 +826,17 @@ function groupGo(id: string) {
                 : t('Invitation expires in 15 minutes.', '邀请码 15 分钟后失效。')
             }}</small>
           </div>
-          <div v-if="d.kind === 'move' || d.kind === 'share-device'" class="dialog-field">
+          <div
+            v-if="
+              d.kind === 'move' ||
+              d.kind === 'move-group' ||
+              d.kind === 'share-device' ||
+              (s.treeEnabled && d.kind === 'new-group')
+            "
+            class="dialog-field"
+          >
             <span class="dialog-label">{{
-              d.kind === 'move' ? t('Group', '分组') : t('Device', '设备')
+              d.kind !== 'share-device' ? t('Group', '目录') : t('Device', '设备')
             }}</span>
             <SelectMenu
               :id="d.kind === 'share-device' ? 'share-device' : 'device-group-select'"
@@ -813,17 +847,28 @@ function groupGo(id: string) {
               block
               align="start"
               :portal="false"
-              :aria-label="d.kind === 'move' ? t('Group', '分组') : t('Device', '设备')"
+              :aria-label="d.kind !== 'share-device' ? t('Group', '目录') : t('Device', '设备')"
               :options="[
                 {
                   value: '',
                   label:
-                    d.kind === 'move' ? t('Ungrouped', '未分组') : t('Select device', '选择设备')
+                    d.kind !== 'share-device'
+                      ? s.treeEnabled
+                        ? t('Root', '根目录')
+                        : t('Ungrouped', '未分组')
+                      : t('Select device', '选择设备')
                 },
-                ...(d.kind === 'move'
-                  ? s.data.groups
+                ...(d.kind !== 'share-device'
+                  ? s.data.groups.filter(
+                      (g) =>
+                        d.kind !== 'move-group' ||
+                        !groupPath(s.data.groups, g.id).some((a) => a.id === d.group.id)
+                    )
                   : s.data.devices.filter((x) => !d.space.devices.some((y: any) => y.id === x.id))
-                ).map((v: any) => ({ value: v.id, label: v.name }))
+                ).map((v: any) => ({
+                  value: v.id,
+                  label: d.kind !== 'share-device' ? groupLabel(s.data.groups, v.id) : v.name
+                }))
               ]"
             />
           </div>

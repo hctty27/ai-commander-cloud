@@ -410,6 +410,104 @@ mod postgres_tests {
             Some(&(group, "Work".into()))
         );
         assert!(relay.device_group_projection(other)?.is_empty());
+        use crate::device_groups::Change;
+        let child = Uuid::new_v4();
+        assert_eq!(
+            relay.create_device_group_under(owner, child, "Child", "child", group)?,
+            Change::Updated
+        );
+        assert_eq!(
+            relay.create_device_group_under(
+                owner,
+                Uuid::new_v4(),
+                "Forbidden",
+                "forbidden",
+                foreign
+            )?,
+            Change::Missing
+        );
+        assert_eq!(
+            relay.move_device_group(owner, group, Some(child))?,
+            Change::InvalidParent
+        );
+        assert_eq!(
+            relay.move_device_group(owner, child, Some(foreign))?,
+            Change::Missing
+        );
+        assert_eq!(
+            relay.move_device_group(other, child, None)?,
+            Change::Missing
+        );
+        assert!(!relay.delete_device_group(owner, group)?);
+        let folders = relay.device_groups(owner)?;
+        assert_eq!(
+            crate::device_groups::path(&folders.groups, child),
+            Some(vec!["Work".into(), "Child".into()])
+        );
+        assert!(relay.assign_device_group(owner, device, Some(child))?);
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&device),
+            Some(&(child, "Child".into()))
+        );
+        assert_eq!(
+            relay.move_device_group(owner, child, None)?,
+            Change::Updated
+        );
+        assert_eq!(
+            crate::device_groups::path(&relay.device_groups(owner)?.groups, child),
+            Some(vec!["Child".into()])
+        );
+        assert!(relay.assign_device_group(owner, device, Some(group))?);
+        assert!(relay.delete_device_group(owner, child)?);
+        // Two actual PostgreSQL transactions take their ancestry snapshots
+        // before either writes. Their inverse moves cannot both commit.
+        let race_a = Uuid::new_v4();
+        let race_b = Uuid::new_v4();
+        assert!(relay.create_device_group(owner, race_a, "Race A", "race a")?);
+        assert!(relay.create_device_group(owner, race_b, "Race B", "race b")?);
+        let owner_db = owner.db();
+        let (a_id, b_id) = (race_a.to_string(), race_b.to_string());
+        let (mut a_conn, mut b_conn) = (cfg.connect()?, cfg.connect()?);
+        let mut a_tx = a_conn
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::Serializable)
+            .start()?;
+        let mut b_tx = b_conn
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::Serializable)
+            .start()?;
+        let ancestry = "WITH RECURSIVE ancestors(id) AS (SELECT id FROM aic_relay.device_groups WHERE id=$1 AND account_id=$2 UNION SELECT p.parent_id FROM aic_relay.device_group_parents p JOIN ancestors a ON p.group_id=a.id WHERE p.account_id=$2) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=$3)";
+        assert!(
+            !a_tx
+                .query_one(ancestry, &[&b_id, &owner_db, &a_id])?
+                .get::<_, bool>(0)
+        );
+        assert!(
+            !b_tx
+                .query_one(ancestry, &[&a_id, &owner_db, &b_id])?
+                .get::<_, bool>(0)
+        );
+        let insert = "INSERT INTO aic_relay.device_group_parents(group_id,account_id,parent_id) VALUES($1,$2,$3)";
+        a_tx.execute(insert, &[&a_id, &owner_db, &b_id])?;
+        a_tx.commit()?;
+        let rejected = match b_tx.execute(insert, &[&b_id, &owner_db, &a_id]) {
+            Err(error) => {
+                b_tx.rollback()?;
+                error
+            }
+            Ok(_) => b_tx.commit().expect_err("inverse move must not commit"),
+        };
+        assert_eq!(
+            rejected.code(),
+            Some(&postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+        );
+        let ancestry = relay.device_groups(owner)?;
+        assert_eq!(
+            crate::device_groups::path(&ancestry.groups, race_a),
+            Some(vec!["Race B".into(), "Race A".into()])
+        );
+        assert!(relay.delete_device_group(owner, race_a)?);
+        assert!(relay.delete_device_group(owner, race_b)?);
         // A second runtime cannot claim the same persistent store.
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
         let saved = relay.tenant_devices()?;
@@ -790,6 +888,16 @@ mod postgres_tests {
             relay.device_group_projection(owner)?.get(&id),
             Some(&(group, "工作电脑".into()))
         );
+        let child = Uuid::new_v4();
+        assert_eq!(
+            relay.create_device_group_under(owner, child, "层级二", "层级二", group)?,
+            crate::device_groups::Change::Updated
+        );
+        assert_eq!(
+            relay.move_device_group(owner, group, Some(child))?,
+            crate::device_groups::Change::InvalidParent
+        );
+        assert!(relay.assign_device_group(owner, id, Some(child))?);
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"
@@ -822,9 +930,12 @@ mod postgres_tests {
         assert_eq!(saved.hash, hash);
         assert_eq!(saved.alias.as_deref(), Some("工作电脑"));
         let grouped = relay.device_groups(owner)?;
-        assert_eq!(grouped.groups[0].id, group);
+        assert_eq!(
+            crate::device_groups::path(&grouped.groups, child),
+            Some(vec!["工作电脑".into(), "层级二".into()])
+        );
         assert_eq!(grouped.memberships[0].device_id, id);
-        assert_eq!(grouped.memberships[0].group_id, group);
+        assert_eq!(grouped.memberships[0].group_id, child);
         assert_eq!(saved.platform, Some(DevicePlatform::Windows));
         let binding = saved.binding.as_ref().context("binding lost")?;
         assert_eq!(binding.grant_id(), grant);

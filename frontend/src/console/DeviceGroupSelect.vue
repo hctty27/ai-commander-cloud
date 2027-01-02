@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { groupLabel, groupPath } from '../device-groups'
 import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
 import type { ConsoleState } from './state'
@@ -7,8 +8,12 @@ const props = defineProps<{ s: ConsoleState }>()
 const options = computed(() => {
   if (!props.s.grouping) return []
   const counts = new Map<string, number>()
-  for (const device of props.s.data.devices)
-    counts.set(device.group || 'none', (counts.get(device.group || 'none') || 0) + 1)
+  for (const device of props.s.data.devices) {
+    for (const id of props.s.treeEnabled && device.group
+      ? groupPath(props.s.data.groups, device.group).map((g) => g.id)
+      : [device.group || 'none'])
+      counts.set(id, (counts.get(id) || 0) + 1)
+  }
   return [
     {
       value: 'all',
@@ -22,7 +27,7 @@ const options = computed(() => {
     },
     ...props.s.data.groups.map((g) => ({
       value: g.id,
-      label: g.name,
+      label: groupLabel(props.s.data.groups, g.id),
       meta: String(counts.get(g.id) || 0)
     }))
   ]

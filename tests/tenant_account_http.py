@@ -471,7 +471,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 assert parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
                          'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1',
-                         'AIC_TEST_CLUSTER_MODE':'1'}
+                         'AIC_TEST_CLUSTER_MODE':'1',
+                         'AIC_DEVICE_TREE_ENABLED':'1'}
             if split_plane:
                 assert gateway_port and not shared_only
                 cluster_env['AIC_SERVICE_ROLE']='business'
@@ -703,7 +704,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 old_binary=pathlib.Path(os.environ['AIC_TEST_OLD_CLOUD_BIN']).resolve()
                 assert not shared_only and not local_copy and old_binary.is_file() and os.access(old_binary,os.X_OK)
                 old_port=port();old_socket=td/'old-cloud-v050.sock'
-                old_env={k:v for k,v in cluster_env.items() if k not in ('AIC_TEST_SHARED_HTTP','AIC_TEST_SHARED_ATTACHMENT')}
+                old_env={k:v for k,v in cluster_env.items() if k not in ('AIC_TEST_SHARED_HTTP','AIC_TEST_SHARED_ATTACHMENT','AIC_DEVICE_TREE_ENABLED')}
                 old=launch({**old_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(old_socket)},f'127.0.0.1:{old_port}',old_binary)
                 class OldConnection(http.client.HTTPSConnection):
                     def __init__(self,*args,**kwargs):

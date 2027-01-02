@@ -283,15 +283,29 @@ def execute(req,peer_req,launch_peer,stop,issuer,resource,ca,A,Acsrf,B,Bcsrf,own
             st,g,_=req('/device-groups/create',obj={'name':'研发分组'},headers=ah);assert st==200
             assert peer_req('/device-groups/assign',obj={'device_id':device,'group_id':g['id']},headers=ah)[0]==200
             rows=json.loads(rpc(peer_req,owner,'list_devices',{'group_name':'研发分组'})['content'][0]['text'])
-            check('peer MCP group name filter and metadata',len(rows)==1 and rows[0]['id']==device and rows[0]['group_id']==g['id'] and rows[0]['group_name']=='研发分组')
+            check('peer MCP group name filter and metadata',len(rows)==1 and rows[0]['id']==device and rows[0]['group_id']==g['id'] and rows[0]['group_name']=='研发分组' and rows[0]['group_path']==['研发分组'])
+            path_rows=json.loads(rpc(peer_req,owner,'list_devices',{'group_path':['研发分组']})['content'][0]['text'])
+            check('MCP directory path compatibility filter',len(path_rows)==1 and path_rows[0]['id']==device)
             rows=json.loads(rpc(peer_req,foreign,'list_devices',{'group_id':g['id']})['content'][0]['text'])
             check('foreign account cannot use private group to expose device',not rows)
             assert peer_req('/device-groups/rename',obj={'group_id':g['id'],'name':'研发新分组'},headers=ah)[0]==200
             rows=json.loads(rpc(req,owner,'list_devices',{'group_name':'研发新分组'})['content'][0]['text'])
             check('MCP group rename visible without reconnect',len(rows)==1 and rows[0]['group_name']=='研发新分组')
+            st,child,_=peer_req('/device-groups/create',obj={'name':'华南目录','parent_id':g['id']},headers=ah);assert st==200
+            assert req('/device-groups/assign',obj={'device_id':device,'group_id':child['id']},headers=ah)[0]==200
+            rows=json.loads(rpc(peer_req,owner,'list_devices',{'group_path':['研发新分组']})['content'][0]['text'])
+            check('MCP complete path groups by descendants',len(rows)==1 and rows[0]['id']==device and rows[0]['group_path']==['研发新分组','华南目录'])
+            rows=json.loads(rpc(peer_req,foreign,'list_devices',{'group_path':['研发新分组']})['content'][0]['text'])
+            check('MCP path cannot expand access to foreign device',not rows)
+            assert peer_req('/device-groups/move',obj={'group_id':g['id'],'parent_id':child['id']},headers=ah)[0]==409
+            assert req('/device-groups/delete',obj={'group_id':g['id']},headers=ah)[0]!=200
+            assert peer_req('/device-groups/move',obj={'group_id':child['id'],'parent_id':None},headers=ah)[0]==200
+            rows=json.loads(rpc(peer_req,owner,'list_devices',{'group_path':['华南目录']})['content'][0]['text'])
+            check('MCP directory relocation retains exact device with new path',len(rows)==1 and rows[0]['id']==device and rows[0]['group_path']==['华南目录'])
+            assert peer_req('/device-groups/delete',obj={'group_id':child['id']},headers=ah)[0]==200
             assert req('/device-groups/assign',obj={'device_id':device,'group_id':None},headers=ah)[0]==200
             rows=json.loads(rpc(peer_req,owner,'list_devices',{})['content'][0]['text'])
-            check('MCP ungrouped device reports null metadata',any(r['id']==device and r['group_id'] is None and r['group_name'] is None for r in rows))
+            check('MCP ungrouped device reports null metadata',any(r['id']==device and r['group_id'] is None and r['group_name'] is None and r['group_path']==[] for r in rows))
             # MCP transfer control reaches the exact owning Cloud node. Binary
             # HTTP still goes to that owner, not through the control broker.
             started=rpc(peer_req,owner,'download_device_file',{'deviceId':device,'path':str(path)})

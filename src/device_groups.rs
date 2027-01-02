@@ -7,11 +7,13 @@ pub(crate) enum Change {
     Updated,
     Missing,
     Duplicate,
+    InvalidParent,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct Group {
     pub id: Uuid,
     pub name: String,
+    pub parent_id: Option<Uuid>,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct Membership {
@@ -22,6 +24,29 @@ pub(crate) struct Membership {
 pub(crate) struct Groups {
     pub groups: Vec<Group>,
     pub memberships: Vec<Membership>,
+    pub tree_enabled: bool,
+}
+
+// Activate nested writes only after every business node supports the new schema.
+pub(crate) fn tree_enabled() -> bool {
+    std::env::var("AIC_DEVICE_TREE_ENABLED").is_ok_and(|value| value == "1")
+}
+
+pub(crate) fn path(groups: &[Group], leaf: Uuid) -> Option<Vec<String>> {
+    let index: std::collections::HashMap<_, _> = groups.iter().map(|g| (g.id, g)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    let mut cursor = Some(leaf);
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            return None;
+        }
+        let g = index.get(&id)?;
+        names.push(g.name.clone());
+        cursor = g.parent_id;
+    }
+    names.reverse();
+    Some(names)
 }
 
 pub(crate) fn checked_name(raw: &str) -> Option<(String, String)> {

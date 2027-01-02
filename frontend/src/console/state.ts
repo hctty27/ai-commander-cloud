@@ -7,6 +7,8 @@ import {
   readDeviceGroups,
   emptyGroups,
   validGroupReceipt,
+  groupPath,
+  groupLabel,
   type GroupAction
 } from '../device-groups'
 import { readAuthorizedClientPage, type AuthorizedClient } from '../authorized-clients-contract'
@@ -124,6 +126,7 @@ export function useConsole() {
     )
   )
   const grouping = computed(() => capability.value.deviceGroups && loadState.groups === 'ready')
+  const treeEnabled = computed(() => grouping.value && groupRows.value.tree_enabled === true)
   const effectiveDark = computed(
     () => theme.value === 'dark' || (theme.value === 'system' && systemDark.value)
   )
@@ -141,10 +144,20 @@ export function useConsole() {
     data.value.devices.filter(
       (d) =>
         (group.value === 'all' ||
-          (group.value === 'none' ? d.group === null : d.group === group.value)) &&
+          (group.value === 'none'
+            ? d.group === null
+            : d.group === group.value ||
+              (treeEnabled.value &&
+                d.group !== null &&
+                groupPath(data.value.groups, d.group).some((g) => g.id === group.value)))) &&
         (status.value === 'all' || d.status === status.value) &&
         (search.value.trim() === '' ||
-          [d.name, d.platform, d.version]
+          [
+            d.name,
+            d.platform,
+            d.version,
+            treeEnabled.value && d.group ? groupLabel(data.value.groups, d.group) : ''
+          ]
             .join(' ')
             .toLowerCase()
             .includes(search.value.trim().toLowerCase()))
@@ -920,6 +933,7 @@ export function useConsole() {
         case 'new-group':
         case 'rename-group':
         case 'delete-group':
+        case 'move-group':
         case 'move': {
           if (!grouping.value) throw new UiError('Group refresh unavailable')
           const action: GroupAction =
@@ -929,15 +943,22 @@ export function useConsole() {
                 ? 'rename'
                 : kind === 'delete-group'
                   ? 'delete'
-                  : 'assign'
+                  : kind === 'move-group'
+                    ? 'move'
+                    : 'assign'
           const body: Record<string, unknown> =
             action === 'create'
-              ? { name: payload.name }
+              ? {
+                  name: payload.name,
+                  ...(treeEnabled.value && payload.group ? { parent_id: payload.group } : {})
+                }
               : action === 'rename'
                 ? { group_id: id, name: payload.name }
                 : action === 'delete'
                   ? { group_id: id }
-                  : { device_id: id, group_id: payload.group || null }
+                  : action === 'move'
+                    ? { group_id: id, parent_id: payload.group || null }
+                    : { device_id: id, group_id: payload.group || null }
           if (action === 'assign' && !device) throw new UiError('Unexpected response')
           out = await session.request('/device-groups/' + action, 'POST', body)
           if (!validGroupReceipt(action, body, out)) throw new UiError('Unexpected response')
@@ -1226,6 +1247,7 @@ export function useConsole() {
     capability,
     availableNav,
     grouping,
+    treeEnabled,
     loadState,
     spaceReady,
     refreshSpaces,

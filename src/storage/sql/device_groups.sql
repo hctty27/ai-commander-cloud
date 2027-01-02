@@ -15,3 +15,13 @@ CREATE TABLE IF NOT EXISTS device_group_members(
     FOREIGN KEY(group_id,account_id) REFERENCES device_groups(id,account_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS device_group_members_group ON device_group_members(group_id,account_id);
+
+-- Additive: old group names and memberships stay unchanged.
+CREATE TABLE IF NOT EXISTS device_group_parents(
+    group_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL CHECK(parent_id<>group_id),
+    FOREIGN KEY(group_id,account_id) REFERENCES device_groups(id,account_id) ON DELETE CASCADE,
+    FOREIGN KEY(parent_id,account_id) REFERENCES device_groups(id,account_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS device_group_parent_owner ON device_group_parents(account_id,parent_id);

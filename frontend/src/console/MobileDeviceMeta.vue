@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { groupLabel } from '../device-groups'
 import type { Device } from './types'
 import type { ConsoleState } from './state'
 import Icon from './Icon.vue'
-const props = defineProps<{ d: Device; s: ConsoleState }>()
-const group = computed(() => props.s.data.groups.find((g) => g.id === props.d.group)?.name)
+const props = defineProps<{ d: Device; s: ConsoleState; hideGroup?: boolean }>()
+const group = computed(() => (props.d.group ? groupLabel(props.s.data.groups, props.d.group) : ''))
 const connection = computed(() =>
   props.d.status === 'online'
     ? props.s.t('Online', '在线')
@@ -44,7 +45,7 @@ const unknown = computed(
         <span class="status badge-status" :class="d.status" :title="connection"
           ><span class="dot" /><span>{{ connection }}</span></span
         >
-        <span v-if="group" class="mobile-row-group" :title="group">
+        <span v-if="group && !hideGroup" class="mobile-row-group" :title="group">
           <Icon name="folder" :size="13" />
           <span class="mobile-group-name">{{ group }}</span>
         </span>

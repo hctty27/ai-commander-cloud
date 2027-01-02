@@ -344,6 +344,10 @@ const RELAY: &[(&str, &[&str])] = &[
     ("device_aliases", &["device_id", "alias"]),
     ("device_groups", &["id", "account_id", "name", "name_key"]),
     (
+        "device_group_parents",
+        &["group_id", "account_id", "parent_id"],
+    ),
+    (
         "device_group_members",
         &["device_id", "account_id", "group_id"],
     ),
@@ -503,6 +507,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
             .any(|v| v == "device_groups" || v == "device_group_members")
     {
         expected.retain(|v| v != "device_groups" && v != "device_group_members");
+    }
+    if relay && !actual.iter().any(|v| v == "device_group_parents") {
+        expected.retain(|v| v != "device_group_parents");
     }
     if relay && !actual.iter().any(|v| v == "abuse_accounts") {
         expected.retain(|v| v != "abuse_accounts");
@@ -839,8 +846,10 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
         tx.batch_execute(sql)?;
     }
     for (table, cols) in tables {
-        if (matches!(*table, "device_groups" | "device_group_members")
-            || table.starts_with("account_usage_")
+        if (matches!(
+            *table,
+            "device_groups" | "device_group_members" | "device_group_parents"
+        ) || table.starts_with("account_usage_")
             || matches!(*table, "account_membership" | "membership_config")
             || *table == "abuse_accounts"
             || table.starts_with("shared_space")
@@ -941,6 +950,13 @@ fn run_inner(relay_path: &Path, auth_path: &Path) -> Result<()> {
             );
         }
         ensure!(relay.query_row("SELECT count(*) FROM device_group_members m LEFT JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0 LEFT JOIN device_groups g ON g.id=m.group_id AND g.account_id=m.account_id WHERE d.id IS NULL OR g.id IS NULL",[],|r|r.get::<_,i64>(0))?==0,"invalid device group membership");
+    }
+    if relay
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_group_parents'")?
+        .exists([])?
+    {
+        let cycles:i64=relay.query_row("WITH RECURSIVE ancestry(group_id,account_id,ancestor) AS (SELECT group_id,account_id,parent_id FROM device_group_parents UNION SELECT a.group_id,a.account_id,p.parent_id FROM ancestry a JOIN device_group_parents p ON p.group_id=a.ancestor AND p.account_id=a.account_id) SELECT count(*) FROM ancestry WHERE group_id=ancestor",[],|r| r.get(0))?;
+        ensure!(cycles == 0, "cyclic device directory ancestry");
     }
     let mut pg = config.connect()?;
     for s in [Schema::Auth, Schema::Relay] {

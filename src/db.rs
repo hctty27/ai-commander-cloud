@@ -1129,29 +1129,32 @@ impl Db {
     pub(crate) fn device_groups(&self, account: AccountId) -> Result<crate::device_groups::Groups> {
         use crate::device_groups::{Group, Groups, Membership};
         self.checked_tenant()?;
+        let tx = self.conn.unchecked_transaction()?;
         let mut groups = Vec::new();
-        for row in self
-            .conn
-            .prepare("SELECT id,name FROM device_groups WHERE account_id=?1 ORDER BY name_key,id")?
+        for row in tx
+            .prepare("SELECT g.id,g.name,p.parent_id FROM device_groups g LEFT JOIN device_group_parents p ON p.group_id=g.id AND p.account_id=g.account_id WHERE g.account_id=?1 ORDER BY g.name_key,g.id")?
             .query_map([account.db()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
             })?
         {
-            let (id, name) = row?;
+            let (id, name, parent) = row?;
             groups.push(Group {
                 id: Uuid::parse_str(&id)?,
                 name,
+                parent_id: parent.map(|v| Uuid::parse_str(&v)).transpose()?,
             });
         }
         let mut memberships = Vec::new();
-        for row in self.conn.prepare("SELECT m.device_id,m.group_id FROM device_group_members m JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0 WHERE m.account_id=?1 ORDER BY m.device_id")?
+        for row in tx.prepare("SELECT m.device_id,m.group_id FROM device_group_members m JOIN devices d ON d.id=m.device_id AND d.account_id=m.account_id AND d.revoked=0 WHERE m.account_id=?1 ORDER BY m.device_id")?
             .query_map([account.db()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
             let (device,group)=row?;
             memberships.push(Membership{device_id:Uuid::parse_str(&device)?,group_id:Uuid::parse_str(&group)?});
         }
+        tx.commit()?;
         Ok(Groups {
             groups,
             memberships,
+            tree_enabled: crate::device_groups::tree_enabled(),
         })
     }
     pub(crate) fn create_device_group(
@@ -1163,6 +1166,76 @@ impl Db {
     ) -> Result<bool> {
         self.ensure_tenant_account(account)?;
         Ok(self.conn.execute("INSERT INTO device_groups(id,account_id,name,name_key) VALUES(?1,?2,?3,?4) ON CONFLICT(account_id,name_key) DO NOTHING",params![id.to_string(),account.db(),name,key])?==1)
+    }
+    // The old account-wide normalized name key remains intact for rolling compatibility.
+    pub(crate) fn create_device_group_under(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        name: &str,
+        key: &str,
+        parent: Uuid,
+    ) -> Result<crate::device_groups::Change> {
+        use crate::device_groups::Change;
+        self.ensure_tenant_account(account)?;
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=?1 AND account_id=?2)",
+            params![parent.to_string(), account.db()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Change::Missing);
+        }
+        if tx.execute("INSERT INTO device_groups(id,account_id,name,name_key) VALUES(?1,?2,?3,?4) ON CONFLICT(account_id,name_key) DO NOTHING", params![id.to_string(),account.db(),name,key])? != 1 { return Ok(Change::Duplicate); }
+        tx.execute(
+            "INSERT INTO device_group_parents(group_id,account_id,parent_id) VALUES(?1,?2,?3)",
+            params![id.to_string(), account.db(), parent.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(Change::Updated)
+    }
+    pub(crate) fn move_device_group(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        parent: Option<Uuid>,
+    ) -> Result<crate::device_groups::Change> {
+        use crate::device_groups::Change;
+        self.checked_tenant()?;
+        // SERIALIZABLE on PostgreSQL and BEGIN IMMEDIATE on SQLite: concurrent
+        // inverse moves cannot each commit from stale ancestry snapshots.
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=?1 AND account_id=?2)",
+            params![id.to_string(), account.db()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Change::Missing);
+        }
+        if let Some(parent) = parent {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=?1 AND account_id=?2)",
+                params![parent.to_string(), account.db()],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Ok(Change::Missing);
+            }
+            let invalid: bool = tx.query_row("WITH RECURSIVE ancestors(id) AS (SELECT id FROM device_groups WHERE id=?1 AND account_id=?2 UNION SELECT p.parent_id FROM device_group_parents p JOIN ancestors a ON p.group_id=a.id WHERE p.account_id=?2) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?3)",params![parent.to_string(),account.db(),id.to_string()],|r|r.get(0))?;
+            if invalid {
+                return Ok(Change::InvalidParent);
+            }
+            tx.execute("INSERT INTO device_group_parents(group_id,account_id,parent_id) VALUES(?1,?2,?3) ON CONFLICT(group_id) DO UPDATE SET parent_id=excluded.parent_id WHERE device_group_parents.account_id=excluded.account_id",params![id.to_string(),account.db(),parent.to_string()])?;
+        } else {
+            tx.execute(
+                "DELETE FROM device_group_parents WHERE group_id=?1 AND account_id=?2",
+                params![id.to_string(), account.db()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Change::Updated)
     }
     pub(crate) fn rename_device_group(
         &self,
@@ -1199,7 +1272,7 @@ impl Db {
     pub(crate) fn delete_device_group(&self, account: AccountId, id: Uuid) -> Result<bool> {
         self.checked_tenant()?;
         Ok(self.conn.execute(
-            "DELETE FROM device_groups WHERE id=?1 AND account_id=?2",
+            "DELETE FROM device_groups WHERE id=?1 AND account_id=?2 AND NOT EXISTS(SELECT 1 FROM device_group_parents WHERE parent_id=?1 AND account_id=?2)",
             params![id.to_string(), account.db()],
         )? == 1)
     }
