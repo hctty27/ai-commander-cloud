@@ -134,3 +134,111 @@ SQLite→PostgreSQL migration fixture now checks preserved draft ID/revision
 and rules alongside unchanged paired device data. No native/Cloud runtime
 authority, existing grant creation, withdrawal or file-transfer path has
 been rewired.
+
+## Phase 2 review: exact application and mutation state machine
+
+Do not interpret phase 1 saved drafts as user-approved authority. Applying a
+scope requires a separate owner-only authenticated action showing actual
+effective changes, with a fresh target membership epoch and rule revision.
+The draft endpoint remains unable to apply anything.
+
+### Safe activation baseline
+
+A scoped deployment must start with no executable legacy whole-space grants
+that an old process could still admit. The user permitted future legacy space
+cleanup, but execution requires a separately verified maintenance transition:
+use existing per-space soft-delete and native exact revoke outboxes, verify
+legacy current access rows are empty and retain audit. An offline device
+must not delay correctness of Cloud denial; its durable revoke outbox must
+remain until exact ACK. A live owner device and its pairing are unaffected.
+Do not convert legacy grants automatically into unrestricted new scopes.
+
+Introduce one durable scope capability/activation state in the auth/cluster
+authority store. All business AND connection nodes in starting, ready or
+draining phases must advertise enforcement; capability registration and
+activation serialize using the existing registry lock. Check prior routes,
+in-flight family/results/transfers and unsupported node leases; no old node
+may still own a live route at activation. A permanent activation marker
+must reject incompatible registration, renewal, startup and dispatch even
+if an old process had a previous node ID or a stale ready status. Feature
+configuration can disable new scope mutations, but never return to legacy
+unrestricted reads once activation is durable.
+
+### Scope application and selective revocation
+
+The reviewed authority transaction must validate live browser owner, exact
+space, current verified target member and member epoch, draft revision, and
+current owner inventory/scope revision. Resolve the pool and member rule
+intersection by stable device ID. Classify desired devices as:
+1. No current exact share request/receipt: pending; no authority instance.
+2. Existing unchanged allowed device with exact active instance: retain epoch.
+3. Newly allowed device with exact existing native consent and current
+   membership: generate fresh per-device instance epoch once and commit.
+4. Removed device, changed parent membership or changed receipt/owner:
+   invalidate old instance and persist exact native revoke outbox row in the
+   same transaction. No reusing UUID or restoring historical instance.
+The action's response is a receipt of committed changes, not a promise of
+native ACK. Native ACK and command results remain independently verified.
+
+For automatic dynamic reconciliation, only previously explicit dynamic
+scope intent may be applied. A newly selected device must traverse the
+existing owner-managed native share workflow first. Existing confirmed
+receipt is not sufficient if member scope, pool, target membership or exact
+receipt no longer matches. Never mint instance from browser-provided owner,
+share epoch or receipt data.
+
+### SQLite split-store crash boundary
+
+Directory metadata is in the relay SQLite file; scope/member/receipt metadata
+is in the auth SQLite file. Treat this as a two-store workflow, not a
+transaction. A possible design for independent review is serialized
+per-owner mutation coordination, with a durable revision/barrier written in
+auth before the directory commit, an operation ID and exact affected device
+set, then recomputation using durable relay metadata. Existing runtime
+admission and publication must deny affected instances from the barrier
+commit onward. If the affected set cannot be proven complete, reject the
+directory mutation rather than silently continue using stale grants.
+
+The directory mutation itself must remain the existing exact owner operation;
+do not replay it on crash. Reconciliation reads currently committed directory
+state; if the process died before/after mutation, the durable barrier
+remains and prior affected instances are still fenced. Commit exact revoked
+instance rows and native outboxes plus new scope revision before clearing
+the barrier. Failure to complete reconciliation leaves affected scope
+blocked with visible retry/recovery, never falls back to unrestricted legacy
+behavior. Do not restore an old epoch to make retry easier. Preserve
+unaffected owner/device/member instances and avoid revoking unrelated
+devices; if a safe exact affected set cannot be proved, the mutation must
+not proceed until a reviewed alternative is available.
+
+This coordinator must audit all existing owner directory/device mutators,
+including assignment, move, leaf deletion, pairing/unpair, share withdrawal,
+local native withdrawal, member leave and space deletion, and respect the
+existing issuer→auth→relay acquisition order. Do not hold any SQL transaction
+or mutex across native/network awaits. PostgreSQL may instead use one
+reviewed cluster transaction where both schemas share a database; prove lock
+order and exact retry discipline before implementation.
+
+### Additional must-pass matrix for reviewers
+
+| Case | Required outcome |
+|---|---|
+| old node ready/draining/start registration races activation | activation rejects while old compatible enforcement absent; old rejoin or renew after marker rejected, no authority leak |
+| old connection socket alive but registry lease expired | old route fenced, no old forwarded enqueue/result/file access |
+| owner draft saved during prior active legacy membership | no change to actual grant; explicit application only |
+| member invitation accepted without scope | no scoped device; invitation remains same verified identity flow |
+| direct and dynamic overlap + exclusion | exclusion wins, exact unaffected grants retain original instance |
+| directory move causes dynamic loss | barrier and exact derived revocation precede observable authority change; no stale post-fence dispatch/result/body/commit |
+| device moved out then back, or rule removed then re-added | fresh instance; previous native tombstone persists, old lease/file/result never recover |
+| new descendant has no local receipt | pending only; no device execution or member listing pretending ready |
+| local withdrawal arrives during reconciliation | stale receipt cannot activate; native exact revoke remains durable and visible |
+| crash after barrier before relay write, after relay write, before revocation commit, after revoke commit, before unfreeze | restart does not replay operation or restore old authority; reconstruct current intent and prove exact barrier state |
+| same space rejoined under new membership epoch | no old intent/instance revived; stale draft revision rejected |
+| concurrent transfer commit, revoke and asynchronous terminal result | whichever exact transaction linearizes first is recorded; no replay or post-fence publication |
+| duplicate directory names from another owner or arbitrary foreign IDs | deny before any cross-tenant metadata or runtime action |
+| unaffected sibling access under concurrent selective revoke | exact instance, lease, file range and committed result continue independently |
+| rollback old binary after scoped activation | incompatible server cannot boot/register/serve; compatible rollback retains scoped enforcement |
+
+No Agent code changes are proposed until separate review determines they
+are necessary. These are integration design invariants, not proof that
+the currently disconnected phase 1 implementation enforces them.
