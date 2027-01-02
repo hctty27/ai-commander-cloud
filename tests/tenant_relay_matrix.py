@@ -180,7 +180,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('existing native receipt confirmation reconciles explicit dynamic rule',c in listing(Btoken) and a in listing(Btoken))
                 if os.environ.get('AIC_DYNAMIC_SCOPE_BROWSER')=='1':
                     from tenant_account_browser import check_dynamic_scope_dashboard
-                    check_dynamic_scope_dashboard(issuer,A,member_id,check)
+                    check_dynamic_scope_dashboard(issuer,A,B,member_id,check)
                 assert post('/device-groups/move',{'group_id':leaf,'parent_id':outside})[0]==200
                 check('actual group move revokes losing device while sibling persists',a not in listing(Btoken) and c in listing(Btoken) and b in listing(Btoken))
                 assert post('/device-groups/move',{'group_id':leaf,'parent_id':root})[0]==200;wait(lambda:a in listing(Btoken))

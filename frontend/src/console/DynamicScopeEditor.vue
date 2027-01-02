@@ -83,6 +83,15 @@ function inherited(id: string, group: string | null) {
     !excluded.value.includes(id)
   )
 }
+function toggleDevice(id: string, group: string | null) {
+  if (excluded.value.includes(id)) {
+    excluded.value = excluded.value.filter((v) => v !== id)
+    if (!inherited(id, group)) selected.value = [...new Set([...selected.value, id])]
+  } else if (inherited(id, group)) {
+    excluded.value = [...excluded.value, id]
+    selected.value = selected.value.filter((v) => v !== id)
+  } else selected.value = toggle(selected.value, id)
+}
 let revision = 0
 async function load() {
   const seq = ++revision
@@ -209,7 +218,7 @@ watch(
               {{ collapsed.has(r.group.id) ? '›' : '⌄' }}</button
             ><strong>{{ r.group.name }}</strong
             ><button class="scope-choice" @click="snapshot(r.group.id)">
-              {{ s.t('Current', '当前') }}</button
+              {{ s.t('Current only', '选当前') }}</button
             ><label class="scope-dynamic"
               ><input
                 type="checkbox"
@@ -222,8 +231,11 @@ watch(
             ><span class="scope-indent" /><label class="scope-device"
               ><input
                 type="checkbox"
-                :checked="selected.includes(r.device.id) || inherited(r.device.id, r.device.group)"
-                @change="selected = toggle(selected, r.device.id)"
+                :checked="
+                  !excluded.includes(r.device.id) &&
+                  (selected.includes(r.device.id) || inherited(r.device.id, r.device.group))
+                "
+                @change="toggleDevice(r.device.id, r.device.group)"
               /><span>{{ r.device.name }}</span></label
             ><small v-if="effective.effective_device_ids.includes(r.device.id)">{{
               s.t('Effective', '已生效')
@@ -250,13 +262,25 @@ watch(
 <style scoped>
 .dynamic-scope-editor {
   display: grid;
-  gap: 12px;
+  gap: 8px;
+}
+.dynamic-scope-editor .panel-heading {
+  margin-bottom: 0;
+}
+.dynamic-scope-editor .inline-note {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 .scope-editor-controls {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  max-width: 560px;
 }
 .scope-editor-controls label {
   display: grid;
@@ -289,7 +313,9 @@ watch(
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 38px;
+  min-height: 36px;
+  padding-block: 0;
+  transition: background-color 140ms ease;
   border-bottom: 1px solid color-mix(in srgb, currentColor 9%, transparent);
 }
 .scope-editor-row strong,
@@ -341,11 +367,32 @@ watch(
 }
 @media (max-width: 600px) {
   .dynamic-scope-editor {
-    gap: 9px;
+    gap: 8px;
+    padding-bottom: 12px;
+  }
+  .scope-editor-controls,
+  .scope-status,
+  .dynamic-scope-editor .inline-note {
+    margin-inline: 12px;
+  }
+  .dynamic-scope-editor > .primary {
+    margin-inline-end: 12px;
   }
   .scope-editor-row {
     gap: 4px;
+    min-height: 44px;
+    padding-inline-end: 12px;
   }
+  .scope-editor-row button {
+    min-height: 40px;
+    padding-block: 0;
+  }
+  .scope-editor-row label {
+    margin: 0;
+    padding: 0;
+    min-height: 0;
+  }
+
   .scope-editor-row small {
     display: none;
   }
@@ -354,6 +401,16 @@ watch(
   }
   .scope-editor-controls select {
     font-size: 13px;
+  }
+}
+@media (hover: hover) {
+  .scope-editor-row:hover {
+    background-color: color-mix(in srgb, currentColor 3%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scope-editor-row {
+    transition: none;
   }
 }
 </style>

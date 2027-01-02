@@ -54,8 +54,7 @@ function toggle(id: string) {
     >
       <template v-if="r.kind === 'group'"
         ><button class="tree-folder" :aria-expanded="!collapsed.has(r.id)" @click="toggle(r.id)">
-          <span>{{ collapsed.has(r.id) ? '›' : '⌄' }}</span
-          ><strong>{{ r.node.name }}</strong>
+          <span>{{ collapsed.has(r.id) ? '›' : '⌄' }}</span><strong>{{ r.node.name }}</strong>
         </button></template
       ><template v-else
         ><Icon
