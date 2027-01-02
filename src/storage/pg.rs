@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy)]
@@ -107,6 +107,8 @@ impl PostgresConfig {
 // processes using their original exclusive locks. Do not expose a cluster
 // configuration directly from environment until the full runtime is ready.
 const CLUSTER_STARTUP_LOCK: i64 = 0x4149435f53544152;
+const CLUSTER_STARTUP_WAIT: Duration = Duration::from_secs(30);
+const CLUSTER_STARTUP_RETRY: Duration = Duration::from_millis(200);
 
 pub(crate) struct ClusterStartup {
     config: PostgresConfig,
@@ -116,6 +118,10 @@ pub(crate) struct ClusterStartup {
 
 impl ClusterStartup {
     pub(crate) fn open(config: &PostgresConfig) -> Result<Self> {
+        Self::open_with_wait(config, CLUSTER_STARTUP_WAIT)
+    }
+
+    pub(super) fn open_with_wait(config: &PostgresConfig, wait: Duration) -> Result<Self> {
         let mut config = config.clone();
         config.shared_cluster = true;
         let worker_config = config.clone();
@@ -126,12 +132,28 @@ impl ClusterStartup {
             .spawn(move || {
                 let result = (|| -> Result<Client> {
                     let mut client = worker_config.connect()?;
-                    ensure!(
-                        client
+                    // A normal concurrent cluster startup is transient. Wait
+                    // only for the same exclusive startup lock; database errors
+                    // and standalone exclusion still fail immediately.
+                    let deadline = Instant::now() + wait;
+                    loop {
+                        if client
                             .query_one("SELECT pg_try_advisory_lock($1)", &[&CLUSTER_STARTUP_LOCK])?
-                            .get::<_, bool>(0),
-                        "another cluster startup is in progress"
-                    );
+                            .get::<_, bool>(0)
+                        {
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(
+                            !remaining.is_zero(),
+                            "another cluster startup is in progress (timed out waiting for lock)"
+                        );
+                        thread::sleep(CLUSTER_STARTUP_RETRY.min(remaining));
+                        ensure!(
+                            Instant::now() < deadline,
+                            "another cluster startup is in progress (timed out waiting for lock)"
+                        );
+                    }
                     // Prove standalone exclusion before schema work starts. The
                     // normal runtime connections obtain their own shared locks.
                     for schema in [Schema::Auth, Schema::Relay] {

@@ -623,7 +623,15 @@ mod postgres_tests {
         // Two real independent auth/relay store pairs can attach only through
         // the serialized cluster startup token. Standalone remains excluded.
         let first = ClusterStartup::open(&cfg)?;
-        assert!(ClusterStartup::open(&cfg).is_err());
+        let contention =
+            ClusterStartup::open_with_wait(&cfg, std::time::Duration::from_millis(100))
+                .err()
+                .expect("startup lock must remain exclusive");
+        assert!(
+            contention
+                .to_string()
+                .contains("timed out waiting for lock")
+        );
         let (mut a_auth, a_prepared) =
             AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1020, Some(first.config()))?;
         let (mut a_relay, a_marker) =
@@ -631,10 +639,28 @@ mod postgres_tests {
         let a_ready = a_auth.finish_tenant(&a_relay, &a_prepared, &a_marker, &legacy)?;
         a_relay.set_tenant_ready(&a_ready)?;
         assert!(a_relay.cluster_compatible());
+        // Start a contender while the first guard is held. It must not return
+        // success or fail fast under ordinary contention. Releasing the first
+        // guard allows the second to acquire the same exclusive startup lock.
+        let contender_cfg = cfg.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+        let contender = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result =
+                ClusterStartup::open_with_wait(&contender_cfg, std::time::Duration::from_secs(10));
+            let _ = result_tx.send(result);
+        });
+        started_rx.recv()?;
+        assert!(matches!(
+            result_rx.recv_timeout(std::time::Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
         drop(first);
+        let second = result_rx.recv_timeout(std::time::Duration::from_secs(15))??;
+        contender.join().expect("startup contender panicked");
         assert!(Connection::postgres(&cfg, Schema::Auth).is_err());
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
-        let second = ClusterStartup::open(&cfg)?;
         let (mut b_auth, b_prepared) =
             AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1030, Some(second.config()))?;
         let (mut b_relay, b_marker) = Db::open_tenant_prepare_backend(
