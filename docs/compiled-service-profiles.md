@@ -66,15 +66,45 @@ business node during business replacement; it is not an independent dedicated
 1+1 deployment conformance certificate. The old unified binary remains in
 the mixed-role compatibility fixture.
 
-## Independent release and migration (not enabled by this PR)
+## Independent signed release candidate and migration
 
-No formal release workflow, version catalog, signing key, image or production
-deployment changes are part of phase 1. Independent business and connection
-release streams require separate signed artifacts/digests and explicit
-compatibility metadata covering supported shared schema, protocol epoch,
-registry/forwarding envelope and Agent protocol versions. Keep old artifacts
-and DB backups; retain the current unified fallback; never infer compatibility
-from version strings or weaken fences to make a rollback work.
+The independent workflow candidate uses `release.business.version` and
+`release.connection.version`; each initial value is v0.7.4 and is advanced only
+when that component needs a release. The existing `release.version`,
+`cloud-v*` tags, unified archive and unified release workflow are unchanged.
+
+| Component | Independent tag namespace | Container repository |
+| --- | --- | --- |
+| Business | `business-v*` | `ghcr.io/<owner>/ai-commander-business` |
+| Connection | `connection-v*` | `ghcr.io/<owner>/ai-commander-connection` |
+
+A formal tag selects exactly one version and static musl build. The existing
+Cloud CI and compatibility suites plus the independent compiled profile proof
+must succeed. The split tag pipeline uses the same Cloud publisher public key
+(distinct from the Agent publisher), with its own signature domain, source
+commit/tree, protocol git pin, cluster protocol epoch, role, version, component
+sequence, exact package member hashes and immutable role-specific OCI digest.
+A release only pushes the selected role's image; it never publishes the other
+role's package, rebuilds its image, changes its tag or deploys either service.
+The shared legacy Agent channel remains byte-pinned in both images.
+
+PR rehearsals use disposable Ed25519 keys and private localhost registry only;
+no production key, GHCR push, tag or deployment. Rehearsal manifests always
+have `published:false`. Verification rejects role substitution, modified
+signatures and rehearsal/public substitution. An isolated synthetic signed
+counterpart envelope tests the future external-verification path; it is not
+published or included in deliverable artifacts.
+
+Future formal tags run the exact v0.7.4 unified baseline probe and the compiled
+1-/2-worker matrices. When an independent counterpart is already officially
+released, the proof downloads its highest stable version, verifies its exact
+Cloud signature, published identity, immutable image, protocol revision and
+compatibility epoch, and uses its exact signed executable in the candidate
+matrix. A mismatching revision/epoch requires a coordinated migration; no
+silent mixing. Formal release workflows are serialized across both streams.
+
+Keep old artifacts and DB backups; retain the unified fallback; never infer
+compatibility from version strings or weaken fences to make rollback work.
 
 After passing the new proof and existing release gates, deploy compatible
 connection workers first in an isolated mixed-role test, then route through
@@ -83,5 +113,7 @@ connection worker digests and starts; test active resource continuity during
 upgrade and rollback. Updating a connection worker is a separate maintenance
 operation using existing supported handoff/drain semantics. Incompatible
 shared schema/wire changes advance the compatibility epoch and need a coordinated
-upgrade rather than silently mixing binaries. This PR alone does not publish,
-deploy or certify those independent release streams.
+upgrade rather than silently mixing binaries. This PR contains the independent build/sign/publish workflow candidate, but does
+not create any official tag, publish, deploy or activate either stream. The
+first official releases and future mixed-version compatibility need recorded
+evidence before production rollout.
