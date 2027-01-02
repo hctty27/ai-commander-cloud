@@ -15,7 +15,10 @@ WEB_ASSETS = {
     "web/dashboard.css.br", "web/dashboard.css.gz", "web/dashboard.js.br",
     "web/dashboard.js.gz", "web/dashboard_etags.rs", "release.version",
 }
-REQUIRED_CLOUD_CI = {"cloud-linux", "cloud-release-native"}
+CLOUD_LINUX_SHARDS = ("shared-and-public", "split-plane", "standby", "tls-authority", "migration-browser")
+REQUIRED_CLOUD_CI = {"cloud-linux", "cloud-linux-build", "cloud-release-native"} | {
+    f"cloud-linux-test ({fixture})" for fixture in CLOUD_LINUX_SHARDS
+}
 REQUIRED_BROWSER = ("integration-dashboard", "dashboard-browser (chromium)", "dashboard-browser (webkit)")
 
 
