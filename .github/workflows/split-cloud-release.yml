@@ -21,7 +21,7 @@ permissions:
   pull-requests: read
 concurrency:
   group: split-cloud-release-${{ github.ref_type == 'tag' && 'formal' || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
   plan:
     runs-on: ubuntu-24.04
