@@ -297,8 +297,20 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             check('old A replaced only after real retained resources expire; both existing Agents still online',final_a['node']!=old_node['node'] and final_a['ready'] and exact_route(busy_id)==busy_final and exact_route(idle_id)==idle_final)
             read=complete(owner,rpc(owner,'read_file',{'deviceId':busy_id,'path':str(finished_file)}))
             check('post-replacement native read verifies unchanged exact terminal marker and uploaded bytes',fresh_marker in json.dumps(read) and finished_file.read_text()==fresh_marker and (busy_root/'handoff-file.bin').read_bytes()==body)
-            for ident in (busy_id,idle_id):
-                st,_,_=request('/device/revoke',obj={'device_id':ident},headers=headers);assert st==200
+            # Normal handoff keeps both processes alive; actual owner
+            # revocation must terminate only the revoked process.
+            assert busy_proc.poll() is None and idle_proc.poll() is None
+            st,_,_=request('/device/revoke',obj={'device_id':busy_id},headers=headers);assert st==200
+            busy_proc.wait(timeout=30)
+            check('revocation after successful standby handoff exits only the targeted Agent',
+                  exact_route(busy_id,required=False) is None and idle_proc.poll() is None
+                  and exact_route(idle_id)==idle_final
+                  and (busy_prefix/'os-user-pair.json').read_bytes()==busy_before)
+            st,_,_=request('/device/revoke',obj={'device_id':idle_id},headers=headers);assert st==200
+            idle_proc.wait(timeout=30)
+            check('second revoked Agent exits and loses its routable lease',
+                  exact_route(idle_id,required=False) is None
+                  and (idle_prefix/'os-user-pair.json').read_bytes()==idle_before)
         def legacy_split_exercise():
             assert stable_count==2
             assert subprocess.check_output([str(binary),'version'],text=True).strip()=='AI Commander v0.6.0'
@@ -348,7 +360,13 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
             read(business_a)
             check('old Agent reverse migration works between true split connection nodes without re-pair or standby claim',
                   exact_route(ident)==final_route and native.poll() is None and (prefix/'os-user-pair.json').read_bytes()==receipt and connection_status()[0]['standby_promoted']==0)
+            # The same signed old Agent just stayed alive over two planned
+            # handoffs. An explicit owner revocation is not a retryable drain.
             assert request('/device/revoke',obj={'device_id':ident},headers=headers)[0]==200
+            native.wait(timeout=30)
+            check('signed legacy Agent exits after true revocation, unlike planned handoff',
+                  exact_route(ident,required=False) is None
+                  and (prefix/'os-user-pair.json').read_bytes()==receipt)
         try:
             if legacy_split:
                 legacy_split_exercise()
