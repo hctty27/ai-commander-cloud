@@ -5,6 +5,7 @@ on:
       - 'docs/shared-space-scope-preview.html'
       - 'docs/shared-space-scope-review.sql'
       - 'tests/shared_space_scope_schema_preview.py'
+      - 'tests/shared_space_scope_schema_pg_preview.sql'
       - 'tests/shared_space_scope_preview.py'
       - 'frontend/src/shared-space-scope-model.ts'
       - 'frontend/tests/shared-space-scope-model.test.mjs'
@@ -24,6 +25,29 @@ jobs:
           node-version: '24'
       - run: node --experimental-strip-types --test frontend/tests/shared-space-scope-model.test.mjs
       - run: python3 tests/shared_space_scope_schema_preview.py
+  postgres-preview:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: scope_fixture
+          POSTGRES_PASSWORD: local-fixture-only
+          POSTGRES_DB: scope_fixture
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "pg_isready -U scope_fixture -d scope_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          PGPASSWORD: local-fixture-only
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        run: psql -h 127.0.0.1 -U scope_fixture -d scope_fixture -v ON_ERROR_STOP=1 -f tests/shared_space_scope_schema_pg_preview.sql
   browser:
     runs-on: ubuntu-latest
     strategy:
