@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # Exercise the actual binary's production startup, not a mode mock.
         # Rejection must occur before TLS/DB/OIDC config or network activity.
         clean={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}
-        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
+        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SCOPED_STATIC_FIXTURE','AIC_TEST_SCOPED_DYNAMIC_FIXTURE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
                'AIC_TEST_FORWARD_FAULT_DIR','AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
                'AIC_TEST_CLUSTER_SHARED_ONLY')
         for flag in flags:
@@ -466,7 +466,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             parsed=urllib.parse.urlsplit(cluster_pg)
             assert parsed.hostname in ('localhost','127.0.0.1')
             if split_plane:
-                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff','/aic_cluster_legacy_plane')
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff','/aic_cluster_legacy_plane','/aic_cluster_plane_dynamic')
             else:
                 assert parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
@@ -495,6 +495,16 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 # This share fixture requires an unambiguous verified recipient;
                 # other standalone fixtures explicitly prove duplicate-email denial.
                 claim_email[old_subject]='synthetic-cluster-owner@example.invalid'
+            if os.environ.get('AIC_TEST_SCOPED_DYNAMIC_CLUSTER')=='1':
+                assert split_plane and parsed.path=='/aic_cluster_plane_dynamic' and not shared_only
+                pg_container=os.environ['AIC_TEST_PG_CONTAINER'];assert re.fullmatch('[a-f0-9]{64}',pg_container)
+                # Prepare actual fresh named PostgreSQL schemas off-line, then
+                # mark only the isolated empty synthetic fixture, no real data.
+                preparer=launch({**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1'})
+                stop(preparer)
+                query="BEGIN; DO $$ BEGIN IF EXISTS(SELECT 1 FROM aic_auth.shared_spaces) OR NOT EXISTS(SELECT 1 FROM aic_auth.account_credential_schema WHERE id=1 AND version=1) THEN RAISE EXCEPTION 'not an empty dynamic fixture'; END IF; END $$; INSERT INTO aic_auth.shared_space_scope_mode VALUES(1,extract(epoch FROM clock_timestamp())::bigint); UPDATE aic_auth.account_credential_schema SET version=3 WHERE id=1 AND version=1; COMMIT;"
+                subprocess.run(['docker','exec',pg_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','aic_ci','-d','aic_cluster_plane_dynamic','-c',query],check=True,capture_output=True,text=True)
+                cluster_env.update(AIC_TEST_SCOPED_DYNAMIC_FIXTURE='1',AIC_SHARED_SCOPE_RULES_PREVIEW='1')
             proc=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
             if not shared_only:
                 cli_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_CLUSTER_CONTROL_SOCKET':str(a_socket)}
@@ -910,6 +920,41 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         currentA=session(A)
         check('migrated prior browser session and old OAuth token stay valid',currentA['authenticated'] and introspect(oldA)['active'] and introspect(oldA)['sub']==old_subject and introspect(oldA)['account_id'])
         check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True and currentA.get('authorized_clients') is True and currentA.get('device_groups') is True)
+        if os.environ.get('AIC_TEST_SCOPED_BOOT_ONLY')=='1':
+            # Explicitly isolated temporary SQLite fixture; no production
+            # activation control is exposed by the server candidate.
+            import sqlite3
+            old_binary=pathlib.Path(os.environ['AIC_TEST_SCOPED_OLD_CLOUD_BIN']).resolve()
+            assert old_binary.is_file() and old_binary!=(BIN/'server').resolve()
+            stop(proc);proc=None
+            # Actual normal build must reject dynamic marker3 even if an
+            # isolated fixture flag is accidentally set; no public route can
+            # activate it. Use separate disposable copies, not the legacy test DB.
+            dynamic_auth=td/'dynamic-boot-auth.sqlite';dynamic_relay=td/'dynamic-boot-relay.sqlite'
+            for src,dst in [(authdb,dynamic_auth),(relaydb,dynamic_relay)]:
+                with sqlite3.connect(src) as source, sqlite3.connect(dst) as target:source.backup(target)
+                dst.chmod(0o600)
+            with sqlite3.connect(dynamic_auth) as fixture:
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=3 WHERE id=1 AND version=1")
+            refused=subprocess.run([str(BIN/'server'),addr,str(dynamic_relay)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|tenant|{'AIC_AUTH_DB':str(dynamic_auth),'AIC_TEST_SCOPED_DYNAMIC_FIXTURE':'1'},capture_output=True,text=True,timeout=15)
+            check('normal release build refuses dynamic marker3 before listener',refused.returncode!=0 and 'unsupported account credential schema' in refused.stderr)
+            with sqlite3.connect(authdb) as fixture:
+                assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
+                assert fixture.execute("SELECT version FROM account_credential_schema WHERE id=1").fetchone()[0]==1
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=2 WHERE id=1 AND version=1")
+            # The real historical binary must refuse before serving any
+            # listener. A timeout would fail the test, not force old startup.
+            old=subprocess.run([str(old_binary),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|tenant,capture_output=True,text=True,timeout=15)
+            check('actual obsolete SQLite Cloud refuses scoped marker startup',old.returncode!=0 and 'unsupported account credential schema' in old.stderr)
+            proc=launch({**tenant,'AIC_TEST_SCOPED_STATIC_FIXTURE':'1'})
+            check('scoped candidate reopens exact marked account and personal session',session(A)['authenticated'] and introspect(oldA)['active'])
+            st,created,_=account('/account/shared-spaces',{'name':'Scoped first'},cs=A,csrf=currentA['csrf']);assert st==200
+            check('normal server build never exposes test scope apply routes even in isolated fixture mode',account('/shared-spaces/'+created['id']+'/scope-fixture-pool',{'device_ids':[]},cs=A,csrf=currentA['csrf'])[0]==404)
+            check('scoped candidate permits only one owned active space',account('/account/shared-spaces',{'name':'Scoped duplicate'},cs=A,csrf=currentA['csrf'])[0]!=200 and len(req('/account/shared-spaces',headers={'Cookie':A})[1]['spaces'])==1)
+            stop(proc);proc=None
+            raise SystemExit(0)
         known=set()
         check('cross-origin registration denied',account('/account/register',{'email':email,'locale':'en'},origin='https://foreign.invalid')[0]==403)
         check('registration generic accepted',account('/account/register',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
@@ -920,6 +965,21 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         existing_b,_=exchange(B,shared)
+        if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1' or os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1':
+            dynamic=os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1'
+            import sqlite3
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1'
+            stop(proc);proc=None
+            with sqlite3.connect(authdb) as fixture:
+                assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=? WHERE id=1 AND version=1",(3 if dynamic else 2,))
+            proc=launch({**tenant,('AIC_TEST_SCOPED_DYNAMIC_FIXTURE' if dynamic else 'AIC_TEST_SCOPED_STATIC_FIXTURE'):'1','AIC_SHARED_SCOPE_RULES_PREVIEW':'1','AIC_DEVICE_TREE_ENABLED':'1'})
+            from tenant_relay_matrix import execute
+            A_native,_=exchange(A,shared);B_native,_=exchange(B,shared)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A_native,B_native,shared,check,share_email=email,scope_owner_id=introspect(A_native)['account_id'])
+            stop(proc);proc=None
+            raise SystemExit(0)
         from operator_console_matrix import execute as operator_execute
         operator_execute(req,issuer,introspect(existing_b)['account_id'],B,existing_b,check,exercise_browser=os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1')
         first_google_registration_matrix('SQLite',shared,[introspect(oldA)['account_id'],introspect(existing_b)['account_id']])
@@ -1009,6 +1069,42 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
               and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
               and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==404)
 
+        # Isolated owner-authored draft metadata. No native device is
+        # connected here; opt in only for this disposable browser fixture.
+        draft_path='/shared-spaces/'+space+'/scope-drafts/'+member_id
+        check('scope draft API is absent by default',req(draft_path,headers={'Cookie':A})[0]==404
+              and account(draft_path,{},cs=A,csrf=currentA['csrf'])[0]==404)
+        stop(proc);proc=launch({**tenant,'AIC_SHARED_SCOPE_RULES_PREVIEW':'1'})
+        empty_rule={'snapshot_device_ids':[],'dynamic_directory_ids':[],'excluded_device_ids':[]}
+        draft_response=req(draft_path,headers={'Cookie':A})
+        assert draft_response[0]==200
+        draft_epoch=draft_response[1]['draft']['target_epoch']
+        empty_draft={'target_epoch':draft_epoch,'revision':0,'rule':empty_rule}
+        check('draft reads strictly owner-only, never actual permission',
+              req(draft_path,headers={'Cookie':A})[:2]==(200,{'draft':empty_draft,'planned_device_ids':[],'effective':False})
+              and req(draft_path,headers={'Cookie':B})[0]==404
+              and req(draft_path)[0]==401)
+        check('scope draft same-Origin and CSRF guards unchanged',
+              account(draft_path,empty_draft,cs=A,csrf='wrong')[0]==401
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'],origin='https://foreign.invalid')[0]==401
+              and account(draft_path,empty_draft,cs=B,csrf=bcsrf)[0]==404)
+        wrong_rule={**empty_rule,'snapshot_device_ids':['00000000-0000-0000-0000-000000000001']}
+        check('unknown device UUID and stale revision refused for draft',
+              account(draft_path,{'target_epoch':draft_epoch,'revision':0,'rule':wrong_rule},cs=A,csrf=currentA['csrf'])[0]==400
+              and account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':empty_rule},cs=A,csrf=currentA['csrf'])[0]==409)
+        check('valid draft writes use optimistic revision and remain inactive',
+              account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[:2]==(200,{'saved':True,'revision':1,'effective':False})
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[0]==409)
+        st,own_group,_=account('/device-groups/create',{'name':'Scope draft only'},cs=A,csrf=currentA['csrf']);assert st==200
+        st,foreign_group,_=account('/device-groups/create',{'name':'Scope draft only'},cs=B,csrf=bcsrf);assert st==200
+        own_rule={**empty_rule,'dynamic_directory_ids':[own_group['id']]}
+        foreign_rule={**empty_rule,'dynamic_directory_ids':[foreign_group['id']]}
+        check('scope draft accepts owner directory and rejects same-named foreign directory',
+              account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':foreign_rule},cs=A,csrf=currentA['csrf'])[0]==400
+              and account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':own_rule},cs=A,csrf=currentA['csrf'])[:2]==(200,{'saved':True,'revision':2,'effective':False}))
+        assert account('/device-groups/delete',{'group_id':own_group['id']},cs=A,csrf=currentA['csrf'])[0]==200
+        assert account('/device-groups/delete',{'group_id':foreign_group['id']},cs=B,csrf=bcsrf)[0]==200
+        check('deleted directory draft remains inert and plans no devices',req(draft_path,headers={'Cookie':A})[1]['planned_device_ids']==[])
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
         check('owner sees empty pending requests and new sharing capability metadata',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled,'agent_sharing_modes':{},'owner_managed_sharing_available':sharing_enabled}))
@@ -1023,9 +1119,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
         pending=b['token']
         check('owner removes member and revokes outstanding invitation',account(space_path+'/'+space+'/remove',{'account_id':member_id},cs=A,csrf=currentA['csrf'])[0]==200 and req(space_path,headers={'Cookie':B})[1]['spaces']==[] and account(space_path+'/accept',{'token':pending},cs=B,csrf=bcsrf)[0]==404)
+        check('removed member draft hidden',req(draft_path,headers={'Cookie':A})[0]==404)
         check('owner cannot leave his own space',account(space_path+'/'+space+'/leave',{},cs=A,csrf=currentA['csrf'])[0]==404)
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
-        check('new invitation creates new membership and member may leave',account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+        accepted=account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200
+        fresh=req(draft_path,headers={'Cookie':A})
+        check('fresh membership does not recover old scope drafts or accept old target epoch',
+              accepted and fresh[0]==200 and fresh[1]['draft']['revision']==0
+              and fresh[1]['draft']['target_epoch']!=draft_epoch
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[0]==409)
+        check('new invitation creates new membership and member may leave',accepted and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+        stop(proc);proc=launch(tenant)
+        check('scope draft disabled again without changing existing membership state',req(draft_path,headers={'Cookie':A})[0]==404)
 
         # Same signed email on two distinct accounts is never an account merge
         # or an unambiguous invitation target. Old Google-only session obtains

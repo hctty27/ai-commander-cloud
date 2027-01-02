@@ -4685,11 +4685,24 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
             .and_then(|issuer| issuer.browser_principal(&h))
         {
             Some(p) => {
-                json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
+                let mut session = json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
                 "session_renew_after":(p.expires()-chrono::Utc::now().timestamp()-86400).max(0),
                 "authorized_clients":true,"device_groups":true,"monthly_usage":true,"shared_spaces":true,"device_memory":true,
-                "google_link_available":p.is_local() && s.admin_session.is_some()})
+                "google_link_available":p.is_local() && s.admin_session.is_some()});
+                #[cfg(feature = "scope-fixture")]
+                if crate::shared_scope_drafts::dynamic_fixture_enabled()
+                    && s.pairing_issuer.as_ref().is_some_and(|issuer| {
+                        issuer
+                            .shared_spaces_action(&h, false, |store, _| {
+                                crate::shared_spaces::dynamic_candidate::active(store)
+                            })
+                            .is_ok_and(|v| v == Some(true))
+                    })
+                {
+                    session["dynamic_scope_owner_id"] = json!(p.account_id().as_uuid());
+                }
+                session
             }
             None => {
                 json!({"mode":"oidc","authenticated":false,"mock":mock,"account_registration":registration,"email_login":true})

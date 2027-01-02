@@ -59,7 +59,67 @@ pub struct Db {
     tenant_prepared: bool,
     tenant: Option<TenantReady>,
 }
+#[cfg(any(test, feature = "scope-fixture"))]
+pub(crate) struct DynamicCandidateOwnerLock<'a> {
+    conn: &'a Connection,
+    key: i64,
+}
+#[cfg(test)]
+impl DynamicCandidateOwnerLock<'_> {
+    pub(crate) fn key(&self) -> i64 {
+        self.key
+    }
+}
+#[cfg(any(test, feature = "scope-fixture"))]
+impl Drop for DynamicCandidateOwnerLock<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .query_row("SELECT pg_advisory_unlock(?1)", [self.key], |row| {
+                row.get::<_, bool>(0)
+            });
+    }
+}
 impl Db {
+    // Test-only candidate: lock the actual relay connection, not the auth
+    // connection, so losing that session also makes the old writer incapable
+    // of committing a directory mutation after a recovery takes the lock.
+    #[cfg(any(test, feature = "scope-fixture"))]
+    pub(crate) fn dynamic_candidate_owner_lock(
+        &self,
+        owner: AccountId,
+    ) -> Result<DynamicCandidateOwnerLock<'_>> {
+        self.checked_tenant()?;
+        ensure!(
+            self.conn.is_postgres(),
+            "dynamic candidate PG lock requires PostgreSQL"
+        );
+        let hash = crate::wire::digest(&format!("aic:scope-transition:owner:v1:{}", owner.db()));
+        let key = i64::from_be_bytes(hash[..8].try_into()?);
+        ensure!(
+            self.conn
+                .query_row("SELECT pg_try_advisory_lock(?1)", [key], |row| row
+                    .get::<_, bool>(0))?,
+            "owner scope transition lock busy"
+        );
+        Ok(DynamicCandidateOwnerLock {
+            conn: &self.conn,
+            key,
+        })
+    }
+    #[cfg(feature = "scope-fixture")]
+    pub(crate) fn dynamic_scope_lock(
+        &self,
+        owner: AccountId,
+    ) -> Result<Option<DynamicCandidateOwnerLock<'_>>> {
+        self.checked_tenant()?;
+        if self.conn.is_postgres() {
+            return self.dynamic_candidate_owner_lock(owner).map(Some);
+        }
+        // The actual SQLite relay/auth DB handles already own their exclusive
+        // file locks; caller additionally holds issuer/auth -> relay mutex.
+        Ok(None)
+    }
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None, false, None)
     }
@@ -1124,6 +1184,22 @@ impl Db {
             result.insert(Uuid::parse_str(&device)?, (Uuid::parse_str(&group)?, name));
         }
         Ok(result)
+    }
+
+    // Advisory owner scope inventory IDs only; never reads credentials.
+    pub(crate) fn scope_draft_inventory(
+        &self,
+        account: AccountId,
+    ) -> Result<crate::shared_scope_drafts::Inventory> {
+        self.checked_tenant()?;
+        let ids = self
+            .conn
+            .prepare("SELECT id FROM devices WHERE account_id=?1 AND revoked=0 ORDER BY id")?
+            .query_map([account.db()], |r| {
+                Ok(Uuid::parse_str(&r.get::<_, String>(0)?)?)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        crate::shared_scope_drafts::Inventory::new(&self.device_groups(account)?, &ids)
     }
 
     pub(crate) fn device_groups(&self, account: AccountId) -> Result<crate::device_groups::Groups> {

@@ -1,0 +1,249 @@
+name: Shared space scope design preview
+on:
+  pull_request:
+    paths:
+      - 'docs/shared-space-scope-preview.html'
+      - 'docs/shared-space-scope-review.sql'
+      - 'tests/shared_space_scope_schema_preview.py'
+      - 'tests/shared_space_scope_schema_pg_preview.sql'
+      - 'tests/shared_space_scope_preview.py'
+      - 'frontend/src/shared-space-scope-model.ts'
+      - 'frontend/tests/shared-space-scope-model.test.mjs'
+      - 'src/shared_spaces.rs'
+      - 'src/account_auth.rs'
+      - 'src/storage/sql/shared_space_scope*'
+      - 'src/storage/sql/cluster_registry.sql'
+      - '.github/workflows/shared-space-scope-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --experimental-strip-types --test frontend/tests/shared-space-scope-model.test.mjs
+      - run: python3 tests/shared_space_scope_schema_preview.py
+      - run: python3 tests/dynamic_scope_activation_plan.py
+  postgres-preview:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: scope_fixture
+          POSTGRES_PASSWORD: local-fixture-only
+          POSTGRES_DB: scope_fixture
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "pg_isready -U scope_fixture -d scope_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          PGPASSWORD: local-fixture-only
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        run: psql -h 127.0.0.1 -U scope_fixture -d scope_fixture -v ON_ERROR_STOP=1 -f tests/shared_space_scope_schema_pg_preview.sql
+      - env:
+          PGPASSWORD: local-fixture-only
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGHOST: 127.0.0.1
+          PGUSER: scope_fixture
+          PGDATABASE: scope_fixture
+        run: python3 tests/dynamic_scope_activation_plan_pg.py
+  static-scope-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: scope_fixture
+          POSTGRES_PASSWORD: local-fixture-only
+          POSTGRES_DB: aic_scope_static
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "pg_isready -U scope_fixture -d aic_scope_static"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://scope_fixture:local-fixture-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_scope_static
+        run: cargo test --locked --lib storage::postgres_tests::fresh_postgres_static_scope_and_old_node_fence -- --ignored --exact --nocapture
+  scoped-old-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/aic-old-scope" fa870adb709c443ce2dd0dccdd42b587660b0044
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --locked --bin server --manifest-path "$RUNNER_TEMP/aic-old-scope/Cargo.toml"
+          cp target/debug/server "$RUNNER_TEMP/obsolete-scope-server"
+          cargo build --locked --bin server
+          AIC_TEST_SCOPED_BOOT_ONLY=1 AIC_TEST_SCOPED_OLD_CLOUD_BIN="$RUNNER_TEMP/obsolete-scope-server" python3 -u tests/tenant_account_http.py
+  scoped-native-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 6689469fec429c49f831b8c6f570875397849722
+          path: fixture-scoped-native
+          persist-credentials: false
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-scoped-native rev-parse HEAD)" = 6689469fec429c49f831b8c6f570875397849722
+          cargo build --locked --bin server --features scope-fixture
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-scoped-native/Cargo.toml --bin agent
+          AIC_TEST_SCOPED_NATIVE_ONLY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" python3 -u tests/tenant_account_http.py
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps chromium webkit
+          AIC_TEST_SCOPED_DYNAMIC_ONLY=1 AIC_DYNAMIC_SCOPE_BROWSER=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" python3 -u tests/tenant_account_http.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actual-dynamic-scope-dashboard
+          path: shared-space-scope-actual-screenshots/
+          if-no-files-found: ignore
+  scoped-dynamic-2plus2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 6689469fec429c49f831b8c6f570875397849722
+          path: fixture-scoped-native
+          persist-credentials: false
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_CLUSTER_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_cluster_plane_dynamic
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-scoped-native rev-parse HEAD)" = 6689469fec429c49f831b8c6f570875397849722
+          docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app';"
+          docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app aic_cluster_plane_dynamic
+          cargo build --locked --bin server --features scope-fixture
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-scoped-native/Cargo.toml --bin agent
+          AIC_TEST_SCOPED_DYNAMIC_CLUSTER=1 AIC_TEST_CONNECTION_PLANE_NODES=2 AIC_FILE_TRANSFER_AGENT="$PWD/target/debug/agent" AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" bash .github/scripts/test_cluster_broker.sh --connection-plane
+  scoped-pinned-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: fixture-windows-native
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 6689469fec429c49f831b8c6f570875397849722
+          path: fixture-windows-native
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fixture-windows-native
+      - name: Pinned Windows Agent native/protocol regression (unchanged source)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6689469fec429c49f831b8c6f570875397849722
+          cargo build --locked --bins --example file_view_reference
+          cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
+          cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate disposable TLS and verify prior signed Windows sharing Agent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -B tests/file_transfer_runtime.py target/debug/agent.exe --generate-tls --tls-dir "$RUNNER_TEMP/transfer-tls"
+          GITHUB_REPOSITORY=hctty27/ai-commander python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --output "$RUNNER_TEMP/windows-sharing-prior"
+      - name: Actual Windows standard-account native receipt and exact revocation proof
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $messages = @(cargo test --locked --lib --no-run --message-format json)
+          if ($LASTEXITCODE) { throw 'native transfer harness build failed' }
+          $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($harness.Count -ne 1) { throw 'expected exact transfer harness' }
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0] -SharedSpaceProof -OldSharedAgent "$env:RUNNER_TEMP/windows-sharing-prior/agent.exe"
+  browser:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.62.0-noble@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install playwright==1.62.0
+      - run: python3 -u tests/shared_space_scope_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shared-space-scope-preview-${{ matrix.engine }}
+          path: shared-space-scope-screenshots/
+          if-no-files-found: ignore

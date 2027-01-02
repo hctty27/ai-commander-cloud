@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import Icon from './Icon.vue'
 import SpaceActions from './SpaceActions.vue'
+import DynamicScopeEditor from './DynamicScopeEditor.vue'
+import SharedDeviceTree from './SharedDeviceTree.vue'
 import type { ConsoleState } from './state'
 defineProps<{ s: ConsoleState }>()
 </script>
@@ -12,6 +14,11 @@ defineProps<{ s: ConsoleState }>()
       <p>{{ s.tr('Loading…') }}</p>
     </div>
     <template v-else>
+      <DynamicScopeEditor
+        v-if="s.space.role === 'owner' && s.capability.dynamicScopeOwner"
+        :s="s"
+        :key="s.space.id"
+      />
       <section class="space-section shared-devices-section" :data-role="s.space.role">
         <header class="panel-heading">
           <h3>
@@ -45,7 +52,13 @@ defineProps<{ s: ConsoleState }>()
             )
           }}
         </p>
-        <div v-if="s.space.devices.length" class="space-resource-list">
+        <SharedDeviceTree
+          v-if="
+            s.space.role === 'member' && s.space.devices.some((d) => Array.isArray(d.groupPath))
+          "
+          :s="s"
+        />
+        <div v-else-if="s.space.devices.length" class="space-resource-list">
           <div class="space-list-head space-device-grid" aria-hidden="true">
             <span>{{ s.t('Device', '设备') }}</span>
             <span>{{ s.t('Sharing status', '共享状态') }}</span>
@@ -77,6 +90,7 @@ defineProps<{ s: ConsoleState }>()
               </span>
               <div class="space-resource-name">
                 <strong>{{ d.name }}</strong>
+                <small v-if="d.groupPath?.length">{{ d.groupPath.join(' / ') }}</small>
                 <small v-if="d.platform !== 'unknown'">{{
                   d.platform === 'linux' ? 'Linux' : 'Windows'
                 }}</small>

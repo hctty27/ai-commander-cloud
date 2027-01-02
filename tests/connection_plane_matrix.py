@@ -10,7 +10,7 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
     pg=os.environ['AIC_TEST_PG_CONTAINER']
     assert re.fullmatch('[a-f0-9]{64}',pg)
     database=urllib.parse.urlsplit(os.environ['AIC_TEST_CLUSTER_PG_URL']).path.lstrip('/')
-    assert database in ('aic_cluster_plane','aic_cluster_plane_single','aic_cluster_handoff','aic_cluster_legacy_plane')
+    assert database in ('aic_cluster_plane','aic_cluster_plane_single','aic_cluster_handoff','aic_cluster_legacy_plane','aic_cluster_plane_dynamic')
     legacy_split=os.environ.get('AIC_TEST_LEGACY_SPLIT_ONLY')=='1'
     assert legacy_split==(database=='aic_cluster_legacy_plane')
     env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_TLS_CA':str(ca)}
@@ -397,6 +397,64 @@ def exercise(request,business_a,business_b,connection_req,issuer,ca,cookie,csrf,
                 second_marker=second_root/'preflight.txt';second_marker.write_text('second stable route')
                 read=complete(owner,rpc(owner,'read_file',{'deviceId':second,'path':str(second_marker)}))
                 assert 'second stable route' in json.dumps(read)
+
+            if os.environ.get('AIC_TEST_SCOPED_DYNAMIC_CLUSTER')=='1':
+                assert database=='aic_cluster_plane_dynamic' and stable_count==2 and share_email
+                gateway.admin_state('b','ready')
+                def post(worker,path,obj,who=headers):return worker(path,obj=obj,headers=who)
+                def wait(test):
+                    deadline=time.monotonic()+45
+                    while time.monotonic()<deadline:
+                        if test():return
+                        time.sleep(.2)
+                    raise AssertionError('dynamic 2+2 confirmation timed out')
+                owner_id=request('/admin/session',headers=headers)[1]['dynamic_scope_owner_id']
+                st,space,_=post(business_a,'/account/shared-spaces',{'name':'2+2 dynamic scope'});assert st==200;sid=space['id'];sp='/account/shared-spaces/'+sid;scope='/shared-spaces/'+sid
+                st,invite,_=post(business_a,sp+'/invite',{'email':share_email});assert st==200
+                assert post(business_b,'/account/shared-spaces/accept',{'token':invite['token']},foreign_headers)[0]==200
+                member_id=business_b(sp+'/members',headers=headers)[1]['members'][0]['account_id']
+                st,g,_=post(business_a,'/device-groups/create',{'name':'Dynamic root'});assert st==200;group=g['id']
+                st,g,_=post(business_b,'/device-groups/create',{'name':'Dynamic leaf','parent_id':group});assert st==200;leaf=g['id']
+                assert post(business_a,'/device-groups/assign',{'device_id':device,'group_id':leaf})[0]==200
+                rule={'snapshot_device_ids':[],'dynamic_directory_ids':[group],'excluded_device_ids':[]}
+                def publish(worker,target):
+                    draft=scope+'/scope-drafts/'+target;effect=scope+'/scope-effective/'+target
+                    d=worker(draft,headers=headers)[1]['draft'];e=worker(effect,headers=headers)[1]
+                    assert post(worker,draft,{'target_epoch':d['target_epoch'],'revision':d['revision'],'rule':rule})[0]==200
+                    payload={'target_epoch':d['target_epoch'],'draft_revision':d['revision']+1,'applied_revision':e['applied_revision']}
+                    assert post(worker,effect,payload)[0]==200
+                publish(business_a,owner_id);publish(business_b,member_id)
+                def listing(worker):return {r['id']:r for r in json.loads(rpc(member,'list_devices',{},requester=worker)['content'][0]['text'])}
+                assert device not in listing(business_a) and second not in listing(business_b)
+                from shared_owner_managed import await_owner_managed_receipt
+                st,receipt,_=post(business_b,scope+'/device-requests',{'device_id':device});assert st==200
+                await_owner_managed_receipt(prefix,sid,receipt['share_epoch'],lambda test,seconds=45:wait(test))
+                wait(lambda:device in listing(business_a) and device in listing(business_b))
+                check('dynamic 2+2 exact native receipt from connection node visible via both business workers',listing(business_a)[device]['group_path']==['Dynamic root','Dynamic leaf'] and both_stable())
+                assert post(business_b,'/device-groups/assign',{'device_id':second,'group_id':group})[0]==200
+                e=business_a(scope+'/scope-effective/'+member_id,headers=headers)[1]
+                check('dynamic 2+2 future second node device pending until local receipt',second in e['pending_device_ids'] and second not in listing(business_b))
+                st,receipt,_=post(business_a,scope+'/device-requests',{'device_id':second});assert st==200
+                await_owner_managed_receipt(second_prefix,sid,receipt['share_epoch'],lambda test,seconds=45:wait(test))
+                wait(lambda:second in listing(business_a) and second in listing(business_b))
+                check('dynamic 2+2 second connection node receipt reconciles without re-pair',both_stable() and listing(business_b)[second]['group_path']==['Dynamic root'])
+                # Exact runtime calls use the separate stable nodes, not the
+                # business workers' local connection caches.
+                proof=root/'dynamic-proof.txt';proof.write_text('synthetic dynamic split scope')
+                read=complete(member,rpc(member,'read_file',{'deviceId':device,'space_id':sid,'path':str(proof)},requester=business_b))
+                assert 'synthetic dynamic split scope' in json.dumps(read)
+                read=complete(member,rpc(member,'read_file',{'deviceId':second,'space_id':sid,'path':str(second_marker)},requester=business_a))
+                assert 'second stable route' in json.dumps(read)
+                assert post(business_b,'/device-groups/delete',{'group_id':leaf})[0]==200
+                assert device not in listing(business_a) and device not in listing(business_b)
+                rpc(member,'read_file',{'deviceId':device,'space_id':sid,'path':str(proof)},requester=business_a,expect_error=True)
+                check('dynamic 2+2 precise directory revoke denies old scope on both business workers, preserves sibling WSS',second in listing(business_a) and second in listing(business_b) and both_stable())
+                # Database-level new compatibility gate must reject a static-
+                # capable old registration even though both native WSS live.
+                old=str(uuid.uuid4());query=f"INSERT INTO aic_cluster.nodes(id,phase,expires_at,scoped_static_v1) VALUES('{old}','starting',clock_timestamp()+INTERVAL '30 seconds',TRUE)"
+                refusal=subprocess.run(['docker','exec',pg,'psql','-X','-v','ON_ERROR_STOP=1','-U','aic_ci','-d',database,'-c',query],capture_output=True,text=True,timeout=10)
+                check('dynamic 2+2 database rejects old static-only node registration',refusal.returncode!=0 and 'obsolete Cloud cannot register or renew after dynamic activation' in refusal.stderr)
+                return
 
             # B started before pairing: status and rename must read durable
             # state instead of requiring its nonexistent local Agent cache.

@@ -126,6 +126,41 @@ const AUTH: &[(&str, &[&str])] = &[
         &["space_id", "account_id", "joined", "epoch"],
     ),
     (
+        "shared_space_scope_drafts",
+        &[
+            "space_id",
+            "target_account_id",
+            "target_epoch",
+            "revision",
+            "rule_json",
+            "updated",
+        ],
+    ),
+    ("shared_space_scope_mode", &["id", "activated"]),
+    (
+        "shared_space_scoped_owner_slots",
+        &["owner_account_id", "space_id"],
+    ),
+    (
+        "shared_space_scoped_pool",
+        &["space_id", "owner_account_id", "device_id", "share_epoch"],
+    ),
+    (
+        "shared_space_scoped_instances",
+        &[
+            "instance_epoch",
+            "space_id",
+            "owner_account_id",
+            "device_id",
+            "share_epoch",
+            "member_account_id",
+            "membership_epoch",
+            "receipt_json",
+            "created",
+            "revoked",
+        ],
+    ),
+    (
         "shared_space_invites",
         &[
             "token_hash",
@@ -535,6 +570,19 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
+        for table in [
+            "shared_space_scope_mode",
+            "shared_space_scoped_owner_slots",
+            "shared_space_scoped_pool",
+            "shared_space_scoped_instances",
+        ] {
+            if !actual.iter().any(|v| v == table) {
+                expected.retain(|v| v != table);
+            }
+        }
+        if !actual.iter().any(|v| v == "shared_space_scope_drafts") {
+            expected.retain(|v| v != "shared_space_scope_drafts");
+        }
         if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
             expected.retain(|v| v != "shared_space_revoked_consents");
         }
@@ -816,6 +864,9 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_auth_tables.sql"),
                 include_str!("sql/account_schema.sql"),
                 include_str!("sql/shared_spaces.sql"),
+                include_str!("sql/shared_space_scope_drafts.sql"),
+                include_str!("sql/shared_space_scope_mode.sql"),
+                include_str!("sql/shared_space_scoped_static.sql"),
                 include_str!("sql/oauth_client_aliases.sql"),
                 crate::device_memory::SCHEMA,
                 crate::operator_admin_store::AUTH_SCHEMA,

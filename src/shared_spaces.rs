@@ -12,6 +12,9 @@ use ai_commander_protocol::{
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "scope-fixture"))]
+pub(crate) mod dynamic_candidate;
+
 const INVITE_SECONDS: i64 = 900;
 
 pub(crate) fn checked_name(raw: &str) -> Option<&str> {
@@ -128,6 +131,13 @@ fn token_hash(raw: &str) -> String {
 impl<'a> SharedSpaces<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch(include_str!("storage/sql/shared_spaces.sql"))?;
+        conn.execute_batch(include_str!("storage/sql/shared_space_scope_drafts.sql"))?;
+        conn.execute_batch(include_str!("storage/sql/shared_space_scope_mode.sql"))?;
+        conn.execute_batch(include_str!("storage/sql/shared_space_scoped_static.sql"))?;
+        #[cfg(feature = "scope-fixture")]
+        if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+            dynamic_candidate::initialize(conn)?;
+        }
         conn.execute_schema(
             include_str!("storage/sql/shared_space_deletion_guards_sqlite.sql"),
             include_str!("storage/sql/shared_space_deletion_guards_pg.sql"),
@@ -143,6 +153,430 @@ impl<'a> SharedSpaces<'a> {
             conn,
             native_route: None,
         }
+    }
+
+    // Exact owner + target membership identity; draft metadata only.
+    fn scope_draft_epoch(
+        conn: &Connection,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+        lock: bool,
+    ) -> Result<Option<String>> {
+        // Verify owner before even looking up a target membership.
+        if !Self::owner(conn, space, actor)? {
+            return Ok(None);
+        }
+        // Match existing membership -> space lock order for mutations.
+        let member = if target != actor {
+            let sql = if conn.is_shared_cluster() {
+                if lock {
+                    "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2 FOR UPDATE"
+                } else {
+                    "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2 FOR SHARE"
+                }
+            } else {
+                "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2"
+            };
+            let row = conn
+                .query_row(sql, params![space.to_string(), target.db()], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            let Some(epoch) = row else { return Ok(None) };
+            Some(epoch)
+        } else {
+            None
+        };
+        let sql = if conn.is_shared_cluster() {
+            if lock {
+                "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id) FOR UPDATE"
+            } else {
+                "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id) FOR SHARE"
+            }
+        } else {
+            "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)"
+        };
+        let owned = conn
+            .query_row(sql, params![space.to_string(), actor.db()], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(owned.map(|epoch| member.unwrap_or(epoch)))
+    }
+
+    pub(crate) fn scope_draft(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+    ) -> Result<Option<crate::shared_scope_drafts::Draft>> {
+        use crate::shared_scope_drafts::{Draft, Rule};
+        let Some(epoch) = Self::scope_draft_epoch(self.conn, space, actor, target, false)? else {
+            return Ok(None);
+        };
+        let found=self.conn.query_row("SELECT revision,rule_json FROM shared_space_scope_drafts WHERE space_id=?1 AND target_account_id=?2 AND target_epoch=?3",params![space.to_string(),target.db(),&epoch],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let target_epoch = Uuid::parse_str(&epoch)?;
+        match found {
+            None => Ok(Some(Draft {
+                target_epoch,
+                revision: 0,
+                rule: Rule::default(),
+            })),
+            Some((revision, raw)) => {
+                let rule: Rule = serde_json::from_str(&raw)?;
+                ensure!(revision > 0 && rule.well_formed(), "invalid scope draft");
+                Ok(Some(Draft {
+                    target_epoch,
+                    revision,
+                    rule,
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn save_scope_draft(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+        expected_epoch: Uuid,
+        expected: i64,
+        rule: &crate::shared_scope_drafts::Rule,
+        now: i64,
+    ) -> Result<Option<bool>> {
+        ensure!(
+            expected >= 0 && expected < i64::MAX && rule.well_formed(),
+            "invalid scope draft"
+        );
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let Some(epoch) = Self::scope_draft_epoch(&tx, space, actor, target, true)? else {
+            return Ok(None);
+        };
+        if epoch != expected_epoch.to_string() {
+            return Ok(Some(false));
+        }
+        let raw = serde_json::to_string(rule)?;
+        let changed = if expected == 0 {
+            tx.execute("INSERT INTO shared_space_scope_drafts(space_id,target_account_id,target_epoch,revision,rule_json,updated) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(space_id,target_account_id,target_epoch) DO NOTHING",params![space.to_string(),target.db(),epoch,raw,now])?
+        } else {
+            tx.execute("UPDATE shared_space_scope_drafts SET revision=revision+1,rule_json=?1,updated=?2 WHERE space_id=?3 AND target_account_id=?4 AND target_epoch=?5 AND revision=?6",params![raw,now,space.to_string(),target.db(),epoch,expected])?
+        };
+        tx.commit()?;
+        Ok(Some(changed == 1))
+    }
+
+    // The database marker is permanent once activated; env flags cannot
+    // restore unrestricted legacy scope. A mismatch is an error, not legacy.
+    fn scoped_static_active(conn: &Connection) -> Result<bool> {
+        let version = conn.query_row(
+            "SELECT version FROM account_credential_schema WHERE id=1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let active = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_scope_mode WHERE id=1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        ensure!(
+            (version == 1 && !active)
+                || (version == 2 && active)
+                || (version == 3
+                    && active
+                    && crate::shared_scope_drafts::dynamic_fixture_enabled()),
+            "invalid scoped activation marker"
+        );
+        Ok(active)
+    }
+
+    // The existing membership AND native-consent candidate has already been
+    // validated and locked. This check can only narrow it; no instance is a
+    // standalone grant. Preserve the parent membership epoch in the row
+    // identity, then use the independent instance epoch for the native fence.
+    fn scoped_instance(&self, actor: AccountId, row: &MemberDeviceAccess) -> Result<Option<Uuid>> {
+        let consent = &row.consent;
+        let pool_sql = if self.conn.is_shared_cluster() {
+            "SELECT p.device_id FROM shared_space_scoped_pool p JOIN shared_space_scoped_owner_slots o ON o.space_id=p.space_id AND o.owner_account_id=p.owner_account_id WHERE p.space_id=?1 AND p.owner_account_id=?2 AND p.device_id=?3 AND p.share_epoch=?4 FOR SHARE OF p"
+        } else {
+            "SELECT p.device_id FROM shared_space_scoped_pool p JOIN shared_space_scoped_owner_slots o ON o.space_id=p.space_id AND o.owner_account_id=p.owner_account_id WHERE p.space_id=?1 AND p.owner_account_id=?2 AND p.device_id=?3 AND p.share_epoch=?4"
+        };
+        let pool = self
+            .conn
+            .query_row(
+                pool_sql,
+                params![
+                    row.space.id.to_string(),
+                    row.owner.db(),
+                    consent.device_id.to_string(),
+                    consent.share_epoch.to_string()
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if pool.is_none() {
+            return Ok(None);
+        }
+        let sql = if self.conn.is_shared_cluster() {
+            "SELECT instance_epoch,receipt_json FROM shared_space_scoped_instances WHERE space_id=?1 AND owner_account_id=?2 AND device_id=?3 AND share_epoch=?4 AND member_account_id=?5 AND membership_epoch=?6 AND revoked IS NULL FOR SHARE"
+        } else {
+            "SELECT instance_epoch,receipt_json FROM shared_space_scoped_instances WHERE space_id=?1 AND owner_account_id=?2 AND device_id=?3 AND share_epoch=?4 AND member_account_id=?5 AND membership_epoch=?6 AND revoked IS NULL"
+        };
+        let found = self
+            .conn
+            .query_row(
+                sql,
+                params![
+                    row.space.id.to_string(),
+                    row.owner.db(),
+                    consent.device_id.to_string(),
+                    consent.share_epoch.to_string(),
+                    actor.db(),
+                    row.member_epoch.to_string()
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((epoch, receipt)) = found else {
+            return Ok(None);
+        };
+        let exact = serde_json::from_str::<SharedDeviceConsent>(&receipt)?;
+        let epoch = Uuid::parse_str(&epoch)?;
+        ensure!(
+            !epoch.is_nil() && epoch != row.member_epoch,
+            "invalid scoped instance epoch"
+        );
+        Ok((exact == *consent).then_some(epoch))
+    }
+
+    // Exact durable tombstones use the original native receipt and scoped
+    // instance epoch. Parent membership epoch remains separate. Caller
+    // holds the existing space/membership/request locks in its transaction.
+    fn revoke_scoped_instances(
+        conn: &Connection,
+        space: Uuid,
+        member: Option<AccountId>,
+        parent: Option<Uuid>,
+        device: Option<Uuid>,
+        share: Option<Uuid>,
+        now: i64,
+        native_outbox: bool,
+    ) -> Result<()> {
+        if !Self::scoped_static_active(conn)? {
+            return Ok(());
+        }
+        let sql = if conn.is_shared_cluster() {
+            "SELECT instance_epoch,owner_account_id,device_id,share_epoch,member_account_id,receipt_json FROM shared_space_scoped_instances WHERE space_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR member_account_id=?2) AND (CAST(?3 AS TEXT) IS NULL OR membership_epoch=?3) AND (CAST(?4 AS TEXT) IS NULL OR device_id=?4) AND (CAST(?5 AS TEXT) IS NULL OR share_epoch=?5) AND revoked IS NULL ORDER BY device_id,member_account_id,instance_epoch FOR UPDATE"
+        } else {
+            "SELECT instance_epoch,owner_account_id,device_id,share_epoch,member_account_id,receipt_json FROM shared_space_scoped_instances WHERE space_id=?1 AND (CAST(?2 AS TEXT) IS NULL OR member_account_id=?2) AND (CAST(?3 AS TEXT) IS NULL OR membership_epoch=?3) AND (CAST(?4 AS TEXT) IS NULL OR device_id=?4) AND (CAST(?5 AS TEXT) IS NULL OR share_epoch=?5) AND revoked IS NULL ORDER BY device_id,member_account_id,instance_epoch"
+        };
+        let rows = conn
+            .prepare(sql)?
+            .query_map(
+                params![
+                    space.to_string(),
+                    member.map(AccountId::db),
+                    parent.map(|v| v.to_string()),
+                    device.map(|v| v.to_string()),
+                    share.map(|v| v.to_string())
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>>>()?;
+        for (epoch, owner, device, share, member, receipt) in rows {
+            let exact: SharedDeviceConsent = serde_json::from_str(&receipt)?;
+            ensure!(
+                exact.valid()
+                    && exact.space_id == space
+                    && exact.owner_account_id.to_string() == owner
+                    && exact.device_id.to_string() == device
+                    && exact.share_epoch.to_string() == share,
+                "invalid scoped instance receipt"
+            );
+            ensure!(conn.execute("UPDATE shared_space_scoped_instances SET revoked=?1 WHERE instance_epoch=?2 AND revoked IS NULL",params![now,epoch])?==1,"scoped instance changed");
+            if native_outbox {
+                conn.execute("INSERT INTO shared_space_member_runtime_revocations(share_epoch,space_id,device_id,owner_account_id,member_account_id,member_epoch,receipt_json,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(share_epoch,member_account_id,member_epoch) DO NOTHING",params![share,space.to_string(),device,owner,member,epoch,receipt,now])?;
+            }
+        }
+        Ok(())
+    }
+
+    // Static scope application remains internal to isolated fixtures.
+    // Desired device IDs may only select existing exact owned share requests.
+    // There is no automatic sharing, dynamic expansion or production apply API.
+    #[cfg(any(test, feature = "scope-fixture"))]
+    pub(crate) fn apply_static_pool(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        devices: &[Uuid],
+        now: i64,
+    ) -> Result<bool> {
+        let desired: std::collections::BTreeSet<_> = devices.iter().copied().collect();
+        if desired.len() != devices.len() || desired.iter().any(Uuid::is_nil) || desired.len() > 512
+        {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !Self::scoped_static_active(&tx)? || !Self::owner(&tx, space, actor)? {
+            return Ok(false);
+        }
+        if tx.is_shared_cluster() {
+            let _:Vec<String>=tx.prepare("SELECT account_id FROM shared_space_members WHERE space_id=?1 ORDER BY account_id FOR UPDATE")?.query_map([space.to_string()],|r|r.get(0))?.collect::<Result<_>>()?;
+            if Self::scope_draft_epoch(&tx, space, actor, actor, true)?.is_none() {
+                return Ok(false);
+            }
+        }
+        let slot=tx.query_row("SELECT space_id FROM shared_space_scoped_owner_slots WHERE owner_account_id=?1 AND space_id=?2",params![actor.db(),space.to_string()],|r|r.get::<_,String>(0)).optional()?;
+        if slot.is_none() {
+            return Ok(false);
+        }
+        let sql = if tx.is_shared_cluster() {
+            "SELECT device_id,share_epoch FROM shared_space_device_requests WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL ORDER BY device_id FOR UPDATE"
+        } else {
+            "SELECT device_id,share_epoch FROM shared_space_device_requests WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL ORDER BY device_id"
+        };
+        let requests = tx
+            .prepare(sql)?
+            .query_map(params![space.to_string(), actor.db()], |r| {
+                Ok((
+                    Uuid::parse_str(&r.get::<_, String>(0)?)?,
+                    Uuid::parse_str(&r.get::<_, String>(1)?)?,
+                ))
+            })?
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        if desired.iter().any(|d| !requests.contains_key(d)) {
+            return Ok(false);
+        }
+        if tx.is_shared_cluster() {
+            for (_, epoch) in &requests {
+                let _=tx.query_row("SELECT receipt_id FROM shared_space_device_consents WHERE share_epoch=?1 FOR UPDATE",[epoch.to_string()],|r|r.get::<_,String>(0)).optional()?;
+            }
+        }
+        let previous=tx.prepare("SELECT device_id,share_epoch FROM shared_space_scoped_pool WHERE space_id=?1 AND owner_account_id=?2 ORDER BY device_id")?.query_map(params![space.to_string(),actor.db()],|r|Ok((Uuid::parse_str(&r.get::<_,String>(0)?)?,Uuid::parse_str(&r.get::<_,String>(1)?)?)))?.collect::<Result<std::collections::BTreeMap<_,_>>>()?;
+        for (device, epoch) in &previous {
+            if !desired.contains(device) || requests.get(device) != Some(epoch) {
+                Self::revoke_scoped_instances(
+                    &tx,
+                    space,
+                    None,
+                    None,
+                    Some(*device),
+                    Some(*epoch),
+                    now,
+                    true,
+                )?;
+                tx.execute("DELETE FROM shared_space_scoped_pool WHERE space_id=?1 AND owner_account_id=?2 AND device_id=?3 AND share_epoch=?4",params![space.to_string(),actor.db(),device.to_string(),epoch.to_string()])?;
+            }
+        }
+        for device in desired {
+            if previous.get(&device) == requests.get(&device) {
+                continue;
+            }
+            let epoch = requests[&device];
+            tx.execute("INSERT INTO shared_space_scoped_pool(space_id,owner_account_id,device_id,share_epoch) VALUES(?1,?2,?3,?4)",params![space.to_string(),actor.db(),device.to_string(),epoch.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    // Apply an explicit subset of the pool for one exact live membership.
+    // A pending share has no confirmed receipt and cannot become an instance.
+    // No grant is recreated implicitly by re-adding a pool device.
+    #[cfg(any(test, feature = "scope-fixture"))]
+    pub(crate) fn apply_static_member(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        member: AccountId,
+        parent: Uuid,
+        devices: &[Uuid],
+        now: i64,
+    ) -> Result<bool> {
+        let desired: std::collections::BTreeSet<_> = devices.iter().copied().collect();
+        if actor == member
+            || parent.is_nil()
+            || desired.len() != devices.len()
+            || desired.iter().any(Uuid::is_nil)
+            || desired.len() > 512
+        {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        if !Self::scoped_static_active(&tx)? {
+            return Ok(false);
+        }
+        let Some(current) = Self::scope_draft_epoch(&tx, space, actor, member, true)? else {
+            return Ok(false);
+        };
+        if current != parent.to_string() {
+            return Ok(false);
+        }
+        let slot=tx.query_row("SELECT space_id FROM shared_space_scoped_owner_slots WHERE owner_account_id=?1 AND space_id=?2",params![actor.db(),space.to_string()],|r|r.get::<_,String>(0)).optional()?;
+        if slot.is_none() {
+            return Ok(false);
+        }
+        let mut receipts = std::collections::BTreeMap::new();
+        for device in &desired {
+            let found=tx.query_row("SELECT share_epoch FROM shared_space_scoped_pool WHERE space_id=?1 AND owner_account_id=?2 AND device_id=?3",params![space.to_string(),actor.db(),device.to_string()],|r|r.get::<_,String>(0)).optional()?;
+            let Some(epoch) = found else { return Ok(false) };
+            let epoch = Uuid::parse_str(&epoch)?;
+            if !Self::lock_share_mutation(&tx, space, actor, *device, epoch)? {
+                return Ok(false);
+            }
+            let raw=tx.query_row("SELECT c.receipt_json FROM shared_space_device_requests r JOIN shared_space_device_consents c ON c.share_epoch=r.share_epoch WHERE r.space_id=?1 AND r.owner_account_id=?2 AND r.device_id=?3 AND r.share_epoch=?4 AND r.revoked IS NULL",params![space.to_string(),actor.db(),device.to_string(),epoch.to_string()],|r|r.get::<_,String>(0)).optional()?;
+            let Some(raw) = raw else { return Ok(false) };
+            let consent: SharedDeviceConsent = serde_json::from_str(&raw)?;
+            ensure!(
+                consent.valid()
+                    && consent.space_id == space
+                    && consent.owner_account_id == actor.as_uuid()
+                    && consent.device_id == *device
+                    && consent.share_epoch == epoch,
+                "invalid scoped native consent"
+            );
+            receipts.insert(*device, (epoch, raw, consent));
+        }
+        let existing=tx.prepare("SELECT device_id,share_epoch,membership_epoch,receipt_json FROM shared_space_scoped_instances WHERE space_id=?1 AND member_account_id=?2 AND revoked IS NULL ORDER BY device_id")?.query_map(params![space.to_string(),member.db()],|r|Ok((Uuid::parse_str(&r.get::<_,String>(0)?)?,Uuid::parse_str(&r.get::<_,String>(1)?)?,Uuid::parse_str(&r.get::<_,String>(2)?)?,serde_json::from_str::<SharedDeviceConsent>(&r.get::<_,String>(3)?)?)))?.collect::<Result<Vec<_>>>()?;
+        let mut retained = std::collections::BTreeSet::new();
+        for (device, share, old_parent, consent) in existing {
+            if old_parent == parent
+                && receipts
+                    .get(&device)
+                    .is_some_and(|(epoch, _, current)| *epoch == share && *current == consent)
+            {
+                retained.insert(device);
+            } else {
+                Self::revoke_scoped_instances(
+                    &tx,
+                    space,
+                    Some(member),
+                    Some(old_parent),
+                    Some(device),
+                    Some(share),
+                    now,
+                    true,
+                )?;
+            }
+        }
+        for (device, (epoch, raw, _)) in receipts {
+            if retained.contains(&device) {
+                continue;
+            }
+            let instance = Uuid::new_v4();
+            tx.execute("INSERT INTO shared_space_scoped_instances(instance_epoch,space_id,owner_account_id,device_id,share_epoch,member_account_id,membership_epoch,receipt_json,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![instance.to_string(),space.to_string(),actor.db(),device.to_string(),epoch.to_string(),member.db(),parent.to_string(),raw,now])?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn memory(&self) -> crate::device_memory::Store<'_> {
@@ -302,6 +736,9 @@ impl<'a> SharedSpaces<'a> {
             "INSERT INTO shared_spaces(id,owner_account_id,name,created,epoch) VALUES(?1,?2,?3,?4,?5)",
             params![id.to_string(), owner.db(), name, now, Uuid::new_v4().to_string()],
         )?;
+        if Self::scoped_static_active(&tx)? {
+            ensure!(tx.execute("INSERT INTO shared_space_scoped_owner_slots(owner_account_id,space_id) VALUES(?1,?2) ON CONFLICT(owner_account_id) DO NOTHING",params![owner.db(),id.to_string()])?==1,"scoped owner already has a space");
+        }
         Self::audit(&tx, id, owner, None, "create", now)?;
         tx.commit()?;
         Ok(id)
@@ -431,6 +868,14 @@ impl<'a> SharedSpaces<'a> {
                     )
                     .optional()?;
             }
+        }
+        if Self::scoped_static_active(&tx)? {
+            Self::revoke_scoped_instances(&tx, space, None, None, None, None, now, true)?;
+            tx.execute(
+                "DELETE FROM shared_space_scoped_pool WHERE space_id=?1 AND owner_account_id=?2",
+                params![space.to_string(), actor.db()],
+            )?;
+            tx.execute("DELETE FROM shared_space_scoped_owner_slots WHERE space_id=?1 AND owner_account_id=?2",params![space.to_string(),actor.db()])?;
         }
         tx.execute(
             "INSERT INTO shared_space_device_revocations(share_epoch,space_id,device_id,owner_account_id,space_name,receipt_json,created)
@@ -913,7 +1358,14 @@ impl<'a> SharedSpaces<'a> {
             .collect::<Result<Vec<_>>>()?;
         let mut devices: std::collections::BTreeMap<Uuid, Vec<SharedSpaceLabel>> =
             std::collections::BTreeMap::new();
+        let scoped = Self::scoped_static_active(self.conn)?;
         for (id, space) in rows {
+            if scoped {
+                let present:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM shared_space_scoped_pool p JOIN shared_space_scoped_owner_slots o ON o.space_id=p.space_id AND o.owner_account_id=p.owner_account_id JOIN shared_space_device_requests r ON r.space_id=p.space_id AND r.device_id=p.device_id AND r.owner_account_id=p.owner_account_id AND r.share_epoch=p.share_epoch AND r.revoked IS NULL WHERE p.space_id=?1 AND p.owner_account_id=?2 AND p.device_id=?3)",params![space.id.to_string(),owner.db(),id.to_string()],|r|r.get(0))?;
+                if !present {
+                    continue;
+                }
+            }
             devices.entry(id).or_default().push(space);
         }
         Ok(devices)
@@ -1297,7 +1749,17 @@ impl<'a> SharedSpaces<'a> {
                 },
             )?
             .collect::<Result<Vec<_>>>()?;
-        Ok(rows)
+        if !Self::scoped_static_active(self.conn)? {
+            return Ok(rows);
+        }
+        let mut scoped = Vec::new();
+        for mut row in rows {
+            if let Some(epoch) = self.scoped_instance(actor, &row)? {
+                row.member_epoch = epoch;
+                scoped.push(row);
+            }
+        }
+        Ok(scoped)
     }
 
     /// Called under the live actor transaction. Both owned and delegated
@@ -1637,6 +2099,16 @@ impl<'a> SharedSpaces<'a> {
                 epoch
             ],
         )?;
+        Self::revoke_scoped_instances(
+            &tx,
+            consent.space_id,
+            None,
+            None,
+            Some(consent.device_id),
+            Some(consent.share_epoch),
+            now,
+            false,
+        )?;
         tx.execute(
             "DELETE FROM shared_space_device_consents WHERE share_epoch=?1",
             [&epoch],
@@ -1705,6 +2177,16 @@ impl<'a> SharedSpaces<'a> {
             ],
         )? == 1;
         if changed {
+            Self::revoke_scoped_instances(
+                &tx,
+                space,
+                None,
+                None,
+                Some(device),
+                Some(epoch),
+                now,
+                true,
+            )?;
             tx.execute(
                 "INSERT INTO shared_space_device_revocations(share_epoch,space_id,device_id,owner_account_id,space_name,receipt_json,created)
                  SELECT r.share_epoch,r.space_id,r.device_id,r.owner_account_id,s.name,c.receipt_json,?1
@@ -1789,6 +2271,9 @@ impl<'a> SharedSpaces<'a> {
              WHERE shared_space_member_revocations.revoked_revision<excluded.revoked_revision",
             params![space.to_string(), member.db(), revision],
         )?;
+        if Self::scoped_static_active(conn)? {
+            return Ok(());
+        }
         conn.execute(
             "INSERT INTO shared_space_member_runtime_revocations(share_epoch,space_id,device_id,owner_account_id,
              member_account_id,member_epoch,receipt_json,created)
@@ -1825,6 +2310,16 @@ impl<'a> SharedSpaces<'a> {
         {
             return Ok(false);
         }
+        Self::revoke_scoped_instances(
+            conn,
+            space,
+            Some(member),
+            Some(epoch),
+            None,
+            None,
+            now,
+            true,
+        )?;
         Self::record_member_removal(conn, space, member, epoch, now)?;
         Ok(true)
     }
@@ -2012,6 +2507,55 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.pending_device_consents(owner, &stamp)?.is_empty());
     let grants = store.member_device_access(member, Some(device), None)?;
     assert_eq!(grants.len(), 2);
+    // Drafts do not grant or revoke runtime access.
+    let rule = crate::shared_scope_drafts::Rule {
+        snapshot_device_ids: vec![device],
+        ..Default::default()
+    };
+    assert!(store.scope_draft(space, member, member)?.is_none());
+    assert!(store.scope_draft(space, foreign, owner)?.is_none());
+    assert!(
+        store
+            .save_scope_draft(space, owner, foreign, Uuid::new_v4(), 0, &rule, 13)?
+            .is_none()
+    );
+    let draft = store.scope_draft(space, owner, member)?.unwrap();
+    let draft_epoch = draft.target_epoch;
+    assert_eq!(draft.revision, 0);
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, Uuid::new_v4(), 0, &rule, 13)?,
+        Some(false)
+    );
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, draft_epoch, 0, &rule, 13)?,
+        Some(true)
+    );
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, draft_epoch, 0, &rule, 13)?,
+        Some(false)
+    );
+    assert_eq!(store.scope_draft(space, owner, member)?.unwrap().rule, rule);
+    assert_eq!(
+        store.save_scope_draft(
+            space,
+            owner,
+            member,
+            draft_epoch,
+            1,
+            &Default::default(),
+            14
+        )?,
+        Some(true)
+    );
+    assert_eq!(
+        store.scope_draft(space, owner, member)?.unwrap().revision,
+        2
+    );
+    assert_eq!(
+        store.member_device_access(member, Some(device), None)?,
+        grants
+    );
+
     // Exercise actual SQLite and PostgreSQL auth storage using exact grants.
     crate::call_retention::shared_indexes(conn)?;
     let lease = Uuid::new_v4();
@@ -2093,6 +2637,7 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.remove(space, owner, member, 15)?);
     assert!(store.accept(member, &pending, 16)?.is_none());
     assert!(store.role(space, member)?.is_none());
+    assert!(store.scope_draft(space, owner, member)?.is_none());
     assert_eq!(store.role(two, member)?, Some(Role::Member));
     assert_eq!(
         store
@@ -2230,15 +2775,271 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn exercise_scoped_static(conn: &Connection) -> Result<()> {
+    // Only a fresh disposable database; there is intentionally no production
+    // activation method. Marker/version are committed together in the test.
+    let store = SharedSpaces::new(conn)?;
+    conn.execute_schema(
+        include_str!("storage/sql/shared_space_scope_guards_sqlite.sql"),
+        include_str!("storage/sql/shared_space_scope_guards_pg.sql"),
+    )?;
+    ensure!(
+        !SharedSpaces::scoped_static_active(conn)?,
+        "fixture already activated"
+    );
+    let tx = conn.unchecked_immediate_transaction()?;
+    let legacy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM shared_spaces s WHERE NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id))",[],|r|r.get(0))?;
+    ensure!(!legacy, "fixture contains legacy spaces");
+    tx.execute("INSERT INTO shared_space_scope_mode VALUES(1,100)", [])?;
+    tx.execute(
+        "UPDATE account_credential_schema SET version=2 WHERE id=1 AND version=1",
+        [],
+    )?;
+    tx.commit()?;
+    assert!(
+        conn.execute("DELETE FROM shared_space_scope_mode WHERE id=1", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE account_credential_schema SET version=1 WHERE id=1",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute("DELETE FROM account_credential_schema WHERE id=1", [])
+            .is_err()
+    );
+    assert!(SharedSpaces::scoped_static_active(conn)?);
+    let owner = AccountId::new();
+    let member = AccountId::new();
+    let sibling = AccountId::new();
+    let foreign = AccountId::new();
+    for a in [owner, member, sibling, foreign] {
+        conn.execute(
+            "INSERT INTO local_accounts(id,created,auth_version) VALUES(?1,100,1)",
+            [a.db()],
+        )?;
+    }
+    let space = store.create(owner, "Scoped fixture", 101)?;
+    assert!(store.create(owner, "Duplicate space", 101).is_err());
+    let foreign_space = store.create(foreign, "Independent owner", 101)?;
+    let mut invitations = Vec::new();
+    for account in [member, sibling] {
+        let mail = EmailAddress::parse(&format!("scoped-{}@example.invalid", account.as_uuid()))?;
+        conn.execute("INSERT INTO local_account_mail(email,account_id,verified,password_phc) VALUES(?1,?2,1,'synthetic-only')",params![mail.as_str(),account.db()])?;
+        let token = store.invite(space, owner, &mail, 102)?.unwrap();
+        assert_eq!(store.accept(account, &token, 103)?, Some(space));
+        invitations.push(mail);
+    }
+    let joined = store
+        .invite(foreign_space, foreign, &invitations[0], 103)?
+        .unwrap();
+    assert_eq!(store.accept(member, &joined, 104)?, Some(foreign_space));
+    assert_eq!(store.list(member)?.len(), 2);
+    let parent = store
+        .scope_draft(space, owner, member)?
+        .unwrap()
+        .target_epoch;
+    let sibling_parent = store
+        .scope_draft(space, owner, sibling)?
+        .unwrap()
+        .target_epoch;
+
+    let mut approved = Vec::new();
+    for _ in 0..2 {
+        let device = Uuid::new_v4();
+        let epoch = store.request_device(space, owner, device, 104)?.unwrap();
+        let stamp = FamilyStamp {
+            device_id: device,
+            access_grant: crate::wire::AccessGrant::new(
+                crate::wire::AccessMode::FullCurrentAccountV1,
+                Uuid::new_v4(),
+                1,
+                "a".repeat(64),
+            )
+            .unwrap(),
+            session_generation: Uuid::new_v4(),
+        };
+        let consent = SharedDeviceConsent {
+            device_id: device,
+            owner_account_id: owner.as_uuid(),
+            space_id: space,
+            share_epoch: epoch,
+            local_consent_id: Uuid::new_v4(),
+            access_grant: stamp.access_grant.clone(),
+        };
+        let decision = SharedSpaceConsentDecision::Approved {
+            request_id: epoch,
+            consent: consent.clone(),
+        };
+        assert!(store.activate_device_consent(owner, &stamp, &decision, 105)?);
+        approved.push((stamp, consent));
+    }
+    let a = approved[0].0.device_id;
+    let b = approved[1].0.device_id;
+    let pending = Uuid::new_v4();
+    assert!(store.request_device(space, owner, pending, 105)?.is_some());
+    assert!(store.member_device_access(member, None, None)?.is_empty());
+    assert!(!store.apply_static_pool(space, member, &[a], 106)?);
+    assert!(!store.apply_static_pool(space, owner, &[Uuid::new_v4()], 106)?);
+    assert!(store.apply_static_pool(space, owner, &[a, b, pending], 106)?);
+    assert!(store.owned_space_labels(owner)?.contains_key(&a));
+    assert!(
+        store.member_device_access(member, None, None)?.is_empty(),
+        "pool is not authority"
+    );
+    assert!(!store.apply_static_member(space, owner, member, parent, &[pending], 107)?);
+    assert!(!store.apply_static_member(space, owner, member, Uuid::new_v4(), &[a], 107)?);
+    assert!(!store.apply_static_member(space, foreign, member, parent, &[a], 107)?);
+    assert!(!store.apply_static_member(space, owner, member, parent, &[a, a], 107)?);
+    assert!(store.apply_static_member(space, owner, member, parent, &[a], 107)?);
+    assert!(store.apply_static_member(space, owner, sibling, sibling_parent, &[a, b], 107)?);
+    let old = store
+        .member_device_access(member, Some(a), Some(space))?
+        .pop()
+        .unwrap();
+    let sibling_old = store
+        .member_device_access(sibling, Some(a), Some(space))?
+        .pop()
+        .unwrap();
+    let b_old = store
+        .member_device_access(sibling, Some(b), Some(space))?
+        .pop()
+        .unwrap();
+    assert_ne!(old.member_epoch, parent);
+    assert!(
+        store
+            .member_device_access(member, Some(b), None)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .member_device_access(member, Some(a), Some(foreign_space))?
+            .is_empty()
+    );
+    assert!(store.member_device_access(foreign, None, None)?.is_empty());
+    assert!(store.apply_static_member(space, owner, member, parent, &[a], 108)?);
+    assert_eq!(
+        store.member_device_access(member, Some(a), Some(space))?,
+        vec![old.clone()]
+    );
+    assert!(store.apply_static_member(space, owner, member, parent, &[], 109)?);
+    assert!(
+        store
+            .member_device_access(member, Some(a), Some(space))?
+            .is_empty()
+    );
+    assert_eq!(
+        store.member_device_access(sibling, Some(a), Some(space))?,
+        vec![sibling_old.clone()]
+    );
+    let revokes = store.native_member_revocations(owner, &approved[0].0)?;
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(revokes[0].member_epoch, old.member_epoch);
+    assert_eq!(revokes[0].member_account, member.as_uuid());
+    assert_eq!(revokes[0].consent, approved[0].1);
+    assert!(store.apply_static_member(space, owner, member, parent, &[a], 110)?);
+    let fresh = store
+        .member_device_access(member, Some(a), Some(space))?
+        .pop()
+        .unwrap();
+    assert_ne!(fresh.member_epoch, old.member_epoch);
+    assert_ne!(fresh.member_epoch, parent);
+    assert!(
+        !store
+            .member_device_access(member, Some(a), None)?
+            .contains(&old)
+    );
+    assert!(store.acknowledge_native_member_revocation(owner, &revokes[0])?);
+    assert!(
+        store
+            .native_member_revocations(owner, &approved[0].0)?
+            .is_empty()
+    );
+    assert!(store.apply_static_pool(space, owner, &[b, pending], 111)?);
+    assert!(
+        store
+            .member_device_access(member, Some(a), None)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .member_device_access(sibling, Some(a), None)?
+            .is_empty()
+    );
+    assert_eq!(
+        store.member_device_access(sibling, Some(b), Some(space))?,
+        vec![b_old]
+    );
+    assert!(!store.owned_space_labels(owner)?.contains_key(&a));
+    assert!(store.apply_static_pool(space, owner, &[a, b, pending], 112)?);
+    assert!(
+        store
+            .member_device_access(member, Some(a), None)?
+            .is_empty(),
+        "pool re-add must not resurrect scope"
+    );
+    assert!(store.apply_static_member(space, owner, member, parent, &[a], 113)?);
+    let final_grant = store
+        .member_device_access(member, Some(a), Some(space))?
+        .pop()
+        .unwrap();
+    assert_ne!(final_grant.member_epoch, fresh.member_epoch);
+    assert!(store.remove(space, owner, member, 114)?);
+    assert!(store.member_device_access(member, None, None)?.is_empty());
+    let next = store.invite(space, owner, &invitations[0], 115)?.unwrap();
+    assert_eq!(store.accept(member, &next, 116)?, Some(space));
+    let next_parent = store
+        .scope_draft(space, owner, member)?
+        .unwrap()
+        .target_epoch;
+    assert_ne!(next_parent, parent);
+    assert!(!store.apply_static_member(space, owner, member, parent, &[a], 117)?);
+    assert!(store.member_device_access(member, None, None)?.is_empty());
+    assert!(store.apply_static_member(space, owner, member, next_parent, &[a], 117)?);
+    assert_ne!(
+        store.member_device_access(member, Some(a), Some(space))?[0].member_epoch,
+        final_grant.member_epoch
+    );
+    assert!(store.revoke_local_consent(owner, &approved[1].0, &approved[1].1, 118)?);
+    assert!(
+        store
+            .member_device_access(sibling, Some(b), None)?
+            .is_empty()
+    );
+    assert!(store.cancel_device(space, owner, a, approved[0].1.share_epoch, 119)?);
+    assert!(store.member_device_access(member, None, None)?.is_empty());
+    assert!(store.delete(space, owner, 120)?);
+    let next_scope = store.create(owner, "New scope", 121)?;
+    dynamic_candidate::exercise(&store, owner, next_scope, member, sibling, &invitations)?;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_static_scope_narrows_and_exactly_revokes_instances() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.enable_foreign_keys()?;
+        conn.execute_batch("CREATE TABLE account_credential_schema(id BIGINT PRIMARY KEY,version BIGINT);INSERT INTO account_credential_schema VALUES(1,1);
+        CREATE TABLE local_accounts(id TEXT PRIMARY KEY,created BIGINT,auth_version BIGINT);
+        CREATE TABLE local_account_mail(email TEXT PRIMARY KEY,account_id TEXT UNIQUE REFERENCES local_accounts(id),verified BIGINT,password_phc TEXT);
+        CREATE TABLE tenant_oidc_identities(issuer TEXT NOT NULL,subject TEXT NOT NULL,account_id TEXT NOT NULL REFERENCES local_accounts(id),PRIMARY KEY(issuer,subject));")?;
+        exercise_scoped_static(&conn)
+    }
 
     #[test]
     fn sqlite_member_invitation_and_removal() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.enable_foreign_keys()?;
         conn.execute_batch(
-            "CREATE TABLE local_accounts(id TEXT PRIMARY KEY,created BIGINT,auth_version BIGINT);
+            "CREATE TABLE account_credential_schema(id BIGINT PRIMARY KEY,version BIGINT);
+             INSERT INTO account_credential_schema VALUES(1,1);
+             CREATE TABLE local_accounts(id TEXT PRIMARY KEY,created BIGINT,auth_version BIGINT);
              CREATE TABLE local_account_mail(email TEXT PRIMARY KEY,account_id TEXT UNIQUE REFERENCES local_accounts(id),verified BIGINT,password_phc TEXT);
              CREATE TABLE tenant_oidc_identities(issuer TEXT NOT NULL,subject TEXT NOT NULL,account_id TEXT NOT NULL REFERENCES local_accounts(id),PRIMARY KEY(issuer,subject));",
         )?;

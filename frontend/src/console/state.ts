@@ -590,7 +590,12 @@ export function useConsole() {
               name: v.device_name,
               platform: platform(v.platform),
               state: 'approved',
-              connection: v.connection
+              connection: v.connection,
+              groupPath:
+                Array.isArray(v.group_path) &&
+                v.group_path.every((p: unknown) => typeof p === 'string')
+                  ? v.group_path
+                  : undefined
             }))
         : []
     }

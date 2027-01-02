@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None,membership_grant=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None,membership_grant=None,scope_owner_id=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -134,6 +134,159 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1':
+                assert shared_fixture and share_email and scope_owner_id
+                c,cr,sc,cp,rc=create('C-dynamic-sibling',Aheaders,Bheaders,A2)
+                st,space,_=req('/account/shared-spaces',obj={'name':'Dynamic native fixture'},headers=Aheaders);assert st==200
+                sid=space['id'];path='/account/shared-spaces/'+sid;scope='/shared-spaces/'+sid
+                st,invite,_=req(path+'/invite',obj={'email':share_email},headers=Aheaders);assert st==200
+                assert req('/account/shared-spaces/accept',obj={'token':invite['token']},headers=Bheaders)[0]==200
+                member_id=req(path+'/members',headers=Aheaders)[1]['members'][0]['account_id']
+                def wait(test,seconds=35):
+                    deadline=time.monotonic()+seconds
+                    while time.monotonic()<deadline:
+                        if test():return
+                        time.sleep(.1)
+                    raise AssertionError('dynamic native condition not reached')
+                def post(path,obj,headers=Aheaders):
+                    return req(path,obj=obj,headers=headers)
+                st,root,_=post('/device-groups/create',{'name':'Root'});assert st==200;root=root['id']
+                st,outside,_=post('/device-groups/create',{'name':'Outside'});assert st==200;outside=outside['id']
+                st,leaf,_=post('/device-groups/create',{'name':'Leaf','parent_id':root});assert st==200;leaf=leaf['id']
+                assert post('/device-groups/assign',{'device_id':a,'group_id':leaf})[0]==200
+                assert post('/device-groups/assign',{'device_id':c,'group_id':outside})[0]==200
+                from shared_owner_managed import await_owner_managed_receipt
+                st,request,_=post(scope+'/device-requests',{'device_id':a});assert st==200
+                await_owner_managed_receipt(ar/'installed',sid,request['share_epoch'],wait)
+                rule={'snapshot_device_ids':[],'dynamic_directory_ids':[root],'excluded_device_ids':[]}
+                def apply(target,rule):
+                    draft=scope+'/scope-drafts/'+target;effect=scope+'/scope-effective/'+target
+                    st,d,_=req(draft,headers=Aheaders);assert st==200;d=d['draft']
+                    st,e,_=req(effect,headers=Aheaders);assert st==200
+                    assert post(draft,{'target_epoch':d['target_epoch'],'revision':d['revision'],'rule':rule})[0]==200
+                    payload={'target_epoch':d['target_epoch'],'draft_revision':d['revision']+1,'applied_revision':e['applied_revision']}
+                    assert post(effect,payload)[0]==200
+                    assert post(effect,payload)[0]==409
+                    return req(effect,headers=Aheaders)[1]
+                check('dynamic fixture never exposes static apply route',post(scope+'/scope-fixture-pool',{'device_ids':[a]})[0]==404)
+                apply(scope_owner_id,rule);check('owner dynamic pool alone never grants member',a not in listing(Btoken))
+                apply(member_id,rule);wait(lambda:a in listing(Btoken))
+                check('actual dynamic member scope projects confirmed native device',a in listing(Btoken) and c not in listing(Btoken) and b in listing(Btoken) and listing(Btoken)[a]['group_path']==['Root','Leaf'])
+                assert post('/device-groups/assign',{'device_id':c,'group_id':root})[0]==200
+                effective=req(scope+'/scope-effective/'+member_id,headers=Aheaders)[1]
+                check('future descendant pending until exact native local receipt',c in effective['pending_device_ids'] and c not in listing(Btoken))
+                st,request,_=post(scope+'/device-requests',{'device_id':c});assert st==200
+                await_owner_managed_receipt(cr/'installed',sid,request['share_epoch'],wait);wait(lambda:c in listing(Btoken))
+                check('existing native receipt confirmation reconciles explicit dynamic rule',c in listing(Btoken) and a in listing(Btoken))
+                if os.environ.get('AIC_DYNAMIC_SCOPE_BROWSER')=='1':
+                    from tenant_account_browser import check_dynamic_scope_dashboard
+                    check_dynamic_scope_dashboard(issuer,A,B,member_id,check)
+                assert post('/device-groups/move',{'group_id':leaf,'parent_id':outside})[0]==200
+                check('actual group move revokes losing device while sibling persists',a not in listing(Btoken) and c in listing(Btoken) and b in listing(Btoken))
+                assert post('/device-groups/move',{'group_id':leaf,'parent_id':root})[0]==200;wait(lambda:a in listing(Btoken))
+                assert post('/device-groups/delete',{'group_id':leaf})[0]==200
+                check('actual leaf deletion revokes exact descendant not personal/sibling',a not in listing(Btoken) and c in listing(Btoken) and a in listing(A2))
+                return
+            if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1':
+                assert shared_fixture and share_email
+                c,cr,sc,cp,rc=create('C-scoped-sibling',Aheaders,Bheaders,A2)
+                st,space,_=req('/account/shared-spaces',obj={'name':'Scoped native fixture'},headers=Aheaders);assert st==200
+                sid=space['id'];path='/account/shared-spaces/'+sid
+                pool_path='/shared-spaces/'+sid+'/scope-fixture-pool'
+                member_path='/shared-spaces/'+sid+'/scope-fixture-member'
+                st,invite,_=req(path+'/invite',obj={'email':share_email},headers=Aheaders);assert st==200
+                assert req('/account/shared-spaces/accept',obj={'token':invite['token']},headers=Bheaders)[0]==200
+                st,members,_=req(path+'/members',headers=Aheaders);assert st==200
+                member_id=members['members'][0]['account_id']
+                st,draft,_=req('/shared-spaces/'+sid+'/scope-drafts/'+member_id,headers=Aheaders);assert st==200
+                parent=draft['draft']['target_epoch']
+                assert draft['effective'] is False
+                def wait(test,seconds=35):
+                    deadline=time.monotonic()+seconds
+                    while time.monotonic()<deadline:
+                        if test():return
+                        time.sleep(.1)
+                    raise AssertionError('scoped native condition not reached')
+                from shared_owner_managed import await_owner_managed_receipt
+                for dev,root in ((a,ar),(c,cr)):
+                    st,request,_=req('/shared-spaces/'+sid+'/device-requests',obj={'device_id':dev},headers=Aheaders);assert st==200
+                    await_owner_managed_receipt(root/'installed',sid,request['share_epoch'],wait)
+                def apply_pool(ids,headers=Aheaders):
+                    return req(pool_path,obj={'device_ids':ids},headers=headers)[0]
+                def apply_member(ids,headers=Aheaders,epoch=parent):
+                    return req(member_path,obj={'member_id':member_id,'parent_epoch':epoch,'device_ids':ids},headers=headers)[0]
+                def shared_tool(name,args=None,device=a):
+                    return tool(Btoken,name,{'deviceId':device,'space_id':sid,**(args or {})})
+                def unpack(result):
+                    result=complete(Btoken,result)
+                    status=result.get('structuredContent') or {}
+                    return status.get('result',result)
+                def good(name,args=None,device=a):
+                    result=unpack(shared_tool(name,args,device));assert not result.get('isError',False)
+                    return result
+                check('scoped native receipts alone do not expose either device',
+                    a not in listing(Btoken) and c not in listing(Btoken)
+                    and shared_tool('read_file',{'path':str(ar/'proof.txt')}).get('isError',False))
+                check('scoped fixture apply preserves exact owner CSRF and original owned request boundaries',
+                    apply_pool([a],Bheaders)==404 and apply_pool([b])==404
+                    and apply_member([a],{'Cookie':A,'Origin':issuer})==401)
+                assert apply_pool([a,c])==200
+                check('scoped pool alone does not grant member runtime',a not in listing(Btoken) and c not in listing(Btoken))
+                assert apply_member([a,c])==200
+                wait(lambda:a in listing(Btoken) and c in listing(Btoken))
+                check('actual scoped member reads only explicitly selected native devices',
+                    sa in message(good('read_file',{'path':str(ar/'proof.txt')}))
+                    and sc in message(good('read_file',{'path':str(cr/'proof.txt')},c))
+                    and set(listing(Btoken))=={a,b,c}
+                    and [sp['id'] for sp in listing(Btoken)[a]['shared_spaces']]==[sid])
+                check('scoped device cannot fall back from a wrong explicit space selector',
+                    tool(Btoken,'read_file',{'deviceId':a,'space_id':str(uuid.uuid4()),'path':str(ar/'proof.txt')}).get('isError',False))
+                # Exact old download capability through real HTTPS transport.
+                download=tool(Btoken,'download_device_file',{'deviceId':a,'path':str(ar/'proof.txt'),'spaceId':sid})
+                assert not download.get('isError',False)
+                dl=json.loads(message(download))
+                def transfer_ready():
+                    result=tool(Btoken,'file_transfer_status',{'transferId':dl['transfer_id']})
+                    return not result.get('isError',False) and json.loads(message(result))['phase']=='ready'
+                wait(transfer_ready)
+                opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_cert))))
+                def old_bytes():
+                    try:
+                        response=opener.open(urllib.request.Request(dl['download_url'],headers={'Authorization':'Bearer '+Btoken,'X-AIC-Transfer-Capability':dl['transfer_capability'],'Range':'bytes=0-3'}),timeout=10)
+                    except urllib.error.HTTPError as error:response=error
+                    with response:return response.status,response.read()
+                check('scoped actual native HTTP capability can read exact selected bytes',old_bytes()==(206,sa.encode()[:4]))
+                bg=good('start_process',{'command':'cat','timeout_ms':100})
+                pid=bg['structuredContent']['pid']
+                delayed=shared_tool('start_process',{'command':'printf scoped-old-result; sleep 3','timeout_ms':2500})
+                call_id=(delayed.get('structuredContent') or {}).get('call_id')
+                check('scoped actual deferred call holds exact old instance',bool(call_id))
+                assert apply_member([c])==200
+                check('selective scoped revoke denies new admission while sibling and personal device survive',
+                    shared_tool('read_file',{'path':str(ar/'proof.txt')}).get('isError',False)
+                    and a not in listing(Btoken) and c in listing(Btoken) and b in listing(Btoken)
+                    and sc in message(good('read_file',{'path':str(cr/'proof.txt')},c)))
+                def old_result_closed():
+                    value=tool(Btoken,'get_tool_result',{'call_id':call_id})
+                    status=(value.get('structuredContent') or {}).get('status')
+                    return (value.get('isError',False) or status in ('revoked','denied','interrupted')) and 'scoped-old-result' not in message(value)
+                check('selective scoped revoke invalidates exact deferred result and ready file capability',
+                    old_result_closed() and old_bytes() in ((404,b''),(404,b'Not Found'))
+                    and tool(Btoken,'file_transfer_status',{'transferId':dl['transfer_id']}).get('isError',False))
+                def no_process():
+                    try:return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].strip().split()[0]=='Z'
+                    except (FileNotFoundError,ProcessLookupError):return True
+                wait(no_process)
+                assert apply_member([a,c])==200
+                wait(lambda:a in listing(Btoken))
+                check('scoped fresh regrant permits new call but never old result/file handle',
+                    sa in message(good('read_file',{'path':str(ar/'proof.txt')}))
+                    and old_result_closed() and old_bytes() in ((404,b''),(404,b'Not Found'))
+                    and tool(Btoken,'file_transfer_status',{'transferId':dl['transfer_id']}).get('isError',False))
+                assert apply_pool([c])==200 and apply_pool([a,c])==200
+                check('pool removal/re-add does not restore old grant or touch sibling',a not in listing(Btoken) and c in listing(Btoken) and b in listing(Btoken))
+                check('actual owner pairing and original personal access remain intact',a in listing(A2) and c in listing(A2) and ap.poll() is None and cp.poll() is None)
+                return
             memory_fixture=os.environ.get('AIC_TEST_DEVICE_MEMORY')=='1'
             if memory_fixture:
                 assert membership_grant is not None

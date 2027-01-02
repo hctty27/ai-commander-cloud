@@ -126,6 +126,31 @@ async fn rename(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Rename>) -> 
         _ => unavailable(),
     }
 }
+#[cfg(feature = "scope-fixture")]
+fn dynamic_mutation(
+    s: &Relay,
+    h: &HeaderMap,
+    mutation: crate::shared_spaces::dynamic_candidate::DirectoryMutation,
+) -> Result<Option<Change>> {
+    let issuer = s
+        .pairing_issuer
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("issuer unavailable"))?;
+    issuer.shared_spaces_action(h, true, |store, owner| {
+        let i = s
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+        ensure!(i.healthy, "relay unavailable");
+        crate::shared_spaces::dynamic_candidate::apply_directory(
+            store,
+            i.tenant_db()?,
+            owner,
+            mutation,
+            chrono::Utc::now().timestamp(),
+        )
+    })
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoveGroup {
@@ -147,6 +172,18 @@ async fn move_group(State(s): State<Relay>, h: HeaderMap, Json(p): Json<MoveGrou
         },
         _ => return status(StatusCode::BAD_REQUEST, "invalid parent group"),
     };
+    #[cfg(feature = "scope-fixture")]
+    if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+        use crate::shared_spaces::dynamic_candidate::DirectoryMutation;
+        return match dynamic_mutation(&s, &h, DirectoryMutation::Move(p.group_id, parent)) {
+            Ok(Some(Change::Updated)) => private_json(json!({"id":p.group_id,"parent_id":parent})),
+            Ok(Some(Change::Missing)) => unknown(),
+            Ok(Some(Change::InvalidParent)) => status(StatusCode::CONFLICT, "invalid parent group"),
+            Ok(Some(Change::Duplicate)) => duplicate(),
+            Ok(None) => unauthorized(),
+            Err(_) => unavailable(),
+        };
+    }
     let i = s.inner.lock().unwrap();
     if !i.healthy {
         return unavailable();
@@ -172,6 +209,18 @@ async fn delete(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Delete>) -> 
     let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
         return unauthorized();
     };
+    #[cfg(feature = "scope-fixture")]
+    if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+        use crate::shared_spaces::dynamic_candidate::DirectoryMutation;
+        return match dynamic_mutation(&s, &h, DirectoryMutation::Delete(p.group_id)) {
+            Ok(Some(Change::Updated)) => private_json(json!({"deleted":true})),
+            Ok(Some(Change::Missing)) => unknown(),
+            Ok(Some(Change::InvalidParent)) => status(StatusCode::CONFLICT, "invalid parent group"),
+            Ok(Some(Change::Duplicate)) => duplicate(),
+            Ok(None) => unauthorized(),
+            Err(_) => unavailable(),
+        };
+    }
     let i = s.inner.lock().unwrap();
     if !i.healthy {
         return unavailable();
@@ -204,6 +253,18 @@ async fn assign(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Assign>) -> 
         },
         _ => return status(StatusCode::BAD_REQUEST, "invalid group"),
     };
+    #[cfg(feature = "scope-fixture")]
+    if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+        use crate::shared_spaces::dynamic_candidate::DirectoryMutation;
+        return match dynamic_mutation(&s, &h, DirectoryMutation::Assign(p.device_id, group)) {
+            Ok(Some(Change::Updated)) => private_json(json!({"assigned":true})),
+            Ok(Some(Change::Missing)) => unknown(),
+            Ok(Some(Change::InvalidParent)) => status(StatusCode::CONFLICT, "invalid parent group"),
+            Ok(Some(Change::Duplicate)) => duplicate(),
+            Ok(None) => unauthorized(),
+            Err(_) => unavailable(),
+        };
+    }
     let i = s.inner.lock().unwrap();
     if !i.healthy {
         return unavailable();

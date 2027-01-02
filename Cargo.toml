@@ -17,6 +17,10 @@ path = "src/bin/auth_server.rs"
 name = "legacy_smoke"
 path = "examples/legacy_smoke.rs"
 
+[features]
+# Test-only route, never enabled by release builds.
+scope-fixture = []
+
 [dependencies]
 anyhow = "1"
 argon2 = { version = "=0.5.3" }

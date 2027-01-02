@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>共享空间范围 · 交互设计预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f5f7;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;color:#1d1d1f}button,input{font:inherit}button{cursor:pointer;color:inherit}.frame{max-width:1100px;margin:auto;padding:34px}.top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:22px}.top h1{font-size:26px;margin:0;font-weight:650;letter-spacing:-.05em}.badge{color:#68686d;background:#e9e9ed;border-radius:8px;padding:6px 10px}.sub{color:#77777d;font-size:12px;margin:5px 0}.card{border:1px solid #e7e7ea;border-radius:18px;background:#fff;box-shadow:0 6px 25px #25253108;overflow:hidden}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.heading{padding:16px 18px;border-bottom:1px solid #ececef;display:flex;align-items:center;justify-content:space-between;gap:8px}.heading h2{margin:0;font-size:15px}.pill{font-size:11px;padding:3px 7px;border-radius:6px;background:#eeeef1;color:#555}.content{padding:10px 12px}.note{padding:5px 8px 12px;color:#75757b;font-size:12px}.row{display:flex;align-items:center;gap:8px;min-height:43px;padding:4px 8px;border-bottom:1px solid #f0f0f3;margin-left:calc(var(--depth)*15px)}.row:last-child{border:0}.icon{width:18px;color:#777;font-weight:650;flex:none}.name{min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}.state{font-size:11px;color:#777;white-space:nowrap}.choice{border:0;background:#f1f1f4;border-radius:7px;padding:6px 8px;min-height:32px;white-space:nowrap}.choice.active{background:#dfecff;color:#1766c0}.choice:disabled{color:#b4b4b8;cursor:default}.footer{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-top:1px solid #ececef;color:#73737a;font-size:12px}.member{display:flex;align-items:center;gap:9px}.avatar{display:grid;place-items:center;width:28px;height:28px;background:#e8e8ed;border-radius:50%;color:#666;font-weight:600}.member strong{font-size:13px}.preview{margin-top:18px}.preview-list{display:flex;flex-wrap:wrap;gap:6px;padding:14px}.device-chip{padding:6px 9px;border-radius:7px;background:#f2f2f5;font-size:12px}.pending{color:#846916}.legend{display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:#75757b}.legend b{font-weight:600;color:#38383b}.mobile-only{display:none}@media(max-width:700px){.frame{padding:16px 12px}.top{margin-bottom:14px}.top h1{font-size:22px}.top .badge{font-size:11px}.grid{grid-template-columns:1fr;gap:12px}.heading{padding:13px 12px}.content{padding:7px 7px}.row{margin-left:calc(var(--depth)*10px);min-height:42px;gap:6px}.choice{min-height:34px;font-size:11px;padding:5px 8px}.footer{padding:11px 12px}.card{border-radius:14px}.preview{margin-top:12px}.state{font-size:10px}.name{font-size:13px}.sub{font-size:11px}.legend{gap:6px}}
+</style>
+<main class="frame">
+<div class="top"><div><h1>我的共享空间</h1><p class="sub">先选空间设备，再为成员分配范围</p></div><span class="badge">交互预览 · 非正式功能</span></div>
+<div class="grid">
+<section class="card" aria-label="空间设备池">
+<header class="heading"><h2>空间设备池</h2><span id="pool-count" class="pill"></span></header>
+<div class="content"><div class="note">从个人设备目录选择。动态目录含以后新增的子目录和设备。</div><div id="pool-tree"></div></div>
+<footer class="footer"><span>仅已确认授权的设备可用</span><button type="button" class="choice" id="new-device">模拟新增设备</button></footer>
+</section>
+<section class="card" aria-label="成员范围">
+<header class="heading"><div class="member"><span class="avatar">周</span><div><strong>周 · 已验证成员</strong><div class="sub">示例成员，无真实邀请</div></div></div><span class="pill" id="member-count"></span></header>
+<div class="content"><div class="note">只在空间设备池中选择，单台排除优先于动态包含。</div><div id="member-tree"></div></div>
+<footer class="footer"><span>选择只改变预览，不建立授权</span></footer>
+</section>
+</div>
+<section class="card preview" aria-label="成员授权预览"><header class="heading"><h2>成员授权预览</h2><span class="pill">已确认才可见</span></header><div id="summary" class="preview-list"></div><footer class="footer"><div class="legend"><span><b>当前</b> 当时设备快照</span><span><b>动态</b> 追踪新子设备</span><span><b>排除</b> 优先级最高</span></div></footer></section>
+</main>
+<script>
+'use strict';
+const groups=[{id:'rd',name:'研发中台',path:[]},{id:'south',name:'华南',path:['rd']},{id:'office',name:'办公设备',path:[]}];
+const devices=[{id:'root',name:'我的主机',path:[],ready:true},{id:'r1',name:'中台 01',path:['rd'],ready:true},{id:'r2',name:'中台 02',path:['rd','south'],ready:true},{id:'win',name:'工作电脑',path:['office'],ready:true}];
+const rules={pool:{fixed:new Set(['root','r1','r2']),dynamic:new Set(['rd']),exclude:new Set()},member:{fixed:new Set(['r1']),dynamic:new Set(['rd']),exclude:new Set(['r2'])}};
+const effective=(r,d)=>!r.exclude.has(d.id)&&(r.fixed.has(d.id)||d.path.some(g=>r.dynamic.has(g)));
+const included=(side,d)=>effective(rules[side],d)&&(side==='pool'||effective(rules.pool,d));
+const text=(el,s)=>{el.textContent=s;return el};
+const el=(tag,klass,s)=>{const e=document.createElement(tag);if(klass)e.className=klass;if(s!==undefined)text(e,s);return e};
+function button(label,active,fn,disabled=false){const e=el('button','choice'+(active?' active':''),label);e.type='button';e.setAttribute('aria-pressed',active);e.disabled=disabled;e.onclick=fn;return e}
+function render(){
+ for(const side of ['pool','member']){
+  const tree=document.getElementById(side+'-tree');tree.replaceChildren();
+  const r=rules[side];
+  function visit(path){
+   for(const g of groups.filter(g=>g.path.join('/')===path.join('/'))){
+    if(side==='member'&&!devices.some(d=>d.path.includes(g.id)&&included('pool',d)))continue;
+    const row=el('div','row');row.style.setProperty('--depth',path.length);row.dataset.group=g.id;
+    row.append(el('span','icon','▱'),el('span','name',g.name));
+    const selected=devices.filter(d=>d.path.includes(g.id)&&(side==='pool'||included('pool',d)));
+    row.append(button('当前',selected.length>0&&selected.every(d=>r.fixed.has(d.id)),()=>{const all=selected.every(d=>r.fixed.has(d.id));for(const d of selected){if(all)r.fixed.delete(d.id);else{r.fixed.add(d.id);r.exclude.delete(d.id)}}render()}),button('动态',r.dynamic.has(g.id),()=>{r.dynamic.has(g.id)?r.dynamic.delete(g.id):r.dynamic.add(g.id);render()}));tree.append(row);visit([...path,g.id]);
+   }
+   for(const d of devices.filter(d=>d.path.join('/')===path.join('/')&&(side==='pool'||included('pool',d)))){
+    const row=el('div','row');row.style.setProperty('--depth',path.length);row.dataset.device=d.id;
+    row.append(el('span','icon','▣'),el('span','name',d.name));
+    if(!d.ready)row.append(el('span','state pending','等待授权'));
+    row.append(button(included(side,d)?'已选':r.exclude.has(d.id)?'已排除':'选择',included(side,d),()=>{if(included(side,d)){r.fixed.delete(d.id);r.exclude.add(d.id)}else{r.exclude.delete(d.id);r.fixed.add(d.id)}render()}));tree.append(row)
+   }
+  }
+  visit([]);text(document.getElementById(side+'-count'),devices.filter(d=>included(side,d)).length+' 台');
+ }
+ const summary=document.getElementById('summary');summary.replaceChildren();
+ const eligible=devices.filter(d=>included('member',d));
+ for(const d of eligible){summary.append(el('span','device-chip'+(!d.ready?' pending':''),d.name+(!d.ready?' · 等待授权':' · 已确认')))}
+ if(!eligible.length)summary.append(el('span','state','暂无设备'));
+}
+document.getElementById('new-device').onclick=()=>{if(!devices.some(d=>d.id==='future')){groups.push({id:'future-dir',name:'新增子目录',path:['rd','south']});devices.push({id:'future',name:'中台 03',path:['rd','south','future-dir'],ready:false});render()}};
+render();
+</script>
+</html>
