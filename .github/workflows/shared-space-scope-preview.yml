@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'docs/shared-space-scope-preview.html'
+      - 'docs/shared-space-scope-review.sql'
+      - 'tests/shared_space_scope_schema_preview.py'
       - 'tests/shared_space_scope_preview.py'
       - 'frontend/src/shared-space-scope-model.ts'
       - 'frontend/tests/shared-space-scope-model.test.mjs'
@@ -21,6 +23,7 @@ jobs:
         with:
           node-version: '24'
       - run: node --experimental-strip-types --test frontend/tests/shared-space-scope-model.test.mjs
+      - run: python3 tests/shared_space_scope_schema_preview.py
   browser:
     runs-on: ubuntu-latest
     strategy:
