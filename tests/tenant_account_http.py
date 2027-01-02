@@ -155,6 +155,10 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if expected not in marker:
             p.terminate();p.wait(timeout=8)
             raise AssertionError('named tenant startup failed: '+marker.strip()[:240])
+        if os.environ.get('AIC_TEST_PROFILE_METRICS')=='1':
+            status=pathlib.Path(f'/proc/{p.pid}/status').read_text()
+            rss=next(line.split(':',1)[1].strip() for line in status.splitlines() if line.startswith('VmRSS:'))
+            print(f'profile startup RSS: role={env.get("AIC_SERVICE_ROLE","unified")} binary={pathlib.Path(binary or BIN/"server").name} {rss}',flush=True)
         return p
     def stop(p):
         p.terminate();p.wait(timeout=8)
