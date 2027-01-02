@@ -64,8 +64,21 @@ pub(super) fn begin(
     ensure!(!operation.is_nil(), "nil operation");
     store.conn.execute_batch(SCHEMA)?;
     let tx = store.conn.unchecked_immediate_transaction()?;
+    begin_tx(&tx, owner, space, operation, projected, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn begin_tx(
+    tx: &Connection,
+    owner: AccountId,
+    space: Uuid,
+    operation: Uuid,
+    projected: &Plan,
+    now: i64,
+) -> Result<()> {
     ensure!(
-        SharedSpaces::scoped_static_active(&tx)? && SharedSpaces::owner(&tx, space, owner)?,
+        SharedSpaces::scoped_static_active(tx)? && SharedSpaces::owner(tx, space, owner)?,
         "invalid scope owner"
     );
     // Same membership -> space -> request -> receipt -> instance order as the
@@ -73,7 +86,7 @@ pub(super) fn begin(
     if tx.is_shared_cluster() {
         let _:Vec<String>=tx.prepare("SELECT account_id FROM shared_space_members WHERE space_id=?1 ORDER BY account_id FOR UPDATE")?.query_map([space.to_string()],|r|r.get(0))?.collect::<Result<_>>()?;
         ensure!(
-            SharedSpaces::scope_draft_epoch(&tx, space, owner, owner, true)?.is_some(),
+            SharedSpaces::scope_draft_epoch(tx, space, owner, owner, true)?.is_some(),
             "space disappeared"
         );
         let requests=tx.prepare("SELECT device_id,share_epoch FROM shared_space_device_requests WHERE space_id=?1 AND owner_account_id=?2 ORDER BY device_id,share_epoch FOR UPDATE")?.query_map(params![space.to_string(),owner.db()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>>>()?;
@@ -93,7 +106,7 @@ pub(super) fn begin(
                 .is_some_and(|(epoch, devices)| *epoch == parent && devices.contains(&device));
         if !retained {
             SharedSpaces::revoke_scoped_instances(
-                &tx,
+                tx,
                 space,
                 Some(member),
                 Some(parent),
@@ -104,6 +117,94 @@ pub(super) fn begin(
             )?;
         }
     }
+    Ok(())
+}
+
+// Separate durable applied revisions: editing a draft cannot change authority.
+// This schema and publication primitive are still isolated to the reviewed
+// test candidate until mixed-version and real routing integration is complete.
+const APPLIED_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS scoped_dynamic_candidate_applied(
+ space_id TEXT NOT NULL REFERENCES shared_spaces(id),
+ target_account_id TEXT NOT NULL REFERENCES local_accounts(id),
+ target_epoch TEXT NOT NULL, revision BIGINT NOT NULL CHECK(revision>0),
+ draft_revision BIGINT NOT NULL CHECK(draft_revision>0),
+ rule_json TEXT NOT NULL CHECK(length(rule_json)<=65536), updated BIGINT NOT NULL,
+ PRIMARY KEY(space_id,target_account_id,target_epoch));";
+
+fn applied_plan(
+    conn: &Connection,
+    owner: AccountId,
+    space: Uuid,
+    inventory: &Inventory,
+) -> Result<Plan> {
+    let pool_epoch = SharedSpaces::scope_draft_epoch(conn, space, owner, owner, false)?
+        .ok_or_else(|| anyhow::anyhow!("scope owner missing"))?;
+    let raw=conn.query_row("SELECT rule_json FROM scoped_dynamic_candidate_applied WHERE space_id=?1 AND target_account_id=?2 AND target_epoch=?3",params![space.to_string(),owner.db(),pool_epoch],|r|r.get::<_,String>(0)).optional()?;
+    let pool: Rule = raw
+        .map(|v| serde_json::from_str(&v))
+        .transpose()?
+        .unwrap_or_default();
+    let members=conn.prepare("SELECT m.account_id,m.epoch,a.rule_json FROM shared_space_members m JOIN scoped_dynamic_candidate_applied a ON a.space_id=m.space_id AND a.target_account_id=m.account_id AND a.target_epoch=m.epoch WHERE m.space_id=?1 ORDER BY m.account_id")?.query_map([space.to_string()],|r|Ok((AccountId::from_db(&r.get::<_,String>(0)?)?,Uuid::parse_str(&r.get::<_,String>(1)?)?,serde_json::from_str::<Rule>(&r.get::<_,String>(2)?)?)))?.collect::<Result<Vec<_>>>()?;
+    Plan::project(inventory, &pool, &members)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_draft(
+    store: &SharedSpaces<'_>,
+    owner: AccountId,
+    space: Uuid,
+    target: AccountId,
+    epoch: Uuid,
+    draft_revision: i64,
+    expected_applied: i64,
+    inventory: &Inventory,
+    operation: Uuid,
+    now: i64,
+) -> Result<()> {
+    ensure!(
+        !operation.is_nil()
+            && !epoch.is_nil()
+            && draft_revision > 0
+            && expected_applied >= 0
+            && expected_applied < i64::MAX,
+        "invalid publication revision"
+    );
+    store.conn.execute_batch(SCHEMA)?;
+    store.conn.execute_batch(APPLIED_SCHEMA)?;
+    let tx = store.conn.unchecked_immediate_transaction()?;
+    ensure!(
+        SharedSpaces::scoped_static_active(&tx)? && SharedSpaces::owner(&tx, space, owner)?,
+        "invalid scope owner"
+    );
+    // PG locks member rows first, consistent with revoke and publication.
+    if tx.is_shared_cluster() {
+        let _:Vec<String>=tx.prepare("SELECT account_id FROM shared_space_members WHERE space_id=?1 ORDER BY account_id FOR UPDATE")?.query_map([space.to_string()],|r|r.get(0))?.collect::<Result<_>>()?;
+    }
+    ensure!(
+        SharedSpaces::scope_draft_epoch(&tx, space, owner, target, true)?.as_deref()
+            == Some(epoch.to_string().as_str()),
+        "target membership changed"
+    );
+    let draft = SharedSpaces::initialized(&tx)
+        .scope_draft(space, owner, target)?
+        .ok_or_else(|| anyhow::anyhow!("draft missing"))?;
+    ensure!(
+        draft.target_epoch == epoch
+            && draft.revision == draft_revision
+            && inventory.valid(&draft.rule),
+        "draft changed or foreign inventory"
+    );
+    let raw = serde_json::to_string(&draft.rule)?;
+    let changed = if expected_applied == 0 {
+        tx.execute("INSERT INTO scoped_dynamic_candidate_applied(space_id,target_account_id,target_epoch,revision,draft_revision,rule_json,updated) VALUES(?1,?2,?3,1,?4,?5,?6) ON CONFLICT(space_id,target_account_id,target_epoch) DO NOTHING",params![space.to_string(),target.db(),epoch.to_string(),draft_revision,raw,now])?
+    } else {
+        tx.execute("UPDATE scoped_dynamic_candidate_applied SET revision=revision+1,draft_revision=?1,rule_json=?2,updated=?3 WHERE space_id=?4 AND target_account_id=?5 AND target_epoch=?6 AND revision=?7",params![draft_revision,raw,now,space.to_string(),target.db(),epoch.to_string(),expected_applied])?
+    };
+    ensure!(changed == 1, "stale applied revision");
+    let next = applied_plan(&tx, owner, space, inventory)?;
+    // The published rule and precise losing instances/outbox/fence are one
+    // durable transaction. A second pending barrier rolls back the publication.
+    begin_tx(&tx, owner, space, operation, &next, now)?;
     tx.commit()?;
     Ok(())
 }
@@ -279,24 +380,99 @@ pub(super) fn exercise(
         snapshot_device_ids: vec![a, b],
         ..Default::default()
     };
-    let project = |tree: &Inventory, rule: &Rule| {
-        Plan::project(
-            tree,
-            &pool,
-            &[
-                (member, parent, rule.clone()),
-                (sibling, sibling_parent, sibling_rule.clone()),
-            ],
+    let initial_inventory = inventory(root, false)?;
+    let owner_epoch = store
+        .scope_draft(space, owner, owner)?
+        .unwrap()
+        .target_epoch;
+    for (target, epoch, rule) in [
+        (owner, owner_epoch, &pool),
+        (member, parent, &member_rule),
+        (sibling, sibling_parent, &sibling_rule),
+    ] {
+        assert_eq!(
+            store.save_scope_draft(space, owner, target, epoch, 0, rule, 125)?,
+            Some(true)
+        );
+        let op = Uuid::new_v4();
+        publish_draft(
+            store,
+            owner,
+            space,
+            target,
+            epoch,
+            1,
+            0,
+            &initial_inventory,
+            op,
+            126,
+        )?;
+        // Publication must be durable before any materialization; repeat CAS and
+        // second operation cannot overwrite the pending barrier.
+        assert!(
+            publish_draft(
+                store,
+                owner,
+                space,
+                target,
+                epoch,
+                1,
+                0,
+                &initial_inventory,
+                Uuid::new_v4(),
+                126
+            )
+            .is_err()
+        );
+        let planned = applied_plan(store.conn, owner, space, &initial_inventory)?;
+        reconcile(store, owner, space, op, &planned, 127)?;
+    }
+    let before = applied_plan(store.conn, owner, space, &initial_inventory)?;
+    // Draft edits alone never alter the applied plan or grant.
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, parent, 1, &Rule::default(), 127)?,
+        Some(true)
+    );
+    assert!(
+        store
+            .member_device_access(member, Some(a), Some(space))?
+            .len()
+            == 1
+    );
+    assert!(
+        publish_draft(
+            store,
+            owner,
+            space,
+            member,
+            parent,
+            1,
+            1,
+            &initial_inventory,
+            Uuid::new_v4(),
+            127
         )
-    };
-    let before = project(&inventory(root, false)?, &member_rule)?;
-    let op = Uuid::new_v4();
-    begin(store, owner, space, op, &before, 126)?;
-    reconcile(store, owner, space, op, &before, 127)?;
+        .is_err()
+    );
+    assert!(
+        publish_draft(
+            store,
+            owner,
+            space,
+            member,
+            Uuid::new_v4(),
+            2,
+            1,
+            &initial_inventory,
+            Uuid::new_v4(),
+            127
+        )
+        .is_err()
+    );
     let old = store.member_device_access(member, Some(a), Some(space))?[0].clone();
     let same_sibling = store.member_device_access(sibling, Some(a), Some(space))?[0].clone();
     let same_b = store.member_device_access(sibling, Some(b), Some(space))?[0].clone();
-    let after = project(&inventory(outside, true)?, &member_rule)?;
+    let after = applied_plan(store.conn, owner, space, &inventory(outside, true)?)?;
     let op = Uuid::new_v4();
     begin(store, owner, space, op, &after, 128)?;
     assert!(
@@ -319,6 +495,23 @@ pub(super) fn exercise(
             .any(|v| v.member_epoch == old.member_epoch)
     );
     assert!(begin(store, owner, space, Uuid::new_v4(), &before, 129).is_err());
+    assert!(
+        publish_draft(
+            store,
+            owner,
+            space,
+            member,
+            parent,
+            2,
+            1,
+            &initial_inventory,
+            Uuid::new_v4(),
+            129
+        )
+        .is_err()
+    );
+    let revision:i64=store.conn.query_row("SELECT revision FROM scoped_dynamic_candidate_applied WHERE space_id=?1 AND target_account_id=?2 AND target_epoch=?3",params![space.to_string(),member.db(),parent.to_string()],|r|r.get(0))?;
+    assert_eq!(revision, 1);
     assert!(reconcile(store, owner, space, Uuid::new_v4(), &before, 129).is_err());
     // Recovery before actual directory commit: old instance stays permanently
     // revoked; if the committed tree still matches the rule, a fresh exact
@@ -362,9 +555,30 @@ pub(super) fn exercise(
             .is_empty()
     );
     member_rule.excluded_device_ids.push(future);
-    let excluded = project(&inventory(outside, true)?, &member_rule)?;
+    let current_inventory = inventory(outside, true)?;
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, parent, 2, &member_rule, 137)?,
+        Some(true)
+    );
     let op = Uuid::new_v4();
-    begin(store, owner, space, op, &excluded, 137)?;
+    publish_draft(
+        store,
+        owner,
+        space,
+        member,
+        parent,
+        3,
+        1,
+        &current_inventory,
+        op,
+        137,
+    )?;
+    assert!(
+        store
+            .member_device_access(member, Some(future), Some(space))?
+            .is_empty()
+    );
+    let excluded = applied_plan(store.conn, owner, space, &current_inventory)?;
     reconcile(store, owner, space, op, &excluded, 138)?;
     assert!(
         store
@@ -376,12 +590,41 @@ pub(super) fn exercise(
         vec![same_sibling]
     );
     member_rule.excluded_device_ids.clear();
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, parent, 3, &member_rule, 139)?,
+        Some(true)
+    );
     let op = Uuid::new_v4();
-    begin(store, owner, space, op, &after, 139)?;
-    reconcile(store, owner, space, op, &after, 140)?;
+    publish_draft(
+        store,
+        owner,
+        space,
+        member,
+        parent,
+        4,
+        2,
+        &current_inventory,
+        op,
+        139,
+    )?;
+    let current = applied_plan(store.conn, owner, space, &current_inventory)?;
+    reconcile(store, owner, space, op, &current, 140)?;
     assert_ne!(
         store.member_device_access(member, Some(future), Some(space))?[0].member_epoch,
         future_access.member_epoch
+    );
+    assert!(store.remove(space, owner, member, 141)?);
+    let invite = store.invite(space, owner, &mails[0], 142)?.unwrap();
+    assert_eq!(store.accept(member, &invite, 143)?, Some(space));
+    let current = applied_plan(store.conn, owner, space, &current_inventory)?;
+    assert!(!current.members.contains_key(&member.db()));
+    let op = Uuid::new_v4();
+    begin(store, owner, space, op, &current, 144)?;
+    reconcile(store, owner, space, op, &current, 145)?;
+    assert!(
+        store
+            .member_device_access(member, None, Some(space))?
+            .is_empty()
     );
     Ok(())
 }
@@ -409,14 +652,6 @@ impl CrashRecord {
             AccountId::from_db(&self.owner)?,
             AccountId::from_db(&self.member)?,
         ))
-    }
-    fn plan(&self, inventory: &Inventory) -> Result<Plan> {
-        let (_, member) = self.actors()?;
-        Plan::project(
-            inventory,
-            &self.pool,
-            &[(member, self.parent, self.member_rule.clone())],
-        )
     }
 }
 
@@ -535,10 +770,26 @@ pub(crate) fn crash_child(
         pool: pool.clone(),
         member_rule: pool,
     };
-    let before = record.plan(&relay.scope_draft_inventory(owner)?)?;
-    let init = Uuid::new_v4();
-    begin(store, owner, space, init, &before, 106)?;
-    reconcile(store, owner, space, init, &before, 107)?;
+    let inventory = relay.scope_draft_inventory(owner)?;
+    let owner_epoch = store
+        .scope_draft(space, owner, owner)?
+        .unwrap()
+        .target_epoch;
+    for (target, epoch, rule) in [
+        (owner, owner_epoch, &record.pool),
+        (member, parent, &record.member_rule),
+    ] {
+        assert_eq!(
+            store.save_scope_draft(space, owner, target, epoch, 0, rule, 106)?,
+            Some(true)
+        );
+        let init = Uuid::new_v4();
+        publish_draft(
+            store, owner, space, target, epoch, 1, 0, &inventory, init, 106,
+        )?;
+        let committed = applied_plan(store.conn, owner, space, &inventory)?;
+        reconcile(store, owner, space, init, &committed, 107)?;
+    }
     record.old_a = store.member_device_access(member, Some(a), Some(space))?[0].member_epoch;
     record.old_b = store.member_device_access(member, Some(b), Some(space))?[0].member_epoch;
     // Durably save the fixture's authored exact rule/epoch and operation before
@@ -555,7 +806,12 @@ pub(crate) fn crash_child(
         .find(|group| group.id == leaf)
         .unwrap()
         .parent_id = Some(outside);
-    let after = record.plan(&Inventory::new(&predicted, &[a, b])?)?;
+    let after = applied_plan(
+        store.conn,
+        owner,
+        space,
+        &Inventory::new(&predicted, &[a, b])?,
+    )?;
     if phase == "before-barrier" {
         park_child(path)?;
     }
@@ -574,7 +830,12 @@ pub(crate) fn crash_child(
             relay.move_device_group(owner, leaf, Some(outside))?,
             crate::device_groups::Change::Updated
         );
-        let committed = record.plan(&relay.scope_draft_inventory(owner)?)?;
+        let committed = applied_plan(
+            store.conn,
+            owner,
+            record.space,
+            &relay.scope_draft_inventory(owner)?,
+        )?;
         if phase == "after-materialize" {
             materialize(store, owner, space, record.operation, &committed, 109)?;
         }
@@ -629,7 +890,12 @@ pub(crate) fn crash_recover(
             record.outside
         })
     );
-    let committed = record.plan(&relay.scope_draft_inventory(owner)?)?;
+    let committed = applied_plan(
+        store.conn,
+        owner,
+        record.space,
+        &relay.scope_draft_inventory(owner)?,
+    )?;
     if matches!(phase, "before-barrier" | "after-clear") {
         assert!(
             reconcile(

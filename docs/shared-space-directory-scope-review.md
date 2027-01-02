@@ -324,3 +324,22 @@ owner/mobile UI. Do not interpret this test-only proof as a production
 activation path or as completion of dynamic directory sharing. Normal
 release builds do not compile the candidate functions, new fixture DB tables,
 lock helper or subprocess fixture.
+
+### Durable applied-rule publication candidate
+
+The isolated dynamic transition module now saves applied rule revisions
+separately from mutable drafts. Publication uses the exact current target
+membership/space epoch, observed draft revision, current owner inventory, and
+an independent applied-revision CAS. Applied rule write, durable operation
+barrier and all predicted losing instance tombstones/outboxes commit together;
+a stale revision or already-pending operation rolls back the entire write.
+Subsequent draft edits are inert. Reconciliation loads the current applied
+rules joined to live exact membership epochs, so removing/rejoining a member
+cannot resurrect a previous rule. The SQLite subprocess recovery tests now
+read these durable applied rows after killing/reopening both actual stores.
+
+This remains test-only, not a production applied-rule endpoint or activated
+schema. The next integration must require a distinct mixed-version capability,
+route all mutation/receipt confirmation paths through the relay-session lock,
+and never expose a stale static apply route in dynamic mode. Do not enable or
+deploy this candidate yet.
