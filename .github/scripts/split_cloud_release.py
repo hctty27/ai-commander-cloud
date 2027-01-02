@@ -7,6 +7,7 @@ import json
 import pathlib
 import re
 import subprocess
+import struct
 import tarfile
 
 from activate_agent import digest, numbers, pin, require, sequence, sign, verify_signature, openssl
@@ -60,6 +61,12 @@ def read(path, maximum=MAX_MEMBER):
 def static_elf(binary):
     require(len(binary) > 64 and binary[:6] == b"\x7fELF\x02\x01" and binary[18:20] == b"\x3e\0",
             "not x86-64 ELF")
+    offset = struct.unpack_from("<Q", binary, 32)[0]
+    width, count = struct.unpack_from("<HH", binary, 54)
+    require(width >= 56 and count > 0 and offset >= 64 and offset + width * count <= len(binary),
+            "invalid program headers")
+    types = [struct.unpack_from("<I", binary, offset + width * i)[0] for i in range(count)]
+    require(1 in types and 3 not in types, "split Cloud executable must have no ELF interpreter")
 
 
 def archive_members(meta, run, binary):
