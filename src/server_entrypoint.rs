@@ -1,3 +1,4 @@
+#[cfg(not(any(feature = "business-profile", feature = "connection-profile")))]
 use ai_commander_cloud::relay::Relay;
 use anyhow::{Context, Result, ensure};
 #[tokio::main]
@@ -60,36 +61,42 @@ async fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => {}
         Err(e) => return Err(e.into()),
     }
-    ensure!(
-        std::env::var_os("AIC_SERVICE_ROLE").is_none(),
-        "AIC_SERVICE_ROLE requires named HTTPS mode"
-    );
-    let token = std::env::var("AIC_TEST_OWNER_TOKEN")
-        .context("AIC_TEST_OWNER_TOKEN must be a high-entropy test-only secret")?;
-    ensure!(
-        addr.ip().is_loopback(),
-        "pre-production build is loopback-only"
-    );
-    let s = if let Some(path) = std::env::args().nth(2) {
-        Relay::persistent(&token, std::path::Path::new(&path))?
-    } else {
-        Relay::new(&token)?
-    };
-    let oauth = ai_commander_cloud::oauth_resource::OAuthResource::from_env()?;
-    let router = match std::env::var("AIC_COMBINED_LOCAL_PREVIEW") {
-        Ok(v) => {
-            ensure!(v == "1", "invalid combined preview setting");
-            let issuer = ai_commander_cloud::oauth_issuer::AuthorizationServer::from_env()?
-                .configure_oidc()
-                .await?;
-            issuer.check_bind(addr)?;
-            issuer.combined_router(
-                s,
-                oauth.context("combined preview requires OAuth resource config")?,
-            )?
-        }
-        Err(std::env::VarError::NotPresent) => s.with_oauth_resource(oauth).router(),
-        Err(e) => return Err(e.into()),
-    };
-    ai_commander_cloud::tls::serve(router, addr, "AI Commander isolated preview on").await
+    #[cfg(any(feature = "business-profile", feature = "connection-profile"))]
+    anyhow::bail!("a split Cloud binary requires named HTTPS cluster mode");
+
+    #[cfg(not(any(feature = "business-profile", feature = "connection-profile")))]
+    {
+        ensure!(
+            std::env::var_os("AIC_SERVICE_ROLE").is_none(),
+            "AIC_SERVICE_ROLE requires named HTTPS mode"
+        );
+        let token = std::env::var("AIC_TEST_OWNER_TOKEN")
+            .context("AIC_TEST_OWNER_TOKEN must be a high-entropy test-only secret")?;
+        ensure!(
+            addr.ip().is_loopback(),
+            "pre-production build is loopback-only"
+        );
+        let s = if let Some(path) = std::env::args().nth(2) {
+            Relay::persistent(&token, std::path::Path::new(&path))?
+        } else {
+            Relay::new(&token)?
+        };
+        let oauth = ai_commander_cloud::oauth_resource::OAuthResource::from_env()?;
+        let router = match std::env::var("AIC_COMBINED_LOCAL_PREVIEW") {
+            Ok(v) => {
+                ensure!(v == "1", "invalid combined preview setting");
+                let issuer = ai_commander_cloud::oauth_issuer::AuthorizationServer::from_env()?
+                    .configure_oidc()
+                    .await?;
+                issuer.check_bind(addr)?;
+                issuer.combined_router(
+                    s,
+                    oauth.context("combined preview requires OAuth resource config")?,
+                )?
+            }
+            Err(std::env::VarError::NotPresent) => s.with_oauth_resource(oauth).router(),
+            Err(e) => return Err(e.into()),
+        };
+        ai_commander_cloud::tls::serve(router, addr, "AI Commander isolated preview on").await
+    }
 }
