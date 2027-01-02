@@ -8,6 +8,7 @@ import {
   emptyGroups,
   validGroupReceipt,
   groupPath,
+  groupLabel,
   type GroupAction
 } from '../device-groups'
 import { readAuthorizedClientPage, type AuthorizedClient } from '../authorized-clients-contract'
@@ -151,7 +152,12 @@ export function useConsole() {
                 groupPath(data.value.groups, d.group).some((g) => g.id === group.value)))) &&
         (status.value === 'all' || d.status === status.value) &&
         (search.value.trim() === '' ||
-          [d.name, d.platform, d.version]
+          [
+            d.name,
+            d.platform,
+            d.version,
+            treeEnabled.value && d.group ? groupLabel(data.value.groups, d.group) : ''
+          ]
             .join(' ')
             .toLowerCase()
             .includes(search.value.trim().toLowerCase()))

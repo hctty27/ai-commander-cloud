@@ -6,10 +6,30 @@ import MobileDeviceMeta from './MobileDeviceMeta.vue'
 import Pager from './Pager.vue'
 import DeviceStatusTabs from './DeviceStatusTabs.vue'
 import DeviceGroupSelect from './DeviceGroupSelect.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { deviceTree } from '../device-groups'
 const props = defineProps<{ s: ConsoleState }>()
 const collapsed = ref(new Set<string>())
+const seenFolders = new Set<string>()
+watch(
+  () => props.s.data.groups.map((g) => g.id),
+  (ids) => {
+    const next = new Set(collapsed.value)
+    for (const id of ids)
+      if (!seenFolders.has(id)) {
+        seenFolders.add(id)
+        next.add(id)
+      }
+    for (const id of seenFolders)
+      if (!ids.includes(id)) {
+        seenFolders.delete(id)
+        next.delete(id)
+      }
+    collapsed.value = next
+  },
+  { immediate: true }
+)
+
 const treeMode = computed(() => props.s.treeEnabled && props.s.group === 'all')
 const treeRows = computed(() =>
   deviceTree(
@@ -129,7 +149,7 @@ function clearFilters() {
                 <Icon name="more" />
               </button>
             </div>
-            <MobileDeviceMeta :d="row.device" :s="s" />
+            <MobileDeviceMeta :d="row.device" :s="s" :hide-group="treeMode" />
           </article>
         </template>
       </div>

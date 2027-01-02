@@ -40,14 +40,27 @@ def run(browser, width):
                 groups.append(data)
             elif url.endswith('/move'):
                 g=next(g for g in groups if g['id']==body['group_id']);g['parent_id']=body['parent_id'];data={'id':g['id'],'parent_id':g['parent_id']}
+            elif url.endswith('/rename'):
+                g=next(g for g in groups if g['id']==body['group_id']);g['name']=body['name'];data={'id':g['id'],'name':g['name']}
+            elif url.endswith('/delete'):
+                groups[:]=[g for g in groups if g['id']!=body['group_id']];data={'deleted':True}
             else:raise AssertionError(url)
         else:return r.fulfill(status=404,content_type='application/json',body='{}')
         r.fulfill(content_type='application/json',body=json.dumps(data))
     page.route('**/*',route);page.goto(ORIGIN+'/')
     folder=lambda n:page.locator(f'[data-directory="{uid(n)}"]')
     row=lambda n:page.locator(f'[data-device="{uid(n)}"]')
-    expect(folder(13)).to_be_visible()
+    expect(folder(11)).to_be_visible()
     expect(row(1)).to_be_visible()
+    expect(folder(12)).to_have_count(0)
+    expect(row(4)).to_have_count(0)
+    OUT.mkdir(exist_ok=True)
+    page.screenshot(path=OUT/f'{browser.browser_type.name}-{width}-collapsed.png')
+    folder(11).locator('.directory-toggle').click()
+    folder(12).locator('.directory-toggle').click()
+    folder(13).locator('.directory-toggle').click()
+    folder(14).locator('.directory-toggle').click()
+    expect(folder(13)).to_be_visible()
     expect(row(3)).to_be_visible()
     assert page.locator('[data-directory]').count()==4
     assert page.evaluate('document.documentElement.scrollWidth')<=width+1
@@ -57,11 +70,12 @@ def run(browser, width):
     expect(folder(12)).to_have_count(0);expect(row(2)).to_have_count(0)
     expect(row(1)).to_be_visible();expect(row(4)).to_be_visible()
     page.locator('#device-search').fill('研发节点二');expect(row(3)).to_be_visible();expect(row(1)).to_have_count(0)
+    page.locator('#device-search').fill('生产游戏');expect(row(2)).to_be_visible();expect(row(3)).to_be_visible();expect(row(1)).to_have_count(0)
     page.locator('#device-search').fill('');folder(11).locator('.directory-toggle').click()
     expect(folder(13)).to_be_visible()
     if width>=768:
         row(1).drag_to(folder(14))
-        page.wait_for_function("document.querySelector('[data-device=\"00000000-0000-4000-8000-000000000001\"]').textContent.includes('个人设备')")
+        page.wait_for_function("document.querySelector('[data-directory=\"00000000-0000-4000-8000-000000000014\"]').textContent.includes('2')")
         assert calls[-1]==('/device-groups/assign',{'device_id':uid(1),'group_id':uid(14)})
     else:
         row(1).locator('[data-action=device-menu]').click()
@@ -75,6 +89,23 @@ def run(browser, width):
     page.locator(f'[role=menuitemradio][data-value="{uid(14)}"]').click()
     page.locator('#device-action-confirm').click();expect(page.locator('dialog[open]')).to_have_count(0)
     assert calls[-1]==('/device-groups/move',{'group_id':uid(13),'parent_id':uid(14)})
+    folder(14).locator('[data-action=group-menu]').click()
+    page.locator('[data-action=create-child]:visible').click()
+    page.locator('#group-name-input').fill('子目录测试')
+    page.locator('#device-action-confirm').click();expect(page.locator('dialog[open]')).to_have_count(0)
+    assert calls[-1]==('/device-groups/create',{'name':'子目录测试','parent_id':uid(14)})
+    new=folder(24);expect(new).to_be_visible()
+    new.locator('[data-action=group-menu]').click()
+    page.locator('[data-action=rename-group]:visible').click()
+    page.locator('#group-name-input').fill('已改名')
+    page.locator('#device-action-confirm').click();expect(page.locator('dialog[open]')).to_have_count(0)
+    expect(new).to_contain_text('已改名')
+    new.locator('[data-action=group-menu]').click()
+    page.locator('[data-action=delete-group]:visible').click()
+    page.locator('#device-action-confirm').click();expect(page.locator('dialog[open]')).to_have_count(0)
+    expect(new).to_have_count(0)
+    assert page.locator('[data-device]').count()==4
+
     assert not errors,errors
     print('PASS directory tree',browser.browser_type.name,width,flush=True);context.close()
 

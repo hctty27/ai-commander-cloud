@@ -48,7 +48,10 @@ export function validGroupReceipt(
   const r = result as Record<string, unknown>
   if (action === 'create' || action === 'rename')
     return (
-      uuid(r.id) && r.name === payload.name && (action !== 'rename' || r.id === payload.group_id)
+      uuid(r.id) &&
+      r.name === payload.name &&
+      (action !== 'rename' || r.id === payload.group_id) &&
+      (action !== 'create' || payload.parent_id === undefined || r.parent_id === payload.parent_id)
     )
   if (action === 'move') return r.id === payload.group_id && r.parent_id === payload.parent_id
   return action === 'delete' ? r.deleted === true : r.assigned === true

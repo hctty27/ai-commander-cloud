@@ -8,9 +8,29 @@ import Pager from './Pager.vue'
 import DeviceStatusTabs from './DeviceStatusTabs.vue'
 import DeviceGroupSelect from './DeviceGroupSelect.vue'
 import { deviceTree, groupLabel } from '../device-groups'
-import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { computed, watch, ref, onMounted, onUnmounted, nextTick } from 'vue'
 const props = defineProps<{ s: ConsoleState }>()
 const collapsed = ref(new Set<string>())
+const seenFolders = new Set<string>()
+watch(
+  () => props.s.data.groups.map((g) => g.id),
+  (ids) => {
+    const next = new Set(collapsed.value)
+    for (const id of ids)
+      if (!seenFolders.has(id)) {
+        seenFolders.add(id)
+        next.add(id)
+      }
+    for (const id of seenFolders)
+      if (!ids.includes(id)) {
+        seenFolders.delete(id)
+        next.delete(id)
+      }
+    collapsed.value = next
+  },
+  { immediate: true }
+)
+
 const treeMode = computed(() => props.s.treeEnabled && props.s.group === 'all')
 const treeRows = computed(() =>
   deviceTree(
@@ -200,7 +220,9 @@ onUnmounted(() => {
               @dragover.prevent
               @drop="dropFolder($event, null)"
             >
-              <Icon name="plus" :size="16" />{{ s.t('New folder / Root', '新建目录 / 根目录') }}
+              <Icon :name="drag ? 'folder' : 'plus'" :size="16" />{{
+                drag ? s.t('Drop in root', '移到根目录') : s.t('New folder', '新建目录')
+              }}
             </button>
             <button
               id="reload"
@@ -220,7 +242,7 @@ onUnmounted(() => {
               <th>{{ s.t('Name', '设备名称') }}</th>
               <th>{{ s.t('Status', '状态') }}</th>
               <th>{{ s.t('Version', '版本') }}</th>
-              <th>{{ s.t('Group', '分组') }}</th>
+              <th v-if="!treeMode">{{ s.t('Group', '分组') }}</th>
               <th class="actions-col">{{ s.t('Actions', '操作') }}</th>
             </tr>
           </thead>
@@ -241,12 +263,12 @@ onUnmounted(() => {
                 @dragover.prevent
                 @drop.stop="dropFolder($event, row.group.id)"
               >
-                <td colspan="4">
+                <td :colspan="treeMode ? 3 : 4">
                   <button
                     type="button"
                     :aria-expanded="!collapsed.has(row.group.id)"
                     class="directory-toggle"
-                    :style="{ paddingInlineStart: row.depth * 18 + 6 + 'px' }"
+                    :style="{ paddingInlineStart: Math.min(row.depth, 12) * 18 + 6 + 'px' }"
                     @click="toggleFolder(row.group.id)"
                   >
                     <span class="directory-chevron" :class="{ closed: collapsed.has(row.group.id) }"
@@ -275,13 +297,17 @@ onUnmounted(() => {
                 @dragend="drag = null"
               >
                 <td
-                  :style="{ paddingInlineStart: treeMode ? row.depth * 18 + 12 + 'px' : undefined }"
+                  :style="{
+                    paddingInlineStart: treeMode
+                      ? Math.min(row.depth, 12) * 18 + 12 + 'px'
+                      : undefined
+                  }"
                 >
                   <DeviceName :d="row.device" />
                 </td>
                 <td><DeviceStatus :d="row.device" :t="s.t" /></td>
                 <td><VersionInfo :d="row.device" :s="s" /></td>
-                <td :data-empty="!row.device.group || undefined">
+                <td v-if="!treeMode" :data-empty="!row.device.group || undefined">
                   <span class="muted">{{
                     (row.device.group && groupLabel(s.data.groups, row.device.group)) || '—'
                   }}</span>
