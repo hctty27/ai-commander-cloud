@@ -1,0 +1,194 @@
+name: Independent split Cloud component release
+on:
+  push:
+    tags: ['business-v*', 'connection-v*']
+  pull_request:
+    paths:
+      - '.github/workflows/split-cloud-release.yml'
+      - '.github/scripts/split_cloud_release.py'
+      - '.github/scripts/split_cloud_image.sh'
+      - 'release.business.version'
+      - 'release.connection.version'
+  workflow_dispatch:
+    inputs:
+      role:
+        type: choice
+        options: [both, business, connection]
+        default: both
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: split-cloud-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      roles: ${{ steps.plan.outputs.roles }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          REQUESTED_ROLE: ${{ inputs.role || 'both' }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            role="${GITHUB_REF_NAME%%-*}"
+            case "$role" in business|connection) ;; *) exit 2;; esac
+            git merge-base --is-ancestor HEAD origin/main
+            python3 .github/scripts/split_cloud_release.py check --role "$role" --tag "$GITHUB_REF_NAME"
+            printf 'roles=["%s"]\n' "$role" >> "$GITHUB_OUTPUT"
+          else
+            case "$REQUESTED_ROLE" in
+              both) echo 'roles=["business","connection"]' >> "$GITHUB_OUTPUT" ;;
+              business|connection) printf 'roles=["%s"]\n' "$REQUESTED_ROLE" >> "$GITHUB_OUTPUT" ;;
+              *) exit 2 ;;
+            esac
+          fi
+  ci:
+    uses: ./.github/workflows/ci.yml
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+  compiled-profile-proof:
+    uses: ./.github/workflows/compiled-service-profiles.yml
+  build:
+    needs: [plan, ci, compatibility, compiled-profile-proof]
+    strategy:
+      fail-fast: false
+      matrix:
+        role: ${{ fromJSON(needs.plan.outputs.roles) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ROLE: ${{ matrix.role }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: split-release-${{ matrix.role }}
+      - name: Compile only selected static release target and verify exact package
+        run: |
+          set -euo pipefail
+          version="$(python3 .github/scripts/split_cloud_release.py check --role "$ROLE")"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          export AIC_RELEASE_VERSION="$version" AIC_LEGACY_RELEASE_VERSION=v0.3.9 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          cargo build --locked --release --target x86_64-unknown-linux-musl --no-default-features --features "$ROLE-profile" --bin "cloud-$ROLE"
+          binary="target/x86_64-unknown-linux-musl/release/cloud-$ROLE"
+          ! readelf -l "$binary" | grep -q INTERP
+          python3 .github/scripts/split_cloud_release.py pack --role "$ROLE" --binary "$binary" --dist "$RUNNER_TEMP/dist" --run "$GITHUB_RUN_ID"
+          python3 .github/scripts/split_cloud_release.py record --role "$ROLE" --dist "$RUNNER_TEMP/dist" --run "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: split-package-${{ matrix.role }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  rehearsal:
+    needs: [plan, build]
+    if: github.ref_type != 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        role: ${{ fromJSON(needs.plan.outputs.roles) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ROLE: ${{ matrix.role }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: split-package-${{ matrix.role }}
+          path: ${{ runner.temp }}/dist
+      - name: Verify isolated registry image and sign with disposable key
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"; trap 'rm -f "$key"' EXIT
+          openssl genpkey -algorithm ED25519 -out "$key"
+          public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 32)"
+          bash .github/scripts/split_cloud_image.sh "$ROLE" rehearsal "$RUNNER_TEMP/dist"
+          image="$(cat "$RUNNER_TEMP/split-image-digest")"
+          args=(--role "$ROLE" --dist "$RUNNER_TEMP/dist" --run "$GITHUB_RUN_ID" --public-key "$public" --image "$image")
+          script=.github/scripts/split_cloud_release.py
+          python3 "$script" assemble "${args[@]}" --key "$key"
+          python3 "$script" verify "${args[@]}"
+          # A rehearsal must never verify as a published manifest or as the other role.
+          ! python3 "$script" verify "${args[@]}" --published
+          if [ "$ROLE" = business ]; then other=connection; else other=business; fi
+          ! python3 "$script" verify "${args[@]}" --role "$other"
+          cp "$RUNNER_TEMP/dist/split-cloud-release.sig" "$RUNNER_TEMP/original.sig"
+          printf x >> "$RUNNER_TEMP/dist/split-cloud-release.sig"
+          ! python3 "$script" verify "${args[@]}"
+          cp "$RUNNER_TEMP/original.sig" "$RUNNER_TEMP/dist/split-cloud-release.sig"
+          python3 "$script" verify "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-rehearsal-${{ matrix.role }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  publish:
+    needs: [plan, build]
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        role: ${{ fromJSON(needs.plan.outputs.roles) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    env:
+      ROLE: ${{ matrix.role }}
+      GH_TOKEN: ${{ github.token }}
+      CLOUD_PUBLIC_KEY: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: split-package-${{ matrix.role }}
+          path: ${{ runner.temp }}/dist
+      - name: Verify exact tag, monotonic component version, signed immutable image and archive
+        env:
+          CLOUD_SIGNING_PEM: ${{ secrets.AIC_CLOUD_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"; trap 'rm -f "$key"' EXIT
+          git merge-base --is-ancestor HEAD origin/main
+          version="$(python3 .github/scripts/split_cloud_release.py check --role "$ROLE" --tag "$GITHUB_REF_NAME")"
+          test -n "$CLOUD_SIGNING_PEM" && test -n "$CLOUD_PUBLIC_KEY"
+          printf '%s\n' "$CLOUD_SIGNING_PEM" > "$key"
+          public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 32)"
+          test "$public" = "$CLOUD_PUBLIC_KEY"
+          PYTHONPATH=.github/scripts python3 -c 'import os;from cloud_release import public_key;public_key(os.environ["CLOUD_PUBLIC_KEY"])'
+          ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/prior.json"
+          PYTHONPATH=.github/scripts python3 - "$RUNNER_TEMP/prior.json" "$ROLE" "$version" <<'PY'
+          import sys,json
+          from activate_agent import numbers
+          assert all(numbers(r["tagName"].removeprefix(sys.argv[2]+"-"))<numbers(sys.argv[3]) for r in json.load(open(sys.argv[1])) if r["tagName"].startswith(sys.argv[2]+"-v") and not r["isDraft"] and not r["isPrerelease"])
+          PY
+          bash .github/scripts/split_cloud_image.sh "$ROLE" published "$RUNNER_TEMP/dist"
+          image="$(cat "$RUNNER_TEMP/split-image-digest")"
+          args=(--role "$ROLE" --dist "$RUNNER_TEMP/dist" --run "$GITHUB_RUN_ID" --public-key "$public" --image "$image" --published)
+          python3 .github/scripts/split_cloud_release.py assemble "${args[@]}" --key "$key"
+          python3 .github/scripts/split_cloud_release.py verify "${args[@]}"
+          cd "$RUNNER_TEMP/dist"
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander Cloud $ROLE $version" --notes "Independent signed Cloud component. No automatic deployment, Agent update or other component release." ./*
+          gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false
