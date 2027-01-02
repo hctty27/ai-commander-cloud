@@ -41,7 +41,7 @@ BEGIN
     EXCEPTION WHEN unique_violation THEN NULL;
     END;
     BEGIN
-        INSERT INTO scope_preview_instance VALUES ('cross','space','foreign','member','member-v1','d1','share1','receipt1',1,NULL);
+        INSERT INTO scope_preview_instance VALUES ('cross','space','foreign','member','member-v1','distinct-device','distinct-share','distinct-receipt',1,NULL);
         RAISE EXCEPTION 'foreign owner accepted';
     EXCEPTION WHEN foreign_key_violation THEN NULL;
     END;
