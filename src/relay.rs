@@ -4194,6 +4194,13 @@ fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
+// Preserve account router construction without embedding any HTML in a
+// connection-only executable. Its public ingress already denies these paths.
+#[cfg(feature = "connection-profile")]
+pub(crate) async fn dashboard(_headers: HeaderMap) -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
 #[cfg(not(feature = "connection-profile"))]
 pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
     if let Some(response) = web_channel::index() {
