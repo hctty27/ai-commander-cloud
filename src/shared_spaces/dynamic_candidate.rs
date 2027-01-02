@@ -120,6 +120,299 @@ fn begin_tx(
     Ok(())
 }
 
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn initialize(conn: &Connection) -> Result<()> {
+    let version = conn.query_row(
+        "SELECT version FROM account_credential_schema WHERE id=1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
+    if version == 3 {
+        let live: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_scoped_instances WHERE revoked IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if live {
+            // A partial restore/migration must never synthesize empty rules
+            // while leaving old authorized instances active. Missing tables
+            // or exact current applied member/owner revisions refuse startup.
+            let _: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM scoped_dynamic_candidate_barriers",
+                [],
+                |r| r.get(0),
+            )?;
+            let invalid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM shared_space_scoped_instances i JOIN shared_spaces s ON s.id=i.space_id WHERE i.revoked IS NULL AND (NOT EXISTS(SELECT 1 FROM scoped_dynamic_candidate_applied r WHERE r.space_id=i.space_id AND r.target_account_id=i.member_account_id AND r.target_epoch=i.membership_epoch) OR NOT EXISTS(SELECT 1 FROM scoped_dynamic_candidate_applied p WHERE p.space_id=i.space_id AND p.target_account_id=i.owner_account_id AND p.target_epoch=s.epoch)))",[],|r|r.get(0))?;
+            ensure!(
+                !invalid,
+                "dynamic scope restore missing exact applied rule authority"
+            );
+        }
+    }
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(APPLIED_SCHEMA)?;
+    Ok(())
+}
+
+pub(crate) fn active(store: &SharedSpaces<'_>) -> Result<bool> {
+    if !crate::shared_scope_drafts::dynamic_fixture_enabled() {
+        return Ok(false);
+    }
+    let version = store.conn.query_row(
+        "SELECT version FROM account_credential_schema WHERE id=1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
+    Ok(version == 3 && SharedSpaces::scoped_static_active(store.conn)?)
+}
+
+#[cfg(feature = "scope-fixture")]
+#[derive(Clone, Copy)]
+pub(crate) enum DirectoryMutation {
+    Move(Uuid, Option<Uuid>),
+    Assign(Uuid, Option<Uuid>),
+    Delete(Uuid),
+}
+
+#[cfg(feature = "scope-fixture")]
+fn owner_space(store: &SharedSpaces<'_>, owner: AccountId) -> Result<Option<Uuid>> {
+    store
+        .conn
+        .query_row(
+            "SELECT space_id FROM shared_space_scoped_owner_slots WHERE owner_account_id=?1",
+            [owner.db()],
+            |r| Ok(Uuid::parse_str(&r.get::<_, String>(0)?)?),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+#[cfg(feature = "scope-fixture")]
+fn recover_owner(
+    store: &SharedSpaces<'_>,
+    db: &crate::db::Db,
+    owner: AccountId,
+    now: i64,
+) -> Result<()> {
+    store.conn.execute_batch(SCHEMA)?;
+    store.conn.execute_batch(APPLIED_SCHEMA)?;
+    let pending=store.conn.query_row("SELECT space_id,operation_id FROM scoped_dynamic_candidate_barriers WHERE owner_account_id=?1",[owner.db()],|r|Ok((Uuid::parse_str(&r.get::<_,String>(0)?)?,Uuid::parse_str(&r.get::<_,String>(1)?)?))).optional()?;
+    if let Some((space, op)) = pending {
+        if owner_space(store, owner)? != Some(space) {
+            let active:bool=store.conn.query_row("SELECT EXISTS(SELECT 1 FROM shared_space_scoped_instances WHERE space_id=?1 AND owner_account_id=?2 AND revoked IS NULL)",params![space.to_string(),owner.db()],|r|r.get(0))?;
+            ensure!(!active, "deleted scope still has active instances");
+            ensure!(store.conn.execute("DELETE FROM scoped_dynamic_candidate_barriers WHERE owner_account_id=?1 AND space_id=?2 AND operation_id=?3",params![owner.db(),space.to_string(),op.to_string()])?==1,"scope barrier changed");
+        } else {
+            let actual = applied_plan(store.conn, owner, space, &db.scope_draft_inventory(owner)?)?;
+            reconcile(store, owner, space, op, &actual, now)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn apply_directory(
+    store: &SharedSpaces<'_>,
+    db: &crate::db::Db,
+    owner: AccountId,
+    mutation: DirectoryMutation,
+    now: i64,
+) -> Result<crate::device_groups::Change> {
+    use crate::device_groups::{Change, Membership};
+    ensure!(active(store)?, "dynamic mode not activated");
+    let _lock = db.dynamic_scope_lock(owner)?;
+    recover_owner(store, db, owner, now)?;
+    let mut groups = db.device_groups(owner)?;
+    let ids: Vec<_> = db
+        .tenant_account_devices(owner)?
+        .into_iter()
+        .filter(|d| !d.revoked)
+        .map(|d| d.id)
+        .collect();
+    match mutation {
+        DirectoryMutation::Move(id, parent) => {
+            if !groups.groups.iter().any(|g| g.id == id) {
+                return Ok(Change::Missing);
+            }
+            if parent.is_some_and(|p| !groups.groups.iter().any(|g| g.id == p)) {
+                return Ok(Change::Missing);
+            }
+            groups
+                .groups
+                .iter_mut()
+                .find(|g| g.id == id)
+                .unwrap()
+                .parent_id = parent;
+            if Inventory::new(&groups, &ids).is_err() {
+                return Ok(Change::InvalidParent);
+            }
+        }
+        DirectoryMutation::Assign(device, group) => {
+            if !ids.contains(&device)
+                || group.is_some_and(|id| !groups.groups.iter().any(|g| g.id == id))
+            {
+                return Ok(Change::Missing);
+            }
+            groups.memberships.retain(|m| m.device_id != device);
+            if let Some(group_id) = group {
+                groups.memberships.push(Membership {
+                    device_id: device,
+                    group_id,
+                });
+            }
+        }
+        DirectoryMutation::Delete(id) => {
+            if !groups.groups.iter().any(|g| g.id == id)
+                || groups.groups.iter().any(|g| g.parent_id == Some(id))
+            {
+                return Ok(Change::Missing);
+            }
+            groups.groups.retain(|g| g.id != id);
+            groups.memberships.retain(|m| m.group_id != id);
+        }
+    }
+    let next = Inventory::new(&groups, &ids)?;
+    let transition = if let Some(space) = owner_space(store, owner)? {
+        let plan = applied_plan(store.conn, owner, space, &next)?;
+        let op = Uuid::new_v4();
+        begin(store, owner, space, op, &plan, now)?;
+        Some((space, op))
+    } else {
+        None
+    };
+    let result = match mutation {
+        DirectoryMutation::Move(id, parent) => db.move_device_group(owner, id, parent),
+        DirectoryMutation::Assign(id, group) => db
+            .assign_device_group(owner, id, group)
+            .map(|v| if v { Change::Updated } else { Change::Missing }),
+        DirectoryMutation::Delete(id) => db
+            .delete_device_group(owner, id)
+            .map(|v| if v { Change::Updated } else { Change::Missing }),
+    };
+    // Never replay. Recompute even after a domain rejection; if the database
+    // failed, recovery remains safely fenced and can be resumed under lock.
+    let changed = result?;
+    if let Some((space, op)) = transition {
+        let actual = applied_plan(store.conn, owner, space, &db.scope_draft_inventory(owner)?)?;
+        reconcile(store, owner, space, op, &actual, now)?;
+    }
+    Ok(changed)
+}
+
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn publish(
+    store: &SharedSpaces<'_>,
+    db: &crate::db::Db,
+    owner: AccountId,
+    space: Uuid,
+    target: AccountId,
+    epoch: Uuid,
+    draft: i64,
+    revision: i64,
+    now: i64,
+) -> Result<()> {
+    ensure!(active(store)?, "dynamic mode not activated");
+    let _lock = db.dynamic_scope_lock(owner)?;
+    recover_owner(store, db, owner, now)?;
+    ensure!(owner_space(store, owner)? == Some(space), "unknown scope");
+    let inventory = db.scope_draft_inventory(owner)?;
+    let op = Uuid::new_v4();
+    publish_draft(
+        store, owner, space, target, epoch, draft, revision, &inventory, op, now,
+    )?;
+    let actual = applied_plan(store.conn, owner, space, &db.scope_draft_inventory(owner)?)?;
+    reconcile(store, owner, space, op, &actual, now)
+}
+
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn effective(
+    store: &SharedSpaces<'_>,
+    db: &crate::db::Db,
+    owner: AccountId,
+    space: Uuid,
+    target: AccountId,
+) -> Result<Option<serde_json::Value>> {
+    if !active(store)? || owner_space(store, owner)? != Some(space) {
+        return Ok(None);
+    }
+    let Some(epoch) = SharedSpaces::scope_draft_epoch(store.conn, space, owner, target, false)?
+    else {
+        return Ok(None);
+    };
+    let found=store.conn.query_row("SELECT revision,draft_revision,rule_json FROM scoped_dynamic_candidate_applied WHERE space_id=?1 AND target_account_id=?2 AND target_epoch=?3",params![space.to_string(),target.db(),epoch],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).optional()?;
+    let (revision, draft_revision, rule) = if let Some((a, b, raw)) = found {
+        (a, b, serde_json::from_str::<Rule>(&raw)?)
+    } else {
+        (0, 0, Rule::default())
+    };
+    let planned = applied_plan(store.conn, owner, space, &db.scope_draft_inventory(owner)?)?;
+    let select = if target == owner {
+        planned.pool
+    } else {
+        planned
+            .members
+            .get(&target.db())
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default()
+    };
+    // Only actual existing receipt-scoped grants are marked effective.
+    let confirmed: BTreeSet<_> = if target == owner {
+        store
+            .owned_space_labels(owner)?
+            .into_iter()
+            .filter(|(_, spaces)| spaces.iter().any(|s| s.id == space))
+            .map(|(id, _)| id)
+            .collect()
+    } else {
+        store
+            .member_device_access(target, None, Some(space))?
+            .into_iter()
+            .map(|a| a.consent.device_id)
+            .collect()
+    };
+    let effective: Vec<_> = select.intersection(&confirmed).copied().collect();
+    let pending: Vec<_> = select.difference(&confirmed).copied().collect();
+    Ok(Some(
+        serde_json::json!({"target_epoch":epoch,"applied_revision":revision,"draft_revision":draft_revision,"rule":rule,"effective_device_ids":effective,"pending_device_ids":pending}),
+    ))
+}
+
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn visible_path(db: &crate::db::Db, access: &MemberDeviceAccess) -> Result<Vec<String>> {
+    let groups = db.device_groups(access.owner)?;
+    match groups
+        .memberships
+        .iter()
+        .find(|m| m.device_id == access.consent.device_id)
+    {
+        None => Ok(Vec::new()),
+        Some(row) => crate::device_groups::path(&groups.groups, row.group_id)
+            .ok_or_else(|| anyhow::anyhow!("scope ancestry unavailable")),
+    }
+}
+
+// Native confirmation remains the original validated request/receipt path;
+// reconciliation runs after successful confirmation under issuer/auth->relay.
+#[cfg(feature = "scope-fixture")]
+pub(crate) fn receipt_confirmed(
+    store: &SharedSpaces<'_>,
+    db: &crate::db::Db,
+    owner: AccountId,
+    now: i64,
+) -> Result<()> {
+    if !active(store)? {
+        return Ok(());
+    }
+    let _lock = db.dynamic_scope_lock(owner)?;
+    recover_owner(store, db, owner, now)?;
+    if let Some(space) = owner_space(store, owner)? {
+        let plan = applied_plan(store.conn, owner, space, &db.scope_draft_inventory(owner)?)?;
+        let op = Uuid::new_v4();
+        begin(store, owner, space, op, &plan, now)?;
+        reconcile(store, owner, space, op, &plan, now)?;
+    }
+    Ok(())
+}
+
 // Separate durable applied revisions: editing a draft cannot change authority.
 // This schema and publication primitive are still isolated to the reviewed
 // test candidate until mixed-version and real routing integration is complete.
@@ -264,6 +557,7 @@ fn materialize(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn exercise(
     store: &SharedSpaces<'_>,
     owner: AccountId,
@@ -629,6 +923,7 @@ pub(super) fn exercise(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CrashRecord {
     owner: String,
@@ -646,6 +941,7 @@ struct CrashRecord {
     pool: Rule,
     member_rule: Rule,
 }
+#[cfg(test)]
 impl CrashRecord {
     fn actors(&self) -> Result<(AccountId, AccountId)> {
         Ok((
@@ -658,6 +954,7 @@ impl CrashRecord {
 // The crash harness uses the real tenant AuthDb and Relay Db including their
 // private file locks, actual directory API and independent durable commits.
 // Synthetic account and native consent only; no network or running service.
+#[cfg(test)]
 pub(crate) fn crash_child(
     store: &SharedSpaces<'_>,
     relay: &crate::db::Db,
@@ -845,6 +1142,7 @@ pub(crate) fn crash_child(
     }
     park_child(path)
 }
+#[cfg(test)]
 fn park_child(path: &std::path::Path) -> Result<()> {
     // Parent kills precisely this isolated child after observing marker; no
     // graceful database close or replay of the directory mutation.
@@ -854,6 +1152,7 @@ fn park_child(path: &std::path::Path) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn crash_recover(
     store: &SharedSpaces<'_>,
     relay: &crate::db::Db,

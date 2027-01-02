@@ -24,6 +24,13 @@ pub(crate) fn enabled() -> bool {
     std::env::var("AIC_SHARED_SCOPE_RULES_PREVIEW").is_ok_and(|value| value == "1")
 }
 
+// Dynamic candidate is compiled only in explicitly isolated fixture builds.
+pub(crate) fn dynamic_fixture_enabled() -> bool {
+    cfg!(feature = "scope-fixture")
+        && std::env::var("AIC_NAMED_HTTPS_MODE").as_deref() == Ok("fixture")
+        && std::env::var("AIC_TEST_SCOPED_DYNAMIC_FIXTURE").as_deref() == Ok("1")
+}
+
 impl Rule {
     pub(crate) fn well_formed(&self) -> bool {
         [

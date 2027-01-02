@@ -12,7 +12,7 @@ use ai_commander_protocol::{
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scope-fixture"))]
 pub(crate) mod dynamic_candidate;
 
 const INVITE_SECONDS: i64 = 900;
@@ -134,6 +134,10 @@ impl<'a> SharedSpaces<'a> {
         conn.execute_batch(include_str!("storage/sql/shared_space_scope_drafts.sql"))?;
         conn.execute_batch(include_str!("storage/sql/shared_space_scope_mode.sql"))?;
         conn.execute_batch(include_str!("storage/sql/shared_space_scoped_static.sql"))?;
+        #[cfg(feature = "scope-fixture")]
+        if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+            dynamic_candidate::initialize(conn)?;
+        }
         conn.execute_schema(
             include_str!("storage/sql/shared_space_deletion_guards_sqlite.sql"),
             include_str!("storage/sql/shared_space_deletion_guards_pg.sql"),
@@ -276,7 +280,11 @@ impl<'a> SharedSpaces<'a> {
             |r| r.get::<_, bool>(0),
         )?;
         ensure!(
-            (version == 1 && !active) || (version == 2 && active),
+            (version == 1 && !active)
+                || (version == 2 && active)
+                || (version == 3
+                    && active
+                    && crate::shared_scope_drafts::dynamic_fixture_enabled()),
             "invalid scoped activation marker"
         );
         Ok(active)

@@ -13,3 +13,10 @@ CREATE TRIGGER IF NOT EXISTS scoped_mode_no_version_delete
 BEFORE DELETE ON account_credential_schema
 WHEN OLD.version=2
 BEGIN SELECT RAISE(ABORT,'scoped compatibility version cannot be removed'); END;
+
+CREATE TRIGGER IF NOT EXISTS scoped_dynamic_mode_no_downgrade
+BEFORE UPDATE OF version ON account_credential_schema WHEN OLD.version=3 AND NEW.version<>3
+BEGIN SELECT RAISE(ABORT,'dynamic compatibility version cannot downgrade'); END;
+CREATE TRIGGER IF NOT EXISTS scoped_dynamic_mode_no_delete
+BEFORE DELETE ON account_credential_schema WHEN OLD.version=3
+BEGIN SELECT RAISE(ABORT,'dynamic compatibility version cannot be removed'); END;

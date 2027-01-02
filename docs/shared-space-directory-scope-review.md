@@ -343,3 +343,36 @@ schema. The next integration must require a distinct mixed-version capability,
 route all mutation/receipt confirmation paths through the relay-session lock,
 and never expose a stale static apply route in dynamic mode. Do not enable or
 deploy this candidate yet.
+
+## Phase 3c compiled dynamic HTTPS candidate (not production activation)
+
+Mode 3 is accepted only by the explicit `scope-fixture` build in named HTTPS
+fixture mode with its dedicated flag. Normal release builds refuse the marker;
+production startup rejects the flag, and a separate PG registry capability
+fences old static-only nodes from registration and lease renewal. No activation
+or destructive cleanup API is provided. A partial restore with active instances
+but missing exact applied rule authority fails closed. Offline migration of
+active mode3 is not supported: the existing strict known-table migration refuses
+unrecognized dynamic-state tables.
+
+The actual browser scope-effective GET/POST routes use the existing owner session,
+CSRF, current target epoch and applied/draft revision CAS. Actual directory
+assign/move/leaf-delete use issuer/auth -> relay session ownership, project the
+predicted tree, commit precise revoke/barrier, execute existing mutation once,
+and reconcile the actual committed tree. Existing native consent confirmation
+triggers the same recovery under that lock; missing receipt remains pending.
+Directory creation/rename cannot change identity-based selected descendants by
+itself. Device withdrawal, member/space removal still use existing exact
+revocation gates. Static test apply routes are absent in mode3.
+
+Actual dashboard owner scope editor is only shown after the authenticated
+mode3 capability; member tree is constructed solely from authorized device path
+ancestors. MCP shared paths are added only after exact current grant recheck;
+legacy response shape and all native authority checks remain unchanged.
+
+New test workflow exercises actual synthetic HTTPS + Linux native devices,
+future descendant pending/confirmation and actual assign/move/leaf-delete, plus
+real embedded desktop/mobile Chromium/WebKit scope application/screenshots.
+The full results must be verified before readiness, and distributed mode3,
+Windows, real ChatGPT host, production activation and legacy cleanup remain
+separate acceptance items. No feature is activated in production by this PR.

@@ -253,3 +253,38 @@ def check_live_devices(issuer,legacy_cookie,email,password,check):
             finally:
                 # Do not logout existing fixture A: outer HTTP proof owns that session.
                 ca.close();cb.close();browser.close()
+
+
+def check_dynamic_scope_dashboard(issuer, owner_cookie, member_id, check):
+    """Actual embedded dashboard against the synthetic marker3 HTTPS fixture."""
+    out=pathlib.Path('shared-space-scope-actual-screenshots');out.mkdir(exist_ok=True)
+    name,value=owner_cookie.split('=',1)
+    with sync_playwright() as p:
+        for engine in requested_engines(['chromium','webkit']):
+            browser=launch(getattr(p,engine),headless=True)
+            try:
+                for width,locale in [(1440,'en-US'),(390,'zh-CN')]:
+                    context,page,errors=setup_context(browser,issuer,locale,width)
+                    try:
+                        context.add_cookies([{'name':name,'value':value,'url':issuer+'/','secure':True,'httpOnly':True,'sameSite':'Lax'}])
+                        page.goto(issuer+'/')
+                        expect(page.locator('[data-console-nav=spaces]')).to_be_visible(timeout=15000)
+                        accept(page,page.locator('[data-console-nav=spaces]'),width)
+                        editor=page.locator('[data-dynamic-scope-editor]')
+                        expect(editor).to_be_visible(timeout=15000)
+                        expect(editor.locator('[data-scope-publish]')).to_be_visible(timeout=15000)
+                        editor.locator('select').select_option(member_id)
+                        expect(editor.locator('[data-scope-publish]')).to_be_visible(timeout=15000)
+                        expect(editor.locator('.scope-editor-tree')).to_contain_text('Root')
+                        # Apply identical explicit rule through actual dashboard;
+                        # the backend CAS/receipt gates must acknowledge it.
+                        with page.expect_response(lambda r:'/scope-effective/' in r.url and r.request.method=='POST') as applied:
+                            accept(page,editor.locator('[data-scope-publish]'),width)
+                        assert applied.value.status==200
+                        expect(editor.locator('[data-scope-publish]')).to_be_visible(timeout=15000)
+                        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+                        page.screenshot(path=str(out/f'{engine}-{width}-owner.png'),full_page=True)
+                        assert not errors,errors
+                        check(f'actual {engine} {width}px dashboard publishes precise dynamic member scope',True)
+                    finally:context.close()
+            finally:browser.close()

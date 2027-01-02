@@ -44,6 +44,23 @@ DROP TRIGGER IF EXISTS scoped_static_compat ON aic_cluster.nodes;
 CREATE TRIGGER scoped_static_compat BEFORE INSERT OR UPDATE ON aic_cluster.nodes
     FOR EACH ROW EXECUTE FUNCTION aic_cluster.require_scoped_static_compat();
 
+-- Dynamic mode is a separate old-node fence. A static-capable binary must
+-- still be rejected if it cannot coordinate dynamic directory mutations.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS scoped_dynamic_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE OR REPLACE FUNCTION aic_cluster.require_scoped_dynamic_compat() RETURNS trigger LANGUAGE plpgsql AS $aic$
+BEGIN
+    IF NOT NEW.scoped_dynamic_v1 AND NEW.phase IN ('starting','ready','draining')
+       AND to_regclass('aic_auth.account_credential_schema') IS NOT NULL THEN
+        IF EXISTS(SELECT 1 FROM aic_auth.account_credential_schema WHERE id=1 AND version=3) THEN
+            RAISE EXCEPTION 'obsolete Cloud cannot register or renew after dynamic activation';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $aic$;
+DROP TRIGGER IF EXISTS scoped_dynamic_compat ON aic_cluster.nodes;
+CREATE TRIGGER scoped_dynamic_compat BEFORE INSERT OR UPDATE ON aic_cluster.nodes
+    FOR EACH ROW EXECUTE FUNCTION aic_cluster.require_scoped_dynamic_compat();
+
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;

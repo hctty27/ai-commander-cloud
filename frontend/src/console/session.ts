@@ -23,6 +23,7 @@ const defaults = () => ({
   authorizedClients: false,
   sharedSpaces: false,
   deviceGroups: false,
+  dynamicScopeOwner: null,
   monthlyUsage: false,
   deviceMemory: false,
   localizedInstallers: false
@@ -253,6 +254,10 @@ export function useSession(
         capabilities.value = {
           ...caps,
           deviceGroups: sess.authenticated === true && sess.device_groups === true,
+          dynamicScopeOwner:
+            sess.authenticated === true && typeof sess.dynamic_scope_owner_id === 'string'
+              ? sess.dynamic_scope_owner_id
+              : null,
           monthlyUsage: sess.authenticated === true && sess.monthly_usage === true,
           deviceMemory: sess.authenticated === true && sess.device_memory === true,
           localizedInstallers: sess.authenticated === true && sess.localized_installers === true

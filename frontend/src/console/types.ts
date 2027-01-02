@@ -29,6 +29,7 @@ export type Space = {
     platform: 'windows' | 'linux' | 'unknown'
     state: 'pending' | 'approved'
     epoch?: string
+    groupPath?: string[]
     connection?: 'confirmed' | 'unknown'
     sharingMode?: 'owner_managed' | 'upgrade_required' | 'unknown' | 'legacy'
   }[]

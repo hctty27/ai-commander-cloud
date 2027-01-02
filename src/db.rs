@@ -59,7 +59,7 @@ pub struct Db {
     tenant_prepared: bool,
     tenant: Option<TenantReady>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "scope-fixture"))]
 pub(crate) struct DynamicCandidateOwnerLock<'a> {
     conn: &'a Connection,
     key: i64,
@@ -70,7 +70,7 @@ impl DynamicCandidateOwnerLock<'_> {
         self.key
     }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "scope-fixture"))]
 impl Drop for DynamicCandidateOwnerLock<'_> {
     fn drop(&mut self) {
         let _ = self
@@ -84,7 +84,7 @@ impl Db {
     // Test-only candidate: lock the actual relay connection, not the auth
     // connection, so losing that session also makes the old writer incapable
     // of committing a directory mutation after a recovery takes the lock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scope-fixture"))]
     pub(crate) fn dynamic_candidate_owner_lock(
         &self,
         owner: AccountId,
@@ -106,6 +106,19 @@ impl Db {
             conn: &self.conn,
             key,
         })
+    }
+    #[cfg(feature = "scope-fixture")]
+    pub(crate) fn dynamic_scope_lock(
+        &self,
+        owner: AccountId,
+    ) -> Result<Option<DynamicCandidateOwnerLock<'_>>> {
+        self.checked_tenant()?;
+        if self.conn.is_postgres() {
+            return self.dynamic_candidate_owner_lock(owner).map(Some);
+        }
+        // The actual SQLite relay/auth DB handles already own their exclusive
+        // file locks; caller additionally holds issuer/auth -> relay mutex.
+        Ok(None)
     }
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None, false, None)

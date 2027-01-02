@@ -190,6 +190,16 @@ pub(in crate::relay) async fn extend_listing(
         if let Some(platform) = row.platform {
             v["platform"] = json!(platform.as_str());
         }
+        #[cfg(feature = "scope-fixture")]
+        if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+            let Some(actor) = caller.grant.as_ref() else {
+                continue;
+            };
+            match super::dynamic_listing_path(s, actor, &row.access) {
+                Ok(Some(path)) => v["group_path"] = json!(path),
+                _ => continue,
+            }
+        }
         owned.push(v);
     }
     rows

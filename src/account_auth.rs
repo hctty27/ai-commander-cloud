@@ -429,7 +429,11 @@ impl<'a> AccountStore<'a> {
             |r| r.get::<_, bool>(0),
         )?;
         ensure!(
-            (version == 1 && !scoped) || (version == 2 && scoped),
+            (version == 1 && !scoped)
+                || (version == 2 && scoped)
+                || (version == 3
+                    && scoped
+                    && crate::shared_scope_drafts::dynamic_fixture_enabled()),
             "unsupported account credential schema"
         );
         tx.commit()?;

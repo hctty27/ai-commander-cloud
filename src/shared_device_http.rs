@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Relay> {
     #[cfg(feature = "scope-fixture")]
     let router = if std::env::var("AIC_NAMED_HTTPS_MODE").as_deref() == Ok("fixture")
         && std::env::var("AIC_TEST_SCOPED_STATIC_FIXTURE").as_deref() == Ok("1")
+        && !crate::shared_scope_drafts::dynamic_fixture_enabled()
     {
         router
             .route(
@@ -29,6 +30,15 @@ pub(super) fn routes() -> Router<Relay> {
                 "/shared-spaces/{space}/scope-fixture-member",
                 post(fixture_static_member),
             )
+    } else {
+        router
+    };
+    #[cfg(feature = "scope-fixture")]
+    let router = if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+        router.route(
+            "/shared-spaces/{space}/scope-effective/{target}",
+            get(dynamic_effective).post(dynamic_publish),
+        )
     } else {
         router
     };
@@ -196,9 +206,18 @@ async fn member_devices(State(s): State<Relay>, h: HeaderMap, Path(space): Path<
                 };
                 let connected =
                     s.cluster.is_none() && local_member_connected(&s, store, &row, None)?;
-                let value = json!({"device_id":consent.device_id,"device_name":name,
+                let mut value = json!({"device_id":consent.device_id,"device_name":name,
                     "platform":platform.map(DevicePlatform::as_str),"state":"approved",
                     "connection":if connected {"confirmed"}else{"unknown"}});
+                #[cfg(feature = "scope-fixture")]
+                if crate::shared_spaces::dynamic_candidate::active(store)? {
+                    let i = s.inner.lock().unwrap();
+                    value["group_path"] =
+                        json!(crate::shared_spaces::dynamic_candidate::visible_path(
+                            i.tenant_db()?,
+                            &row
+                        )?);
+                }
                 devices.push((row, value));
             }
         }
@@ -528,5 +547,85 @@ async fn fixture_static_member(
         Ok(Some(false)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),
+    }
+}
+
+#[cfg(feature = "scope-fixture")]
+async fn dynamic_effective(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path((space, target)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let Ok(target) = AccountId::from_db(&target.to_string()) else {
+        return unknown();
+    };
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, false, |store, actor| {
+        let i = s
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+        ensure!(i.healthy, "relay unavailable");
+        crate::shared_spaces::dynamic_candidate::effective(
+            store,
+            i.tenant_db()?,
+            actor,
+            space,
+            target,
+        )
+    }) {
+        Ok(Some(Some(v))) => private_json(v),
+        Ok(Some(None)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+#[cfg(feature = "scope-fixture")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DynamicPublish {
+    target_epoch: Uuid,
+    draft_revision: i64,
+    applied_revision: i64,
+}
+#[cfg(feature = "scope-fixture")]
+async fn dynamic_publish(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path((space, target)): Path<(Uuid, Uuid)>,
+    Json(p): Json<DynamicPublish>,
+) -> Response {
+    let Ok(target) = AccountId::from_db(&target.to_string()) else {
+        return unknown();
+    };
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, true, |store, actor| {
+        let i = s
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+        ensure!(i.healthy, "relay unavailable");
+        crate::shared_spaces::dynamic_candidate::publish(
+            store,
+            i.tenant_db()?,
+            actor,
+            space,
+            target,
+            p.target_epoch,
+            p.draft_revision,
+            p.applied_revision,
+            chrono::Utc::now().timestamp(),
+        )
+    }) {
+        Ok(Some(())) => private_json(json!({"applied":true})),
+        Ok(None) => unauthorized(),
+        Err(_) => status(
+            StatusCode::CONFLICT,
+            "scope changed or unavailable; refresh",
+        ),
     }
 }

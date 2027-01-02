@@ -408,6 +408,40 @@ fn current(
         .is_some()
 }
 
+#[cfg(feature = "scope-fixture")]
+fn dynamic_listing_path(
+    s: &Relay,
+    actor: &TransferGrant,
+    access: &MemberDeviceAccess,
+) -> Result<Option<Vec<String>>> {
+    let issuer = s
+        .pairing_issuer
+        .as_ref()
+        .context("shared authorization unavailable")?;
+    Ok(issuer
+        .with_shared_runtime_grant(actor, |store| {
+            if !crate::shared_spaces::dynamic_candidate::active(store)?
+                || !store
+                    .member_device_access(
+                        actor.account,
+                        Some(access.consent.device_id),
+                        Some(access.space.id),
+                    )?
+                    .iter()
+                    .any(|row| row == access)
+            {
+                return Ok(None);
+            }
+            let i = s.inner.lock().unwrap();
+            ensure!(i.healthy, "relay unavailable");
+            Ok(Some(crate::shared_spaces::dynamic_candidate::visible_path(
+                i.tenant_db()?,
+                access,
+            )?))
+        })?
+        .flatten())
+}
+
 pub(super) fn extend_listing(s: &Relay, access: &Access, mut rows: Value, args: &Value) -> Value {
     if !relay_enabled(s) {
         return rows;
@@ -480,7 +514,15 @@ pub(super) fn extend_listing(s: &Relay, access: &Access, mut rows: Value, args: 
         if let Some(platform) = row.platform {
             value["platform"] = json!(platform.as_str());
         }
-        // Never copy private owner group, pairing, client or connection audit fields.
+        // Dynamic scopes expose only this exact authorized device's ancestor
+        // names, not directory IDs, siblings, pairing or private metadata.
+        #[cfg(feature = "scope-fixture")]
+        if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+            match dynamic_listing_path(s, actor, &row.access) {
+                Ok(Some(path)) => value["group_path"] = json!(path),
+                _ => continue,
+            }
+        }
         owned.push(value);
     }
     rows
@@ -1095,6 +1137,17 @@ pub(super) async fn synchronize(
                         chrono::Utc::now().timestamp(),
                     )? {
                         receipts.insert(consent.share_epoch, consent.clone());
+                        #[cfg(feature = "scope-fixture")]
+                        if crate::shared_scope_drafts::dynamic_fixture_enabled() {
+                            // Existing receipt activation is already committed.
+                            // Failure leaves the new scope pending, not granted.
+                            let _ = crate::shared_spaces::dynamic_candidate::receipt_confirmed(
+                                &store,
+                                i.tenant_db()?,
+                                owner,
+                                chrono::Utc::now().timestamp(),
+                            );
+                        }
                     } else {
                         receipts.remove(&probe.request.share_epoch);
                     }

@@ -122,6 +122,15 @@ jobs:
           cargo build --locked --bin server --features scope-fixture
           CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-scoped-native/Cargo.toml --bin agent
           AIC_TEST_SCOPED_NATIVE_ONLY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" python3 -u tests/tenant_account_http.py
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps chromium webkit
+          AIC_TEST_SCOPED_DYNAMIC_ONLY=1 AIC_DYNAMIC_SCOPE_BROWSER=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" python3 -u tests/tenant_account_http.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actual-dynamic-scope-dashboard
+          path: shared-space-scope-actual-screenshots/
+          if-no-files-found: ignore
   browser:
     runs-on: ubuntu-latest
     strategy:

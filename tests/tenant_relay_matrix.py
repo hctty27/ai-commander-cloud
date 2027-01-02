@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid,t
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None,membership_grant=None):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None,prior_audit_devices=None,share_email=None,other_member_token=None,same_member_family_token=None,http_connection=None,renew_access=None,membership_grant=None,scope_owner_id=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -134,6 +134,59 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1':
+                assert shared_fixture and share_email and scope_owner_id
+                c,cr,sc,cp,rc=create('C-dynamic-sibling',Aheaders,Bheaders,A2)
+                st,space,_=req('/account/shared-spaces',obj={'name':'Dynamic native fixture'},headers=Aheaders);assert st==200
+                sid=space['id'];path='/account/shared-spaces/'+sid;scope='/shared-spaces/'+sid
+                st,invite,_=req(path+'/invite',obj={'email':share_email},headers=Aheaders);assert st==200
+                assert req('/account/shared-spaces/accept',obj={'token':invite['token']},headers=Bheaders)[0]==200
+                member_id=req(path+'/members',headers=Aheaders)[1]['members'][0]['account_id']
+                def wait(test,seconds=35):
+                    deadline=time.monotonic()+seconds
+                    while time.monotonic()<deadline:
+                        if test():return
+                        time.sleep(.1)
+                    raise AssertionError('dynamic native condition not reached')
+                def post(path,obj,headers=Aheaders):
+                    return req(path,obj=obj,headers=headers)
+                st,root,_=post('/device-groups/create',{'name':'Root'});assert st==200;root=root['id']
+                st,outside,_=post('/device-groups/create',{'name':'Outside'});assert st==200;outside=outside['id']
+                st,leaf,_=post('/device-groups/create',{'name':'Leaf','parent_id':root});assert st==200;leaf=leaf['id']
+                assert post('/device-groups/assign',{'device_id':a,'group_id':leaf})[0]==200
+                assert post('/device-groups/assign',{'device_id':c,'group_id':outside})[0]==200
+                from shared_owner_managed import await_owner_managed_receipt
+                st,request,_=post(scope+'/device-requests',{'device_id':a});assert st==200
+                await_owner_managed_receipt(ar/'installed',sid,request['share_epoch'],wait)
+                rule={'snapshot_device_ids':[],'dynamic_directory_ids':[root],'excluded_device_ids':[]}
+                def apply(target,rule):
+                    draft=scope+'/scope-drafts/'+target;effect=scope+'/scope-effective/'+target
+                    st,d,_=req(draft,headers=Aheaders);assert st==200;d=d['draft']
+                    st,e,_=req(effect,headers=Aheaders);assert st==200
+                    assert post(draft,{'target_epoch':d['target_epoch'],'revision':d['revision'],'rule':rule})[0]==200
+                    payload={'target_epoch':d['target_epoch'],'draft_revision':d['revision']+1,'applied_revision':e['applied_revision']}
+                    assert post(effect,payload)[0]==200
+                    assert post(effect,payload)[0]==409
+                    return req(effect,headers=Aheaders)[1]
+                check('dynamic fixture never exposes static apply route',post(scope+'/scope-fixture-pool',{'device_ids':[a]})[0]==404)
+                apply(scope_owner_id,rule);check('owner dynamic pool alone never grants member',a not in listing(Btoken))
+                apply(member_id,rule);wait(lambda:a in listing(Btoken))
+                check('actual dynamic member scope projects confirmed native device',a in listing(Btoken) and c not in listing(Btoken) and b in listing(Btoken) and listing(Btoken)[a]['group_path']==['Root','Leaf'])
+                assert post('/device-groups/assign',{'device_id':c,'group_id':root})[0]==200
+                effective=req(scope+'/scope-effective/'+member_id,headers=Aheaders)[1]
+                check('future descendant pending until exact native local receipt',c in effective['pending_device_ids'] and c not in listing(Btoken))
+                st,request,_=post(scope+'/device-requests',{'device_id':c});assert st==200
+                await_owner_managed_receipt(cr/'installed',sid,request['share_epoch'],wait);wait(lambda:c in listing(Btoken))
+                check('existing native receipt confirmation reconciles explicit dynamic rule',c in listing(Btoken) and a in listing(Btoken))
+                if os.environ.get('AIC_DYNAMIC_SCOPE_BROWSER')=='1':
+                    from tenant_account_browser import check_dynamic_scope_dashboard
+                    check_dynamic_scope_dashboard(issuer,A,member_id,check)
+                assert post('/device-groups/move',{'group_id':leaf,'parent_id':outside})[0]==200
+                check('actual group move revokes losing device while sibling persists',a not in listing(Btoken) and c in listing(Btoken) and b in listing(Btoken))
+                assert post('/device-groups/move',{'group_id':leaf,'parent_id':root})[0]==200;wait(lambda:a in listing(Btoken))
+                assert post('/device-groups/delete',{'group_id':leaf})[0]==200
+                check('actual leaf deletion revokes exact descendant not personal/sibling',a not in listing(Btoken) and c in listing(Btoken) and a in listing(A2))
+                return
             if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1':
                 assert shared_fixture and share_email
                 c,cr,sc,cp,rc=create('C-scoped-sibling',Aheaders,Bheaders,A2)

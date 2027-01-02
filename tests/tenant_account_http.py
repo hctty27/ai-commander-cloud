@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # Exercise the actual binary's production startup, not a mode mock.
         # Rejection must occur before TLS/DB/OIDC config or network activity.
         clean={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}
-        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SCOPED_STATIC_FIXTURE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
+        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SCOPED_STATIC_FIXTURE','AIC_TEST_SCOPED_DYNAMIC_FIXTURE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
                'AIC_TEST_FORWARD_FAULT_DIR','AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
                'AIC_TEST_CLUSTER_SHARED_ONLY')
         for flag in flags:
@@ -917,6 +917,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             old_binary=pathlib.Path(os.environ['AIC_TEST_SCOPED_OLD_CLOUD_BIN']).resolve()
             assert old_binary.is_file() and old_binary!=(BIN/'server').resolve()
             stop(proc);proc=None
+            # Actual normal build must reject dynamic marker3 even if an
+            # isolated fixture flag is accidentally set; no public route can
+            # activate it. Use separate disposable copies, not the legacy test DB.
+            dynamic_auth=td/'dynamic-boot-auth.sqlite';dynamic_relay=td/'dynamic-boot-relay.sqlite'
+            for src,dst in [(authdb,dynamic_auth),(relaydb,dynamic_relay)]:
+                with sqlite3.connect(src) as source, sqlite3.connect(dst) as target:source.backup(target)
+                dst.chmod(0o600)
+            with sqlite3.connect(dynamic_auth) as fixture:
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=3 WHERE id=1 AND version=1")
+            refused=subprocess.run([str(BIN/'server'),addr,str(dynamic_relay)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|tenant|{'AIC_AUTH_DB':str(dynamic_auth),'AIC_TEST_SCOPED_DYNAMIC_FIXTURE':'1'},capture_output=True,text=True,timeout=15)
+            check('normal release build refuses dynamic marker3 before listener',refused.returncode!=0 and 'unsupported account credential schema' in refused.stderr)
             with sqlite3.connect(authdb) as fixture:
                 assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
                 assert fixture.execute("SELECT version FROM account_credential_schema WHERE id=1").fetchone()[0]==1
@@ -943,18 +955,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         existing_b,_=exchange(B,shared)
-        if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1':
+        if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1' or os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1':
+            dynamic=os.environ.get('AIC_TEST_SCOPED_DYNAMIC_ONLY')=='1'
             import sqlite3
             assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1'
             stop(proc);proc=None
             with sqlite3.connect(authdb) as fixture:
                 assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
                 fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
-                fixture.execute("UPDATE account_credential_schema SET version=2 WHERE id=1 AND version=1")
-            proc=launch({**tenant,'AIC_TEST_SCOPED_STATIC_FIXTURE':'1','AIC_SHARED_SCOPE_RULES_PREVIEW':'1'})
+                fixture.execute("UPDATE account_credential_schema SET version=? WHERE id=1 AND version=1",(3 if dynamic else 2,))
+            proc=launch({**tenant,('AIC_TEST_SCOPED_DYNAMIC_FIXTURE' if dynamic else 'AIC_TEST_SCOPED_STATIC_FIXTURE'):'1','AIC_SHARED_SCOPE_RULES_PREVIEW':'1','AIC_DEVICE_TREE_ENABLED':'1'})
             from tenant_relay_matrix import execute
             A_native,_=exchange(A,shared);B_native,_=exchange(B,shared)
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A_native,B_native,shared,check,share_email=email)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A_native,B_native,shared,check,share_email=email,scope_owner_id=introspect(A_native)['account_id'])
             stop(proc);proc=None
             raise SystemExit(0)
         from operator_console_matrix import execute as operator_execute

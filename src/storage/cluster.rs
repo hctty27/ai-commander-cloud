@@ -110,9 +110,9 @@ impl Registry {
             "live cluster uses incompatible protocol epoch; drain or stop it before joining");
         let node = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1,owner_managed_sharing_v1,retained_result_handoff_v1,web_update_v1,scoped_static_v1)
-             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE,TRUE,TRUE,TRUE,TRUE)",
-            &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH],
+            "INSERT INTO aic_cluster.nodes(id,phase,expires_at,protocol_epoch,shared_space_delete_v1,owner_managed_sharing_v1,retained_result_handoff_v1,web_update_v1,scoped_static_v1,scoped_dynamic_v1)
+             VALUES($1,'starting',clock_timestamp()+($2::bigint * INTERVAL '1 second'),$3,TRUE,TRUE,TRUE,TRUE,TRUE,$4)",
+            &[&node.to_string(), &LEASE_SECONDS, &CLUSTER_PROTOCOL_EPOCH, &crate::shared_scope_drafts::dynamic_fixture_enabled()],
         )
         .map_err(|e| redact_error(e.into()))?;
         tx.commit().map_err(|e| redact_error(e.into()))?;
