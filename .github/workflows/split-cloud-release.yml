@@ -148,6 +148,19 @@ jobs:
           cp "$RUNNER_TEMP/original.sig" "$RUNNER_TEMP/dist/split-cloud-release.sig"
           cp "$RUNNER_TEMP/original.sums" "$RUNNER_TEMP/dist/SHA256SUMS"
           python3 "$script" verify "${args[@]}"
+          # Exercise future-counterpart verification without a real production
+          # key, release, tag or remote registry. This synthetic published
+          # envelope is deliberately not included in uploaded artifacts.
+          version="$(python3 "$script" check --role "$ROLE")"
+          ! python3 "$script" verify-external --role "$ROLE" --tag "$ROLE-$version" --dist "$RUNNER_TEMP/dist" --public-key "$public" --output "$RUNNER_TEMP/must-not-exist"
+          test ! -e "$RUNNER_TEMP/must-not-exist"
+          mkdir "$RUNNER_TEMP/synthetic-counterpart"
+          cp "$RUNNER_TEMP/dist/"*.tar.gz "$RUNNER_TEMP/synthetic-counterpart/"
+          synthetic_image="ghcr.io/disposable-fixture/ai-commander-$ROLE@${image##*@}"
+          python3 "$script" assemble --role "$ROLE" --dist "$RUNNER_TEMP/synthetic-counterpart" --run "$GITHUB_RUN_ID" --public-key "$public" --key "$key" --image "$synthetic_image" --published
+          python3 "$script" verify-external --role "$ROLE" --tag "$ROLE-$version" --dist "$RUNNER_TEMP/synthetic-counterpart" --public-key "$public" --output "$RUNNER_TEMP/verified-counterpart"
+          tar -xOf "$RUNNER_TEMP/dist/"*.tar.gz "cloud-$ROLE" > "$RUNNER_TEMP/expected-counterpart"
+          cmp "$RUNNER_TEMP/verified-counterpart" "$RUNNER_TEMP/expected-counterpart"
       - uses: actions/upload-artifact@v4
         with:
           name: verified-rehearsal-${{ matrix.role }}
