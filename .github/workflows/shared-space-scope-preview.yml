@@ -217,7 +217,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B tests/file_transfer_runtime.py target/debug/agent.exe --generate-tls --tls-dir "$RUNNER_TEMP/transfer-tls"
-          python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --output "$RUNNER_TEMP/windows-sharing-prior"
+          GITHUB_REPOSITORY=hctty27/ai-commander python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --output "$RUNNER_TEMP/windows-sharing-prior"
       - name: Actual Windows standard-account native receipt and exact revocation proof
         shell: powershell
         run: |
