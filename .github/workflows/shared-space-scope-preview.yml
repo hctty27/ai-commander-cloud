@@ -4,11 +4,23 @@ on:
     paths:
       - 'docs/shared-space-scope-preview.html'
       - 'tests/shared_space_scope_preview.py'
+      - 'frontend/src/shared-space-scope-model.ts'
+      - 'frontend/tests/shared-space-scope-model.test.mjs'
       - '.github/workflows/shared-space-scope-preview.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --experimental-strip-types --test frontend/tests/shared-space-scope-model.test.mjs
   browser:
     runs-on: ubuntu-latest
     strategy:
