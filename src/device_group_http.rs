@@ -253,7 +253,10 @@ mod tests {
             memberships: vec![],
             tree_enabled: false,
         };
-        assert_eq!(group_list_json(empty), json!({"groups":[],"memberships":[]}));
+        assert_eq!(
+            group_list_json(empty),
+            json!({"groups":[],"memberships":[]})
+        );
         assert_eq!(
             group_list_json(fixture(false, false)),
             json!({"groups":[{"id":root,"name":"Root"},{"id":child,"name":"Child"}],"memberships":[{"device_id":device,"group_id":child}]})
