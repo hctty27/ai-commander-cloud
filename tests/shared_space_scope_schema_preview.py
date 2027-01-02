@@ -106,8 +106,8 @@ class ScopePreview(unittest.TestCase):
             self.db.execute("INSERT INTO scope_preview_owned_slot VALUES('owner','space2')")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO scope_preview_owned_slot VALUES('other','space2')")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.instance("bad","d1",owner="foreign")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY"):
+            self.instance("bad","distinct-device",owner="foreign")
         with self.assertRaises(sqlite3.IntegrityError):
             self.instance("bad2","d1",member="owner")
 
