@@ -92,3 +92,45 @@ This is a review draft; no runtime permission, Agent, production state, release 
 | pinned Agent c8a7a4e protocol and native local sharing | Real Linux/Windows verify old tuple revoked, new instance allowed only with exact current receipt, unaffected tuple remains valid, transfer and family handles reject stale epoch |
 
 Current SQL proof checks only referential/intersection semantics in synthetic SQLite; it does not establish atomic cross-store, PostgreSQL concurrency, runtime/Agent or mixed-node compatibility. Those remain hard gates.
+
+## Inert API candidate (phase 1)
+
+The additive `shared_space_scope_drafts` metadata table is now proposed as
+normal Cloud schema, with SQLite-to-PostgreSQL copy mapping and old source
+compatibility. Its rows are **never read by existing authorization**. The
+separate SQL review projection above remains review-only and is not loaded.
+
+`AIC_SHARED_SCOPE_RULES_PREVIEW=1` explicitly enables owner-only
+`GET/POST /shared-spaces/{space}/scope-drafts/{target-account}`. It is absent
+by default. The owner account ID represents pool draft, a live member ID
+represents that member's draft. Authenticated browser session and existing
+CSRF/Origin checks are unchanged. A target must be the verified owner or
+an exact currently joined member; foreign/missing/deleted spaces return the
+same not-found response. Server resolves references from the owner's own
+durable device/group registry, never supplied device ownership or group
+labels. Input IDs must be well formed, bounded and unique. Dynamic directory
+rules and fixed device IDs are inert; exclusions win, member planned IDs
+are intersected with pool planned IDs. The result is explicitly
+`effective:false` and does not list or imply actual consent.
+
+GET returns current `target_epoch`, `revision`, draft rule and computed
+`planned_device_ids`. POST requires that exact observed target epoch and
+revision; stale rejoin or concurrent draft edits conflict instead of
+overwriting. PostgreSQL mutations use existing membership→space lock order;
+read projection locks rows within the existing browser read transaction.
+The draft is not a snapshot across two SQLite files and must not be used
+for actual authority, including after an owner changes directories.
+
+There is no production console toggle or apply action in phase 1. The
+standalone preview remains synthetic. A later reviewed owner draft editor
+must clearly label all draft state as not effective and must not suggest
+that saving a draft withdraws an existing device grant. The original device
+sharing/member removal entries and permissions remain unchanged.
+
+Tests cover exact owner/member epoch, stale revision/epoch, foreign target,
+CSRF, wrong inventory ID, default-off route, member removal and rejoin, and
+unchanged actual share grants before/after draft edits. Existing populated
+SQLite→PostgreSQL migration fixture now checks preserved draft ID/revision
+and rules alongside unchanged paired device data. No native/Cloud runtime
+authority, existing grant creation, withdrawal or file-transfer path has
+been rewired.

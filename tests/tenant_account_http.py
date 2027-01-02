@@ -1009,6 +1009,41 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
               and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':currentA['csrf']})[0]==401
               and req(space_path+'/'+space+'/members',headers={'Cookie':B,'X-AIC-CSRF':bcsrf})[0]==404)
 
+        # Isolated owner-authored draft metadata. No native device is
+        # connected here; opt in only for this disposable browser fixture.
+        draft_path='/shared-spaces/'+space+'/scope-drafts/'+member_id
+        check('scope draft API is absent by default', req(draft_path,headers={'Cookie':A})[0]==404)
+        stop(proc);proc=launch({**tenant,'AIC_SHARED_SCOPE_RULES_PREVIEW':'1'})
+        empty_rule={'snapshot_device_ids':[],'dynamic_directory_ids':[],'excluded_device_ids':[]}
+        draft_response=req(draft_path,headers={'Cookie':A})
+        assert draft_response[0]==200
+        draft_epoch=draft_response[1]['draft']['target_epoch']
+        empty_draft={'target_epoch':draft_epoch,'revision':0,'rule':empty_rule}
+        check('draft reads strictly owner-only, never actual permission',
+              req(draft_path,headers={'Cookie':A})[:2]==(200,{'draft':empty_draft,'planned_device_ids':[],'effective':False})
+              and req(draft_path,headers={'Cookie':B})[0]==404
+              and req(draft_path)[0]==401)
+        check('scope draft same-Origin and CSRF guards unchanged',
+              account(draft_path,empty_draft,cs=A,csrf='wrong')[0]==401
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'],origin='https://foreign.invalid')[0]==401
+              and account(draft_path,empty_draft,cs=B,csrf=bcsrf)[0]==404)
+        wrong_rule={**empty_rule,'snapshot_device_ids':['00000000-0000-0000-0000-000000000001']}
+        check('unknown device UUID and stale revision refused for draft',
+              account(draft_path,{'target_epoch':draft_epoch,'revision':0,'rule':wrong_rule},cs=A,csrf=currentA['csrf'])[0]==400
+              and account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':empty_rule},cs=A,csrf=currentA['csrf'])[0]==409)
+        check('valid draft writes use optimistic revision and remain inactive',
+              account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[:2]==(200,{'saved':True,'revision':1,'effective':False})
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[0]==409)
+        st,own_group,_=account('/device-groups/create',{'name':'Scope draft only'},cs=A,csrf=currentA['csrf']);assert st==200
+        st,foreign_group,_=account('/device-groups/create',{'name':'Scope draft only'},cs=B,csrf=bcsrf);assert st==200
+        own_rule={**empty_rule,'dynamic_directory_ids':[own_group['id']]}
+        foreign_rule={**empty_rule,'dynamic_directory_ids':[foreign_group['id']]}
+        check('scope draft accepts owner directory and rejects same-named foreign directory',
+              account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':foreign_rule},cs=A,csrf=currentA['csrf'])[0]==400
+              and account(draft_path,{'target_epoch':draft_epoch,'revision':1,'rule':own_rule},cs=A,csrf=currentA['csrf'])[:2]==(200,{'saved':True,'revision':2,'effective':False}))
+        assert account('/device-groups/delete',{'group_id':own_group['id']},cs=A,csrf=currentA['csrf'])[0]==200
+        assert account('/device-groups/delete',{'group_id':foreign_group['id']},cs=B,csrf=bcsrf)[0]==200
+        check('deleted directory draft remains inert and plans no devices',req(draft_path,headers={'Cookie':A})[1]['planned_device_ids']==[])
         device_requests='/shared-spaces/'+space+'/device-requests'
         sharing_enabled=os.environ.get('AIC_TEST_SHARED_SPACE')=='1'
         check('owner sees empty pending requests and new sharing capability metadata',req(device_requests,headers={'Cookie':A})[:2]==(200,{'requests':[],'device_sharing_available':sharing_enabled,'agent_sharing_modes':{},'owner_managed_sharing_available':sharing_enabled}))
@@ -1023,9 +1058,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
         pending=b['token']
         check('owner removes member and revokes outstanding invitation',account(space_path+'/'+space+'/remove',{'account_id':member_id},cs=A,csrf=currentA['csrf'])[0]==200 and req(space_path,headers={'Cookie':B})[1]['spaces']==[] and account(space_path+'/accept',{'token':pending},cs=B,csrf=bcsrf)[0]==404)
+        check('removed member draft hidden',req(draft_path,headers={'Cookie':A})[0]==404)
         check('owner cannot leave his own space',account(space_path+'/'+space+'/leave',{},cs=A,csrf=currentA['csrf'])[0]==404)
         st,b,_=account(space_path+'/'+space+'/invite',{'email':email},cs=A,csrf=currentA['csrf']);assert st==200
-        check('new invitation creates new membership and member may leave',account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200 and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+        accepted=account(space_path+'/accept',{'token':b['token']},cs=B,csrf=bcsrf)[0]==200
+        fresh=req(draft_path,headers={'Cookie':A})
+        check('fresh membership does not recover old scope drafts or accept old target epoch',
+              accepted and fresh[0]==200 and fresh[1]['draft']['revision']==0
+              and fresh[1]['draft']['target_epoch']!=draft_epoch
+              and account(draft_path,empty_draft,cs=A,csrf=currentA['csrf'])[0]==409)
+        check('new invitation creates new membership and member may leave',accepted and account(space_path+'/'+space+'/leave',{},cs=B,csrf=bcsrf)[0]==200)
+        stop(proc);proc=launch(tenant)
+        check('scope draft disabled again without changing existing membership state',req(draft_path,headers={'Cookie':A})[0]==404)
 
         # Same signed email on two distinct accounts is never an account merge
         # or an unambiguous invitation target. Old Google-only session obtains

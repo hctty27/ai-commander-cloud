@@ -16,6 +16,10 @@ pub(super) fn routes() -> Router<Relay> {
             post(cancel),
         )
         .route("/shared-spaces/{space}/devices", get(member_devices))
+        .route(
+            "/shared-spaces/{space}/scope-drafts/{target}",
+            get(scope_draft).post(save_scope_draft),
+        )
 }
 
 fn unavailable() -> Response {
@@ -313,6 +317,130 @@ async fn cancel(
     }) {
         Ok(Some(true)) => private_json(json!({"cancelled":true})),
         Ok(Some(false)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+
+// Owner-authored draft rules only. The preview flag NEVER changes actual
+// shared consent, member_device_access, invocation, file or runtime gates.
+async fn scope_draft(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path((space, target)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if !crate::shared_scope_drafts::enabled() {
+        return unknown();
+    }
+    let Ok(target) = AccountId::from_db(&target.to_string()) else {
+        return unknown();
+    };
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, false, |store, actor| {
+        let Some(draft) = store.scope_draft(space, actor, target)? else {
+            return Ok(None);
+        };
+        let Some(pool) = store.scope_draft(space, actor, actor)? else {
+            return Ok(None);
+        };
+        let inventory = {
+            let i = s
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+            ensure!(i.healthy, "relay unavailable");
+            i.tenant_db()?.scope_draft_inventory(actor)?
+        };
+        let planned = inventory.project(&draft.rule, (target != actor).then_some(&pool.rule));
+        Ok(Some(
+            json!({"draft":draft,"planned_device_ids":planned,"effective":false}),
+        ))
+    }) {
+        Ok(Some(Some(value))) => private_json(value),
+        Ok(Some(None)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveScopeDraft {
+    target_epoch: Uuid,
+    revision: i64,
+    rule: crate::shared_scope_drafts::Rule,
+}
+#[derive(Clone, Copy)]
+enum DraftWrite {
+    Invalid,
+    Conflict,
+    Saved,
+}
+async fn save_scope_draft(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path((space, target)): Path<(Uuid, Uuid)>,
+    Json(p): Json<SaveScopeDraft>,
+) -> Response {
+    if !crate::shared_scope_drafts::enabled() {
+        return unknown();
+    }
+    let Ok(target) = AccountId::from_db(&target.to_string()) else {
+        return unknown();
+    };
+    if p.target_epoch.is_nil() || p.revision < 0 || p.revision == i64::MAX || !p.rule.well_formed()
+    {
+        return status(StatusCode::BAD_REQUEST, "invalid draft rule");
+    }
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, true, |store, actor| {
+        if store.scope_draft(space, actor, target)?.is_none() {
+            return Ok(None);
+        }
+        let inventory = {
+            let i = s
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("relay unavailable"))?;
+            ensure!(i.healthy, "relay unavailable");
+            i.tenant_db()?.scope_draft_inventory(actor)?
+        };
+        if !inventory.valid(&p.rule) {
+            return Ok(Some(DraftWrite::Invalid));
+        }
+        // Inventory may change after this read. This is deliberately a
+        // dormant draft; reads recompute selection, and no runtime uses it.
+        Ok(store
+            .save_scope_draft(
+                space,
+                actor,
+                target,
+                p.target_epoch,
+                p.revision,
+                &p.rule,
+                chrono::Utc::now().timestamp(),
+            )?
+            .map(|changed| {
+                if changed {
+                    DraftWrite::Saved
+                } else {
+                    DraftWrite::Conflict
+                }
+            }))
+    }) {
+        Ok(Some(Some(DraftWrite::Saved))) => {
+            private_json(json!({"saved":true,"revision":p.revision+1,"effective":false}))
+        }
+        Ok(Some(Some(DraftWrite::Invalid))) => {
+            status(StatusCode::BAD_REQUEST, "invalid draft rule")
+        }
+        Ok(Some(Some(DraftWrite::Conflict))) => {
+            status(StatusCode::CONFLICT, "draft changed; refresh")
+        }
+        Ok(Some(None)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),
     }

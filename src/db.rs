@@ -1126,6 +1126,22 @@ impl Db {
         Ok(result)
     }
 
+    // Advisory owner scope inventory IDs only; never reads credentials.
+    pub(crate) fn scope_draft_inventory(
+        &self,
+        account: AccountId,
+    ) -> Result<crate::shared_scope_drafts::Inventory> {
+        self.checked_tenant()?;
+        let ids = self
+            .conn
+            .prepare("SELECT id FROM devices WHERE account_id=?1 AND revoked=0 ORDER BY id")?
+            .query_map([account.db()], |r| {
+                Ok(Uuid::parse_str(&r.get::<_, String>(0)?)?)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        crate::shared_scope_drafts::Inventory::new(&self.device_groups(account)?, &ids)
+    }
+
     pub(crate) fn device_groups(&self, account: AccountId) -> Result<crate::device_groups::Groups> {
         use crate::device_groups::{Group, Groups, Membership};
         self.checked_tenant()?;

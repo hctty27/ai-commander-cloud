@@ -898,6 +898,23 @@ mod postgres_tests {
             crate::device_groups::Change::InvalidParent
         );
         assert!(relay.assign_device_group(owner, id, Some(child))?);
+        let (draft_space, draft_epoch) = auth.with_shared_spaces(|store| {
+            let space = store.create(owner, "Migration scope draft", 1000)?;
+            let epoch = store
+                .scope_draft(space, owner, owner)?
+                .unwrap()
+                .target_epoch;
+            let rule = crate::shared_scope_drafts::Rule {
+                snapshot_device_ids: vec![id],
+                dynamic_directory_ids: vec![group],
+                ..Default::default()
+            };
+            assert_eq!(
+                store.save_scope_draft(space, owner, owner, epoch, 0, &rule, 1000)?,
+                Some(true)
+            );
+            Ok((space, epoch))
+        })?;
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"
@@ -936,6 +953,17 @@ mod postgres_tests {
         );
         assert_eq!(grouped.memberships[0].device_id, id);
         assert_eq!(grouped.memberships[0].group_id, child);
+        auth.with_shared_spaces(|store| {
+            let draft = store.scope_draft(draft_space, owner, owner)?.unwrap();
+            assert_eq!(draft.target_epoch, draft_epoch);
+            assert_eq!(draft.revision, 1);
+            assert_eq!(draft.rule.snapshot_device_ids, vec![id]);
+            assert_eq!(draft.rule.dynamic_directory_ids, vec![group]);
+            let inventory = relay.scope_draft_inventory(owner)?;
+            assert!(inventory.valid(&draft.rule));
+            assert_eq!(inventory.project(&draft.rule, None), vec![id]);
+            Ok(())
+        })?;
         assert_eq!(saved.platform, Some(DevicePlatform::Windows));
         let binding = saved.binding.as_ref().context("binding lost")?;
         assert_eq!(binding.grant_id(), grant);

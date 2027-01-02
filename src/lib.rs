@@ -24,6 +24,7 @@ mod operator_admin_store;
 pub mod relay;
 #[path = "file_transfer_resources.rs"]
 mod resources;
+mod shared_scope_drafts;
 mod shared_space_http;
 #[allow(dead_code)]
 mod shared_spaces;

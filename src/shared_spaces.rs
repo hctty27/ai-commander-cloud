@@ -128,6 +128,7 @@ fn token_hash(raw: &str) -> String {
 impl<'a> SharedSpaces<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch(include_str!("storage/sql/shared_spaces.sql"))?;
+        conn.execute_batch(include_str!("storage/sql/shared_space_scope_drafts.sql"))?;
         conn.execute_schema(
             include_str!("storage/sql/shared_space_deletion_guards_sqlite.sql"),
             include_str!("storage/sql/shared_space_deletion_guards_pg.sql"),
@@ -143,6 +144,117 @@ impl<'a> SharedSpaces<'a> {
             conn,
             native_route: None,
         }
+    }
+
+    // Exact owner + target membership identity; draft metadata only.
+    fn scope_draft_epoch(
+        conn: &Connection,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+        lock: bool,
+    ) -> Result<Option<String>> {
+        // Verify owner before even looking up a target membership.
+        if !Self::owner(conn, space, actor)? {
+            return Ok(None);
+        }
+        // Match existing membership -> space lock order for mutations.
+        let member = if target != actor {
+            let sql = if conn.is_shared_cluster() {
+                if lock {
+                    "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2 FOR UPDATE"
+                } else {
+                    "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2 FOR SHARE"
+                }
+            } else {
+                "SELECT epoch FROM shared_space_members WHERE space_id=?1 AND account_id=?2"
+            };
+            let row = conn
+                .query_row(sql, params![space.to_string(), target.db()], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            let Some(epoch) = row else { return Ok(None) };
+            Some(epoch)
+        } else {
+            None
+        };
+        let sql = if conn.is_shared_cluster() {
+            if lock {
+                "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id) FOR UPDATE"
+            } else {
+                "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id) FOR SHARE"
+            }
+        } else {
+            "SELECT epoch FROM shared_spaces s WHERE id=?1 AND owner_account_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_space_deletions d WHERE d.space_id=s.id)"
+        };
+        let owned = conn
+            .query_row(sql, params![space.to_string(), actor.db()], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(owned.map(|epoch| member.unwrap_or(epoch)))
+    }
+
+    pub(crate) fn scope_draft(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+    ) -> Result<Option<crate::shared_scope_drafts::Draft>> {
+        use crate::shared_scope_drafts::{Draft, Rule};
+        let Some(epoch) = Self::scope_draft_epoch(self.conn, space, actor, target, false)? else {
+            return Ok(None);
+        };
+        let found=self.conn.query_row("SELECT revision,rule_json FROM shared_space_scope_drafts WHERE space_id=?1 AND target_account_id=?2 AND target_epoch=?3",params![space.to_string(),target.db(),&epoch],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let target_epoch = Uuid::parse_str(&epoch)?;
+        match found {
+            None => Ok(Some(Draft {
+                target_epoch,
+                revision: 0,
+                rule: Rule::default(),
+            })),
+            Some((revision, raw)) => {
+                let rule: Rule = serde_json::from_str(&raw)?;
+                ensure!(revision > 0 && rule.well_formed(), "invalid scope draft");
+                Ok(Some(Draft {
+                    target_epoch,
+                    revision,
+                    rule,
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn save_scope_draft(
+        &self,
+        space: Uuid,
+        actor: AccountId,
+        target: AccountId,
+        expected_epoch: Uuid,
+        expected: i64,
+        rule: &crate::shared_scope_drafts::Rule,
+        now: i64,
+    ) -> Result<Option<bool>> {
+        ensure!(
+            expected >= 0 && expected < i64::MAX && rule.well_formed(),
+            "invalid scope draft"
+        );
+        let tx = self.conn.unchecked_immediate_transaction()?;
+        let Some(epoch) = Self::scope_draft_epoch(&tx, space, actor, target, true)? else {
+            return Ok(None);
+        };
+        if epoch != expected_epoch.to_string() {
+            return Ok(Some(false));
+        }
+        let raw = serde_json::to_string(rule)?;
+        let changed = if expected == 0 {
+            tx.execute("INSERT INTO shared_space_scope_drafts(space_id,target_account_id,target_epoch,revision,rule_json,updated) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(space_id,target_account_id,target_epoch) DO NOTHING",params![space.to_string(),target.db(),epoch,raw,now])?
+        } else {
+            tx.execute("UPDATE shared_space_scope_drafts SET revision=revision+1,rule_json=?1,updated=?2 WHERE space_id=?3 AND target_account_id=?4 AND target_epoch=?5 AND revision=?6",params![raw,now,space.to_string(),target.db(),epoch,expected])?
+        };
+        tx.commit()?;
+        Ok(Some(changed == 1))
     }
 
     pub(crate) fn memory(&self) -> crate::device_memory::Store<'_> {
@@ -2012,6 +2124,55 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.pending_device_consents(owner, &stamp)?.is_empty());
     let grants = store.member_device_access(member, Some(device), None)?;
     assert_eq!(grants.len(), 2);
+    // Drafts do not grant or revoke runtime access.
+    let rule = crate::shared_scope_drafts::Rule {
+        snapshot_device_ids: vec![device],
+        ..Default::default()
+    };
+    assert!(store.scope_draft(space, member, member)?.is_none());
+    assert!(store.scope_draft(space, foreign, owner)?.is_none());
+    assert!(
+        store
+            .save_scope_draft(space, owner, foreign, Uuid::new_v4(), 0, &rule, 13)?
+            .is_none()
+    );
+    let draft = store.scope_draft(space, owner, member)?.unwrap();
+    let draft_epoch = draft.target_epoch;
+    assert_eq!(draft.revision, 0);
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, Uuid::new_v4(), 0, &rule, 13)?,
+        Some(false)
+    );
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, draft_epoch, 0, &rule, 13)?,
+        Some(true)
+    );
+    assert_eq!(
+        store.save_scope_draft(space, owner, member, draft_epoch, 0, &rule, 13)?,
+        Some(false)
+    );
+    assert_eq!(store.scope_draft(space, owner, member)?.unwrap().rule, rule);
+    assert_eq!(
+        store.save_scope_draft(
+            space,
+            owner,
+            member,
+            draft_epoch,
+            1,
+            &Default::default(),
+            14
+        )?,
+        Some(true)
+    );
+    assert_eq!(
+        store.scope_draft(space, owner, member)?.unwrap().revision,
+        2
+    );
+    assert_eq!(
+        store.member_device_access(member, Some(device), None)?,
+        grants
+    );
+
     // Exercise actual SQLite and PostgreSQL auth storage using exact grants.
     crate::call_retention::shared_indexes(conn)?;
     let lease = Uuid::new_v4();
@@ -2093,6 +2254,7 @@ pub(crate) fn exercise(conn: &Connection) -> Result<()> {
     assert!(store.remove(space, owner, member, 15)?);
     assert!(store.accept(member, &pending, 16)?.is_none());
     assert!(store.role(space, member)?.is_none());
+    assert!(store.scope_draft(space, owner, member)?.is_none());
     assert_eq!(store.role(two, member)?, Some(Role::Member));
     assert_eq!(
         store

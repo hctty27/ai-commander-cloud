@@ -126,6 +126,17 @@ const AUTH: &[(&str, &[&str])] = &[
         &["space_id", "account_id", "joined", "epoch"],
     ),
     (
+        "shared_space_scope_drafts",
+        &[
+            "space_id",
+            "target_account_id",
+            "target_epoch",
+            "revision",
+            "rule_json",
+            "updated",
+        ],
+    ),
+    (
         "shared_space_invites",
         &[
             "token_hash",
@@ -535,6 +546,9 @@ fn table_set(c: &Connection, tables: &[(&str, &[&str])], relay: bool) -> Result<
     if !relay && !actual.iter().any(|v| v.starts_with("shared_space")) {
         expected.retain(|v| !v.starts_with("shared_space"));
     } else if !relay {
+        if !actual.iter().any(|v| v == "shared_space_scope_drafts") {
+            expected.retain(|v| v != "shared_space_scope_drafts");
+        }
         if !actual.iter().any(|v| v == "shared_space_revoked_consents") {
             expected.retain(|v| v != "shared_space_revoked_consents");
         }
@@ -816,6 +830,7 @@ fn schema(tx: &mut Transaction<'_>, s: Schema, source: &Connection) -> Result<()
                 include_str!("sql/tenant_auth_tables.sql"),
                 include_str!("sql/account_schema.sql"),
                 include_str!("sql/shared_spaces.sql"),
+                include_str!("sql/shared_space_scope_drafts.sql"),
                 include_str!("sql/oauth_client_aliases.sql"),
                 crate::device_memory::SCHEMA,
                 crate::operator_admin_store::AUTH_SCHEMA,
