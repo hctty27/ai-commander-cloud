@@ -51,13 +51,19 @@ jobs:
             esac
           fi
   ci:
+    if: github.ref_type == 'tag'
     uses: ./.github/workflows/ci.yml
   compatibility:
+    if: github.ref_type == 'tag'
     uses: ./.github/workflows/compatibility.yml
   compiled-profile-proof:
+    if: github.ref_type == 'tag'
     uses: ./.github/workflows/compiled-service-profiles.yml
   build:
     needs: [plan, ci, compatibility, compiled-profile-proof]
+    # PR rehearsals have no publish permissions. Their ordinary CI and profile
+    # proof run independently; real tags must pass all three reusable gates.
+    if: always() && needs.plan.result == 'success' && (github.ref_type != 'tag' || (needs.ci.result == 'success' && needs.compatibility.result == 'success' && needs.compiled-profile-proof.result == 'success'))
     strategy:
       fail-fast: false
       matrix:
