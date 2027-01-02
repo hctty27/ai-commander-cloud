@@ -145,6 +145,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             role=env.get('AIC_SERVICE_ROLE')
             if role=='unified' and 'AIC_TEST_COMPILED_BASELINE_BIN' in os.environ:
                 binary=pathlib.Path(os.environ['AIC_TEST_COMPILED_BASELINE_BIN'])
+            elif role==os.environ.get('AIC_TEST_COMPILED_COUNTERPART_ROLE') and 'AIC_TEST_COMPILED_COUNTERPART_BIN' in os.environ:
+                binary=pathlib.Path(os.environ['AIC_TEST_COMPILED_COUNTERPART_BIN'])
             else:
                 binary=BIN/({'business':'cloud-business','connection':'cloud-connection'}.get(role,'server'))
             assert binary.is_file(), f'missing compiled profile: {binary.name}'
