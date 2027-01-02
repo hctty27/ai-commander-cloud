@@ -64,3 +64,31 @@ Admit a long command and a file/transfer continuation then selectively revoke: n
 Desktop/mobile Chromium and WebKit real UI tests: pool checkbox/tree/search, snapshot vs dynamic, pending status, member limited view and exclusions; assert selection preview and actual server-authorized list agree. Do not label prototype clicks as grants.
 
 This is a review draft; no runtime permission, Agent, production state, release or deployment changed.
+
+## Review candidate artifacts and proposed integration diff (not yet applied)
+
+- `frontend/src/shared-space-scope-model.ts` is a pure, non-authorizing projection of typed inventory, snapshot/dynamic rules, exclusions and ancestors. It rejects corrupt owner-local ancestry. Only presentational confirmation IDs from an already authorized projection are accepted; nothing is committed.
+- `docs/shared-space-scope-review.sql` is a disconnected schema sketch, deliberately not included in storage bootstrap, migration, runtime or browser API. It models one owned slot, revision/freeze, explicit pool/member edges, immutable instance epoch, exact relational receipt and membership intersection. No SQL view is sufficient for native execution. Tests use only SQLite :memory: and synthetic IDs.
+- `docs/shared-space-scope-preview.html` is a standalone synthetic interaction demo, not the production console.
+
+**Minimum reviewed runtime diff, still pending:**
+1. Add new tables/constraints and migration mapping under `src/storage/sql/` and `src/storage/migrate.rs`; explicitly import only future scoped rows after the capable cluster has safely activated. Keep original receipt, consent, tombstone and audit schema and semantics. Prove rollback while dormant. Add cluster node capability and durable no-downgrade activation under `src/storage/sql/cluster_registry.sql`, node registration/renewal in `src/storage/cluster.rs`; new feature remains off until all nodes support it. Review database lock order before implementing.
+2. Add owner-scoped scope intent API to the existing CSRF browser session boundary, use same validated UUID/ownership selection. Do not make MCP tooling, pairing or new client credentials. Scope and invitation acceptance never create an executable instance without the existing native receipt.
+3. After review only, augment `MemberDeviceAccess` with distinct membership/instance epochs and update the single authoritative selection in `shared_spaces.rs::member_device_access` with exact scoped-edge and active receipt joins, locked in the reviewed transaction. All existing downstream checks remain; equality and wire binding carry the exact access-instance epoch, not a reconstituted value. Keep the legacy path dormant only before activation; fail closed afterwards. Never replace live OAuth, local consent or route checks with the preview SQL.
+4. Implement exact selective revoke in the same authority transaction as instance removal: append the original native receipt + actor + old access epoch to the existing durable member-runtime revocation outbox; do not delete or reuse old epoch. Revoke all applicable instances on member removal, leave, device withdrawal or space deletion; preserve old audit records. Regrant only after exact fresh instance authorization, no old task/result resubmission.
+5. Bind every consumer below to the same revoked-instance proof. Ensure all owner device/group mutation paths are frozen/reconciled before dynamic rule eligibility can change, including device disconnect/unpair/local withdrawal, and test SQLite crash boundaries. No production rollout until all negative and positive test cases pass.
+
+| Consumer (current source) | Required integration proof |
+|---|---|
+| shared_spaces.rs member_device_access / revoke outbox / cluster authority | Cross-account and cross-space forced UUIDs deny; current receipt, parent membership, active instance and exact scope intersect under transaction; revoked epoch never reappears; ACK exact receipt only |
+| shared_runtime.rs candidate, current, enqueue, renew, wire execution, publication | Revoke during admitted job and renewal, reject future queue items, no old result; regrant fresh epoch; unrelated member/device family unaffected |
+| shared_cluster.rs and cluster_device_control.rs | Owner connection node revalidates actor, epoch, route and capability; stale broker message/old generation denied after revoke and reconnect; mixed incompatible nodes fail closed |
+| storage/cluster_device_control_wire.rs, storage/cluster_forward.rs | Exact selector matches current instance, rejects old membership/instance substitution; no new trusted fields from browser |
+| shared_call_results.rs and call_retention.rs | Deferred/immediate result recovery and audit remain actor/client/family/epoch-bound; retention cannot resurrect authorization or erase necessary anti-replay evidence |
+| file_transfer.rs, file_transfer_auth.rs, storage/cluster_transfer.rs | Exact source/destination endpoint fences; old raw HTTP capability and staged transfer fail after selective revoke, no post-fence bytes, no automatic retry; completed pre-fence commit remains provable |
+| device_memory_http.rs | Old member device-memory scope denied on exact revocation; other member's private memory inaccessible; regrant doesn't expose another identity's data |
+| shared_device_http.rs and existing console/MCP list projection | Only necessary directory ancestors + exact currently visible devices; pending does not appear in member runtime listing; no private owner group metadata beyond selected ancestors |
+| storage/migrate.rs and original sharing SQL/outboxes | sqlite→PG roundtrip preserves exact old and fresh instance epochs, removal audit, receipt; no orphan grant or lost native revoke on restart |
+| pinned Agent c8a7a4e protocol and native local sharing | Real Linux/Windows verify old tuple revoked, new instance allowed only with exact current receipt, unaffected tuple remains valid, transfer and family handles reject stale epoch |
+
+Current SQL proof checks only referential/intersection semantics in synthetic SQLite; it does not establish atomic cross-store, PostgreSQL concurrency, runtime/Agent or mixed-node compatibility. Those remain hard gates.
