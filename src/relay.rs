@@ -1056,7 +1056,8 @@ impl Relay {
         let service = StreamableHttpService::<Mcp, LocalSessionManager>::new(
             {
                 let s = self.clone();
-                move || Ok(Mcp(s.clone()))
+                let icon_origin = named_origin.map(str::to_owned);
+                move || Ok(Mcp(s.clone(), icon_origin.clone()))
             },
             Default::default(),
             config,
@@ -1080,6 +1081,9 @@ impl Relay {
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
             .route("/assets/commander-icon.svg", get(dashboard_icon))
+            .route("/assets/commander-icon.png", get(dashboard_icon_png))
+            .route("/favicon.png", get(dashboard_icon_png))
+            .route("/favicon.ico", get(dashboard_favicon))
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route("/assets/dashboard-config.js", get(dashboard_assets::config))
             .route("/assets/{file}", get(web_channel::asset))
@@ -4234,6 +4238,18 @@ async fn dashboard_js(headers: HeaderMap) -> Response {
 }
 async fn dashboard_icon() -> Response {
     web_asset("image/svg+xml", include_str!("../assets/ai-commander.svg"))
+}
+async fn dashboard_icon_png() -> Response {
+    web_asset(
+        "image/png",
+        include_bytes!("../assets/ai-commander.png").as_slice(),
+    )
+}
+async fn dashboard_favicon() -> Response {
+    web_asset(
+        "image/vnd.microsoft.icon",
+        include_bytes!("../assets/ai-commander.ico").as_slice(),
+    )
 }
 async fn dashboard_theme_init() -> Response {
     web_asset(
@@ -7490,7 +7506,7 @@ fn disconnect(s: &Relay, id: Uuid, scope: Scope, generation: Uuid) {
 mod device_memory_context;
 
 #[derive(Clone)]
-struct Mcp(Relay);
+struct Mcp(Relay, Option<String>);
 fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
     shared_runtime::add_selector_properties(name, &mut props);
     // Client annotations describe behavior, not authority: the relay and
@@ -8290,11 +8306,22 @@ impl ServerHandler for Mcp {
         if self.0.tenant {
             config.instructions = Some(device_memory_context::INSTRUCTIONS.into());
         }
-        config.server_info.icons = Some(vec![
+        let mut icons = Vec::new();
+        // Use only the configured canonical origin, never request headers.
+        // Some custom MCP clients accept a public PNG but not an inline SVG.
+        if let Some(origin) = &self.1 {
+            icons.push(
+                rmcp::model::Icon::new(format!("{origin}/assets/commander-icon.png"))
+                    .with_mime_type("image/png")
+                    .with_sizes(vec!["512x512".into()]),
+            );
+        }
+        icons.push(
             rmcp::model::Icon::new(icon)
                 .with_mime_type("image/svg+xml")
                 .with_sizes(vec!["any".into()]),
-        ]);
+        );
+        config.server_info.icons = Some(icons);
         config
     }
     async fn list_tools(
@@ -8769,8 +8796,22 @@ mod transport_host_tests {
             .await
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
-        let body = allowed.text().await.unwrap();
-        assert!(body.contains("\"result\""));
+        let body: Value = allowed.json().await.unwrap();
+        let icons = body["result"]["serverInfo"]["icons"].as_array().unwrap();
+        assert_eq!(icons.len(), 2);
+        assert_eq!(
+            icons[0]["src"],
+            "https://commander.example/assets/commander-icon.png"
+        );
+        assert_eq!(icons[0]["mimeType"], "image/png");
+        assert_eq!(icons[0]["sizes"], json!(["512x512"]));
+        assert_eq!(icons[1]["mimeType"], "image/svg+xml");
+        assert!(
+            icons[1]["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/svg+xml;base64,")
+        );
         let tools = client
             .post(&url)
             .header(reqwest::header::HOST, "commander.example")
@@ -9022,6 +9063,21 @@ mod installer_routes_tests {
                 "/assets/commander-icon.svg",
                 "image/svg+xml",
                 include_bytes!("../assets/ai-commander.svg").as_slice(),
+            ),
+            (
+                "/assets/commander-icon.png",
+                "image/png",
+                include_bytes!("../assets/ai-commander.png").as_slice(),
+            ),
+            (
+                "/favicon.png",
+                "image/png",
+                include_bytes!("../assets/ai-commander.png").as_slice(),
+            ),
+            (
+                "/favicon.ico",
+                "image/vnd.microsoft.icon",
+                include_bytes!("../assets/ai-commander.ico").as_slice(),
             ),
             (
                 "/assets/theme-init.js",
