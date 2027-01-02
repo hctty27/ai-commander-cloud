@@ -1,0 +1,103 @@
+name: Independent Cloud compiled profile proof
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/compiled-service-profiles.yml'
+      - 'Cargo.toml'
+      - 'src/server_entrypoint.rs'
+      - 'src/connection_plane.rs'
+      - 'src/bin/cloud_business.rs'
+      - 'src/bin/cloud_connection.rs'
+      - 'tests/compiled_profile_artifacts.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compiled-profile-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compiled-profile-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      AIC_RELEASE_VERSION: v0.7.4
+      NATIVE_FIXTURE_REV: 6689469fec429c49f831b8c6f570875397849722
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build exact release baseline and all three independent release targets
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          rustfmt --edition 2024 --check src/server_entrypoint.rs
+          git worktree add --detach "$RUNNER_TEMP/profile-baseline" b936a3c3d4b33ffe98ec551c5c9d7212cf5f7983
+          mkdir "$RUNNER_TEMP/profile-baseline-bin"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/profile-baseline/Cargo.toml" --bin server
+          cp target/release/server "$RUNNER_TEMP/profile-baseline-bin/server"
+          cargo build --locked --release --bin server
+          cargo build --locked --release --no-default-features --features business-profile --bin cloud-business
+          cargo build --locked --release --no-default-features --features connection-profile --bin cloud-connection
+          python3 tests/compiled_profile_artifacts.py target/release "$RUNNER_TEMP/profile-baseline-bin/server"
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: ${{ env.NATIVE_FIXTURE_REV }}
+          path: fixture-profile-agent
+          persist-credentials: false
+      - name: Build exact native test fixture and prepare disposable database
+        env:
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-profile-agent rev-parse HEAD)" = "$NATIVE_FIXTURE_REV"
+          cargo clean --locked --manifest-path fixture-profile-agent/Cargo.toml -p ai-commander -p ai-commander-protocol
+          cargo build --locked --manifest-path fixture-profile-agent/Cargo.toml --bin agent
+          cp target/debug/agent target/debug/shared-space-agent
+          cp target/debug/agent target/debug/file-transfer-agent
+          python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
+          docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app';"
+      - name: Actual split topology, native MCP continuity and same-run startup RSS
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          AIC_TEST_PG_ORIGIN: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}
+          AIC_TEST_DEVICE_MEMORY: "1"
+          AIC_TEST_PROFILE_METRICS: "1"
+        run: |
+          set -euo pipefail
+          for count in 1 2; do
+            db=aic_cluster_plane
+            if [ "$count" = 1 ]; then db=aic_cluster_plane_single; fi
+            for variant in baseline candidate; do
+              docker exec "$AIC_TEST_PG_CONTAINER" createdb -U aic_ci -O aic_app "$db"
+              echo "profile fixture: variant=$variant connection_count=$count"
+              if [ "$variant" = baseline ]; then
+                AIC_TEST_CLOUD_BIN_DIR="$RUNNER_TEMP/profile-baseline-bin" AIC_TEST_CONNECTION_PLANE_NODES="$count" AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_PG_ORIGIN/$db" bash .github/scripts/test_cluster_broker.sh --connection-plane
+              else
+                AIC_TEST_COMPILED_PROFILE_MATRIX=1 AIC_TEST_CLOUD_BIN_DIR="$PWD/target/release" AIC_TEST_CONNECTION_PLANE_NODES="$count" AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_PG_ORIGIN/$db" bash .github/scripts/test_cluster_broker.sh --connection-plane
+              fi
+              docker exec "$AIC_TEST_PG_CONTAINER" dropdb -U aic_ci "$db"
+            done
+          done
