@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { groupLabel } from '../device-groups'
 import Icon from './Icon.vue'
 import SelectMenu from './SelectMenu.vue'
 import type { ConsoleState } from './state'
@@ -22,7 +23,7 @@ const options = computed(() => {
     },
     ...props.s.data.groups.map((g) => ({
       value: g.id,
-      label: g.name,
+      label: groupLabel(props.s.data.groups, g.id),
       meta: String(counts.get(g.id) || 0)
     }))
   ]

@@ -1348,23 +1348,38 @@ impl Relay {
         let groups = match scope {
             Scope::Tenant(account) => {
                 let i = self.inner.lock().unwrap();
-                match i
-                    .tenant_db()
-                    .and_then(|db| db.device_group_projection(account))
-                {
+                match i.tenant_db().and_then(|db| db.device_groups(account)) {
                     Ok(groups) => groups,
                     Err(_) => return fail("device group metadata unavailable"),
                 }
             }
-            Scope::Fixture => HashMap::new(),
+            Scope::Fixture => crate::device_groups::Groups {
+                groups: Vec::new(),
+                memberships: Vec::new(),
+                tree_enabled: false,
+            },
         };
+        let by_id: HashMap<_, _> = groups.groups.iter().map(|g| (g.id, g)).collect();
+        let memberships: HashMap<_, _> = groups
+            .memberships
+            .iter()
+            .map(|m| (m.device_id, m.group_id))
+            .collect();
         for row in rows {
             let group = row["id"]
                 .as_str()
                 .and_then(|id| Uuid::parse_str(id).ok())
-                .and_then(|id| groups.get(&id));
-            row["group_id"] = json!(group.map(|(id, _)| id));
-            row["group_name"] = json!(group.map(|(_, name)| name));
+                .and_then(|id| memberships.get(&id))
+                .and_then(|id| by_id.get(id));
+            row["group_id"] = json!(group.map(|g| g.id));
+            row["group_name"] = json!(group.map(|g| &g.name));
+            row["group_path"] = match group {
+                Some(g) => match crate::device_groups::path(&groups.groups, g.id) {
+                    Some(path) => json!(path),
+                    None => return fail("device group ancestry unavailable"),
+                },
+                None => json!([]),
+            };
         }
         result
     }
@@ -7574,7 +7589,8 @@ fn tool(name: &str, desc: &str, mut props: Value, required: Vec<&str>) -> Tool {
 fn group_filter_properties() -> Value {
     json!({
         "group_id": {"type":"string","description":"Optional exact ID of an authorized personal device group"},
-        "group_name": {"type":"string","description":"Optional exact personal device group name (case-insensitive)"}
+        "group_name": {"type":"string","description":"Optional exact personal device group name (case-insensitive)"},
+        "group_path": {"type":"array","items":{"type":"string"},"description":"Optional complete root-to-folder path, including descendants; empty array selects root devices only"}
     })
 }
 
@@ -7596,8 +7612,35 @@ fn filter_device_groups(mut rows: Value, args: &Value) -> Value {
             None => return fail("group_name must be a valid group name"),
         },
     };
+    let path = match args.get("group_path") {
+        None => None,
+        Some(Value::Array(values)) if values.len() <= 256 => {
+            let mut parts = Vec::new();
+            for v in values {
+                let Some((_, key)) = v.as_str().and_then(crate::device_groups::checked_name) else {
+                    return fail("group_path must contain valid directory names");
+                };
+                parts.push(key);
+            }
+            Some(parts)
+        }
+        _ => return fail("group_path must be a root-to-folder array"),
+    };
     rows.as_array_mut().unwrap().retain(|row| {
-        id.as_ref()
+        path.as_ref().is_none_or(|parts| {
+            let Some(path) = row["group_path"].as_array() else {
+                return false;
+            };
+            if parts.is_empty() {
+                return path.is_empty();
+            }
+            path.len() >= parts.len()
+                && path.iter().zip(parts).all(|(name, key)| {
+                    name.as_str()
+                        .is_some_and(|name| name.to_lowercase() == *key)
+                })
+        }) && id
+            .as_ref()
             .is_none_or(|id| row["group_id"].as_str() == Some(id.as_str()))
             && name.as_ref().is_none_or(|key| {
                 row["group_name"]
@@ -7676,7 +7719,7 @@ fn list_tools() -> Vec<Tool> {
         native("move_file"),
         tool(
             "list_devices",
-            "List paired devices, online/offline status and personal group_id/group_name (null when ungrouped). Optionally filter by exact group ID or group name. Groups are presentation only, not authorization. Use the id or unique device_name in deviceId for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
+            "List paired devices, online/offline status and personal group_id/group_name (null when ungrouped) and root-to-leaf group_path (array, empty when ungrouped). Optionally filter by exact group ID/name, or a complete group_path prefix including descendants (empty array selects root devices). Groups are presentation only, not authorization. Use the id or unique device_name in deviceId for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
             group_filter_properties(),
             vec![],
         ),

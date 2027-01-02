@@ -6,6 +6,7 @@ pub(super) fn routes() -> Router<Relay> {
         .route("/device-groups", get(list))
         .route("/device-groups/create", post(create))
         .route("/device-groups/rename", post(rename))
+        .route("/device-groups/move", post(move_group))
         .route("/device-groups/delete", post(delete))
         .route("/device-groups/assign", post(assign))
 }
@@ -38,6 +39,7 @@ async fn list(State(s): State<Relay>, h: HeaderMap) -> Response {
 #[serde(deny_unknown_fields)]
 struct Create {
     name: String,
+    parent_id: Option<Uuid>,
 }
 async fn create(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Create>) -> Response {
     let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
@@ -51,12 +53,29 @@ async fn create(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Create>) -> 
         return unavailable();
     }
     let id = Uuid::new_v4();
+    if let Some(parent) = p.parent_id {
+        if !crate::device_groups::tree_enabled() {
+            return status(StatusCode::CONFLICT, "device tree not enabled");
+        }
+        return match i
+            .db
+            .as_ref()
+            .map(|db| db.create_device_group_under(account, id, &name, &key, parent))
+        {
+            Some(Ok(Change::Updated)) => {
+                private_json(json!({"id":id,"name":name,"parent_id":parent}))
+            }
+            Some(Ok(Change::Duplicate)) => duplicate(),
+            Some(Ok(Change::Missing | Change::InvalidParent)) => unknown(),
+            _ => unavailable(),
+        };
+    }
     match i
         .db
         .as_ref()
         .map(|db| db.create_device_group(account, id, &name, &key))
     {
-        Some(Ok(true)) => private_json(json!({"id":id,"name":name})),
+        Some(Ok(true)) => private_json(json!({"id":id,"name":name,"parent_id":null})),
         Some(Ok(false)) => duplicate(),
         _ => unavailable(),
     }
@@ -86,6 +105,43 @@ async fn rename(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Rename>) -> 
         Some(Ok(Change::Updated)) => private_json(json!({"id":p.group_id,"name":name})),
         Some(Ok(Change::Duplicate)) => duplicate(),
         Some(Ok(Change::Missing)) => unknown(),
+        _ => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveGroup {
+    group_id: Uuid,
+    parent_id: Value,
+}
+async fn move_group(State(s): State<Relay>, h: HeaderMap, Json(p): Json<MoveGroup>) -> Response {
+    let Some(Scope::Tenant(account)) = s.admin_post(&h) else {
+        return unauthorized();
+    };
+    if !crate::device_groups::tree_enabled() {
+        return status(StatusCode::CONFLICT, "device tree not enabled");
+    }
+    let parent = match p.parent_id {
+        Value::Null => None,
+        Value::String(raw) => match Uuid::parse_str(&raw) {
+            Ok(id) => Some(id),
+            Err(_) => return status(StatusCode::BAD_REQUEST, "invalid parent group"),
+        },
+        _ => return status(StatusCode::BAD_REQUEST, "invalid parent group"),
+    };
+    let i = s.inner.lock().unwrap();
+    if !i.healthy {
+        return unavailable();
+    }
+    match i
+        .db
+        .as_ref()
+        .map(|db| db.move_device_group(account, p.group_id, parent))
+    {
+        Some(Ok(Change::Updated)) => private_json(json!({"id":p.group_id,"parent_id":parent})),
+        Some(Ok(Change::InvalidParent)) => status(StatusCode::CONFLICT, "invalid parent group"),
+        Some(Ok(Change::Missing)) => unknown(),
+        Some(Ok(Change::Duplicate)) => duplicate(),
         _ => unavailable(),
     }
 }

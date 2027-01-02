@@ -410,6 +410,55 @@ mod postgres_tests {
             Some(&(group, "Work".into()))
         );
         assert!(relay.device_group_projection(other)?.is_empty());
+        use crate::device_groups::Change;
+        let child = Uuid::new_v4();
+        assert_eq!(
+            relay.create_device_group_under(owner, child, "Child", "child", group)?,
+            Change::Updated
+        );
+        assert_eq!(
+            relay.create_device_group_under(
+                owner,
+                Uuid::new_v4(),
+                "Forbidden",
+                "forbidden",
+                foreign
+            )?,
+            Change::Missing
+        );
+        assert_eq!(
+            relay.move_device_group(owner, group, Some(child))?,
+            Change::InvalidParent
+        );
+        assert_eq!(
+            relay.move_device_group(owner, child, Some(foreign))?,
+            Change::Missing
+        );
+        assert_eq!(
+            relay.move_device_group(other, child, None)?,
+            Change::Missing
+        );
+        assert!(!relay.delete_device_group(owner, group)?);
+        let folders = relay.device_groups(owner)?;
+        assert_eq!(
+            crate::device_groups::path(&folders.groups, child),
+            Some(vec!["Work".into(), "Child".into()])
+        );
+        assert!(relay.assign_device_group(owner, device, Some(child))?);
+        assert_eq!(
+            relay.device_group_projection(owner)?.get(&device),
+            Some(&(child, "Child".into()))
+        );
+        assert_eq!(
+            relay.move_device_group(owner, child, None)?,
+            Change::Updated
+        );
+        assert_eq!(
+            crate::device_groups::path(&relay.device_groups(owner)?.groups, child),
+            Some(vec!["Child".into()])
+        );
+        assert!(relay.assign_device_group(owner, device, Some(group))?);
+        assert!(relay.delete_device_group(owner, child)?);
         // A second runtime cannot claim the same persistent store.
         assert!(Connection::postgres(&cfg, Schema::Relay).is_err());
         let saved = relay.tenant_devices()?;
@@ -790,6 +839,16 @@ mod postgres_tests {
             relay.device_group_projection(owner)?.get(&id),
             Some(&(group, "工作电脑".into()))
         );
+        let child = Uuid::new_v4();
+        assert_eq!(
+            relay.create_device_group_under(owner, child, "层级二", "层级二", group)?,
+            crate::device_groups::Change::Updated
+        );
+        assert_eq!(
+            relay.move_device_group(owner, group, Some(child))?,
+            crate::device_groups::Change::InvalidParent
+        );
+        assert!(relay.assign_device_group(owner, id, Some(child))?);
         assert!(
             super::migrate::run(&rp, &ap).is_err(),
             "live SQLite store must not be migrated"
@@ -822,9 +881,12 @@ mod postgres_tests {
         assert_eq!(saved.hash, hash);
         assert_eq!(saved.alias.as_deref(), Some("工作电脑"));
         let grouped = relay.device_groups(owner)?;
-        assert_eq!(grouped.groups[0].id, group);
+        assert_eq!(
+            crate::device_groups::path(&grouped.groups, child),
+            Some(vec!["工作电脑".into(), "层级二".into()])
+        );
         assert_eq!(grouped.memberships[0].device_id, id);
-        assert_eq!(grouped.memberships[0].group_id, group);
+        assert_eq!(grouped.memberships[0].group_id, child);
         assert_eq!(saved.platform, Some(DevicePlatform::Windows));
         let binding = saved.binding.as_ref().context("binding lost")?;
         assert_eq!(binding.grant_id(), grant);

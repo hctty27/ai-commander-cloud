@@ -17,7 +17,7 @@ export type Device = {
   progress?: 'updating' | 'success' | 'busy' | 'unknown' | 'rejected'
   updatedAt?: number
 }
-export type Group = { id: string; name: string }
+export type Group = { id: string; name: string; parent_id?: string | null }
 export type Space = {
   id: string
   name: string

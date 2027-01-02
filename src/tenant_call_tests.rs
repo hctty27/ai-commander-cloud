@@ -683,3 +683,73 @@ fn metered_call_reservation_is_atomic_and_persists_only_confirmed_completion() -
     );
     Ok(())
 }
+
+#[test]
+fn device_directory_sqlite_and_mcp_path_filters_preserve_memberships() -> Result<()> {
+    use crate::device_groups::Change;
+    let store = Store::new()?;
+    let db = store.open()?;
+    let (access, device, _) = seed(&db, &store, 0)?;
+    let Scope::Tenant(owner) = access.scope else {
+        unreachable!()
+    };
+    let (foreign_access, foreign_device, _) = seed(&db, &store, 0)?;
+    let Scope::Tenant(foreign) = foreign_access.scope else {
+        unreachable!()
+    };
+    let root = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let outside = Uuid::new_v4();
+    assert!(db.create_device_group(owner, root, "Team", "team")?);
+    assert!(db.create_device_group(foreign, outside, "Team", "team")?);
+    assert!(db.assign_device_group(owner, device, Some(root))?);
+    assert_eq!(
+        db.create_device_group_under(owner, child, "Production", "production", root)?,
+        Change::Updated
+    );
+    assert_eq!(
+        db.create_device_group_under(owner, Uuid::new_v4(), "Forbidden", "forbidden", outside)?,
+        Change::Missing
+    );
+    assert_eq!(
+        db.create_device_group_under(owner, Uuid::new_v4(), "Team", "team", child)?,
+        Change::Duplicate
+    );
+    assert_eq!(
+        db.move_device_group(owner, root, Some(child))?,
+        Change::InvalidParent
+    );
+    assert_eq!(
+        db.move_device_group(foreign, child, Some(outside))?,
+        Change::Missing
+    );
+    assert!(!db.assign_device_group(owner, foreign_device, Some(child))?);
+    assert!(!db.delete_device_group(owner, root)?);
+    assert!(db.assign_device_group(owner, device, Some(child))?);
+    let groups = db.device_groups(owner)?;
+    assert_eq!(groups.memberships[0].group_id, child);
+    let path = crate::device_groups::path(&groups.groups, child).unwrap();
+    assert_eq!(path, vec!["Team", "Production"]);
+    let rows = json!([{"id":device,"group_id":child,"group_name":"Production","group_path":path},{"id":Uuid::new_v4(),"group_id":null,"group_name":null,"group_path":[]}]);
+    let selected = filter_device_groups(rows.clone(), &json!({"group_path":["team"]}));
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["id"], json!(device));
+    assert_eq!(
+        filter_device_groups(rows.clone(), &json!({"group_path":[] }))[0]["group_path"],
+        json!([])
+    );
+    assert!(
+        filter_device_groups(rows.clone(), &json!({"group_path":["Other"]}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(filter_device_groups(rows, &json!({"group_path":"ambiguous"}))["isError"] == true);
+    assert_eq!(db.move_device_group(owner, child, None)?, Change::Updated);
+    assert!(db.delete_device_group(owner, root)?);
+    assert_eq!(db.device_groups(owner)?.memberships[0].group_id, child);
+    assert!(db.delete_device_group(owner, child)?);
+    assert!(db.device_groups(owner)?.memberships.is_empty());
+    assert!(db.tenant_owns_live_device(owner, device)?);
+    Ok(())
+}
