@@ -97,7 +97,7 @@ jobs:
               if [ "$variant" = baseline ]; then
                 AIC_TEST_CLOUD_BIN_DIR="$RUNNER_TEMP/profile-baseline-bin" AIC_TEST_CONNECTION_PLANE_NODES="$count" AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_PG_ORIGIN/$db" bash .github/scripts/test_cluster_broker.sh --connection-plane
               else
-                AIC_TEST_COMPILED_PROFILE_MATRIX=1 AIC_TEST_CLOUD_BIN_DIR="$PWD/target/release" AIC_TEST_CONNECTION_PLANE_NODES="$count" AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_PG_ORIGIN/$db" bash .github/scripts/test_cluster_broker.sh --connection-plane
+                AIC_TEST_COMPILED_PROFILE_MATRIX=1 AIC_TEST_COMPILED_BASELINE_BIN="$RUNNER_TEMP/profile-baseline-bin/server" AIC_TEST_CLOUD_BIN_DIR="$PWD/target/release" AIC_TEST_CONNECTION_PLANE_NODES="$count" AIC_TEST_CLUSTER_PG_URL="$AIC_TEST_PG_ORIGIN/$db" bash .github/scripts/test_cluster_broker.sh --connection-plane
               fi
               docker exec "$AIC_TEST_PG_CONTAINER" dropdb -U aic_ci "$db"
             done
