@@ -32,10 +32,38 @@ impl ServiceRole {
         Ok(role)
     }
 
+    // Split binaries have a fixed compile-time role. A deployment may keep
+    // the existing role variable, but it cannot change the compiled role.
+    fn compiled_role() -> Option<Self> {
+        if cfg!(feature = "business-profile") {
+            Some(Self::Business)
+        } else if cfg!(feature = "connection-profile") {
+            Some(Self::Connection)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn check_compiled_role() -> Result<()> {
+        if let Some(expected) = Self::compiled_role() {
+            match std::env::var("AIC_SERVICE_ROLE") {
+                Ok(value) => ensure!(
+                    value == expected.as_str(),
+                    "AIC_SERVICE_ROLE does not match compiled Cloud role"
+                ),
+                Err(std::env::VarError::NotPresent) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_env(clustered: bool) -> Result<Self> {
+        Self::check_compiled_role()?;
+        let default = Self::compiled_role().unwrap_or(Self::Unified);
         match std::env::var("AIC_SERVICE_ROLE") {
             Ok(value) => Self::parse(&value, clustered),
-            Err(std::env::VarError::NotPresent) => Ok(Self::Unified),
+            Err(std::env::VarError::NotPresent) => Self::parse(default.as_str(), clustered),
             Err(error) => Err(error.into()),
         }
     }
