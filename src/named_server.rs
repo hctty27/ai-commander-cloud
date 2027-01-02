@@ -183,6 +183,7 @@ fn validate_production_cluster(
 
 impl NamedServer {
     pub fn from_env(mode: &str, addr: SocketAddr, db: &str) -> Result<Self> {
+        crate::connection_plane::ServiceRole::check_compiled_role()?;
         let fixture = match mode {
             "fixture" => true,
             "production-candidate" => false,
@@ -643,6 +644,7 @@ impl NamedServer {
         // Keep the original authenticated router for NATS owner forwarding;
         // the public/private TLS ingress imposes the configured service role.
         let router = self.service_role.restrict_ingress(router);
+        #[cfg(not(feature = "connection-profile"))]
         let _web_watch = if self.service_role.serves_business() {
             crate::relay::web_channel::start_from_env()?
         } else {
