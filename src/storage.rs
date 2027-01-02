@@ -627,7 +627,11 @@ mod postgres_tests {
             ClusterStartup::open_with_wait(&cfg, std::time::Duration::from_millis(100))
                 .err()
                 .expect("startup lock must remain exclusive");
-        assert!(contention.to_string().contains("timed out waiting for lock"));
+        assert!(
+            contention
+                .to_string()
+                .contains("timed out waiting for lock")
+        );
         let (mut a_auth, a_prepared) =
             AuthDb::open_tenant_prepare_backend(no_sqlite, &legacy, 1020, Some(first.config()))?;
         let (mut a_relay, a_marker) =
