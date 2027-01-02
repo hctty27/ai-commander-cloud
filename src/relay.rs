@@ -2,6 +2,7 @@
 mod cluster_forward_fault_fixture;
 #[path = "relay_forward_recovery.rs"]
 mod cluster_forward_recovery;
+#[cfg(not(feature = "connection-profile"))]
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 #[path = "device_group_http.rs"]
@@ -1073,7 +1074,9 @@ impl Relay {
             None => None,
         };
         let mcp = self.mcp_router(origin);
-        let router = Router::new()
+        let router = Router::new();
+        #[cfg(not(feature = "connection-profile"))]
+        let router = router
             .route("/", get(dashboard))
             .route("/product", get(product_site))
             .route("/product/site.css", get(product_css))
@@ -1086,7 +1089,8 @@ impl Relay {
             .route("/favicon.ico", get(dashboard_favicon))
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route("/assets/dashboard-config.js", get(dashboard_assets::config))
-            .route("/assets/{file}", get(web_channel::asset))
+            .route("/assets/{file}", get(web_channel::asset));
+        let router = router
             .route(
                 "/install/linux.sh",
                 get(release_channel::linux).head(reject_install_head),
@@ -1200,12 +1204,13 @@ impl Relay {
             .route("/device/self-revoke", post(self_revoke))
             .route("/device/status", post(device_status))
             .route("/review/decision", post(review_decision))
-            .route("/agent", get(agent))
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
             .merge(file_transfer::routes())
-            .merge(retained_result_handoff::routes())
-            .with_state(self);
+            .merge(retained_result_handoff::routes());
+        #[cfg(not(feature = "business-profile"))]
+        let router = router.route("/agent", get(agent));
+        let router = router.with_state(self);
         // No bundle retains all existing fixture/static route behavior.
         // The exact historic paths take precedence over version parameters.
         let legacy = !matches!(release_channel::active(), Ok(None));
@@ -4170,6 +4175,7 @@ fn web_asset(mime: &'static str, body: impl IntoResponse) -> Response {
 }
 // The country code is only a presentation hint. It never selects an
 // account, an installer URL, or an access policy. Do not reflect the header.
+#[cfg(not(feature = "connection-profile"))]
 fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
     let mut values = headers.get_all("cf-ipcountry").iter();
     let code = values.next()?.as_bytes();
@@ -4183,6 +4189,7 @@ fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(feature = "connection-profile"))]
 pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
     if let Some(response) = web_channel::index() {
         return response;
@@ -4205,6 +4212,7 @@ pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
 }
 // The product preview is intentionally independent of the existing console
 // entrypoint, authenticated routes, release channels, and signed web overrides.
+#[cfg(not(feature = "connection-profile"))]
 async fn product_site(headers: HeaderMap) -> Response {
     const HTML: &str = include_str!("../web/product/index.html");
     let body = if let Some(language) = regional_language(&headers) {
@@ -4218,39 +4226,47 @@ async fn product_site(headers: HeaderMap) -> Response {
     };
     web_asset("text/html; charset=utf-8", body)
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn product_css() -> Response {
     web_asset(
         "text/css; charset=utf-8",
         include_str!("../web/product/site.css"),
     )
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn product_js() -> Response {
     web_asset(
         "text/javascript; charset=utf-8",
         include_str!("../web/product/site.js"),
     )
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_css(headers: HeaderMap) -> Response {
     dashboard_assets::CSS.respond(&headers)
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_js(headers: HeaderMap) -> Response {
     dashboard_assets::JS.respond(&headers)
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_icon() -> Response {
     web_asset("image/svg+xml", include_str!("../assets/ai-commander.svg"))
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_icon_png() -> Response {
     web_asset(
         "image/png",
         include_bytes!("../assets/ai-commander.png").as_slice(),
     )
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_favicon() -> Response {
     web_asset(
         "image/vnd.microsoft.icon",
         include_bytes!("../assets/ai-commander.ico").as_slice(),
     )
 }
+#[cfg(not(feature = "connection-profile"))]
 async fn dashboard_theme_init() -> Response {
     web_asset(
         "text/javascript; charset=utf-8",
@@ -6680,6 +6696,7 @@ async fn full_runtime_handshake(
     .await;
 }
 
+#[cfg(not(feature = "business-profile"))]
 async fn agent(
     State(s): State<Relay>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
