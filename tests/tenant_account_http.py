@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # Exercise the actual binary's production startup, not a mode mock.
         # Rejection must occur before TLS/DB/OIDC config or network activity.
         clean={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}
-        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
+        flags=('AIC_TEST_SHARED_SPACE','AIC_TEST_SCOPED_STATIC_FIXTURE','AIC_TEST_SHARED_CLUSTER','AIC_TEST_SHARED_CLUSTER_TRACE',
                'AIC_TEST_FORWARD_FAULT_DIR','AIC_TEST_SHARED_HTTP','AIC_TEST_ROOT_SHARED','AIC_TEST_SHARED_OLD_AGENT',
                'AIC_TEST_CLUSTER_SHARED_ONLY')
         for flag in flags:
@@ -910,6 +910,29 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         currentA=session(A)
         check('migrated prior browser session and old OAuth token stay valid',currentA['authenticated'] and introspect(oldA)['active'] and introspect(oldA)['sub']==old_subject and introspect(oldA)['account_id'])
         check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True and currentA.get('authorized_clients') is True and currentA.get('device_groups') is True)
+        if os.environ.get('AIC_TEST_SCOPED_BOOT_ONLY')=='1':
+            # Explicitly isolated temporary SQLite fixture; no production
+            # activation control is exposed by the server candidate.
+            import sqlite3
+            old_binary=pathlib.Path(os.environ['AIC_TEST_SCOPED_OLD_CLOUD_BIN']).resolve()
+            assert old_binary.is_file() and old_binary!=(BIN/'server').resolve()
+            stop(proc);proc=None
+            with sqlite3.connect(authdb) as fixture:
+                assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
+                assert fixture.execute("SELECT version FROM account_credential_schema WHERE id=1").fetchone()[0]==1
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=2 WHERE id=1 AND version=1")
+            # The real historical binary must refuse before serving any
+            # listener. A timeout would fail the test, not force old startup.
+            old=subprocess.run([str(old_binary),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|tenant,capture_output=True,text=True,timeout=15)
+            check('actual obsolete SQLite Cloud refuses scoped marker startup',old.returncode!=0 and 'unsupported account credential schema' in old.stderr)
+            proc=launch({**tenant,'AIC_TEST_SCOPED_STATIC_FIXTURE':'1'})
+            check('scoped candidate reopens exact marked account and personal session',session(A)['authenticated'] and introspect(oldA)['active'])
+            st,created,_=account('/account/shared-spaces',{'name':'Scoped first'},cs=A,csrf=currentA['csrf']);assert st==200
+            check('normal server build never exposes test scope apply routes even in isolated fixture mode',account('/shared-spaces/'+created['id']+'/scope-fixture-pool',{'device_ids':[]},cs=A,csrf=currentA['csrf'])[0]==404)
+            check('scoped candidate permits only one owned active space',account('/account/shared-spaces',{'name':'Scoped duplicate'},cs=A,csrf=currentA['csrf'])[0]!=200 and len(req('/account/shared-spaces',headers={'Cookie':A})[1]['spaces'])==1)
+            stop(proc);proc=None
+            raise SystemExit(0)
         known=set()
         check('cross-origin registration denied',account('/account/register',{'email':email,'locale':'en'},origin='https://foreign.invalid')[0]==403)
         check('registration generic accepted',account('/account/register',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
@@ -920,6 +943,20 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
         B,bcsrf=login(password)
         existing_b,_=exchange(B,shared)
+        if os.environ.get('AIC_TEST_SCOPED_NATIVE_ONLY')=='1':
+            import sqlite3
+            assert os.environ.get('AIC_TEST_SHARED_SPACE')=='1' and os.environ.get('AIC_TEST_SHARED_HTTP')=='1'
+            stop(proc);proc=None
+            with sqlite3.connect(authdb) as fixture:
+                assert fixture.execute("SELECT count(*) FROM shared_spaces").fetchone()[0]==0
+                fixture.execute("INSERT INTO shared_space_scope_mode VALUES(1,?)",(int(time.time()),))
+                fixture.execute("UPDATE account_credential_schema SET version=2 WHERE id=1 AND version=1")
+            proc=launch({**tenant,'AIC_TEST_SCOPED_STATIC_FIXTURE':'1','AIC_SHARED_SCOPE_RULES_PREVIEW':'1'})
+            from tenant_relay_matrix import execute
+            A_native,_=exchange(A,shared);B_native,_=exchange(B,shared)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A_native,B_native,shared,check,share_email=email)
+            stop(proc);proc=None
+            raise SystemExit(0)
         from operator_console_matrix import execute as operator_execute
         operator_execute(req,issuer,introspect(existing_b)['account_id'],B,existing_b,check,exercise_browser=os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1')
         first_google_registration_matrix('SQLite',shared,[introspect(oldA)['account_id'],introspect(existing_b)['account_id']])

@@ -27,6 +27,23 @@ CREATE TRIGGER shared_space_delete_compat BEFORE INSERT OR UPDATE OF phase ON ai
 -- New owner-managed sharing requests wait until every live Cloud node has
 -- this capability. Existing receipts/owner traffic are unaffected.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS owner_managed_sharing_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+-- Distinct function/trigger name is not overwritten by older bootstrap DDL.
+-- Guard heartbeat (expires_at) as well as registration and phase transitions.
+ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS scoped_static_v1 BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE OR REPLACE FUNCTION aic_cluster.require_scoped_static_compat() RETURNS trigger LANGUAGE plpgsql AS $aic$
+BEGIN
+    IF NOT NEW.scoped_static_v1 AND NEW.phase IN ('starting','ready','draining')
+       AND to_regclass('aic_auth.shared_space_scope_mode') IS NOT NULL THEN
+        IF EXISTS(SELECT 1 FROM aic_auth.shared_space_scope_mode WHERE id=1) THEN
+            RAISE EXCEPTION 'obsolete Cloud cannot register or renew after scoped activation';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $aic$;
+DROP TRIGGER IF EXISTS scoped_static_compat ON aic_cluster.nodes;
+CREATE TRIGGER scoped_static_compat BEFORE INSERT OR UPDATE ON aic_cluster.nodes
+    FOR EACH ROW EXECUTE FUNCTION aic_cluster.require_scoped_static_compat();
+
 -- Epoch 0 denotes an old pre-production fixture. Live incompatible
 -- incarnations must drain before a different cluster wire/schema can join.
 ALTER TABLE aic_cluster.nodes ADD COLUMN IF NOT EXISTS protocol_epoch INTEGER NOT NULL DEFAULT 0;

@@ -322,6 +322,55 @@ mod postgres_tests {
     use uuid::Uuid;
 
     #[test]
+    #[ignore = "requires a fresh disposable named PostgreSQL scoped fixture"]
+    fn fresh_postgres_static_scope_and_old_node_fence() -> Result<()> {
+        // Dedicated CI database only, never a shared/live installation.
+        let dsn = std::env::var("AIC_POSTGRES_URL")?;
+        ensure!(
+            dsn.ends_with("/aic_scope_static")
+                && (dsn.contains("@127.0.0.1:") || dsn.contains("@localhost:")),
+            "static scope fixture requires dedicated loopback PostgreSQL"
+        );
+        let cfg = PostgresConfig::from_env()?;
+        let legacy = LegacyConfig {
+            auth_identity: &[81; 32],
+            relay_identity: &[82; 32],
+            session_binding: &[83; 32],
+            oidc_issuer: "https://oidc.example.invalid",
+            oidc_subject: "owner",
+            oauth_subject: "owner",
+            static_client: "fixture-client",
+            static_redirect: "http://127.0.0.1:7777/callback",
+        };
+        let (mut auth, prepared) =
+            AuthDb::open_tenant_prepare_backend(Path::new(""), &legacy, 1000, Some(&cfg))?;
+        let (mut relay, marker) =
+            Db::open_tenant_prepare_backend(Path::new(""), &prepared, &legacy, Some(&cfg))?;
+        let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
+        relay.set_tenant_ready(&ready)?;
+        // Registry DDL installed by the actual candidate. Before activation,
+        // the old insert shape remains accepted; mark fixture node stopped.
+        let mut registry = cluster::Registry::connect(&cfg)?;
+        assert!(registry.activate()?);
+        let mut client = cfg.connect()?;
+        let old = Uuid::new_v4().to_string();
+        client.execute("INSERT INTO aic_cluster.nodes(id,phase,expires_at) VALUES($1,'ready',clock_timestamp()+INTERVAL '30 seconds')",&[&old])?;
+        client.execute(
+            "UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1",
+            &[&old],
+        )?;
+        assert!(!client.query_one("SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes WHERE NOT scoped_static_v1 AND phase IN ('starting','ready','draining') AND expires_at>clock_timestamp())",&[])?.get::<_,bool>(0));
+        auth.exercise_scoped_static()?;
+        // Actual old insert and old heartbeat SQL forms cannot join or renew
+        // after durable marker, including attempts to revive old row.
+        let obsolete = Uuid::new_v4().to_string();
+        assert!(client.execute("INSERT INTO aic_cluster.nodes(id,phase,expires_at) VALUES($1,'starting',clock_timestamp()+INTERVAL '30 seconds')",&[&obsolete]).is_err());
+        assert!(client.execute("UPDATE aic_cluster.nodes SET expires_at=clock_timestamp()+INTERVAL '30 seconds' WHERE id=$1",&[&old]).is_err());
+        assert!(registry.heartbeat()?);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a fresh, disposable PostgreSQL database"]
     fn fresh_postgres_tenant_device_persistence_and_scope() -> Result<()> {
         let cfg = PostgresConfig::from_env()?;

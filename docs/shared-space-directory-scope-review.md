@@ -242,3 +242,51 @@ order and exact retry discipline before implementation.
 No Agent code changes are proposed until separate review determines they
 are necessary. These are integration design invariants, not proof that
 the currently disconnected phase 1 implementation enforces them.
+
+## Phase 2 static-only test candidate
+
+This candidate narrows the existing exact shared membership/receipt query
+only after an irreversible database marker. Version 1 without marker remains
+legacy; version 2 with marker permits scoped enforcement; any mismatch is
+fail-closed. The old binary already refuses account credential schema versions
+other than 1 before listening. New marker/version mutation guards prevent
+accidental downgrade or deletion, and a separate PostgreSQL registry trigger
+rejects unsupported old INSERTs and heartbeat-only UPDATEs.
+
+There is intentionally **no production activation/apply route**. Empty marker
+is the normal state. A separate `scope-fixture` non-default Cargo feature
+compiles test-only static pool/member apply endpoints; ordinary release builds
+do not compile or register them at all. Even that fixture build requires the
+named HTTPS fixture mode, exact owner session and CSRF, and the dedicated
+synthetic fixture flag (production startup rejects that flag). Isolated
+tests populate the marker/version in one transaction in their own temporary
+database before any scoped space exists. No production data is involved.
+
+The static candidate keeps one owned active slot, exact pool edges and
+immutable per-device instance records including the original local consent
+JSON and parent membership epoch. The old native receipt/membership query
+remains authoritative and the additional exact scope check only narrows
+its returned candidates. Native wire epoch is the fresh instance UUID.
+Selective removal records exact old instance and receipt in the existing
+durable member-revoke outbox; regrant creates a new instance. Original
+whole-share and local withdrawal paths preserve their existing checks.
+Re-adding a pool row does not recreate any member grant. Static application
+requires explicit existing owned share request and confirmed native receipt
+for each member-selected device; pending consent cannot be materialized.
+
+Verification targets: fresh actual SQLite and PostgreSQL store, prior
+phase-one old server startup rejection, real named HTTPS/MCP/Linux native
+synthetic fixture for selective admission, sibling continuity, old deferred
+result/file grant and native background process invalidation, fresh regrant.
+Legacy shared-native multiple-space ambiguity tests remain unchanged:
+with single owned slot the same physical owner-device cannot legitimately
+appear in two newly scoped spaces (device ownership is immutable). Existing
+legacy duplicate-space test fixtures are retained for compatibility. All
+test results must be checked before considering this candidate usable.
+
+Not implemented: owner-facing actual apply UI/API, production marker
+activation/legacy cleanup, dynamic directory reconciliation across SQLite
+stores, scoped active-state migration/crash tests, scoped distributed
+runtime and actual Windows or third-party ChatGPT host integration. Do not
+merge or deploy this candidate as a complete feature. Native MCP protocol
+proof does not establish ChatGPT host interoperability.

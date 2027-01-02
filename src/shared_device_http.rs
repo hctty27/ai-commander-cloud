@@ -16,6 +16,22 @@ pub(super) fn routes() -> Router<Relay> {
             post(cancel),
         )
         .route("/shared-spaces/{space}/devices", get(member_devices));
+    #[cfg(feature = "scope-fixture")]
+    let router = if std::env::var("AIC_NAMED_HTTPS_MODE").as_deref() == Ok("fixture")
+        && std::env::var("AIC_TEST_SCOPED_STATIC_FIXTURE").as_deref() == Ok("1")
+    {
+        router
+            .route(
+                "/shared-spaces/{space}/scope-fixture-pool",
+                post(fixture_static_pool),
+            )
+            .route(
+                "/shared-spaces/{space}/scope-fixture-member",
+                post(fixture_static_member),
+            )
+    } else {
+        router
+    };
     if crate::shared_scope_drafts::enabled() {
         router.route(
             "/shared-spaces/{space}/scope-drafts/{target}",
@@ -445,6 +461,71 @@ async fn save_scope_draft(
             status(StatusCode::CONFLICT, "draft changed; refresh")
         }
         Ok(Some(None)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+
+// Not present in ordinary server builds. The production startup mode
+// rejects the fixture flag even if an operator supplies it accidentally.
+#[cfg(feature = "scope-fixture")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureStaticPool {
+    device_ids: Vec<Uuid>,
+}
+#[cfg(feature = "scope-fixture")]
+async fn fixture_static_pool(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path(space): Path<Uuid>,
+    Json(p): Json<FixtureStaticPool>,
+) -> Response {
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, true, |store, actor| {
+        store.apply_static_pool(space, actor, &p.device_ids, chrono::Utc::now().timestamp())
+    }) {
+        Ok(Some(true)) => private_json(json!({"applied":true})),
+        Ok(Some(false)) => unknown(),
+        Ok(None) => unauthorized(),
+        Err(_) => unavailable(),
+    }
+}
+#[cfg(feature = "scope-fixture")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureStaticMember {
+    member_id: Uuid,
+    parent_epoch: Uuid,
+    device_ids: Vec<Uuid>,
+}
+#[cfg(feature = "scope-fixture")]
+async fn fixture_static_member(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Path(space): Path<Uuid>,
+    Json(p): Json<FixtureStaticMember>,
+) -> Response {
+    let Ok(member) = AccountId::from_db(&p.member_id.to_string()) else {
+        return unknown();
+    };
+    let Some(issuer) = &s.pairing_issuer else {
+        return unauthorized();
+    };
+    match issuer.shared_spaces_action(&h, true, |store, actor| {
+        store.apply_static_member(
+            space,
+            actor,
+            member,
+            p.parent_epoch,
+            &p.device_ids,
+            chrono::Utc::now().timestamp(),
+        )
+    }) {
+        Ok(Some(true)) => private_json(json!({"applied":true})),
+        Ok(Some(false)) => unknown(),
         Ok(None) => unauthorized(),
         Err(_) => unavailable(),
     }

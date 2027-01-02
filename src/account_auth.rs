@@ -410,12 +410,26 @@ impl<'a> AccountStore<'a> {
             "CREATE INDEX IF NOT EXISTS local_session_expiry ON local_account_sessions(expires); CREATE INDEX IF NOT EXISTS local_challenge_expiry ON local_account_challenges(expires); CREATE INDEX IF NOT EXISTS local_limit_expiry ON local_account_limits(expires)",
         )?;
         tx.execute_batch(crate::operator_admin_store::AUTH_SCHEMA)?;
+        tx.execute_batch(include_str!("storage/sql/shared_space_scope_mode.sql"))?;
+        tx.execute_schema(
+            include_str!("storage/sql/shared_space_scope_guards_sqlite.sql"),
+            include_str!("storage/sql/shared_space_scope_guards_pg.sql"),
+        )?;
+        // Version 2 is a hard old-binary compatibility gate, never a runtime
+        // flag. Its marker must commit together with the version in a reviewed
+        // offline transition. No production activation entry point exists.
+        let version = tx.query_row(
+            "SELECT version FROM account_credential_schema WHERE id=1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let scoped = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_space_scope_mode WHERE id=1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
         ensure!(
-            tx.query_row(
-                "SELECT version FROM account_credential_schema WHERE id=1",
-                [],
-                |r| r.get::<_, i64>(0)
-            )? == 1,
+            (version == 1 && !scoped) || (version == 2 && scoped),
             "unsupported account credential schema"
         );
         tx.commit()?;

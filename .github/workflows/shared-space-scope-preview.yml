@@ -9,6 +9,10 @@ on:
       - 'tests/shared_space_scope_preview.py'
       - 'frontend/src/shared-space-scope-model.ts'
       - 'frontend/tests/shared-space-scope-model.test.mjs'
+      - 'src/shared_spaces.rs'
+      - 'src/account_auth.rs'
+      - 'src/storage/sql/shared_space_scope*'
+      - 'src/storage/sql/cluster_registry.sql'
       - '.github/workflows/shared-space-scope-preview.yml'
   workflow_dispatch:
 permissions:
@@ -48,6 +52,76 @@ jobs:
           PGPASSWORD: local-fixture-only
           PGPORT: ${{ job.services.postgres.ports[5432] }}
         run: psql -h 127.0.0.1 -U scope_fixture -d scope_fixture -v ON_ERROR_STOP=1 -f tests/shared_space_scope_schema_pg_preview.sql
+  static-scope-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: scope_fixture
+          POSTGRES_PASSWORD: local-fixture-only
+          POSTGRES_DB: aic_scope_static
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "pg_isready -U scope_fixture -d aic_scope_static"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://scope_fixture:local-fixture-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_scope_static
+        run: cargo test --locked --lib storage::postgres_tests::fresh_postgres_static_scope_and_old_node_fence -- --ignored --exact --nocapture
+  scoped-old-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/aic-old-scope" fa870adb709c443ce2dd0dccdd42b587660b0044
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --locked --bin server --manifest-path "$RUNNER_TEMP/aic-old-scope/Cargo.toml"
+          cp target/debug/server "$RUNNER_TEMP/obsolete-scope-server"
+          cargo build --locked --bin server
+          AIC_TEST_SCOPED_BOOT_ONLY=1 AIC_TEST_SCOPED_OLD_CLOUD_BIN="$RUNNER_TEMP/obsolete-scope-server" python3 -u tests/tenant_account_http.py
+  scoped-native-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 6689469fec429c49f831b8c6f570875397849722
+          path: fixture-scoped-native
+          persist-credentials: false
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-scoped-native rev-parse HEAD)" = 6689469fec429c49f831b8c6f570875397849722
+          cargo build --locked --bin server --features scope-fixture
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path fixture-scoped-native/Cargo.toml --bin agent
+          AIC_TEST_SCOPED_NATIVE_ONLY=1 AIC_TEST_SHARED_SPACE=1 AIC_TEST_SHARED_HTTP=1 AIC_SHARED_AGENT_BIN="$PWD/target/debug/agent" python3 -u tests/tenant_account_http.py
   browser:
     runs-on: ubuntu-latest
     strategy:
