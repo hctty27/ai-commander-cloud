@@ -142,7 +142,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     proc=None
     def launch(env,bind=addr,binary=None):
         if binary is None and os.environ.get('AIC_TEST_COMPILED_PROFILE_MATRIX')=='1':
-            binary=BIN/({'business':'cloud-business','connection':'cloud-connection'}.get(env.get('AIC_SERVICE_ROLE'),'server'))
+            role=env.get('AIC_SERVICE_ROLE')
+            if role=='unified' and 'AIC_TEST_COMPILED_BASELINE_BIN' in os.environ:
+                binary=pathlib.Path(os.environ['AIC_TEST_COMPILED_BASELINE_BIN'])
+            else:
+                binary=BIN/({'business':'cloud-business','connection':'cloud-connection'}.get(role,'server'))
             assert binary.is_file(), f'missing compiled profile: {binary.name}'
         p=subprocess.Popen([str(binary or BIN/'server'),bind,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         marker=p.stdout.readline()
