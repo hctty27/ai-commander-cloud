@@ -1,5 +1,6 @@
 import unittest
-from ci_plan import Evidence, choose, frontend_only, policy_changed, proof, successful_jobs, signed_update_changed
+from ci_plan import (Evidence, choose, frontend_only, policy_changed, proof,
+                     successful_jobs, signed_update_changed, CLOUD_LINUX_SHARDS)
 
 
 class PlanTests(unittest.TestCase):
@@ -28,7 +29,8 @@ class PlanTests(unittest.TestCase):
         merge="c"*40
         run={"head_sha":head,"event":"pull_request","head_repository":{"full_name":repo},"pull_requests":[{"number":4,"head":{"sha":head},"base":{"sha":base}}],"status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"id":5,"head_branch":"feature","created_at":"2026-12-30T01:00:00Z"}
         merged={"merged":True,"merge_commit_sha":merge,"number":4,"base":{"ref":"main","sha":base},"head":{"sha":head,"ref":"feature","repo":{"full_name":repo}},"created_at":"2026-12-30T00:00:00Z","merged_at":"2026-12-30T02:00:00Z"}
-        ci=[{"name":n,"status":"completed","conclusion":"success"} for n in ("cloud-linux","frontend","cloud-release-native")]
+        ci=[{"name":n,"status":"completed","conclusion":"success"} for n in ("cloud-linux","frontend","cloud-release-native","cloud-linux-build",
+                   *(f"cloud-linux-test ({fixture})" for fixture in CLOUD_LINUX_SHARDS))]
         browsers=[{"name":n,"status":"completed","conclusion":"success"} for n in ("integration-dashboard","dashboard-browser (chromium)","dashboard-browser (webkit)")]
         attestation={"name":"plan","status":"completed","conclusion":"success","steps":[{"name":"Source tree same","status":"completed","conclusion":"success"}]}
         selected={"names":ci}
@@ -57,8 +59,18 @@ class PlanTests(unittest.TestCase):
         ci[2]["conclusion"]="success"
         ci[0]["conclusion"]="skipped"
         self.assertEqual(verified(),Evidence(False,True,True))
+        ci[0]["conclusion"]="success"
+        # All shards and the build must be present, completed and successful;
+        # the aggregate check alone cannot prove a skipped or missing matrix.
+        for i in range(3,len(ci)):
+            ci[i]["conclusion"]="skipped"
+            self.assertEqual(verified(),Evidence(False,True,True))
+            ci[i]["conclusion"]="success"
+        missing=ci.pop()
+        self.assertEqual(verified(),Evidence(False,True,True))
+        ci.append(missing)
         browsers[2]["conclusion"]="failure"
-        self.assertEqual(verified(),Evidence(False,True,False))
+        self.assertEqual(verified(),Evidence(True,True,False))
         run["conclusion"]="failure"
         self.assertEqual(verified(),Evidence())
         run["conclusion"]="success"

@@ -81,11 +81,21 @@ export AIC_TEST_NATS_ENDPOINT="tls://127.0.0.1:$port"
 export AIC_TEST_NATS_USER="aicfixture"
 export AIC_TEST_NATS_PASSWORD="disposable-only-not-production"
 export AIC_TEST_NATS_CA="$fixture/ca.crt"
-if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! cargo test --locked --lib storage::cluster::broker::tests::authenticated_broker_exact_peer -- --ignored --exact --nocapture; then
+# Only the same-run debug CI shard opts into its verified, already-built
+# libtest harness. Standalone, compatibility and release-profile invocation
+# keep their previous named cargo-test invocations.
+run_debug_fixture() {
+  if [[ "${CI_AIC_DEBUG_LIBTEST:-}" == 1 ]]; then
+    python3 .github/scripts/ci_debug_libtest.py run "$1"
+  else
+    cargo test --locked --lib "$1" -- --ignored --exact --nocapture
+  fi
+}
+if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! run_debug_fixture storage::cluster::broker::tests::authenticated_broker_exact_peer; then
   docker logs "$cid" 2>&1
   exit 1
 fi
-if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! cargo test --locked --lib storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route -- --ignored --exact --nocapture; then
+if ! "$release_native" && ! "$signed_web_update" && ! "$connection_plane" && ! run_debug_fixture storage::cluster::runtime::tests::actual_nodes_drain_and_handoff_device_route; then
   docker logs "$cid" 2>&1
   exit 1
 fi
