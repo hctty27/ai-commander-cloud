@@ -466,7 +466,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             parsed=urllib.parse.urlsplit(cluster_pg)
             assert parsed.hostname in ('localhost','127.0.0.1')
             if split_plane:
-                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff','/aic_cluster_legacy_plane')
+                assert parsed.path in ('/aic_cluster_plane','/aic_cluster_plane_single','/aic_cluster_handoff','/aic_cluster_legacy_plane','/aic_cluster_plane_dynamic')
             else:
                 assert parsed.path==('/aic_cluster_abuse' if os.environ.get('AIC_TEST_ABUSE_ONLY')=='1' else ('/aic_cluster_http_mixed' if os.environ.get('AIC_TEST_CLUSTER_MIXED_OLD_ONLY')=='1' else '/aic_cluster_http'))
             cluster_env={**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,
@@ -495,6 +495,16 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
                 # This share fixture requires an unambiguous verified recipient;
                 # other standalone fixtures explicitly prove duplicate-email denial.
                 claim_email[old_subject]='synthetic-cluster-owner@example.invalid'
+            if os.environ.get('AIC_TEST_SCOPED_DYNAMIC_CLUSTER')=='1':
+                assert split_plane and parsed.path=='/aic_cluster_plane_dynamic' and not shared_only
+                pg_container=os.environ['AIC_TEST_PG_CONTAINER'];assert re.fullmatch('[a-f0-9]{64}',pg_container)
+                # Prepare actual fresh named PostgreSQL schemas off-line, then
+                # mark only the isolated empty synthetic fixture, no real data.
+                preparer=launch({**tenant,'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':cluster_pg,'AIC_POSTGRES_TLS':'disable','AIC_NAMED_LOOPBACK_PROXY':'1'})
+                stop(preparer)
+                query="BEGIN; DO $$ BEGIN IF EXISTS(SELECT 1 FROM aic_auth.shared_spaces) OR NOT EXISTS(SELECT 1 FROM aic_auth.account_credential_schema WHERE id=1 AND version=1) THEN RAISE EXCEPTION 'not an empty dynamic fixture'; END IF; END $$; INSERT INTO aic_auth.shared_space_scope_mode VALUES(1,extract(epoch FROM clock_timestamp())::bigint); UPDATE aic_auth.account_credential_schema SET version=3 WHERE id=1 AND version=1; COMMIT;"
+                subprocess.run(['docker','exec',pg_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','aic_ci','-d','aic_cluster_plane_dynamic','-c',query],check=True,capture_output=True,text=True)
+                cluster_env.update(AIC_TEST_SCOPED_DYNAMIC_FIXTURE='1',AIC_SHARED_SCOPE_RULES_PREVIEW='1')
             proc=launch(cluster_env if shared_only else {**cluster_env,'AIC_TEST_CLUSTER_CONTROL_SOCKET':str(a_socket)})
             if not shared_only:
                 cli_env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|{'AIC_CLUSTER_CONTROL_SOCKET':str(a_socket)}
