@@ -1012,7 +1012,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # Isolated owner-authored draft metadata. No native device is
         # connected here; opt in only for this disposable browser fixture.
         draft_path='/shared-spaces/'+space+'/scope-drafts/'+member_id
-        check('scope draft API is absent by default', req(draft_path,headers={'Cookie':A})[0]==404)
+        check('scope draft API is absent by default',req(draft_path,headers={'Cookie':A})[0]==404\n              and account(draft_path,{},cs=A,csrf=currentA['csrf'])[0]==404)
         stop(proc);proc=launch({**tenant,'AIC_SHARED_SCOPE_RULES_PREVIEW':'1'})
         empty_rule={'snapshot_device_ids':[],'dynamic_directory_ids':[],'excluded_device_ids':[]}
         draft_response=req(draft_path,headers={'Cookie':A})

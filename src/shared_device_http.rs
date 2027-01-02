@@ -6,7 +6,7 @@ use crate::shared_spaces::Role;
 use axum::extract::Path;
 
 pub(super) fn routes() -> Router<Relay> {
-    Router::new()
+    let router = Router::new()
         .route(
             "/shared-spaces/{space}/device-requests",
             get(list).post(request),
@@ -15,11 +15,15 @@ pub(super) fn routes() -> Router<Relay> {
             "/shared-spaces/{space}/device-requests/cancel",
             post(cancel),
         )
-        .route("/shared-spaces/{space}/devices", get(member_devices))
-        .route(
+        .route("/shared-spaces/{space}/devices", get(member_devices));
+    if crate::shared_scope_drafts::enabled() {
+        router.route(
             "/shared-spaces/{space}/scope-drafts/{target}",
             get(scope_draft).post(save_scope_draft),
         )
+    } else {
+        router
+    }
 }
 
 fn unavailable() -> Response {
