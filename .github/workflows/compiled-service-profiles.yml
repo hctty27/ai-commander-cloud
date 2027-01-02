@@ -79,6 +79,33 @@ jobs:
           cp target/debug/agent target/debug/file-transfer-agent
           python3 .github/scripts/stage_test_agent.py v0.3.10 target/debug/agent
           docker exec "$AIC_TEST_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app';"
+      - name: Verify latest formally released counterpart for independent tag compatibility
+        if: github.ref_type == 'tag' && (startsWith(github.ref_name, 'business-v') || startsWith(github.ref_name, 'connection-v'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUD_PUBLIC_KEY: ${{ vars.AIC_CLOUD_RELEASE_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUD_PUBLIC_KEY"
+          case "$GITHUB_REF_NAME" in business-v*) role=connection;; connection-v*) role=business;; *) exit 2;; esac
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/released-tags"
+          tag="$(PYTHONPATH=.github/scripts python3 - "$role" "$RUNNER_TEMP/released-tags" <<'PY'
+          import sys,pathlib
+          from activate_agent import numbers
+          role=sys.argv[1]
+          tags=[t for t in pathlib.Path(sys.argv[2]).read_text().splitlines() if t.startswith(role+"-v")]
+          print(max(tags,key=lambda t:numbers(t.removeprefix(role+"-"))) if tags else "")
+          PY
+          )"
+          if [ -z "$tag" ]; then
+            echo "No published counterpart yet; candidate counterpart and actual unified baseline are required."
+            exit 0
+          fi
+          mkdir "$RUNNER_TEMP/split-counterpart"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/split-counterpart"
+          python3 .github/scripts/split_cloud_release.py verify-external --role "$role" --tag "$tag" --dist "$RUNNER_TEMP/split-counterpart" --public-key "$CLOUD_PUBLIC_KEY" --output "$RUNNER_TEMP/counterpart-binary"
+          echo "AIC_TEST_COMPILED_COUNTERPART_ROLE=$role" >> "$GITHUB_ENV"
+          echo "AIC_TEST_COMPILED_COUNTERPART_BIN=$RUNNER_TEMP/counterpart-binary" >> "$GITHUB_ENV"
       - name: Actual split topology, native MCP continuity and same-run startup RSS
         env:
           AIC_POSTGRES_TLS: disable
