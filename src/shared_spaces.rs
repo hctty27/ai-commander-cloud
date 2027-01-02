@@ -12,6 +12,9 @@ use ai_commander_protocol::{
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
+#[cfg(test)]
+pub(crate) mod dynamic_candidate;
+
 const INVITE_SECONDS: i64 = 900;
 
 pub(crate) fn checked_name(raw: &str) -> Option<&str> {
@@ -3001,7 +3004,8 @@ pub(crate) fn exercise_scoped_static(conn: &Connection) -> Result<()> {
     assert!(store.cancel_device(space, owner, a, approved[0].1.share_epoch, 119)?);
     assert!(store.member_device_access(member, None, None)?.is_empty());
     assert!(store.delete(space, owner, 120)?);
-    assert!(store.create(owner, "New scope", 121).is_ok());
+    let next_scope = store.create(owner, "New scope", 121)?;
+    dynamic_candidate::exercise(&store, owner, next_scope, member, sibling, &invitations)?;
     Ok(())
 }
 

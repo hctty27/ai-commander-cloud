@@ -290,3 +290,37 @@ stores, scoped active-state migration/crash tests, scoped distributed
 runtime and actual Windows or third-party ChatGPT host integration. Do not
 merge or deploy this candidate as a complete feature. Native MCP protocol
 proof does not establish ChatGPT host interoperability.
+
+## Phase 3a isolated dynamic transition crash candidate
+
+The new `cfg(test)`-only `shared_spaces::dynamic_candidate` is an executable
+store-level transition proof, not an endpoint or deployable feature. It uses
+the existing scope projection and exact static receipt/access-instance methods.
+A durable per-owner operation row and all predicted losing instance tombstones
+(and the existing native member revoke outbox) commit together before changing
+directory topology. An already fenced instance can never be reused. After the
+actual directory commit or interruption, recovery projects the *actual* tree,
+materializes only still-current confirmed requests/receipts, preserves exact
+unchanged instances and clears only the exact matching operation. A second
+operation or mismatched recovery ID is refused. Future descendants without a
+confirmed receipt are pending; the model does not request native consent.
+
+The isolated subprocess fixture opens real tenant AuthDb and Relay Db files
+with their original private-file locks and executes the actual directory move.
+It kills the child process at durable boundaries and reopens both files. The
+fixture record stores synthetic authored rules and exact IDs; this is not the
+future production applied-rule schema. The separate PostgreSQL test uses the
+actual relay database holding a session-scoped owner lock, and an independent
+real PG connection verifies contention and release. The intended production
+coordinator must retain that particular relay session lock across the full
+transition/recovery, because a lost auth connection alone must not permit a
+stale relay writer to mutate after recovery. SQLite uses original dual-file
+process exclusion plus issuer/auth->relay locking.
+
+Not yet wired: applied-rule publication/CAS and durable production recovery
+service, phase-3 mixed-version marker/capability, all group mutation entry
+points and native receipt confirmation, distributed runtime crash/concurrency,
+owner/mobile UI. Do not interpret this test-only proof as a production
+activation path or as completion of dynamic directory sharing. Normal
+release builds do not compile the candidate functions, new fixture DB tables,
+lock helper or subprocess fixture.

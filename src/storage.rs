@@ -322,6 +322,93 @@ mod postgres_tests {
     use uuid::Uuid;
 
     #[test]
+    fn sqlite_dynamic_scope_real_crash() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let legacy = LegacyConfig {
+            auth_identity: &[91; 32],
+            relay_identity: &[92; 32],
+            session_binding: &[93; 32],
+            oidc_issuer: "https://oidc.example.invalid",
+            oidc_subject: "owner",
+            oauth_subject: "owner",
+            static_client: "fixture-client",
+            static_redirect: "http://127.0.0.1:7777/callback",
+        };
+        let open = |path: &Path| -> Result<(AuthDb, Db)> {
+            let (mut auth, prepared) =
+                AuthDb::open_tenant_prepare(&path.join("auth.sqlite"), &legacy, 1000)?;
+            let (mut relay, marker) =
+                Db::open_tenant_prepare(&path.join("relay.sqlite"), &prepared, &legacy)?;
+            let ready = auth.finish_tenant(&relay, &prepared, &marker, &legacy)?;
+            relay.set_tenant_ready(&ready)?;
+            Ok((auth, relay))
+        };
+        if let (Ok(path), Ok(phase)) = (
+            std::env::var("AIC_TEST_DYNAMIC_CRASH_TMP"),
+            std::env::var("AIC_TEST_DYNAMIC_CRASH_PHASE"),
+        ) {
+            let path = std::path::PathBuf::from(path);
+            ensure!(
+                path.starts_with(std::env::temp_dir())
+                    && path
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|v| v.starts_with("aic-synthetic-scope-crash-"))
+                    && path.join("isolated-fixture").is_file(),
+                "not an isolated crash fixture"
+            );
+            let (auth, relay) = open(&path)?;
+            return auth.with_shared_spaces(|store| {
+                crate::shared_spaces::dynamic_candidate::crash_child(store, &relay, &path, &phase)
+            });
+        }
+        for phase in [
+            "before-barrier",
+            "before-relay",
+            "after-relay",
+            "after-materialize",
+            "after-clear",
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("aic-synthetic-scope-crash-{}", Uuid::new_v4()));
+            std::fs::create_dir(&path)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::write(path.join("isolated-fixture"), b"test-only")?;
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "storage::postgres_tests::sqlite_dynamic_scope_real_crash",
+                    "--nocapture",
+                ])
+                .env("AIC_TEST_DYNAMIC_CRASH_TMP", &path)
+                .env("AIC_TEST_DYNAMIC_CRASH_PHASE", phase)
+                .spawn()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !path.join("crash-ready").is_file() {
+                if let Some(status) = child.try_wait()? {
+                    anyhow::bail!("isolated crash child exited before boundary: {status}");
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill()?;
+                    child.wait()?;
+                    anyhow::bail!("isolated crash boundary timed out");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child.kill()?;
+            assert!(!child.wait()?.success());
+            {
+                let (auth, relay) = open(&path)?;
+                auth.with_shared_spaces(|store| {
+                    crate::shared_spaces::dynamic_candidate::crash_recover(store, &relay, phase)
+                })?;
+            }
+            std::fs::remove_dir_all(&path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a fresh disposable named PostgreSQL scoped fixture"]
     fn fresh_postgres_static_scope_and_old_node_fence() -> Result<()> {
         // Dedicated CI database only, never a shared/live installation.
@@ -360,6 +447,26 @@ mod postgres_tests {
             &[&old],
         )?;
         assert!(!client.query_one("SELECT EXISTS(SELECT 1 FROM aic_cluster.nodes WHERE NOT scoped_static_v1 AND phase IN ('starting','ready','draining') AND expires_at>clock_timestamp())",&[])?.get::<_,bool>(0));
+        // A different real session cannot acquire the owner transition lock
+        // while the actual relay writer holds it, but can after release.
+        let scope_lock = relay.dynamic_candidate_owner_lock(AccountId::new())?;
+        let scope_key = scope_lock.key();
+        assert!(
+            !client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&scope_key])?
+                .get::<_, bool>(0)
+        );
+        drop(scope_lock);
+        assert!(
+            client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&scope_key])?
+                .get::<_, bool>(0)
+        );
+        assert!(
+            client
+                .query_one("SELECT pg_advisory_unlock($1)", &[&scope_key])?
+                .get::<_, bool>(0)
+        );
         auth.exercise_scoped_static()?;
         // Actual old insert and old heartbeat SQL forms cannot join or renew
         // after durable marker, including attempts to revive old row.

@@ -59,7 +59,54 @@ pub struct Db {
     tenant_prepared: bool,
     tenant: Option<TenantReady>,
 }
+#[cfg(test)]
+pub(crate) struct DynamicCandidateOwnerLock<'a> {
+    conn: &'a Connection,
+    key: i64,
+}
+#[cfg(test)]
+impl DynamicCandidateOwnerLock<'_> {
+    pub(crate) fn key(&self) -> i64 {
+        self.key
+    }
+}
+#[cfg(test)]
+impl Drop for DynamicCandidateOwnerLock<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .query_row("SELECT pg_advisory_unlock(?1)", [self.key], |row| {
+                row.get::<_, bool>(0)
+            });
+    }
+}
 impl Db {
+    // Test-only candidate: lock the actual relay connection, not the auth
+    // connection, so losing that session also makes the old writer incapable
+    // of committing a directory mutation after a recovery takes the lock.
+    #[cfg(test)]
+    pub(crate) fn dynamic_candidate_owner_lock(
+        &self,
+        owner: AccountId,
+    ) -> Result<DynamicCandidateOwnerLock<'_>> {
+        self.checked_tenant()?;
+        ensure!(
+            self.conn.is_postgres(),
+            "dynamic candidate PG lock requires PostgreSQL"
+        );
+        let hash = crate::wire::digest(&format!("aic:scope-transition:owner:v1:{}", owner.db()));
+        let key = i64::from_be_bytes(hash[..8].try_into()?);
+        ensure!(
+            self.conn
+                .query_row("SELECT pg_try_advisory_lock(?1)", [key], |row| row
+                    .get::<_, bool>(0))?,
+            "owner scope transition lock busy"
+        );
+        Ok(DynamicCandidateOwnerLock {
+            conn: &self.conn,
+            key,
+        })
+    }
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None, false, None)
     }
