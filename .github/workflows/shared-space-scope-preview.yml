@@ -53,6 +53,13 @@ jobs:
           PGPASSWORD: local-fixture-only
           PGPORT: ${{ job.services.postgres.ports[5432] }}
         run: psql -h 127.0.0.1 -U scope_fixture -d scope_fixture -v ON_ERROR_STOP=1 -f tests/shared_space_scope_schema_pg_preview.sql
+      - env:
+          PGPASSWORD: local-fixture-only
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGHOST: 127.0.0.1
+          PGUSER: scope_fixture
+          PGDATABASE: scope_fixture
+        run: python3 tests/dynamic_scope_activation_plan_pg.py
   static-scope-postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -32,9 +32,12 @@ No live database, Agent or deployment is modified by this document.
    publishing and native connection handoff are a separate test target.
 5. Run the read-only `scripts/plan_dynamic_scope_activation.py` against the
    stopped SQLite files. It reports only counts, never credentials or rows.
-   PostgreSQL preflight must use a read-only transaction with the equivalent
-   queries over `aic_auth` and `aic_relay`, plus an exact cluster lease and
-   in-flight dispatch check. A green count is necessary, never sufficient:
+   For PostgreSQL, `--postgres` uses standard libpq connection settings
+   and a read-only repeatable-read transaction over `aic_auth`, `aic_relay`
+   and `aic_cluster`, including live leases, admitted dispatches and live
+   transfer routes/sinks. `--postgres-standalone` is allowed only for a
+   database which has no cluster schema. Existing cluster data always
+   requires the full checks. A green count is necessary, never sufficient:
    it does not prove the process is stopped, signed binary is ready, backups
    restore, or native applications have no in-flight side effects.
 6. Once a normal release supports mode 3 and an independent review allows
@@ -60,8 +63,7 @@ No live database, Agent or deployment is modified by this document.
 
 The read-only SQLite planner is intentionally not an activation command.
 The current candidate has separate fixture-only activation in a fresh
-synthetic DB for 2+2 CI. Production activation code, the equivalent complete
-PostgreSQL preflight and its exclusive offline transaction tests remain
+synthetic DB for 2+2 CI. Production activation code and exclusive offline transaction tests remain
 required before this can be called release-ready. Active-state DB engine
 migration remains blocked pending an exact supported migration and crash
 validation. Do not repurpose the synthetic SQL for real accounts.
