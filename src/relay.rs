@@ -1042,6 +1042,7 @@ impl Relay {
         }
         Ok(decision)
     }
+    #[cfg(not(feature = "connection-profile"))]
     fn mcp_router(&self, named_origin: Option<&str>) -> Router {
         let mut config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -1069,11 +1070,15 @@ impl Relay {
     }
     pub fn router(self) -> Router {
         release_channel::start_hot_reload();
+        #[cfg(not(feature = "connection-profile"))]
         let origin = match &self.admin_session {
             Some((origin, _)) => Some(origin.as_str()),
             None => None,
         };
+        #[cfg(not(feature = "connection-profile"))]
         let mcp = self.mcp_router(origin);
+        #[cfg(feature = "connection-profile")]
+        let mcp = Router::new();
         let router = Router::new();
         #[cfg(not(feature = "connection-profile"))]
         let router = router
