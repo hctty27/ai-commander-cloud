@@ -163,9 +163,62 @@ def verify(role, dist, public, run, published, image):
     print(json.dumps(expected, sort_keys=True))
 
 
+def verify_external(role, dist, public, expected_tag, output):
+    """Verify a previous published counterpart with the current trusted verifier."""
+    raw = read(dist / MANIFEST, 65536)
+    verify_signature(raw, read(dist / SIGNATURE, 64), public, DOMAIN)
+    m = json.loads(raw)
+    version = m["version"]
+    require(m["role"] == role and m["component"] == f"cloud-{role}" and
+            m["tag"] == expected_tag == f"{role}-{version}" and m["sequence"] == sequence(version) and
+            m["published"] is True and m["publisher_public_key_id"] == digest(public) and
+            m["installer_channel_activated"] is False, "counterpart identity mismatch")
+    require(re.fullmatch("[0-9a-f]{40}", m["source_commit"]) and re.fullmatch("[0-9a-f]{40}", m["source_tree"]),
+            "invalid counterpart source")
+    require(type(m["build_ci_run"]) is int and m["build_ci_run"] > 0 and
+            m["integration_ci_run"] == m["build_ci_run"], "counterpart lacks integration provenance")
+    current = identity(role)
+    require(m["protocol_repository"] == current["protocol_repository"] and
+            m["protocol_revision"] == current["protocol_revision"] and
+            m["cluster_protocol_epoch"] == current["cluster_protocol_epoch"],
+            "counterpart compatibility revision/epoch mismatch; coordinated migration required")
+    valid_image(role, m["image"], True)
+    filename = package_name(m)
+    names = (filename, MANIFEST, SIGNATURE)
+    require(set(p.name for p in dist.iterdir()) == set(names) | {SUMS}, "unexpected counterpart release files")
+    require(read(dist / SUMS, 8192) == sums({n: read(dist / n) for n in names}), "counterpart checksum mismatch")
+    archive_bytes = read(dist / filename)
+    require(len(m["packages"]) == 1, "counterpart package count")
+    expected_record = m["packages"][0]
+    expected_members = {m["component"], "BUILD-INFO.json", "LICENSE", "compiled-service-profiles.md"}
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+        entries = archive.getmembers()
+        require(len(entries) == len(expected_members) + 1 and {e.name for e in entries} == expected_members | {SUMS},
+                "unexpected counterpart archive members")
+        require(all(e.isfile() and 0 < e.size <= MAX_MEMBER and e.mtime == 0 and e.uid == 0 and e.gid == 0 and
+                    e.mode == (0o755 if e.name == m["component"] else 0o644) for e in entries),
+                "unsafe counterpart archive member")
+        require(sum(e.size for e in entries) <= MAX_MEMBER + 1024 * 1024, "oversized counterpart archive")
+        data = {e.name: archive.extractfile(e).read() for e in entries}
+    require(data.pop(SUMS) == sums(data), "counterpart archive checksum mismatch")
+    require(expected_record == {"name": filename, **pin(archive_bytes), "members": {n: pin(b) for n, b in sorted(data.items())}},
+            "counterpart archive signature pin mismatch")
+    expected_info = {k: m[k] for k in ("component", "role", "version", "tag", "sequence", "protocol_repository",
+                                      "protocol_revision", "cluster_protocol_epoch", "source_commit", "source_tree")}
+    require(json.loads(data["BUILD-INFO.json"]) == expected_info | {"validated_ci_run": m["build_ci_run"]},
+            "counterpart build info mismatch")
+    binary = data[m["component"]]
+    static_elf(binary)
+    # Only write the signed exact executable; never extract arbitrary tar paths.
+    with output.open("xb") as stream:
+        stream.write(binary)
+    output.chmod(0o755)
+    print(json.dumps(m, sort_keys=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "pack", "record", "assemble", "verify"])
+    parser.add_argument("command", choices=["check", "pack", "record", "assemble", "verify", "verify-external"])
     parser.add_argument("--role", required=True, choices=ROLES)
     parser.add_argument("--tag")
     parser.add_argument("--dist", type=pathlib.Path)
@@ -174,6 +227,7 @@ def main():
     parser.add_argument("--key", type=pathlib.Path)
     parser.add_argument("--public-key")
     parser.add_argument("--image")
+    parser.add_argument("--output", type=pathlib.Path)
     parser.add_argument("--published", action="store_true")
     a = parser.parse_args()
     meta = identity(a.role)
@@ -186,6 +240,8 @@ def main():
         print(json.dumps(record(a.role, a.dist, a.run), sort_keys=True))
     elif a.command == "assemble":
         assemble(a.role, a.dist, a.key, public_key(a.public_key), a.run, a.published, a.image)
+    elif a.command == "verify-external":
+        verify_external(a.role, a.dist, public_key(a.public_key), a.tag, a.output)
     else:
         verify(a.role, a.dist, public_key(a.public_key), a.run, a.published, a.image)
 
