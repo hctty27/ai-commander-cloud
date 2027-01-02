@@ -1,3 +1,6 @@
+#[cfg(all(feature = "business-profile", feature = "connection-profile"))]
+compile_error!("Cloud service profiles are mutually exclusive; build them separately");
+
 mod abuse;
 mod account_auth;
 mod account_http;
