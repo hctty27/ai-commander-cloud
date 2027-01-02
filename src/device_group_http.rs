@@ -31,10 +31,25 @@ async fn list(State(s): State<Relay>, h: HeaderMap) -> Response {
         return unavailable();
     }
     match i.db.as_ref().map(|db| db.device_groups(account)) {
-        Some(Ok(groups)) => private_json(json!(groups)),
+        Some(Ok(groups)) => private_json(group_list_json(groups)),
         _ => unavailable(),
     }
 }
+// The pre-tree response is an exact contract while the feature is disabled.
+// Once directory edges exist, retain them even if nested writes are disabled.
+fn group_list_json(groups: crate::device_groups::Groups) -> Value {
+    if !groups.tree_enabled && groups.groups.iter().all(|group| group.parent_id.is_none()) {
+        let rows: Vec<_> = groups
+            .groups
+            .iter()
+            .map(|group| json!({"id":group.id,"name":group.name}))
+            .collect();
+        json!({"groups":rows,"memberships":groups.memberships})
+    } else {
+        json!(groups)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -75,7 +90,10 @@ async fn create(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Create>) -> 
         .as_ref()
         .map(|db| db.create_device_group(account, id, &name, &key))
     {
-        Some(Ok(true)) => private_json(json!({"id":id,"name":name,"parent_id":null})),
+        Some(Ok(true)) if crate::device_groups::tree_enabled() => {
+            private_json(json!({"id":id,"name":name,"parent_id":null}))
+        }
+        Some(Ok(true)) => private_json(json!({"id":id,"name":name})),
         Some(Ok(false)) => duplicate(),
         _ => unavailable(),
     }
@@ -198,5 +216,54 @@ async fn assign(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Assign>) -> 
         Some(Ok(true)) => private_json(json!({"assigned":true})),
         Some(Ok(false)) => unknown(),
         _ => unavailable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_groups::{Group, Groups, Membership};
+
+    #[test]
+    fn directory_http_contract_preserves_legacy_and_disabled_edges() {
+        let root = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let fixture = |tree_enabled: bool, nested: bool| Groups {
+            groups: vec![
+                Group {
+                    id: root,
+                    name: "Root".into(),
+                    parent_id: None,
+                },
+                Group {
+                    id: child,
+                    name: "Child".into(),
+                    parent_id: nested.then_some(root),
+                },
+            ],
+            memberships: vec![Membership {
+                device_id: device,
+                group_id: child,
+            }],
+            tree_enabled,
+        };
+        let empty = Groups {
+            groups: vec![],
+            memberships: vec![],
+            tree_enabled: false,
+        };
+        assert_eq!(group_list_json(empty), json!({"groups":[],"memberships":[]}));
+        assert_eq!(
+            group_list_json(fixture(false, false)),
+            json!({"groups":[{"id":root,"name":"Root"},{"id":child,"name":"Child"}],"memberships":[{"device_id":device,"group_id":child}]})
+        );
+        let enabled = group_list_json(fixture(true, false));
+        assert_eq!(enabled["tree_enabled"], true);
+        assert_eq!(enabled["groups"][0]["parent_id"], Value::Null);
+        let disabled_with_edges = group_list_json(fixture(false, true));
+        assert_eq!(disabled_with_edges["tree_enabled"], false);
+        assert_eq!(disabled_with_edges["groups"][1]["parent_id"], json!(root));
+        assert_eq!(disabled_with_edges["memberships"], enabled["memberships"]);
     }
 }
