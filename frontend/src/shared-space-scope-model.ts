@@ -95,8 +95,7 @@ function predicate(rule: Rule): (device: PlannedDevice) => boolean {
   const dynamic = new Set(rule.dynamicDirectoryIds)
   const excluded = new Set(rule.excludedDeviceIds)
   return (device) =>
-    !excluded.has(device.id) &&
-    (fixed.has(device.id) || device.path.some((id) => dynamic.has(id)))
+    !excluded.has(device.id) && (fixed.has(device.id) || device.path.some((id) => dynamic.has(id)))
 }
 
 function projection(devices: PlannedDevice[]): Selection {
