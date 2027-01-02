@@ -1,0 +1,66 @@
+# Shared-space device scope: reviewed implementation plan (draft; not runtime change)
+
+Baseline: Cloud v0.7.5, main fa870adb709c443ce2dd0dccdd42b587660b0044. Native protocol pinned in Cloud Cargo.toml to Agent c8a7a4ee5f940dc9c7a7602e0cf56131586b6882.
+
+## Product contract
+
+* One active owned space per account, membership in multiple other spaces. Owner may rename or delete their own space. No ownership transfer or re-sharing.
+* Owner first establishes a space device pool from their existing private device directory tree. The tree is metadata, not authority. An individual device or a directory snapshot selects current devices. An explicitly labelled dynamic directory tracks descendants, including future child directories; a per-device exclusion overrides dynamic inclusion.
+* Member invitation continues through the verified email and single-use existing token flow. Until identity verification **and** explicit scope selection, a member sees no devices. Per-member selection can only narrow the owner's pool. Pending or unconfirmed local authorization is never an executable grant.
+* Members see only effective devices and the necessary ancestor directories, never unrelated directory names, sibling counts, owner-private metadata, inactive rules or foreign devices. Use stable IDs internally, not editable names. A moved directory retains identity; a deleted directory removes its dynamic rule (never matches a reused name). A snapshot stores device IDs and is unaffected by directory rename or movement. Exclusion wins over every include. Removal from pool overrides every member rule. A newly eligible device is pending until the existing native consent workflow confirms its exact receipt.
+* New/old UI: do not display inactive scope controls as operational. Preserve older flat API semantics while feature disabled. After activation, do not accept stale clients silently issuing unrestricted grants.
+
+## Audit of current runtime contracts
+
+`src/shared_spaces.rs::member_device_access` currently joins the live whole-space member, unwithdrawn device request and exact native receipt. It has no member-by-device permission. PostgreSQL uses an explicit lock order across membership/space, request and receipt rows; SQLite serializes with the existing issuer/auth-store transaction.
+
+All of the following depend on this authoritative selection, plus their own additional guards:
+
+* shared_runtime.rs: local candidate selection, with_current_shared, enqueue, wire admission, lease renewals, result publication; current native device owner, receipt, stamp and route.
+* shared_cluster.rs: owner-node dispatch and exact result recovery; cluster_device_control.rs: physical status probe and revalidation.
+* shared_call_results.rs: immediate/deferred result fences, exact OAuth client/family.
+* file_transfer.rs and file_transfer_auth.rs: copy endpoints, raw HTTPS upload/download, provider imports, transfer continuations. shared_spaces.rs::cluster_shared_http_current checks exact selector, route generation/fence and registry before bytes are released.
+* device_memory_http.rs: existing member-private memory scope.
+* shared_device_http.rs: member listing and exact native connection observation.
+* Existing runtime audit records exact actor, share epoch, member epoch, lease, call, OAuth family and client digest; preserve it.
+
+No change to authenticated ownership, device pairing, signed local consent, account-wide device access grant, OAuth identity or existing runtime-family/transfer gates is permitted.
+
+### Why a device allow-list alone is insufficient
+
+Existing member_epoch identifies the whole space membership. Native Agent `src/shared_space_local.rs` keys closed member epochs by (space_id, share_epoch, actor_account_id, member_epoch). Its open and transfer gate refuses this exact tuple after revocation. The Agent family scope comparison also includes exact consent, native stamp and epoch. The original Cloud member removal enqueues native revocations for **every** active device share; deleting a single membership row is not selective.
+
+A bool allow-list would either revive old leases/results on re-grant or cause a legitimate re-grant to be blocked by a durable native tombstone. Neither is acceptable.
+
+### Minimal protocol-compatible authority design, requiring independent security review before wiring
+
+Use fresh per-(space, member, device, share receipt) **access instance epoch** for the existing wire member_epoch field. Preserve the independent membership epoch as a separate parent authority check. No Agent or wire schema change is proposed. Native c8a7a4e accepts and fences the exact epoch tuple independently per device/share; current transfers and result registry already bind that tuple.
+
+* Authority row must bind space, exact verified member identity, live membership epoch, original owner/device ID, current share_epoch, native receipt ID/digest and fresh instance epoch. Re-grant never reuses an epoch. Scope rules are intent only. Pending, withdrawn or unconfirmed local receipt cannot become an authority row.
+* Runtime lookup must intersect the live membership, active exact receipt, current owner pool, explicit member scope and current access instance. Fail closed on any absent/mismatching values. Do not trust client-supplied group paths, owner IDs, epochs or device labels.
+* Revoking one instance durably records the exact native member tombstone and denies new enqueue/results/bytes immediately in the same authority transaction. Keep unaffected devices and members active. Re-grant uses a new epoch; old concurrent jobs and transfer handles must remain invalid forever. Device withdrawal revokes all instances on that share; member leave/removal revokes all instances for that membership; deleting the space invokes the existing deletion/audit/outbox flow.
+* Review all consumers of member_epoch including existing revoke outbox ACK identity, family equality, transfer selectors, cluster registry, audit, privacy memory, asynchronous result cache, retries and local withdrawal. No overloaded field may be assumed to remain the parent membership epoch. Existing tests and authorization boundaries remain mandatory.
+
+### Dynamic rules and cross-store races
+
+A dynamic rule is not a wildcard capability. Materialize only exact eligible device instances with existing consent. Every owner group create/move/delete/assign or device ownership change that changes dynamic eligibility must be fenced before the directory change becomes visible to runtime. Snapshot selection uses a revision checked at submission and materialized device IDs; stale client sends fail rather than broadening.
+
+PostgreSQL: keep authoritative directory and scope changes in one transaction where possible, with documented global lock order and serialization retry only before external work. Revocation and access-instance epoch update must commit together, with durable native outbox entries. Audit contention with route heartbeat, member removal, device/local withdrawal and transfer commit.
+
+SQLite: existing relay and auth stores are separate databases, so two sequential commits are not atomic. Use a durable scope revision/frozen barrier in the authority store before editing any directory state that influences dynamic rules; freeze prevents new admissions and results for affected scopes until exact reconciliation commits, including recovery after crash. Never freeze unrelated owner personal operations. No optimistic expansion or automatic replay. Require regression for crashes before/after every commit and stale reconciliation. If this cannot be demonstrated, leave dynamic scope disabled.
+
+### Rolling compatibility and migration
+
+Feature flag initially off, expand-only tables. Introduce explicit all-node scope capability and durable activation marker; after the marker commits, refuse registration/renewal of nodes that do not enforce scoped admission. Follow existing deletion guard approach under the node registration/capability lock. Both business and connection nodes must support it; do not roll back an incompatible binary after scoped policies activate. Legacy API remains exactly unchanged until activation, and stale clients cannot create implicit full-scope membership afterwards.
+
+One-owned-space invariant needs transactional uniqueness for active ownership (separate active owner registry, or equivalent DB constraint); do not delete existing rows blindly. User approved cleaning legacy spaces only at a future separately reviewed deployment. Use existing soft-delete per-space owner path with durable native revoke/ACK, tombstone, invitation revocation, membership cleanup, and preserve security/audit history. Never unpair or delete original personal devices. Confirm no live legacy grants remain, then populate active-owner slots and activate after mixed-node gate. Dry-run reports counts only, no credentials. This draft performs no live migration.
+
+## Required tests before activation or merge as an executable feature
+
+Real SQLite + PostgreSQL (both migration and concurrent scope/group changes), native Linux and Windows Agent using pinned protocol, both roles and two business/two connection nodes, including mixed-version startup. Verify invitations, same-email distinct accounts, foreign UUIDs, no hidden ancestor/sibling leakage, single-owned-space concurrent creates, nested rule/snapshot/exclusion precedence, directory moves/deletions, pool removal, explicit pending success after native grant, offline local withdrawal, partial failures and strict fail-closed behavior.
+
+Admit a long command and a file/transfer continuation then selectively revoke: no new jobs, old output/bytes/commit after fence, exact native ACK, unaffected peer retains access. Re-grant with new instance and prove old handles stay dead. Test logout/OAuth revocation, agent reconnect, HAProxy/connection node handoff, retry idempotency and stale request versions. Include shared memory isolation.
+
+Desktop/mobile Chromium and WebKit real UI tests: pool checkbox/tree/search, snapshot vs dynamic, pending status, member limited view and exclusions; assert selection preview and actual server-authorized list agree. Do not label prototype clicks as grants.
+
+This is a review draft; no runtime permission, Agent, production state, release or deployment changed.
